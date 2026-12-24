@@ -4,6 +4,7 @@ members = [
     "crates/contracts",
     "crates/core",
     "crates/platform",
+    "crates/ui",
 ]
 
 [workspace.package]

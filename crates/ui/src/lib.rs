@@ -1,0 +1,50 @@
+//! Componentes de interfaz de DUX: dibujo, tema, widgets y regiones de interacción.
+
+pub mod painter;
+pub mod pill;
+pub mod theme;
+
+pub use painter::{Align, HitMap, Painter, Rect, Region, TextStyle};
+pub use theme::{Rgba, Theme};
+
+use dux_platform::gfx::Surface;
+use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
+use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
+use windows::core::Result;
+
+/// Dibuja sobre la superficie de la plataforma en DIPs y devuelve las regiones registradas.
+pub fn paint<F>(surface: &Surface, dwrite: &IDWriteFactory, scale: f32, draw: F) -> Result<HitMap>
+where
+    F: FnOnce(&mut Painter<'_>) -> Result<()>,
+{
+    // La superficie puede vivir dentro de un atlas del compositor; `origin` es su esquina.
+    surface.draw(|target, origin| paint_at(target, dwrite, scale, origin, draw))
+}
+
+/// Igual que `paint`, sobre cualquier destino Direct2D (por ejemplo, un bitmap para capturas).
+pub fn paint_target<F>(
+    target: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    scale: f32,
+    draw: F,
+) -> Result<HitMap>
+where
+    F: FnOnce(&mut Painter<'_>) -> Result<()>,
+{
+    paint_at(target, dwrite, scale, (0.0, 0.0), draw)
+}
+
+fn paint_at<F>(
+    target: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    scale: f32,
+    origin: (f32, f32),
+    draw: F,
+) -> Result<HitMap>
+where
+    F: FnOnce(&mut Painter<'_>) -> Result<()>,
+{
+    let mut painter = Painter::new(target, dwrite, scale, origin)?;
+    draw(&mut painter)?;
+    Ok(HitMap::new(painter.into_regions()))
+}
