@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::clock::ClockFormat;
+
 pub const MIN_REFRESH_MS: u32 = 250;
 pub const MAX_DOWNLOAD_CONCURRENCY: u8 = 8;
 
@@ -26,6 +28,7 @@ pub struct GeneralConfig {
     pub language: String,
     pub start_with_windows: bool,
     pub show_tray_icon: bool,
+    pub clock_format: ClockFormat,
 }
 
 impl Default for GeneralConfig {
@@ -34,6 +37,7 @@ impl Default for GeneralConfig {
             language: "es".into(),
             start_with_windows: false,
             show_tray_icon: true,
+            clock_format: ClockFormat::H24,
         }
     }
 }
@@ -43,6 +47,8 @@ impl Default for GeneralConfig {
 pub struct IslandConfig {
     pub show_clock: bool,
     pub hide_in_fullscreen: bool,
+    /// Reduce la isla cuando una ventana maximizada o ajustada ocupa la parte superior.
+    pub shrink_on_maximized: bool,
 }
 
 impl Default for IslandConfig {
@@ -50,6 +56,7 @@ impl Default for IslandConfig {
         Self {
             show_clock: true,
             hide_in_fullscreen: true,
+            shrink_on_maximized: true,
         }
     }
 }
@@ -159,7 +166,12 @@ fn tmp_path(path: &Path) -> PathBuf {
 pub fn save(path: &Path, config: &AppConfig) -> Result<(), ConfigError> {
     validate(config)?;
     let body = toml::to_string(config).map_err(|error| ConfigError::Parse(error.to_string()))?;
-    let content = format!("# Configuración de DUX.\n\n{body}");
+    let content = format!(
+        "# Configuración de DUX.\n\
+         # general.clock_format: \"24h\" o \"12h\".\n\
+         # island.hide_in_fullscreen: ocultar la isla con una app en pantalla completa.\n\
+         # island.shrink_on_maximized: reducirla cuando una ventana maximizada ocupa la parte superior.\n\n{body}"
+    );
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| ConfigError::Io(error.to_string()))?;
     }
@@ -252,6 +264,9 @@ mod tests {
         let config = load(&path).unwrap();
         assert_eq!(config, AppConfig::default());
         assert_eq!(config.general.language, "es");
+        assert_eq!(config.general.clock_format, ClockFormat::H24);
+        assert!(config.island.hide_in_fullscreen);
+        assert!(config.island.shrink_on_maximized);
         assert_eq!(config.downloads.concurrency, 2);
     }
 
@@ -267,8 +282,28 @@ mod tests {
         let config = load(&path).unwrap();
         assert_eq!(config.general.language, "en");
         assert!(config.general.show_tray_icon);
+        assert_eq!(config.general.clock_format, ClockFormat::H24);
         assert_eq!(config.downloads.concurrency, 4);
         assert_eq!(config.performance.refresh_ms, 1000);
+        assert!(config.island.shrink_on_maximized);
+    }
+
+    #[test]
+    fn nuevas_opciones_de_isla_y_reloj() {
+        let path = temp_file("opciones");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "[general]\nclock_format = \"12h\"\n[island]\nhide_in_fullscreen = false\nshrink_on_maximized = false\n",
+        )
+        .unwrap();
+        let config = load(&path).unwrap();
+        assert_eq!(config.general.clock_format, ClockFormat::H12);
+        assert!(!config.island.hide_in_fullscreen);
+        assert!(!config.island.shrink_on_maximized);
+
+        fs::write(&path, "[general]\nclock_format = \"36h\"\n").unwrap();
+        assert!(matches!(load(&path), Err(ConfigError::Parse(_))));
     }
 
     #[test]
@@ -306,7 +341,9 @@ mod tests {
         let mut store = ConfigStore::open(&path);
         let mut config = store.current().clone();
         config.general.language = "en".into();
+        config.general.clock_format = ClockFormat::H12;
         config.island.show_clock = false;
+        config.island.shrink_on_maximized = false;
         store.set(config.clone()).unwrap();
         let reopened = ConfigStore::open(&path);
         assert_eq!(reopened.current(), &config);

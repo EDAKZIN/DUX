@@ -9,3 +9,7 @@ common.accept = OK
 common.save = Save
 settings.title = Settings
 settings.language = Language
+menu.clock_12h = 12-hour format
+menu.shrink_on_maximized = Shrink over maximized windows
+menu.hide_in_fullscreen = Hide in full screen
+menu.quit = Quit

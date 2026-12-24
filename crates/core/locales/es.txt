@@ -9,3 +9,7 @@ common.accept = Aceptar
 common.save = Guardar
 settings.title = Ajustes
 settings.language = Idioma
+menu.clock_12h = Formato de 12 horas
+menu.shrink_on_maximized = Reducir con ventanas maximizadas
+menu.hide_in_fullscreen = Ocultar en pantalla completa
+menu.quit = Salir
