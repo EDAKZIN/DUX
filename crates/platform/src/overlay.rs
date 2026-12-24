@@ -22,16 +22,18 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IsWindow, KillTimer,
-    LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IsWindow,
+    IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassExW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, Result, w};
 
+use crate::foreground::{self, WM_APP_FOREGROUND};
 use crate::gfx::{Device, Surface};
+use crate::tray::{self, WM_APP_TRAY};
 
 const CLASS_NAME: PCWSTR = w!("DUX.Overlay");
 const WINDOW_TITLE: PCWSTR = w!("DUX");
@@ -51,6 +53,14 @@ pub enum Event {
     Escape,
     /// Cambió el DPI del monitor; hay que redimensionar y redibujar.
     DpiChanged,
+    /// Cambió la ventana en primer plano o se movió; hay que reevaluar la presencia.
+    ForegroundChanged,
+    /// Clic derecho en la isla: abrir el menú contextual.
+    ContextMenu,
+    /// Clic en el icono de bandeja que pide abrir el menú.
+    TrayMenu,
+    /// Explorer se reinició; hay que reañadir el icono de bandeja.
+    TaskbarCreated,
 }
 
 /// Datos que el WNDPROC necesita; se apunta aquí desde `GWLP_USERDATA`.
@@ -115,11 +125,15 @@ impl Overlay {
                 Some(instance.into()),
                 None,
             )?;
-            let overlay = Self::attach(hwnd);
-            if overlay.is_err() {
-                let _ = DestroyWindow(hwnd);
-            }
-            overlay
+            let overlay = match Self::attach(hwnd) {
+                Ok(overlay) => overlay,
+                Err(error) => {
+                    let _ = DestroyWindow(hwnd);
+                    return Err(error);
+                }
+            };
+            foreground::start(hwnd);
+            Ok(overlay)
         }
     }
 
@@ -257,6 +271,20 @@ impl Overlay {
         }
     }
 
+    /// Muestra u oculta la ventana sin activarla ni robar el foco.
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            let _ = ShowWindow(
+                self.state.hwnd,
+                if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
+            );
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.state.hwnd).as_bool() }
+    }
+
     /// Cierra la ventana y termina el bucle de mensajes.
     pub fn close(&mut self) {
         if self.alive() {
@@ -316,6 +344,7 @@ impl Drop for Overlay {
                 let _ = DestroyWindow(self.state.hwnd);
             }
         }
+        foreground::stop();
     }
 }
 
@@ -325,6 +354,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
     let state = unsafe { &*state };
+    if msg == WM_APP_FOREGROUND {
+        state.push(Event::ForegroundChanged);
+        return LRESULT(0);
+    }
+    if msg == WM_APP_TRAY {
+        if tray::opens_menu(lparam.0 as u32) {
+            state.push(Event::TrayMenu);
+        }
+        return LRESULT(0);
+    }
+    let taskbar_created = tray::taskbar_created_message();
+    if taskbar_created != 0 && msg == taskbar_created {
+        state.push(Event::TaskbarCreated);
+        return LRESULT(0);
+    }
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         // Con composición no hay fondo GDI que borrar; evita parpadeos.
@@ -341,6 +385,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let x = (lparam.0 & 0xFFFF) as u16 as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32 / scale;
             state.push(Event::Click { x, y });
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            state.push(Event::ContextMenu);
             LRESULT(0)
         }
         WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {

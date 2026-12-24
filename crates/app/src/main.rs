@@ -9,7 +9,7 @@ use std::time::Instant;
 use chrono::Timelike;
 use dux_platform::gfx::{BitmapTarget, dwrite_factory};
 use dux_platform::{Event, Overlay, startup, winver};
-use dux_ui::pill::{self, Shape};
+use dux_ui::pill::{self, Content, Shape};
 use dux_ui::{HitMap, Theme};
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -81,6 +81,10 @@ impl App {
                 overlay.set_size(self.shape.width, self.shape.height)?;
                 self.render(overlay)?;
             }
+            Event::ForegroundChanged
+            | Event::ContextMenu
+            | Event::TrayMenu
+            | Event::TaskbarCreated => {}
         }
         Ok(())
     }
@@ -150,13 +154,17 @@ impl App {
             .map_err(|e| format!("tamaño de ventana: {e}"))?;
         let theme = self.theme;
         let shape = self.shape;
-        let expanded = self.show_expanded();
+        let content = if self.show_expanded() {
+            Content::Expanded
+        } else {
+            Content::Collapsed
+        };
         let clock = self.clock.as_str();
         let hits = dux_ui::paint(
             overlay.surface(),
             overlay.dwrite(),
             overlay.scale(),
-            |painter| pill::draw(painter, &theme, shape, expanded, clock),
+            |painter| pill::draw(painter, &theme, shape, content, clock),
         )
         .map_err(|e| format!("dibujo: {e}"))?;
         self.hits = hits;
@@ -227,14 +235,14 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
     let clock = current_clock();
     let scale = 2.0;
 
-    let save = |shape: Shape, expanded: bool, file: &Path| -> AnyResult<()> {
+    let save = |shape: Shape, content: Content, file: &Path| -> AnyResult<()> {
         let width = (shape.width * scale).round() as u32;
         let height = (shape.height * scale).round() as u32;
         let target = BitmapTarget::new(width, height).map_err(|e| format!("bitmap: {e}"))?;
         target
             .draw(|render_target| {
                 dux_ui::paint_target(render_target, &dwrite, scale, |painter| {
-                    pill::draw(painter, &theme, shape, expanded, &clock)
+                    pill::draw(painter, &theme, shape, content, &clock)
                 })
             })
             .map_err(|e| format!("dibujo: {e}"))?;
@@ -244,7 +252,7 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
         Ok(())
     };
 
-    save(Shape::EXPANDED, true, path)?;
+    save(Shape::EXPANDED, Content::Expanded, path)?;
 
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("dux");
     let pill_name = format!("{stem}-pill.png");
@@ -252,7 +260,7 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
         Some(dir) if !dir.as_os_str().is_empty() => dir.join(pill_name),
         _ => PathBuf::from(pill_name),
     };
-    save(Shape::COLLAPSED, false, &pill_path)?;
+    save(Shape::COLLAPSED, Content::Collapsed, &pill_path)?;
 
     eprintln!(
         "dux: capturas en {} y {}",

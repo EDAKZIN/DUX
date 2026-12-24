@@ -1,4 +1,4 @@
-//! Contenido de la isla: pill cerrada con la hora y vista expandida.
+//! Contenido de la isla: pill cerrada con la hora, vista expandida y modo reducido.
 
 use windows::core::Result;
 
@@ -27,6 +27,12 @@ impl Shape {
         height: 120.0,
         radius: 24.0,
     };
+    /// Pill pequeña y translúcida cuando otra ventana ocupa la parte superior.
+    pub const SLIM: Self = Self {
+        width: 96.0,
+        height: 24.0,
+        radius: 12.0,
+    };
 
     /// Interpolación lineal componente a componente; `t` se limita a 0..=1.
     pub fn lerp(from: Self, to: Self, t: f32) -> Self {
@@ -44,24 +50,36 @@ impl Shape {
     }
 }
 
-/// Dibuja la pill. `shape` es el tamaño actual (puede estar animándose) y `expanded`
-/// decide el contenido que se muestra.
+/// Qué contenido dibuja la pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Content {
+    Collapsed,
+    Expanded,
+    Slim,
+}
+
+/// Dibuja la pill. `shape` es el tamaño actual (puede estar animándose) y `content`
+/// decide qué se muestra.
 pub fn draw(
     painter: &mut Painter<'_>,
     theme: &Theme,
     shape: Shape,
-    expanded: bool,
+    content: Content,
     clock: &str,
 ) -> Result<()> {
+    let fill = match content {
+        Content::Slim => theme.surface.with_alpha(160),
+        _ => theme.surface,
+    };
     painter.rounded_rect(
         Rect::new(0.0, 0.0, shape.width, shape.height),
         shape.corner_radius(),
-        theme.surface,
+        fill,
     )?;
-    if expanded {
-        draw_expanded(painter, theme, clock)?;
-    } else {
-        draw_collapsed(painter, theme, shape, clock)?;
+    match content {
+        Content::Expanded => draw_expanded(painter, theme, clock)?,
+        Content::Collapsed => draw_collapsed(painter, theme, shape, clock)?,
+        Content::Slim => draw_slim(painter, theme, shape, clock)?,
     }
     painter.region(TOGGLE, Rect::new(0.0, 0.0, shape.width, shape.height));
     Ok(())
@@ -86,6 +104,16 @@ fn draw_collapsed(
         clock,
         layout,
         TextStyle::new(14.0, 600, theme.text, Align::Center),
+    )
+}
+
+fn draw_slim(painter: &mut Painter<'_>, theme: &Theme, shape: Shape, clock: &str) -> Result<()> {
+    // Sin punto de acento: solo la hora, más pequeña y atenuada.
+    let layout = Rect::new(0.0, 0.0, Shape::SLIM.width, shape.height);
+    painter.text(
+        clock,
+        layout,
+        TextStyle::new(11.0, 500, theme.text.with_alpha(210), Align::Center),
     )
 }
 
