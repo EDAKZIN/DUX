@@ -10,5 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 chrono = { workspace = true }
+dux-core = { path = "../core" }
 dux-platform = { path = "../platform" }
 dux-ui = { path = "../ui" }

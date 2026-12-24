@@ -61,6 +61,7 @@ name = "dux"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "dux-core",
  "dux-platform",
  "dux-ui",
 ]
