@@ -1,0 +1,11 @@
+# DUX interface strings. Format: key = text.
+app.name = DUX
+island.tasks.title = Tasks
+island.tasks.empty = No tasks running
+common.cancel = Cancel
+common.close = Close
+common.retry = Retry
+common.accept = OK
+common.save = Save
+settings.title = Settings
+settings.language = Language

@@ -1,0 +1,11 @@
+# Textos de interfaz de DUX. Formato: clave = texto.
+app.name = DUX
+island.tasks.title = Tareas
+island.tasks.empty = No hay tareas en curso
+common.cancel = Cancelar
+common.close = Cerrar
+common.retry = Reintentar
+common.accept = Aceptar
+common.save = Guardar
+settings.title = Ajustes
+settings.language = Idioma
