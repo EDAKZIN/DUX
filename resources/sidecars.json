@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "sidecars": [
+    {
+      "name": "ffmpeg",
+      "version": "n9.1-58-gdc3fa0e87b",
+      "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-24-14-01/ffmpeg-n9.1-58-gdc3fa0e87b-win64-lgpl-9.1.zip",
+      "sha256": "b0acd70a6c5e8c21a5ad82743b395c474b13f8cd2c2a09a22be09807eb41feae",
+      "license": "LGPL-3.0",
+      "archive": "zip",
+      "homepage": "https://github.com/BtbN/FFmpeg-Builds",
+      "description": "FFmpeg y ffprobe para win64 x64, build LGPL estatico de BtbN (sin componentes GPL).",
+      "members": [
+        {
+          "source": "ffmpeg-n9.1-58-gdc3fa0e87b-win64-lgpl-9.1/bin/ffmpeg.exe",
+          "target": "ffmpeg.exe"
+        },
+        {
+          "source": "ffmpeg-n9.1-58-gdc3fa0e87b-win64-lgpl-9.1/bin/ffprobe.exe",
+          "target": "ffprobe.exe"
+        }
+      ]
+    },
+    {
+      "name": "yt-dlp",
+      "version": "2026.12.12",
+      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe",
+      "sha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
+      "license": "Unlicense",
+      "archive": "exe",
+      "homepage": "https://github.com/yt-dlp/yt-dlp",
+      "description": "Descargador de audio y video para Windows (ejecutable oficial).",
+      "members": [
+        {
+          "source": "yt-dlp.exe",
+          "target": "yt-dlp.exe"
+        }
+      ]
+    },
+    {
+      "name": "gallery-dl",
+      "version": "1.32.23",
+      "url": "https://codeberg.org/mikf/gallery-dl/releases/download/v1.32.23/gallery-dl.exe",
+      "sha256": "558efa58ac58504c2a2612f91598f6d60cd55d7a07bf7b075007c89ad2c68397",
+      "license": "GPL-2.0",
+      "archive": "exe",
+      "homepage": "https://codeberg.org/mikf/gallery-dl",
+      "description": "Descargador de galerias de imagenes. El ejecutable oficial se publica en Codeberg; la release espejo de GitHub ya no adjunta binarios.",
+      "members": [
+        {
+          "source": "gallery-dl.exe",
+          "target": "gallery-dl.exe"
+        }
+      ]
+    },
+    {
+      "name": "pdfium",
+      "version": "162.0.8230.0",
+      "url": "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8230/pdfium-win-x64.tgz",
+      "sha256": "87e9e231c61305fb571cd18e2fa19f9d95a2f3604bd2214a82153da9bfaebdfa",
+      "license": "BSD-3-Clause",
+      "archive": "tgz",
+      "homepage": "https://github.com/bblanchon/pdfium-binaries",
+      "description": "Libreria PDFium para renderizar PDF, build win-x64 de bblanchon/pdfium-binaries (chromium/8230).",
+      "members": [
+        {
+          "source": "bin/pdfium.dll",
+          "target": "pdfium.dll"
+        }
+      ]
+    }
+  ]
+}
