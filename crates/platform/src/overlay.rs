@@ -305,19 +305,12 @@ impl Overlay {
         F: FnMut(&mut Overlay, Event),
     {
         self.state.push(Event::Paint);
-        let mut shown = false;
         loop {
             while let Some(event) = self.state.take() {
                 if !self.alive() {
                     break;
                 }
                 handler(self, event);
-                if !shown && self.alive() {
-                    unsafe {
-                        let _ = ShowWindow(self.state.hwnd, SW_SHOWNOACTIVATE);
-                    }
-                    shown = true;
-                }
             }
 
             // Si el manejador cerró la ventana, sale el WM_QUIT que dejó WM_DESTROY.

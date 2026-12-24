@@ -50,11 +50,9 @@ pub struct Tray {
 }
 
 impl Tray {
-    /// Añade el icono a la bandeja. Debe llamarse en el hilo de UI.
-    pub fn add(hwnd: HWND) -> Self {
-        let mut tray = Self { hwnd, shown: false };
-        tray.set_visible(true);
-        tray
+    /// Crea el icono (oculto hasta llamar a `set_visible`). Debe usarse en el hilo de UI.
+    pub fn new(hwnd: HWND) -> Self {
+        Self { hwnd, shown: false }
     }
 
     /// Muestra u oculta el icono (`general.show_tray_icon`).
@@ -103,46 +101,45 @@ impl Tray {
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.data());
         }
     }
+}
 
-    /// Muestra el menú en el cursor y devuelve el comando elegido.
-    pub fn show_menu(&self, entries: &[MenuEntry]) -> Option<u32> {
-        unsafe {
-            let menu = CreatePopupMenu().ok()?;
-            for entry in entries {
-                if entry.command == 0 {
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+/// Muestra el menú en el cursor y devuelve el comando elegido.
+pub fn show_menu(hwnd: HWND, entries: &[MenuEntry]) -> Option<u32> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for entry in entries {
+            if entry.command == 0 {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            } else {
+                let flags = if entry.checked {
+                    MF_STRING | MF_CHECKED
                 } else {
-                    let flags = if entry.checked {
-                        MF_STRING | MF_CHECKED
-                    } else {
-                        MF_STRING
-                    };
-                    let _ = AppendMenuW(
-                        menu,
-                        flags,
-                        entry.command as usize,
-                        &HSTRING::from(entry.label.as_str()),
-                    );
-                }
+                    MF_STRING
+                };
+                let _ = AppendMenuW(
+                    menu,
+                    flags,
+                    entry.command as usize,
+                    &HSTRING::from(entry.label.as_str()),
+                );
             }
-            let mut point = POINT::default();
-            let _ = GetCursorPos(&mut point);
-            // Sin esto el menú no se cierra al hacer clic fuera (comportamiento documentado).
-            let _ = SetForegroundWindow(self.hwnd);
-            let chosen = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
-                point.x,
-                point.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            let command = chosen.0 as u32;
-            (command != 0 && entries.iter().any(|entry| entry.command == command))
-                .then_some(command)
         }
+        let mut point = POINT::default();
+        let _ = GetCursorPos(&mut point);
+        // Sin esto el menú no se cierra al hacer clic fuera (comportamiento documentado).
+        let _ = SetForegroundWindow(hwnd);
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            point.x,
+            point.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        let command = chosen.0 as u32;
+        (command != 0 && entries.iter().any(|entry| entry.command == command)).then_some(command)
     }
 }
 
