@@ -64,7 +64,7 @@ const ANIM_MS: u64 = 180;
 const SMOKE_MS: u32 = 1000;
 const CONFIG_POLL_MS: u32 = 1000;
 /// Espera tras el último aviso de primer plano para reevaluar con el estado ya asentado.
-const FOREGROUND_SETTLE_MS: u32 = 150;
+const FOREGROUND_SETTLE_MS: u32 = 320;
 /// Cadencia del pulso de actividad y de las barras indeterminadas.
 const PULSE_MS: u32 = 250;
 const PULSE_PERIOD_MS: u64 = 1600;
@@ -592,8 +592,8 @@ impl App {
             Event::ContextMenu | Event::TrayMenu => self.open_menu(overlay)?,
             Event::TaskbarCreated => self.tray.readd(),
             Event::ForegroundChanged => {
-                self.refresh_presence(overlay)?;
-                // El cambio de primer plano puede tardar en reflejarse; se revalida al asentarse.
+                // Histéresis: se espera a que la secuencia de cambios se asiente para no
+                // parpadear entre modos al pasar de una ventana a otra.
                 overlay.set_timer(TIMER_FOREGROUND, FOREGROUND_SETTLE_MS);
             }
             Event::Timer(TIMER_FOREGROUND) => {

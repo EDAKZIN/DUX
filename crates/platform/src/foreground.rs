@@ -69,7 +69,12 @@ fn fills_monitor(window: RECT, monitor: RECT) -> bool {
 /// La ventana toca el borde superior y cruza la franja central donde vive la isla.
 fn covers_top_band(window: RECT, monitor: RECT, band_half_px: i32) -> bool {
     let center = (monitor.left + monitor.right) / 2;
+    let monitor_w = (monitor.right - monitor.left).max(1);
+    let window_w = (window.right - window.left).max(0);
+    // Solo una ventana ancha (tres cuartos del monitor) cuenta como que tapa la isla;
+    // una ventana normal que toque el borde superior no debe reducirla.
     window.top <= monitor.top + TOP_SLACK
+        && window_w * 4 >= monitor_w * 3
         && window.left < center + band_half_px
         && window.right > center - band_half_px
 }
@@ -390,17 +395,22 @@ mod tests {
     }
 
     #[test]
-    fn ventana_ajustada_a_la_mitad_tapa_la_isla() {
-        let half = info(rect(960, 0, 1920, 1080), false, false);
+    fn ventana_ancha_pegada_arriba_tapa_la_isla() {
+        let wide = info(rect(100, 0, 1800, 900), false, false);
         assert_eq!(
-            classify(&half, MONITOR, BAND),
+            classify(&wide, MONITOR, BAND),
             ForegroundState {
                 fullscreen: false,
                 covered: true
             }
         );
-        // Una ventana abajo no molesta.
-        let bottom = info(rect(960, 540, 1920, 1080), false, false);
+        // Una ventana estrecha que toca el borde superior no reduce la isla.
+        let narrow = info(rect(760, 0, 1160, 900), false, false);
+        assert_eq!(classify(&narrow, MONITOR, BAND), ForegroundState::default());
+        // Una ventana ajustada a la mitad o abajo no molesta.
+        let half = info(rect(960, 0, 1920, 1080), false, false);
+        assert_eq!(classify(&half, MONITOR, BAND), ForegroundState::default());
+        let bottom = info(rect(100, 300, 1800, 1080), false, false);
         assert_eq!(classify(&bottom, MONITOR, BAND), ForegroundState::default());
     }
 
