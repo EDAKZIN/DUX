@@ -46,6 +46,8 @@ impl Default for GeneralConfig {
 #[serde(default)]
 pub struct IslandConfig {
     pub show_clock: bool,
+    /// Acompaña a la hora con la fecha corta en la pill cerrada.
+    pub show_date: bool,
     pub hide_in_fullscreen: bool,
     /// Reduce la isla cuando una ventana maximizada o ajustada ocupa la parte superior.
     pub shrink_on_maximized: bool,
@@ -55,6 +57,7 @@ impl Default for IslandConfig {
     fn default() -> Self {
         Self {
             show_clock: true,
+            show_date: true,
             hide_in_fullscreen: true,
             shrink_on_maximized: true,
         }
@@ -169,6 +172,7 @@ pub fn save(path: &Path, config: &AppConfig) -> Result<(), ConfigError> {
     let content = format!(
         "# Configuración de DUX.\n\
          # general.clock_format: \"24h\" o \"12h\".\n\
+         # island.show_date: mostrar la fecha junto a la hora en la isla.\n\
          # island.hide_in_fullscreen: ocultar la isla con una app en pantalla completa.\n\
          # island.shrink_on_maximized: reducirla cuando una ventana maximizada ocupa la parte superior.\n\n{body}"
     );
@@ -267,6 +271,7 @@ mod tests {
         assert_eq!(config.general.clock_format, ClockFormat::H24);
         assert!(config.island.hide_in_fullscreen);
         assert!(config.island.shrink_on_maximized);
+        assert!(config.island.show_date);
         assert_eq!(config.downloads.concurrency, 2);
     }
 
@@ -294,13 +299,14 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
-            "[general]\nclock_format = \"12h\"\n[island]\nhide_in_fullscreen = false\nshrink_on_maximized = false\n",
+            "[general]\nclock_format = \"12h\"\n[island]\nhide_in_fullscreen = false\nshrink_on_maximized = false\nshow_date = false\n",
         )
         .unwrap();
         let config = load(&path).unwrap();
         assert_eq!(config.general.clock_format, ClockFormat::H12);
         assert!(!config.island.hide_in_fullscreen);
         assert!(!config.island.shrink_on_maximized);
+        assert!(!config.island.show_date);
 
         fs::write(&path, "[general]\nclock_format = \"36h\"\n").unwrap();
         assert!(matches!(load(&path), Err(ConfigError::Parse(_))));

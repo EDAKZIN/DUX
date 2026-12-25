@@ -396,7 +396,7 @@ impl App {
         } else {
             String::new()
         };
-        let date = if show_clock {
+        let date = if show_clock && config.island.show_date {
             date_text()
         } else {
             String::new()

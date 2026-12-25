@@ -27,6 +27,7 @@ pub const CLOCK_12H: &str = "clock.12h";
 pub const TOGGLE_START_WITH_WINDOWS: &str = "toggle.start_with_windows";
 pub const TOGGLE_TRAY_ICON: &str = "toggle.tray_icon";
 pub const TOGGLE_SHOW_CLOCK: &str = "toggle.show_clock";
+pub const TOGGLE_SHOW_DATE: &str = "toggle.show_date";
 pub const TOGGLE_HIDE_FULLSCREEN: &str = "toggle.hide_fullscreen";
 pub const TOGGLE_SHRINK: &str = "toggle.shrink";
 
@@ -86,6 +87,10 @@ impl SettingsView {
             }
             TOGGLE_SHOW_CLOCK => {
                 self.config.island.show_clock = !self.config.island.show_clock;
+                Some(self.config.clone())
+            }
+            TOGGLE_SHOW_DATE => {
+                self.config.island.show_date = !self.config.island.show_date;
                 Some(self.config.clone())
             }
             TOGGLE_HIDE_FULLSCREEN => {
@@ -328,7 +333,7 @@ impl SettingsView {
         x: f32,
         width: f32,
     ) -> Result<()> {
-        let rows = 3usize;
+        let rows = 4usize;
         painter.rounded_rect(
             Rect::new(x, CARD_Y, width, ROW_H * rows as f32),
             16.0,
@@ -345,6 +350,19 @@ impl SettingsView {
             &i18n::t("settings.show_clock"),
             "",
             self.config.island.show_clock,
+        )?;
+        y += ROW_H;
+        draw_separator(painter, theme, x, y, width)?;
+        draw_toggle_row(
+            painter,
+            theme,
+            x,
+            y,
+            width,
+            TOGGLE_SHOW_DATE,
+            &i18n::t("settings.show_date"),
+            &i18n::t("settings.show_date.hint"),
+            self.config.island.show_date,
         )?;
         y += ROW_H;
         draw_separator(painter, theme, x, y, width)?;
@@ -511,6 +529,7 @@ mod tests {
             TOGGLE_START_WITH_WINDOWS => config.general.start_with_windows,
             TOGGLE_TRAY_ICON => config.general.show_tray_icon,
             TOGGLE_SHOW_CLOCK => config.island.show_clock,
+            TOGGLE_SHOW_DATE => config.island.show_date,
             TOGGLE_HIDE_FULLSCREEN => config.island.hide_in_fullscreen,
             TOGGLE_SHRINK => config.island.shrink_on_maximized,
             otro => panic!("toggle inesperado: {otro}"),
@@ -569,6 +588,7 @@ mod tests {
             TOGGLE_START_WITH_WINDOWS,
             TOGGLE_TRAY_ICON,
             TOGGLE_SHOW_CLOCK,
+            TOGGLE_SHOW_DATE,
             TOGGLE_HIDE_FULLSCREEN,
             TOGGLE_SHRINK,
         ];
