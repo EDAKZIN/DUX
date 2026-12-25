@@ -124,6 +124,7 @@ fn worker(
                 state.tracker.record(
                     local_now,
                     sample.app.as_deref(),
+                    &sample.background,
                     whole_secs,
                     sample.idle_secs,
                     idle_threshold,
@@ -277,6 +278,39 @@ impl ScreenTimeService {
         self.inner.lock_state().tracker.enabled()
     }
 
+    /// Reemplaza la lista de apps ocultas; se normaliza (minúsculas, sin ruta ni `.exe`),
+    /// se ordena y se deduplica. Una app oculta no suma tiempo (ni en primer plano ni en
+    /// segundo plano) y no aparece en resúmenes ni totales, pero sus datos históricos se
+    /// conservan y reaparecen si se vuelve a mostrar. Se persiste en `screentime.json`.
+    pub fn set_hidden_apps(&self, apps: Vec<String>) {
+        let mut state = self.inner.lock_state();
+        let before = state.tracker.hidden_apps().to_vec();
+        state.tracker.set_hidden_apps(&apps);
+        let changed = state.tracker.hidden_apps() != before.as_slice();
+        if changed {
+            state.save_now = true;
+            drop(state);
+            self.inner.notify();
+        }
+    }
+
+    /// Lista normalizada y ordenada de apps ocultas.
+    pub fn hidden_apps(&self) -> Vec<String> {
+        self.inner.lock_state().tracker.hidden_apps().to_vec()
+    }
+
+    /// Apps con tiempo registrado (incluidas las ocultas), ordenadas por uso total
+    /// descendente. Sirve para que Ajustes liste y gestione las apps ocultas.
+    pub fn known_apps(&self) -> Vec<String> {
+        self.inner.lock_state().tracker.known_apps()
+    }
+
+    /// Tiempo total acumulado por app en el día en curso y el historial retenido
+    /// (incluye apps ocultas), ordenado de mayor a menor uso.
+    pub fn app_totals(&self) -> Vec<(String, u64)> {
+        self.inner.lock_state().tracker.app_totals()
+    }
+
     /// Resumen del día actual.
     pub fn today(&self) -> DayUsage {
         let now = Local::now().naive_local();
@@ -298,6 +332,12 @@ impl ScreenTimeService {
         let tracker = self.inner.snapshot();
         storage::save(&self.inner.path, &tracker).map_err(|error| error.to_string())
     }
+
+    /// Ruta del archivo de datos (`screentime.json`); el panel guarda junto a él su
+    /// caché de rutas de iconos.
+    pub fn data_path(&self) -> &Path {
+        &self.inner.path
+    }
 }
 
 impl Drop for ScreenTimeService {
@@ -315,19 +355,27 @@ mod tests {
 
     struct FakeSampler {
         app: Arc<Mutex<Option<String>>>,
+        background: Arc<Mutex<Vec<String>>>,
         idle_secs: Arc<AtomicU64>,
     }
 
+    type SharedApp = Arc<Mutex<Option<String>>>;
+    type SharedBackground = Arc<Mutex<Vec<String>>>;
+    type SharedIdle = Arc<AtomicU64>;
+
     impl FakeSampler {
-        fn new(app: &str) -> (Self, Arc<Mutex<Option<String>>>, Arc<AtomicU64>) {
+        fn new(app: &str) -> (Self, SharedApp, SharedBackground, SharedIdle) {
             let app = Arc::new(Mutex::new(Some(app.to_string())));
+            let background = Arc::new(Mutex::new(Vec::new()));
             let idle_secs = Arc::new(AtomicU64::new(0));
             (
                 Self {
                     app: Arc::clone(&app),
+                    background: Arc::clone(&background),
                     idle_secs: Arc::clone(&idle_secs),
                 },
                 app,
+                background,
                 idle_secs,
             )
         }
@@ -342,6 +390,11 @@ mod tests {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone(),
                 idle_secs: self.idle_secs.load(Ordering::SeqCst),
+                background: self
+                    .background
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone(),
             }
         }
     }
@@ -371,7 +424,7 @@ mod tests {
     fn muestrea_con_sampler_falso_y_persiste_al_parar() {
         let dir = temp_dir("servicio");
         let path = dir.join("screentime.json");
-        let (sampler, _app, idle) = FakeSampler::new("Chrome.exe");
+        let (sampler, _app, _background, idle) = FakeSampler::new("Chrome.exe");
         let service = ScreenTimeService::with_sampler(
             &path,
             true,
@@ -422,7 +475,7 @@ mod tests {
     fn desactivado_no_muestrea_y_set_enabled_lo_activa() {
         let dir = temp_dir("desactivado");
         let path = dir.join("screentime.json");
-        let (sampler, _app, _idle) = FakeSampler::new("Notepad.exe");
+        let (sampler, _app, _background, _idle) = FakeSampler::new("Notepad.exe");
         let service = ScreenTimeService::with_sampler(
             &path,
             false,
@@ -464,7 +517,7 @@ mod tests {
         let dir = temp_dir("corrupto");
         let path = dir.join("screentime.json");
         std::fs::write(&path, "{ esto no es json").unwrap();
-        let (sampler, _app, _idle) = FakeSampler::new("Chrome.exe");
+        let (sampler, _app, _background, _idle) = FakeSampler::new("Chrome.exe");
         let service = ScreenTimeService::with_sampler(
             &path,
             true,
@@ -476,6 +529,215 @@ mod tests {
         assert!(service.today().usage.is_empty());
         service.stop();
         assert!(path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn app_de_fondo_suma_sin_duplicar_y_respeta_inactividad() {
+        let dir = temp_dir("fondo");
+        let path = dir.join("screentime.json");
+        let (sampler, _app, background, idle) = FakeSampler::new("Chrome.exe");
+        background.lock().unwrap().push("Spotify.exe".to_string());
+        let service = ScreenTimeService::with_sampler(
+            &path,
+            true,
+            Box::new(sampler),
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+        );
+        service.start();
+
+        let both = wait_for(
+            || {
+                let today = service.today();
+                today.usage.get("chrome").copied().unwrap_or(0) >= 1
+                    && today.usage.get("spotify").copied().unwrap_or(0) >= 1
+            },
+            Duration::from_secs(4),
+        );
+        assert!(both, "deberia acumular primer plano y app de fondo");
+        let concurrent = service.today();
+        // Cada intervalo activo suma a las dos apps, pero el reloj activo solo una vez.
+        assert_eq!(
+            concurrent.usage_total_secs(),
+            concurrent.total_secs() * 2,
+            "con dos apps activas la suma por app duplica al reloj activo"
+        );
+
+        // Si el fondo coincide con el primer plano, no se duplica.
+        background.lock().unwrap().clear();
+        background.lock().unwrap().push("Chrome.exe".to_string());
+        thread::sleep(Duration::from_millis(160));
+        let settled = service.today();
+        let chrome_before = settled.usage.get("chrome").copied().unwrap_or(0);
+        let spotify_before = settled.usage.get("spotify").copied().unwrap_or(0);
+        let grew = wait_for(
+            || service.today().usage.get("chrome").copied().unwrap_or(0) > chrome_before,
+            Duration::from_secs(4),
+        );
+        assert!(grew);
+        let after = service.today();
+        assert_eq!(
+            after.usage.get("spotify").copied().unwrap_or(0),
+            spotify_before,
+            "el fondo duplicado del primer plano no debe sumar aparte"
+        );
+
+        // Inactivo: ni el primer plano ni el fondo suman.
+        background.lock().unwrap().push("Spotify.exe".to_string());
+        idle.store(120, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(160));
+        let before_idle = service.today();
+        let idle_target = before_idle.idle_secs + 1;
+        let idle_reached = wait_for(
+            || service.today().idle_secs >= idle_target,
+            Duration::from_secs(4),
+        );
+        assert!(idle_reached, "deberia acumular tiempo inactivo");
+        let after_idle = service.today();
+        assert_eq!(
+            after_idle.usage.get("chrome").copied().unwrap_or(0),
+            before_idle.usage.get("chrome").copied().unwrap_or(0)
+        );
+        assert_eq!(
+            after_idle.usage.get("spotify").copied().unwrap_or(0),
+            before_idle.usage.get("spotify").copied().unwrap_or(0)
+        );
+
+        service.stop();
+        let saved: Tracker = storage::load(&path).unwrap().expect("json guardado");
+        let today = chrono::Local::now().date_naive();
+        let summary = saved.summary(today).expect("resumen de hoy");
+        assert!(summary.active_secs.is_some());
+        assert!(summary.usage.contains_key("spotify"));
+        assert!(summary.idle_secs >= 1);
+        drop(service);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn apps_ocultas_filtran_resumenes_y_persisten() {
+        let dir = temp_dir("ocultas");
+        let path = dir.join("screentime.json");
+        let (sampler, _app, background, _idle) = FakeSampler::new("Chrome.exe");
+        background.lock().unwrap().push("Spotify.exe".to_string());
+        let service = ScreenTimeService::with_sampler(
+            &path,
+            true,
+            Box::new(sampler),
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+        );
+        service.start();
+        let both = wait_for(
+            || {
+                let today = service.today();
+                today.usage.get("chrome").copied().unwrap_or(0) >= 1
+                    && today.usage.get("spotify").copied().unwrap_or(0) >= 1
+            },
+            Duration::from_secs(4),
+        );
+        assert!(
+            both,
+            "deberia registrar primer plano y fondo antes de ocultar"
+        );
+        assert!(service.known_apps().contains(&"chrome".to_string()));
+        assert!(service.known_apps().contains(&"spotify".to_string()));
+        assert!(
+            service
+                .app_totals()
+                .iter()
+                .any(|(app, secs)| app == "spotify" && *secs >= 1)
+        );
+
+        // Nombres sin normalizar, duplicados y vacíos: se guardan normalizados y ordenados.
+        service.set_hidden_apps(vec![
+            " Spotify.EXE ".to_string(),
+            "spotify".to_string(),
+            r"C:\Program Files\Google\Chrome.exe".to_string(),
+            String::new(),
+        ]);
+        assert_eq!(
+            service.hidden_apps(),
+            vec!["chrome".to_string(), "spotify".to_string()]
+        );
+        // Todo lo activo está oculto: el resumen queda vacío y deja de sumar.
+        thread::sleep(Duration::from_millis(160));
+        let hidden_now = service.today();
+        assert!(hidden_now.usage.is_empty());
+        assert_eq!(hidden_now.total_secs(), 0);
+        thread::sleep(Duration::from_millis(220));
+        let hidden_later = service.today();
+        assert!(hidden_later.usage.is_empty());
+        assert_eq!(hidden_later.total_secs(), 0);
+        // Las apps ocultas siguen en known_apps para poder volver a mostrarlas.
+        assert_eq!(service.known_apps().len(), 2);
+        service.stop();
+
+        // La lista de ocultas y el historial en bruto sobreviven al reinicio.
+        let saved: Tracker = storage::load(&path).unwrap().expect("json guardado");
+        assert_eq!(
+            saved.hidden_apps(),
+            &["chrome".to_string(), "spotify".to_string()]
+        );
+        let today = chrono::Local::now().date_naive();
+        assert!(
+            saved
+                .summary(today)
+                .expect("resumen de hoy")
+                .usage
+                .is_empty()
+        );
+
+        // Nuevo servicio: mantiene las ocultas al arrancar y no suma; al volver a
+        // mostrarlas reaparece su historial y se reanuda el registro.
+        let (sampler2, _app2, background2, _idle2) = FakeSampler::new("Chrome.exe");
+        background2.lock().unwrap().push("Spotify.exe".to_string());
+        let service2 = ScreenTimeService::with_sampler(
+            &path,
+            true,
+            Box::new(sampler2),
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+        );
+        assert_eq!(
+            service2.hidden_apps(),
+            vec!["chrome".to_string(), "spotify".to_string()]
+        );
+        service2.start();
+        thread::sleep(Duration::from_millis(200));
+        assert!(service2.today().usage.is_empty());
+        let totals_before = service2.app_totals();
+        let total_of = |totals: &[(String, u64)], app: &str| {
+            totals
+                .iter()
+                .find(|(name, _)| name == app)
+                .map(|(_, secs)| *secs)
+                .unwrap_or(0)
+        };
+        let chrome_before = total_of(&totals_before, "chrome");
+        let spotify_before = total_of(&totals_before, "spotify");
+        assert!(chrome_before >= 1 && spotify_before >= 1);
+
+        service2.set_hidden_apps(Vec::new());
+        assert!(service2.hidden_apps().is_empty());
+        let resumed = wait_for(
+            || {
+                let totals = service2.app_totals();
+                total_of(&totals, "chrome") > chrome_before
+                    && total_of(&totals, "spotify") > spotify_before
+            },
+            Duration::from_secs(4),
+        );
+        assert!(resumed, "al volver a mostrar debe reanudar el registro");
+        let shown = service2.today();
+        assert!(shown.usage.get("chrome").copied().unwrap_or(0) >= 1);
+        assert!(shown.usage.get("spotify").copied().unwrap_or(0) >= 1);
+        assert!(shown.total_secs() >= 1);
+        service2.stop();
+
+        drop(service2);
+        drop(service);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
