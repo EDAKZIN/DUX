@@ -22,6 +22,7 @@ use dux_ui::painter::{Align, Painter, Rect, Region, TextStyle};
 use dux_ui::widgets;
 use dux_ui::{Result, Rgba, Theme};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 
@@ -63,6 +64,33 @@ const MAX_WRAP_LINES: usize = 320;
 const RECENT_LIMIT: usize = 12;
 const MAX_LINKS: usize = 4;
 const TXT_FILTER: &[&str] = &["txt"];
+
+/// Tamano maximo (en bytes) de un archivo de texto que se carga al soltarlo.
+const MAX_DROPPED_TEXT_BYTES: u64 = 4 * 1024 * 1024;
+/// Bytes iniciales que se inspeccionan en busca de NUL para detectar binarios.
+const DROPPED_BINARY_PROBE: usize = 8 * 1024;
+/// Claves de campos `Text` auxiliares (patrones, nombres, sustituciones...) que no
+/// representan el contenido de entrada al soltar un archivo.
+const AUXILIARY_TEXT_KEYS: &[&str] = &[
+    "name",
+    "pattern",
+    "find",
+    "replace",
+    "search",
+    "query",
+    "key",
+    "prefix",
+    "suffix",
+    "from",
+    "to",
+    "from_tz",
+    "to_tz",
+    "start",
+    "end",
+    "extension",
+    "from_ext",
+    "to_ext",
+];
 
 const ICON_TOOLS: &str = "\u{E90F}";
 const ICON_ALL: &str = "\u{E71D}";
@@ -240,11 +268,19 @@ impl ToolsPanel {
         true
     }
 
-    /// Rellena el primer campo de archivo de la herramienta abierta con las rutas soltadas
-    /// sobre la isla (arrastrar y soltar): `File`/`Folder`/`SaveFile` toman `paths[0]` y
-    /// `Files` une todas con `\n`. No hace nada y devuelve `false` si no hay herramienta
-    /// abierta, si está ejecutando o mostrando resultado, si no tiene campos de archivo o
-    /// si no llegan rutas. Si rellena el campo devuelve `true` (el llamador repinta).
+    /// Rellena la herramienta abierta con los archivos soltados sobre la isla (arrastrar y
+    /// soltar). Si la herramienta tiene campos de ruta (`File`/`Folder`/`SaveFile` toman
+    /// `paths[0]` y `Files` une todas con `\n`), se rellena el primero de ellos. Si no los
+    /// tiene, el primer archivo soltado se lee como texto y se carga en el campo de
+    /// contenido que elige [`content_field`] (el primer `Multiline` o, si no hay, el primer
+    /// `Text` que no sea una clave auxiliar); asi los formateadores, conversores y
+    /// utilidades de texto aceptan un archivo igual que si se pegara su contenido. El
+    /// archivo debe ser de texto y de hasta 4 MiB ([`read_dropped_text`]); no se ejecuta la
+    /// herramienta, solo se rellena el campo y el llamador repinta.
+    ///
+    /// Devuelve `false` sin tocar nada si no llegan rutas, no hay herramienta abierta, esta
+    /// ejecutando o mostrando resultado, no hay campo de archivo ni de contenido, o el
+    /// archivo no se puede leer, es binario o supera el limite.
     pub fn accept_dropped_paths(&mut self, paths: &[String]) -> bool {
         if paths.is_empty() || self.is_running_view() || self.is_result_view() {
             return false;
@@ -252,36 +288,52 @@ impl ToolsPanel {
         let Some(descriptor) = self.selected_descriptor() else {
             return false;
         };
-        let Some(field) = descriptor.fields.iter().find(|field| {
-            matches!(
-                field.kind,
-                FieldKind::File(_)
-                    | FieldKind::Files(_)
-                    | FieldKind::Folder
-                    | FieldKind::SaveFile(_)
-            )
-        }) else {
-            return false;
-        };
-        let value = match field.kind {
-            FieldKind::Files(_) => paths
-                .iter()
-                .map(|path| path.trim())
-                .filter(|path| !path.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => paths
-                .first()
-                .map(|path| path.trim().to_string())
-                .unwrap_or_default(),
-        };
-        if value.is_empty() {
-            return false;
+        if let Some(field) = descriptor
+            .fields
+            .iter()
+            .find(|field| is_path_field(field.kind))
+        {
+            let value = match field.kind {
+                FieldKind::Files(_) => paths
+                    .iter()
+                    .map(|path| path.trim())
+                    .filter(|path| !path.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => paths
+                    .first()
+                    .map(|path| path.trim().to_string())
+                    .unwrap_or_default(),
+            };
+            if value.is_empty() {
+                return false;
+            }
+            let Some(form) = &mut self.form else {
+                return false;
+            };
+            form.set_value(field.key, value);
+            return true;
         }
+
+        // Sin campos de ruta: el primer archivo soltado se carga como texto en el campo
+        // de contenido de la herramienta.
+        let Some(field) = content_field(&descriptor) else {
+            return false;
+        };
+        let Some(path) = paths
+            .iter()
+            .map(|path| path.trim())
+            .find(|path| !path.is_empty())
+        else {
+            return false;
+        };
+        let Some(content) = read_dropped_text(path, MAX_DROPPED_TEXT_BYTES) else {
+            return false;
+        };
         let Some(form) = &mut self.form else {
             return false;
         };
-        form.set_value(field.key, value);
+        form.set_value(field.key, content);
         true
     }
 
@@ -1147,6 +1199,25 @@ impl ToolsPanel {
                 FOOTER_H,
             );
             self.draw_footer_button(painter, theme, CLEAR_ID, clear_rect, &clear_label, false)?;
+            // Pista tenue de arrastrar y soltar entre los botones del pie cuando la
+            // herramienta acepta contenido de texto y el campo de contenido esta vacio.
+            let drop_hint = i18n::t("ui.form.drop_hint");
+            let empty_content = content_field(&descriptor).is_some_and(|field| {
+                self.form
+                    .as_ref()
+                    .and_then(|form| form.value(field.key))
+                    .is_none_or(|value| value.is_empty())
+            });
+            let hint_left = clear_rect.x + clear_rect.w + 8.0;
+            let hint_w = (execute_rect.x - 8.0 - hint_left).max(0.0);
+            if drop_hint != "ui.form.drop_hint" && empty_content && hint_w > 60.0 {
+                let hint = fit_text(painter, &drop_hint, 11.0, 500, hint_w);
+                painter.text(
+                    &hint,
+                    Rect::new(hint_left, footer_y, hint_w, FOOTER_H),
+                    TextStyle::new(11.0, 500, theme.muted_faint, Align::Center),
+                )?;
+            }
             self.draw_footer_button(
                 painter,
                 theme,
@@ -2253,6 +2324,86 @@ fn load_recent(path: &Path) -> Vec<String> {
     storage::load_or_recover::<Vec<String>>(path).data
 }
 
+/// Verdadero para los campos de ruta que se rellenan con la ruta soltada.
+fn is_path_field(kind: FieldKind) -> bool {
+    matches!(
+        kind,
+        FieldKind::File(_) | FieldKind::Files(_) | FieldKind::Folder | FieldKind::SaveFile(_)
+    )
+}
+
+/// Elige el campo donde cargar el contenido de un archivo soltado cuando la herramienta no
+/// tiene campos de ruta: el primer `Multiline` (formateadores, conversores y herramientas
+/// de texto lo usan para el contenido) o, si no hay, el primer `Text` que no sea una clave
+/// auxiliar de [`AUXILIARY_TEXT_KEYS`] (por ejemplo el color de `dev.color.convert`).
+/// Devuelve `None` si la herramienta tiene campos de ruta o no tiene campo de contenido.
+fn content_field(descriptor: &ToolDescriptor) -> Option<ToolField> {
+    if descriptor
+        .fields
+        .iter()
+        .any(|field| is_path_field(field.kind))
+    {
+        return None;
+    }
+    if let Some(field) = descriptor
+        .fields
+        .iter()
+        .find(|field| matches!(field.kind, FieldKind::Multiline))
+    {
+        return Some(*field);
+    }
+    descriptor.fields.iter().copied().find(|field| {
+        matches!(field.kind, FieldKind::Text) && !AUXILIARY_TEXT_KEYS.contains(&field.key)
+    })
+}
+
+/// Lee `path` como texto para cargarlo en un campo al soltar el archivo.
+///
+/// - Rechaza carpetas, archivos mayores que `max_bytes` (comprobado antes y durante la
+///   lectura), archivos ilegibles y binarios (un byte NUL en los primeros
+///   [`DROPPED_BINARY_PROBE`] bytes).
+/// - Un BOM UTF-16 LE/BE indica texto UTF-16 y se decodifica con `from_utf16_lossy`
+///   (admite archivos con NUL propios de UTF-16).
+/// - El BOM UTF-8 se descarta; el resto se decodifica como UTF-8 estricto y, si falla, con
+///   `from_utf8_lossy`. No se normalizan saltos de linea ni se recorta el contenido.
+fn read_dropped_text(path: &str, max_bytes: u64) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut data)
+        .ok()?;
+    if data.len() as u64 > max_bytes {
+        return None;
+    }
+    if data.starts_with(&[0xFF, 0xFE]) || data.starts_with(&[0xFE, 0xFF]) {
+        let little_endian = data[0] == 0xFF;
+        let units: Vec<u16> = data[2..]
+            .chunks_exact(2)
+            .map(|pair| {
+                if little_endian {
+                    u16::from_le_bytes([pair[0], pair[1]])
+                } else {
+                    u16::from_be_bytes([pair[0], pair[1]])
+                }
+            })
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    if data[..data.len().min(DROPPED_BINARY_PROBE)].contains(&0) {
+        return None;
+    }
+    let bytes = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&data);
+    Some(match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    })
+}
+
 fn filters_for_field(field: &ToolField) -> Vec<(String, Vec<&'static str>)> {
     let filters = match field.kind {
         FieldKind::File(filters) | FieldKind::Files(filters) | FieldKind::SaveFile(filters) => {
@@ -2664,9 +2815,11 @@ mod tests {
         ];
         // Sin herramienta abierta no hace nada.
         assert!(!panel.accept_dropped_paths(&paths));
-        // Herramienta sin campos de archivo.
+        // Herramienta sin campos de archivo: intenta cargar el texto, pero las rutas de
+        // ejemplo no existen en disco y no se toca el campo.
         assert!(panel.select_tool("dev.color.convert"));
         assert!(!panel.accept_dropped_paths(&paths));
+        assert_eq!(panel.form.as_ref().unwrap().value("color"), Some(""));
         // File: toma solo la primera ruta.
         assert!(panel.select_tool("image.convert"));
         assert!(!panel.accept_dropped_paths(&[]));
@@ -2700,6 +2853,251 @@ mod tests {
         assert_eq!(
             panel.form.as_ref().unwrap().value("folder"),
             Some(r"C:\fotos")
+        );
+    }
+
+    fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("dux-tools-panel-{name}-{}.tmp", std::process::id()));
+        fs::write(&path, bytes).expect("archivo temporal");
+        path
+    }
+
+    fn path_string(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn soltar_texto_carga_el_contenido_en_formateadores_y_texto() {
+        let json = temp_file("json", b"{\n  \"a\": 1\n}\n");
+        let mut panel = panel("drop-text");
+        assert!(panel.select_tool("dev.json.format"));
+        assert!(panel.accept_dropped_paths(&[path_string(&json)]));
+        assert_eq!(
+            panel.form.as_ref().unwrap().value("json"),
+            Some("{\n  \"a\": 1\n}\n")
+        );
+        // No se ejecuta la herramienta y los demas campos no se tocan.
+        assert!(panel.take_run_request().is_none());
+        assert!(!panel.wants_ticks());
+        assert_eq!(panel.form.as_ref().unwrap().value("indent"), Some("2"));
+
+        let xml = temp_file("xml", b"<a><b>1</b></a>");
+        assert!(panel.select_tool("dev.xml.format"));
+        assert!(panel.accept_dropped_paths(&[path_string(&xml)]));
+        assert_eq!(
+            panel.form.as_ref().unwrap().value("xml"),
+            Some("<a><b>1</b></a>")
+        );
+
+        let yaml = temp_file("yaml", b"a: 1\n");
+        assert!(panel.select_tool("dev.yaml.to_json"));
+        assert!(panel.accept_dropped_paths(&[path_string(&yaml)]));
+        assert_eq!(panel.form.as_ref().unwrap().value("yaml"), Some("a: 1\n"));
+
+        // Varios Multiline (text.diff): se llena el primero.
+        let left = temp_file("diff", b"uno\ndos");
+        assert!(panel.select_tool("text.diff"));
+        assert!(panel.accept_dropped_paths(&[path_string(&left)]));
+        assert_eq!(panel.form.as_ref().unwrap().value("left"), Some("uno\ndos"));
+        assert_eq!(panel.form.as_ref().unwrap().value("right"), Some(""));
+
+        assert!(panel.select_tool("text.uppercase"));
+        assert!(panel.accept_dropped_paths(&[path_string(&left)]));
+        assert_eq!(panel.form.as_ref().unwrap().value("text"), Some("uno\ndos"));
+
+        // Varios archivos soltados: en un campo de texto manda el primero.
+        let first = temp_file("first", b"primero");
+        let second = temp_file("second", b"segundo");
+        assert!(panel.select_tool("dev.base64.encode"));
+        assert!(panel.accept_dropped_paths(&[path_string(&first), path_string(&second)]));
+        assert_eq!(panel.form.as_ref().unwrap().value("text"), Some("primero"));
+
+        for file in [json, xml, yaml, left, first, second] {
+            let _ = fs::remove_file(file);
+        }
+    }
+
+    #[test]
+    fn soltar_texto_en_convertidor_con_solo_campo_text() {
+        let color = temp_file("color", b"#FF0000");
+        let mut panel = panel("drop-color");
+        assert!(panel.select_tool("dev.color.convert"));
+        assert!(panel.accept_dropped_paths(&[path_string(&color)]));
+        assert_eq!(panel.form.as_ref().unwrap().value("color"), Some("#FF0000"));
+        let _ = fs::remove_file(color);
+    }
+
+    #[test]
+    fn leer_texto_soltado_aplica_limite_codificacion_y_rechaza_binarios() {
+        let text = temp_file("read-text", b"hola\r\nmundo");
+        assert_eq!(
+            read_dropped_text(&path_string(&text), 1024).as_deref(),
+            Some("hola\r\nmundo")
+        );
+        // Limite superado: se rechaza tanto antes como justo en el borde.
+        assert_eq!(read_dropped_text(&path_string(&text), 5), None);
+        assert_eq!(
+            read_dropped_text(&path_string(&text), 11).as_deref(),
+            Some("hola\r\nmundo")
+        );
+
+        // Binario: NUL en los primeros bytes.
+        let binary = temp_file("binary", b"PK\x03\x04\x00\x01\x02texto");
+        assert_eq!(read_dropped_text(&path_string(&binary), 1024), None);
+
+        // BOM UTF-8: se descarta y se conserva el resto tal cual.
+        let utf8_bom = temp_file("utf8-bom", b"\xEF\xBB\xBFhola");
+        assert_eq!(
+            read_dropped_text(&path_string(&utf8_bom), 1024).as_deref(),
+            Some("hola")
+        );
+
+        // UTF-16 LE/BE con BOM (llevan NUL y aun asi se aceptan y decodifican).
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for unit in "hola".encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let le = temp_file("utf16-le", &utf16_le);
+        assert_eq!(
+            read_dropped_text(&path_string(&le), 1024).as_deref(),
+            Some("hola")
+        );
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for unit in "hola".encode_utf16() {
+            utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        let be = temp_file("utf16-be", &utf16_be);
+        assert_eq!(
+            read_dropped_text(&path_string(&be), 1024).as_deref(),
+            Some("hola")
+        );
+
+        // UTF-8 invalido sin NUL: sustitucion lossy en lugar de descartar.
+        let latin = temp_file("latin", b"caf\xE9");
+        assert_eq!(
+            read_dropped_text(&path_string(&latin), 1024).as_deref(),
+            Some("caf\u{FFFD}")
+        );
+
+        // Inexistente, carpeta y archivo vacio.
+        assert_eq!(read_dropped_text(r"C:\no-existe-dux-xyz.txt", 1024), None);
+        assert_eq!(
+            read_dropped_text(&path_string(&std::env::temp_dir()), 1024),
+            None
+        );
+        let empty = temp_file("empty", b"");
+        assert_eq!(
+            read_dropped_text(&path_string(&empty), 1024).as_deref(),
+            Some("")
+        );
+
+        for file in [text, binary, utf8_bom, le, be, latin, empty] {
+            let _ = fs::remove_file(file);
+        }
+    }
+
+    #[test]
+    fn soltar_en_herramienta_sin_texto_binario_grande_o_en_resultado_no_cambia_nada() {
+        let mut panel = panel("drop-reject");
+        let text = temp_file("reject-text", b"contenido");
+        let binary = temp_file("reject-binary", b"abc\x00def");
+
+        // Herramientas sin campos de texto (solo entero o solo eleccion).
+        assert!(panel.select_tool("misc.random_names"));
+        assert!(!panel.accept_dropped_paths(&[path_string(&text)]));
+        assert_eq!(panel.form.as_ref().unwrap().value("count"), Some("10"));
+        assert!(panel.select_tool("network.speed_test"));
+        assert!(!panel.accept_dropped_paths(&[path_string(&text)]));
+
+        // Binario, inexistente o sin rutas: no toca el campo.
+        assert!(panel.select_tool("dev.json.format"));
+        assert!(!panel.accept_dropped_paths(&[path_string(&binary)]));
+        assert_eq!(panel.form.as_ref().unwrap().value("json"), Some(""));
+        assert!(!panel.accept_dropped_paths(&[r"C:\no-existe-dux-xyz.json".to_string()]));
+        assert_eq!(panel.form.as_ref().unwrap().value("json"), Some(""));
+        assert!(!panel.accept_dropped_paths(&[]));
+
+        // Archivo mayor que el limite maximo real (4 MiB).
+        let dir = std::env::temp_dir().join(format!("dux-tools-panel-big-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("carpeta temporal");
+        let big = dir.join("grande.txt");
+        let big_bytes = vec![b'a'; (MAX_DROPPED_TEXT_BYTES + 1) as usize];
+        fs::write(&big, &big_bytes).expect("archivo grande");
+        assert!(!panel.accept_dropped_paths(&[path_string(&big)]));
+        assert_eq!(panel.form.as_ref().unwrap().value("json"), Some(""));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Ejecutando y con resultado visible no se toca el formulario.
+        assert!(panel.accept_dropped_paths(&[path_string(&text)]));
+        panel.execute_selected();
+        assert!(panel.is_running_view());
+        assert!(!panel.accept_dropped_paths(&[path_string(&binary)]));
+        assert_eq!(
+            panel.form.as_ref().unwrap().value("json"),
+            Some("contenido")
+        );
+        panel.set_result(Ok(ToolOutput::text("ok")));
+        assert!(panel.is_result_view());
+        assert!(!panel.accept_dropped_paths(&[path_string(&text)]));
+        assert_eq!(
+            panel.form.as_ref().unwrap().value("json"),
+            Some("contenido")
+        );
+
+        for file in [text, binary] {
+            let _ = fs::remove_file(file);
+        }
+    }
+
+    #[test]
+    fn campo_de_contenido_prioriza_multilinea_y_excluye_rutas_y_claves_auxiliares() {
+        let registry = ToolRegistry::with_builtin();
+        let descriptors = registry.descriptors();
+        let field_key = |id: &str| {
+            descriptors
+                .iter()
+                .find(|descriptor| descriptor.id == id)
+                .and_then(|descriptor| content_field(descriptor).map(|field| field.key))
+        };
+        assert_eq!(field_key("dev.json.format"), Some("json"));
+        assert_eq!(field_key("dev.xml.format"), Some("xml"));
+        assert_eq!(field_key("dev.yaml.to_json"), Some("yaml"));
+        assert_eq!(field_key("dev.base64.encode"), Some("text"));
+        assert_eq!(field_key("dev.sha256"), Some("text"));
+        assert_eq!(field_key("text.diff"), Some("left"));
+        assert_eq!(field_key("text.find_replace"), Some("text"));
+        assert_eq!(field_key("dev.color.convert"), Some("color"));
+        assert_eq!(field_key("misc.random_names"), None);
+        assert_eq!(field_key("network.speed_test"), None);
+        // Con campos de ruta manda la ruta aunque haya un multilinea (lista de archivos).
+        assert_eq!(field_key("image.convert"), None);
+        assert_eq!(field_key("files.bulk_rename"), None);
+        assert_eq!(field_key("audio.concat"), None);
+
+        // Un Text auxiliar (patron/nombre) no cuenta; el primer Text de contenido si.
+        let auxiliar = ToolDescriptor {
+            id: "test.aux",
+            name_key: "test.aux.title",
+            description_key: "test.aux.description",
+            categories: &[Category::Misc],
+            fields: Box::leak(Box::new([
+                ToolField::new("pattern", FieldKind::Text, "test.aux.pattern"),
+                ToolField::new("name", FieldKind::Text, "test.aux.name"),
+            ])),
+            custom_view: false,
+        };
+        assert!(content_field(&auxiliar).is_none());
+        let solo_texto = ToolDescriptor {
+            fields: Box::leak(Box::new([
+                ToolField::new("pattern", FieldKind::Text, "test.aux.pattern"),
+                ToolField::new("value", FieldKind::Text, "test.aux.value"),
+            ])),
+            ..auxiliar
+        };
+        assert_eq!(
+            content_field(&solo_texto).map(|field| field.key),
+            Some("value")
         );
     }
 }
