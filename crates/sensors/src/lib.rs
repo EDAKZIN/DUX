@@ -1,1 +1,446 @@
-//! Sensores del sistema: CPU, GPU, RAM, VRAM, temperaturas, consumo y FPS.
+//! Sensores del sistema basados en Win32: CPU, RAM, GPU y VRAM.
+//!
+//! Windows no expone de forma fiable, sin drivers de kernel ni herramientas externas,
+//! la temperatura y el consumo de CPU/GPU ni los FPS: esas métricas se devuelven como
+//! `None` (N/D) para que la interfaz las muestre sin tratar el caso como un error.
+
+mod calc;
+
+pub use calc::{
+    CpuTimes, aggregate_gpu_usage, cpu_percent, memory_percent, parse_engine_type, ratio_percent,
+};
+
+use std::mem::size_of;
+use std::sync::Mutex;
+
+use dux_contracts::metrics::{MetricKind, MetricSample, MetricsProvider};
+use dux_core::format::human_bytes;
+use dux_core::logging;
+use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory4,
+};
+use windows::Win32::System::Performance::{
+    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT, PDH_FMT_COUNTERVALUE_ITEM_W,
+    PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery,
+    PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+};
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::GetSystemTimes;
+use windows::core::{Interface, PCWSTR, w};
+
+/// Condición que PDH añade a la bandera de formato para no recortar cada instancia a 100.
+const PDH_FMT_NOCAP100: u32 = 0x8000;
+const MAX_PDH_BUFFER_BYTES: u32 = 16 * 1024 * 1024;
+/// Motores de GPU: PDH usa nombres de instancia en inglés aunque Windows esté en español.
+const GPU_ENGINE_COUNTER: PCWSTR = w!("\\GPU Engine(*)\\Utilization Percentage");
+/// Uso dedicado de todos los procesos por adaptador; se empareja con DXGI por LUID.
+const GPU_MEMORY_COUNTER: PCWSTR = w!("\\GPU Adapter Memory(*)\\Dedicated Usage");
+
+struct PdhSensors {
+    query: PDH_HQUERY,
+    engine: Option<PDH_HCOUNTER>,
+    vram_usage: Option<PDH_HCOUNTER>,
+}
+
+// Los handles PDH se usan siempre bajo el Mutex de `WindowsSensors`; el contrato exige Send + Sync.
+unsafe impl Send for PdhSensors {}
+unsafe impl Sync for PdhSensors {}
+
+impl Drop for PdhSensors {
+    fn drop(&mut self) {
+        if !self.query.0.is_null() {
+            unsafe {
+                PdhCloseQuery(self.query);
+            }
+        }
+    }
+}
+
+struct PdhReadings {
+    gpu: Option<f32>,
+    vram: Option<Vec<(String, u64)>>,
+}
+
+/// Proveedor real de métricas con `GetSystemTimes`, `GlobalMemoryStatusEx`, PDH y DXGI.
+pub struct WindowsSensors {
+    prev_cpu: Mutex<Option<CpuTimes>>,
+    pdh: Mutex<Option<PdhSensors>>,
+}
+
+impl WindowsSensors {
+    /// Abre los contadores disponibles. Si alguno falla, esa métrica queda en N/D.
+    pub fn new() -> Result<WindowsSensors, String> {
+        let pdh = open_pdh();
+        if pdh.is_none() {
+            logging::warn(
+                "sensores: no se pudieron abrir los contadores PDH; GpuUsage y VramUsage quedaran en N/D",
+            );
+        }
+        Ok(WindowsSensors {
+            prev_cpu: Mutex::new(None),
+            pdh: Mutex::new(pdh),
+        })
+    }
+
+    fn sample_cpu(&self) -> Option<f32> {
+        let current = read_cpu_times()?;
+        let mut prev = self.prev_cpu.lock().unwrap_or_else(|p| p.into_inner());
+        let value = match *prev {
+            // La primera lectura solo sirve de referencia; se informa 0 hasta tener delta.
+            None => 0.0,
+            Some(previous) => cpu_percent(previous, current)?,
+        };
+        *prev = Some(current);
+        Some(value)
+    }
+
+    /// Una sola recogida PDH por muestra: los contadores de tasa necesitan intervalos reales.
+    fn sample_pdh(&self) -> PdhReadings {
+        let mut guard = self.pdh.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(pdh) = guard.as_mut() else {
+            return PdhReadings {
+                gpu: None,
+                vram: None,
+            };
+        };
+        let status = unsafe { PdhCollectQueryData(pdh.query) };
+        if status != 0 {
+            return PdhReadings {
+                gpu: None,
+                vram: None,
+            };
+        }
+        let gpu = pdh
+            .engine
+            .and_then(|counter| unsafe { read_counter_array(counter) })
+            .and_then(aggregate_gpu_usage);
+        let vram = pdh
+            .vram_usage
+            .and_then(|counter| unsafe { read_counter_array(counter) })
+            .map(|items| {
+                items
+                    .into_iter()
+                    .filter(|(_, value)| *value >= 0.0)
+                    .map(|(name, value)| (name, value.round() as u64))
+                    .collect()
+            });
+        PdhReadings { gpu, vram }
+    }
+}
+
+impl MetricsProvider for WindowsSensors {
+    fn sample(&self) -> Vec<MetricSample> {
+        let readings = self.sample_pdh();
+        let cpu = self.sample_cpu();
+        let ram = read_ram();
+        let vram = read_vram(readings.vram.as_deref());
+
+        let mut ram_sample = MetricSample::new(
+            MetricKind::RamUsage,
+            ram.as_ref().map(|reading| reading.percent),
+            "%",
+        );
+        if let Some(reading) = &ram {
+            ram_sample = ram_sample.with_detail(format!(
+                "{} / {}",
+                human_bytes(reading.used),
+                human_bytes(reading.total)
+            ));
+        }
+
+        let mut vram_sample = MetricSample::new(
+            MetricKind::VramUsage,
+            vram.as_ref().map(|reading| reading.percent),
+            "%",
+        );
+        if let Some(reading) = &vram {
+            vram_sample = vram_sample.with_detail(format!(
+                "{} / {} - {}",
+                human_bytes(reading.current),
+                human_bytes(reading.budget),
+                reading.adapter
+            ));
+        }
+
+        // Mismo orden que MetricKind::ALL.
+        vec![
+            MetricSample::new(MetricKind::CpuUsage, cpu, "%"),
+            MetricSample::new(MetricKind::CpuTemperature, None, "°C"),
+            MetricSample::new(MetricKind::CpuPower, None, "W"),
+            MetricSample::new(MetricKind::GpuUsage, readings.gpu, "%"),
+            MetricSample::new(MetricKind::GpuTemperature, None, "°C"),
+            MetricSample::new(MetricKind::GpuPower, None, "W"),
+            ram_sample,
+            vram_sample,
+            MetricSample::new(MetricKind::Fps, None, "FPS"),
+        ]
+    }
+}
+
+fn open_pdh() -> Option<PdhSensors> {
+    let mut query = PDH_HQUERY::default();
+    let status = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) };
+    if status != 0 {
+        logging::warn(&format!("sensores: PdhOpenQueryW fallo ({status})"));
+        return None;
+    }
+    let engine = add_counter(query, GPU_ENGINE_COUNTER, "GPU Engine");
+    let vram_usage = add_counter(query, GPU_MEMORY_COUNTER, "GPU Adapter Memory");
+    if engine.is_none() && vram_usage.is_none() {
+        unsafe {
+            PdhCloseQuery(query);
+        }
+        return None;
+    }
+    let pdh = PdhSensors {
+        query,
+        engine,
+        vram_usage,
+    };
+    // Primera recogida para que los contadores de tasa tengan una referencia; si falla,
+    // las siguientes llamadas a sample() lo reintentan.
+    let status = unsafe { PdhCollectQueryData(pdh.query) };
+    if status != 0 {
+        logging::warn(&format!("sensores: primera recogida PDH fallo ({status})"));
+    }
+    Some(pdh)
+}
+
+fn add_counter(query: PDH_HQUERY, path: PCWSTR, label: &str) -> Option<PDH_HCOUNTER> {
+    let mut counter = PDH_HCOUNTER::default();
+    let status = unsafe { PdhAddEnglishCounterW(query, path, 0, &mut counter) };
+    if status != 0 {
+        logging::warn(&format!(
+            "sensores: no se pudo abrir el contador PDH {label} ({status})"
+        ));
+        return None;
+    }
+    Some(counter)
+}
+
+/// Lee un contador PDH con varias instancias (formato double) como pares nombre/valor.
+unsafe fn read_counter_array(counter: PDH_HCOUNTER) -> Option<Vec<(String, f64)>> {
+    let format = PDH_FMT(PDH_FMT_DOUBLE.0 | PDH_FMT_NOCAP100);
+    let mut buffer_size = 0u32;
+    let mut item_count = 0u32;
+    let mut status = unsafe {
+        PdhGetFormattedCounterArrayW(counter, format, &mut buffer_size, &mut item_count, None)
+    };
+    let mut buffer: Vec<usize> = Vec::new();
+
+    for _ in 0..3 {
+        if status != PDH_MORE_DATA {
+            return None;
+        }
+        if buffer_size == 0 || item_count == 0 || buffer_size > MAX_PDH_BUFFER_BYTES {
+            return None;
+        }
+        // Vector de usize para garantizar la alineacion de los elementos que escribe PDH.
+        buffer.clear();
+        buffer.resize((buffer_size as usize).div_ceil(size_of::<usize>()), 0);
+        let mut size = buffer_size;
+        let mut count = item_count;
+        status = unsafe {
+            PdhGetFormattedCounterArrayW(
+                counter,
+                format,
+                &mut size,
+                &mut count,
+                Some(buffer.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>()),
+            )
+        };
+        if status == PDH_MORE_DATA {
+            buffer_size = size;
+            item_count = count;
+            continue;
+        }
+        if status != 0 {
+            return None;
+        }
+        let items = unsafe {
+            std::slice::from_raw_parts(
+                buffer.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(),
+                count as usize,
+            )
+        };
+        let mut readings = Vec::with_capacity(items.len());
+        for item in items {
+            if item.szName.is_null() {
+                continue;
+            }
+            let cstatus = item.FmtValue.CStatus;
+            if cstatus != PDH_CSTATUS_VALID_DATA && cstatus != PDH_CSTATUS_NEW_DATA {
+                continue;
+            }
+            let Ok(name) = (unsafe { item.szName.to_string() }) else {
+                continue;
+            };
+            let value = unsafe { item.FmtValue.Anonymous.doubleValue };
+            if value.is_finite() {
+                readings.push((name, value));
+            }
+        }
+        return Some(readings);
+    }
+    None
+}
+
+fn read_cpu_times() -> Option<CpuTimes> {
+    let mut idle = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.ok()?;
+    Some(CpuTimes {
+        idle: filetime_to_u64(idle),
+        kernel: filetime_to_u64(kernel),
+        user: filetime_to_u64(user),
+    })
+}
+
+fn filetime_to_u64(time: FILETIME) -> u64 {
+    ((time.dwHighDateTime as u64) << 32) | u64::from(time.dwLowDateTime)
+}
+
+struct RamReading {
+    percent: f32,
+    used: u64,
+    total: u64,
+}
+
+fn read_ram() -> Option<RamReading> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    let percent = memory_percent(status.ullTotalPhys, status.ullAvailPhys)?;
+    Some(RamReading {
+        percent,
+        used: status.ullTotalPhys.saturating_sub(status.ullAvailPhys),
+        total: status.ullTotalPhys,
+    })
+}
+
+struct VramReading {
+    percent: f32,
+    current: u64,
+    budget: u64,
+    adapter: String,
+}
+
+/// VRAM del primer adaptador hardware con descripcion y presupuesto validos.
+/// Si DXGI falla (controlador antiguo o sin adaptador), la metrica queda en N/D.
+fn read_vram(pdh_usage: Option<&[(String, u64)]>) -> Option<VramReading> {
+    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.ok()?;
+    for index in 0..16u32 {
+        let adapter = match unsafe { factory.EnumAdapters1(index) } {
+            Ok(adapter) => adapter,
+            Err(_) => break,
+        };
+        if let Some(reading) = vram_from_adapter(&adapter, pdh_usage) {
+            return Some(reading);
+        }
+    }
+    None
+}
+
+fn vram_from_adapter(
+    adapter: &IDXGIAdapter1,
+    pdh_usage: Option<&[(String, u64)]>,
+) -> Option<VramReading> {
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+        return None;
+    }
+    let adapter_name = String::from_utf16_lossy(&desc.Description);
+    let adapter_name = adapter_name.trim_matches('\0').trim();
+    if adapter_name.is_empty() {
+        return None;
+    }
+    let adapter3: IDXGIAdapter3 = adapter.cast().ok()?;
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    unsafe {
+        adapter3
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+            .ok()?
+    };
+    if info.Budget == 0 {
+        return None;
+    }
+    // QueryVideoMemoryInfo da el presupuesto del sistema pero el uso del proceso actual
+    // (0 B para DUX). El uso real del sistema sale del contador PDH, emparejado por LUID;
+    // si PDH no lo ofrece, queda el uso de DXGI como respaldo.
+    let mut current = info.CurrentUsage;
+    if let Some(readings) = pdh_usage {
+        let luid_prefix = format!(
+            "luid_0x{:08x}_0x{:08x}_",
+            desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart
+        );
+        if let Some((_, bytes)) = readings.iter().find(|(instance, _)| {
+            instance
+                .get(..luid_prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(&luid_prefix))
+        }) {
+            current = *bytes;
+        } else if readings.len() == 1 {
+            current = readings[0].1;
+        }
+    }
+    let percent = ratio_percent(current, info.Budget)?;
+    Some(VramReading {
+        percent,
+        current,
+        budget: info.Budget,
+        adapter: adapter_name.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dux_contracts::metrics::MetricKind;
+
+    #[test]
+    fn muestra_real_cubre_todas_las_metricas() {
+        let sensors = WindowsSensors::new().expect("sensores");
+        let first = sensors.sample();
+        assert_eq!(first.len(), MetricKind::ALL.len());
+        for (sample, kind) in first.iter().zip(MetricKind::ALL) {
+            assert_eq!(sample.kind, *kind);
+            if let Some(value) = sample.value {
+                assert!(value.is_finite());
+                assert!(
+                    (0.0..=100.0).contains(&value),
+                    "{:?} fuera de rango: {value}",
+                    sample.kind
+                );
+            }
+        }
+
+        // Segunda muestra: ejercita el delta de CPU y la reutilización del query PDH.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let second = sensors.sample();
+        assert_eq!(second.len(), MetricKind::ALL.len());
+        let by_kind = |kind: MetricKind| {
+            second
+                .iter()
+                .find(|sample| sample.kind == kind)
+                .expect("muestra presente")
+        };
+        assert!(matches!(
+            by_kind(MetricKind::CpuUsage).value,
+            Some(value) if (0.0..=100.0).contains(&value)
+        ));
+        assert_eq!(by_kind(MetricKind::CpuTemperature).value, None);
+        assert_eq!(by_kind(MetricKind::CpuPower).value, None);
+        assert_eq!(by_kind(MetricKind::GpuTemperature).value, None);
+        assert_eq!(by_kind(MetricKind::GpuPower).value, None);
+        assert_eq!(by_kind(MetricKind::Fps).value, None);
+
+        let ram = by_kind(MetricKind::RamUsage);
+        assert!(ram.value.is_some());
+        assert!(ram.detail.is_some());
+    }
+}
