@@ -3,6 +3,7 @@
 
 pub mod backends;
 pub mod model;
+pub mod panel;
 pub mod store;
 
 pub use backends::direct::{DirectBackend, SniffedType, sniff_bytes};
@@ -12,4 +13,5 @@ pub use backends::gallerydl::GalleryDlBackend;
 pub use backends::hls::HlsBackend;
 pub use backends::ytdlp::YtDlpBackend;
 pub use model::{DownloadEntry, DownloadEvent, DownloadId, DownloadState};
+pub use panel::{DownloadsPanel, PanelAction, RowAction};
 pub use store::{MAX_HISTORY, Store};
