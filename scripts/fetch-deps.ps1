@@ -351,6 +351,51 @@ else {
     Write-Ok "pdfium.dll presente ($((Get-Item -LiteralPath $pdfium).Length) bytes)."
 }
 
+# Helper portable de temperatura de CPU (vendor/bin/lhm): DLLs de LibreHardwareMonitorLib,
+# dependencias de ejecucion y compilacion de cpu-temp.exe. No instala drivers ni pide
+# permisos; si se omite, el resto de DUX sigue funcionando y la temperatura queda en N/D.
+Write-Paso "Helper de temperatura de CPU (vendor/bin/lhm)"
+$lhmScript = Join-Path $PSScriptRoot 'fetch-lhm.ps1'
+if (Test-Path -LiteralPath $lhmScript) {
+    $anterior = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $lhmScript
+        $codigoLhm = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $anterior
+    }
+    if ($codigoLhm -ne 0) {
+        [void]$fallos.Add("cpu-temp (vendor/bin/lhm): fetch-lhm.ps1 fallo con codigo $codigoLhm.")
+    }
+}
+else {
+    [void]$fallos.Add("Falta scripts/fetch-lhm.ps1.")
+}
+
+# PresentMon portable (vendor/bin/presentmon): sidecar opcional para FPS. Solo descarga y
+# verifica el ejecutable; no se ejecuta ni pide permisos. Si se omite, FPS queda en N/D.
+Write-Paso "PresentMon para FPS (vendor/bin/presentmon)"
+$presentmonScript = Join-Path $PSScriptRoot 'fetch-presentmon.ps1'
+if (Test-Path -LiteralPath $presentmonScript) {
+    $anterior = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $presentmonScript
+        $codigoPresentmon = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $anterior
+    }
+    if ($codigoPresentmon -ne 0) {
+        [void]$fallos.Add("PresentMon (vendor/bin/presentmon): fetch-presentmon.ps1 fallo con codigo $codigoPresentmon.")
+    }
+}
+else {
+    [void]$fallos.Add("Falta scripts/fetch-presentmon.ps1.")
+}
+
 if ($fallos.Count -gt 0) {
     Write-Host ''
     Write-Host "fetch-deps termino con $($fallos.Count) error(es):" -ForegroundColor Red

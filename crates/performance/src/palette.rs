@@ -19,6 +19,13 @@ pub const DISK: Rgba = Rgba(252, 211, 77, 255);
 pub const NET_DOWN: Rgba = Rgba(134, 239, 172, 255);
 pub const NET_UP: Rgba = Rgba(253, 230, 138, 255);
 pub const PROCESS_COUNT: Rgba = Rgba(203, 213, 225, 255);
+pub const GPU_FAN: Rgba = Rgba(153, 246, 228, 255);
+pub const GPU_CLOCK: Rgba = Rgba(186, 230, 253, 255);
+pub const DISK_READ: Rgba = Rgba(254, 202, 202, 255);
+pub const DISK_WRITE: Rgba = Rgba(233, 213, 255, 255);
+pub const BATTERY: Rgba = Rgba(190, 242, 100, 255);
+pub const UPTIME: Rgba = Rgba(214, 211, 209, 255);
+pub const PING: Rgba = Rgba(125, 211, 252, 255);
 
 /// Variantes oscurecidas para el tema claro (mejor contraste sobre blanco).
 pub const CPU_LIGHT: Rgba = Rgba(8, 145, 178, 255);
@@ -36,6 +43,13 @@ pub const DISK_LIGHT: Rgba = Rgba(180, 83, 9, 255);
 pub const NET_DOWN_LIGHT: Rgba = Rgba(21, 128, 61, 255);
 pub const NET_UP_LIGHT: Rgba = Rgba(133, 77, 14, 255);
 pub const PROCESS_COUNT_LIGHT: Rgba = Rgba(71, 85, 105, 255);
+pub const GPU_FAN_LIGHT: Rgba = Rgba(15, 118, 110, 255);
+pub const GPU_CLOCK_LIGHT: Rgba = Rgba(3, 105, 161, 255);
+pub const DISK_READ_LIGHT: Rgba = Rgba(185, 28, 28, 255);
+pub const DISK_WRITE_LIGHT: Rgba = Rgba(126, 34, 206, 255);
+pub const BATTERY_LIGHT: Rgba = Rgba(77, 124, 15, 255);
+pub const UPTIME_LIGHT: Rgba = Rgba(87, 83, 78, 255);
+pub const PING_LIGHT: Rgba = Rgba(3, 105, 161, 255);
 
 /// Color de una métrica; en tema claro devuelve la variante oscurecida.
 pub fn metric_color(kind: MetricKind, light: bool) -> Rgba {
@@ -54,6 +68,10 @@ pub fn metric_color(kind: MetricKind, light: bool) -> Rgba {
         (MetricKind::GpuTemperature, true) => GPU_TEMP_LIGHT,
         (MetricKind::GpuPower, false) => GPU_POWER,
         (MetricKind::GpuPower, true) => GPU_POWER_LIGHT,
+        (MetricKind::GpuFan, false) => GPU_FAN,
+        (MetricKind::GpuFan, true) => GPU_FAN_LIGHT,
+        (MetricKind::GpuClock, false) => GPU_CLOCK,
+        (MetricKind::GpuClock, true) => GPU_CLOCK_LIGHT,
         (MetricKind::Fps, false) => FPS,
         (MetricKind::Fps, true) => FPS_LIGHT,
         (MetricKind::RamUsage, false) => RAM,
@@ -64,12 +82,22 @@ pub fn metric_color(kind: MetricKind, light: bool) -> Rgba {
         (MetricKind::SwapUsage, true) => SWAP_LIGHT,
         (MetricKind::DiskUsage, false) => DISK,
         (MetricKind::DiskUsage, true) => DISK_LIGHT,
+        (MetricKind::DiskRead, false) => DISK_READ,
+        (MetricKind::DiskRead, true) => DISK_READ_LIGHT,
+        (MetricKind::DiskWrite, false) => DISK_WRITE,
+        (MetricKind::DiskWrite, true) => DISK_WRITE_LIGHT,
         (MetricKind::NetDown, false) => NET_DOWN,
         (MetricKind::NetDown, true) => NET_DOWN_LIGHT,
         (MetricKind::NetUp, false) => NET_UP,
         (MetricKind::NetUp, true) => NET_UP_LIGHT,
         (MetricKind::ProcessCount, false) => PROCESS_COUNT,
         (MetricKind::ProcessCount, true) => PROCESS_COUNT_LIGHT,
+        (MetricKind::Battery, false) => BATTERY,
+        (MetricKind::Battery, true) => BATTERY_LIGHT,
+        (MetricKind::Uptime, false) => UPTIME,
+        (MetricKind::Uptime, true) => UPTIME_LIGHT,
+        (MetricKind::Ping, false) => PING,
+        (MetricKind::Ping, true) => PING_LIGHT,
     }
 }
 
@@ -143,6 +171,13 @@ mod tests {
                 Rgba(203, 213, 225, 255),
                 PROCESS_COUNT_LIGHT,
             ),
+            (MetricKind::GpuFan, GPU_FAN, GPU_FAN_LIGHT),
+            (MetricKind::GpuClock, GPU_CLOCK, GPU_CLOCK_LIGHT),
+            (MetricKind::DiskRead, DISK_READ, DISK_READ_LIGHT),
+            (MetricKind::DiskWrite, DISK_WRITE, DISK_WRITE_LIGHT),
+            (MetricKind::Battery, BATTERY, BATTERY_LIGHT),
+            (MetricKind::Uptime, UPTIME, UPTIME_LIGHT),
+            (MetricKind::Ping, Rgba(125, 211, 252, 255), PING_LIGHT),
         ] {
             assert_eq!(metric_color(kind, false), dark, "{kind:?} oscuro");
             assert_eq!(metric_color(kind, true), light, "{kind:?} claro");

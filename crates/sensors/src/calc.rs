@@ -92,6 +92,60 @@ where
     (down, up)
 }
 
+/// Rango plausible de una temperatura de CPU en °C (descarta lecturas rotas como 0 K).
+pub const CPU_TEMP_MIN_C: f32 = -40.0;
+pub const CPU_TEMP_MAX_C: f32 = 150.0;
+
+fn plausible_celsius(celsius: f32) -> Option<f32> {
+    (celsius.is_finite() && (CPU_TEMP_MIN_C..=CPU_TEMP_MAX_C).contains(&celsius)).then_some(celsius)
+}
+
+/// Convierte Kelvin a °C (PDH `\Thermal Zone Information(*)\Temperature`); `None` si no es
+/// finito o queda fuera del rango plausible.
+pub fn kelvin_to_celsius(kelvin: f32) -> Option<f32> {
+    plausible_celsius(kelvin - 273.15)
+}
+
+/// Convierte décimas de Kelvin a °C (WMI `MSAcpi_ThermalZoneTemperature.CurrentTemperature`);
+/// `None` si queda fuera del rango plausible.
+pub fn tenths_kelvin_to_celsius(tenths: u32) -> Option<f32> {
+    plausible_celsius(tenths as f32 / 10.0 - 273.15)
+}
+
+/// Temperatura más alta de una lista de zonas ya en °C; `None` si no hay valores plausibles.
+pub fn hottest_celsius<I: IntoIterator<Item = f32>>(temps: I) -> Option<f32> {
+    temps
+        .into_iter()
+        .filter_map(plausible_celsius)
+        .reduce(f32::max)
+}
+
+/// Porcentaje de batería a partir de `GetSystemPowerStatus` (`BatteryFlag`, `BatteryLifePercent`).
+/// `None` si no hay batería, si el estado es desconocido o si el porcentaje no es válido.
+pub fn battery_percent_from_status(flag: u8, percent: u8) -> Option<f32> {
+    // 255 = desconocido; bit 128 = sin batería de sistema (sobremesa).
+    if flag == 255 || flag & 128 != 0 || percent > 100 {
+        return None;
+    }
+    Some(percent as f32)
+}
+
+/// Milisegundos de `GetTickCount64` (tiempo encendido) a segundos.
+pub fn millis_to_seconds(millis: u64) -> f32 {
+    (millis as f64 / 1000.0) as f32
+}
+
+/// Tasa de lectura y escritura de disco en MB/s a partir de contadores acumulados de bytes.
+/// Un contador que retrocede o un intervalo no válido dan 0.0 en esa dirección.
+pub fn disk_delta_to_mb_s(previous: (u64, u64), current: (u64, u64), dt_secs: f64) -> (f32, f32) {
+    let rate = |now: u64, before: u64| {
+        now.checked_sub(before)
+            .and_then(|delta| bytes_delta_to_mb_s(delta, dt_secs))
+            .unwrap_or(0.0)
+    };
+    (rate(current.0, previous.0), rate(current.1, previous.1))
+}
+
 /// Tipo de motor a partir del nombre de instancia de PDH:
 /// `pid_123_luid_0x0_0x0_phys_0_eng_0_engtype_3D` -> `Some("3D")`.
 pub fn parse_engine_type(instance: &str) -> Option<&str> {
@@ -231,6 +285,63 @@ mod tests {
 
         let vacio: [(&str, (u64, u64)); 0] = [];
         assert_eq!(network_delta_bytes(&previous, vacio), (0, 0));
+    }
+
+    #[test]
+    fn temperatura_de_kelvin_a_celsius_y_plausibilidad() {
+        assert_eq!(kelvin_to_celsius(333.15), Some(60.0));
+        let value = kelvin_to_celsius(300.0).unwrap();
+        assert!((value - 26.85).abs() < 0.001);
+        // Valores rotos o fuera de rango se descartan.
+        assert_eq!(kelvin_to_celsius(0.0), None);
+        assert_eq!(kelvin_to_celsius(f32::NAN), None);
+        assert_eq!(kelvin_to_celsius(f32::INFINITY), None);
+        assert_eq!(kelvin_to_celsius(500.0), None);
+
+        // WMI: décimas de Kelvin (75 °C = 348.15 K -> 3481.5, se redondea a 3482).
+        let value = tenths_kelvin_to_celsius(3482).unwrap();
+        assert!((value - 75.05).abs() < 0.001);
+        assert_eq!(tenths_kelvin_to_celsius(0), None);
+        assert_eq!(tenths_kelvin_to_celsius(u32::MAX), None);
+
+        // Varias zonas: manda la más caliente y se ignoran las no plausibles.
+        assert_eq!(hottest_celsius([45.0, 72.5, 60.0]), Some(72.5));
+        assert_eq!(hottest_celsius([45.0, f32::NAN, 300.0]), Some(45.0));
+        let vacio: [f32; 0] = [];
+        assert_eq!(hottest_celsius(vacio), None);
+    }
+
+    #[test]
+    fn bateria_desde_el_estado_de_energia() {
+        assert_eq!(battery_percent_from_status(1, 80), Some(80.0));
+        assert_eq!(battery_percent_from_status(8, 100), Some(100.0));
+        assert_eq!(battery_percent_from_status(0, 0), Some(0.0));
+        // Sobremesa sin batería, estado desconocido o porcentaje inválido.
+        assert_eq!(battery_percent_from_status(128, 100), None);
+        assert_eq!(battery_percent_from_status(255, 50), None);
+        assert_eq!(battery_percent_from_status(1, 255), None);
+        assert_eq!(battery_percent_from_status(1, 101), None);
+    }
+
+    #[test]
+    fn uptime_de_milisegundos_a_segundos() {
+        assert_eq!(millis_to_seconds(0), 0.0);
+        assert_eq!(millis_to_seconds(3_600_000), 3600.0);
+        assert_eq!(millis_to_seconds(1234), 1.234);
+    }
+
+    #[test]
+    fn disco_delta_a_mb_s() {
+        let (read, write) = disk_delta_to_mb_s((1_000_000, 5_000_000), (3_000_000, 6_000_000), 0.5);
+        assert!((read - 4.0).abs() < 0.001);
+        assert!((write - 2.0).abs() < 0.001);
+        // Contador que retrocede o intervalo nulo: cero en lugar de negativo.
+        assert_eq!(disk_delta_to_mb_s((10, 10), (5, 10), 1.0), (0.0, 0.0));
+        assert_eq!(
+            disk_delta_to_mb_s((0, 0), (1_000_000, 1_000_000), 0.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(disk_delta_to_mb_s((7, 7), (7, 7), 1.0), (0.0, 0.0));
     }
 
     #[test]

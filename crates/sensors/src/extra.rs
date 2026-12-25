@@ -1,5 +1,6 @@
-//! Sensores adicionales: swap, disco, red y procesos con `sysinfo`, y frecuencia de CPU con
-//! `CallNtPowerInformation` (la misma fuente que usa sysinfo, sin refrescar su query PDH).
+//! Sensores adicionales: swap, disco (espacio y E/S), red, procesos y batería con `sysinfo`
+//! y Win32, y frecuencia de CPU con `CallNtPowerInformation` (la misma fuente que usa
+//! sysinfo, sin refrescar su query PDH).
 //!
 //! Cada lectura es independiente: si un dato no está disponible devuelve `None` (o 0.0 en las
 //! tasas de red) sin afectar al resto. La CPU de uso sigue viniendo de `GetSystemTimes`.
@@ -15,13 +16,14 @@ use sysinfo::{
     ProcessesToUpdate, System,
 };
 use windows::Win32::System::Power::{
-    CallNtPowerInformation, PROCESSOR_POWER_INFORMATION, ProcessorInformation,
+    CallNtPowerInformation, GetSystemPowerStatus, PROCESSOR_POWER_INFORMATION,
+    ProcessorInformation, SYSTEM_POWER_STATUS,
 };
-use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+use windows::Win32::System::SystemInformation::{GetSystemInfo, GetTickCount64, SYSTEM_INFO};
 
 use crate::calc::{
-    average_frequency_mhz, bytes_delta_to_mb_s, disk_usage_percent, network_delta_bytes,
-    ratio_percent,
+    average_frequency_mhz, battery_percent_from_status, bytes_delta_to_mb_s, disk_delta_to_mb_s,
+    disk_usage_percent, millis_to_seconds, network_delta_bytes, ratio_percent,
 };
 
 /// Lectura del grupo de sensores adicionales.
@@ -31,9 +33,13 @@ pub(crate) struct ExtraReading {
     pub swap_detail: Option<String>,
     pub disk_percent: Option<f32>,
     pub disk_detail: Option<String>,
+    pub disk_read_mbps: Option<f32>,
+    pub disk_write_mbps: Option<f32>,
     pub net_down_mbps: f32,
     pub net_up_mbps: f32,
     pub process_count: Option<f32>,
+    pub battery_percent: Option<f32>,
+    pub uptime_seconds: f32,
 }
 
 pub(crate) struct ExtraSensors {
@@ -43,6 +49,9 @@ pub(crate) struct ExtraSensors {
     /// Totales acumulados por interfaz de la lectura anterior; `None` hasta la primera.
     prev_net: Option<HashMap<String, (u64, u64)>>,
     last_net: Option<Instant>,
+    /// Totales acumulados (lectura, escritura) del disco del sistema de la lectura anterior.
+    prev_disk: Option<(u64, u64)>,
+    last_disk: Option<Instant>,
 }
 
 impl ExtraSensors {
@@ -55,6 +64,8 @@ impl ExtraSensors {
             networks: Networks::new(),
             prev_net: None,
             last_net: None,
+            prev_disk: None,
+            last_disk: None,
         }
     }
 
@@ -72,9 +83,15 @@ impl ExtraSensors {
         let swap_detail = swap_percent
             .map(|_| format!("{} / {}", human_bytes(swap_used), human_bytes(swap_total)));
 
-        // Disco del sistema (o el primer disco fijo con espacio como respaldo).
-        self.disks
-            .refresh_specifics(true, DiskRefreshKind::nothing().with_storage());
+        let now = Instant::now();
+
+        // Disco del sistema (o el primer disco fijo con espacio como respaldo). La E/S usa
+        // los totales acumulados de `IOCTL_DISK_PERFORMANCE`; si el sistema no los da
+        // (ambos totales a cero), las tasas quedan en N/D.
+        self.disks.refresh_specifics(
+            true,
+            DiskRefreshKind::nothing().with_storage().with_io_usage(),
+        );
         let disk = system_disk(&self.disks);
         let disk_percent =
             disk.and_then(|disk| disk_usage_percent(disk.total_space(), disk.available_space()));
@@ -85,11 +102,28 @@ impl ExtraSensors {
                 human_bytes(disk.total_space())
             )
         });
+        let disk_totals = disk.map(|disk| {
+            let usage = disk.usage();
+            (usage.total_read_bytes, usage.total_written_bytes)
+        });
+        let disk_totals = disk_totals.filter(|&(read, written)| read > 0 || written > 0);
+        let (disk_read_mbps, disk_write_mbps) = match (self.prev_disk, self.last_disk, disk_totals)
+        {
+            (Some(previous), Some(last), Some(current)) => {
+                let dt_secs = now.duration_since(last).as_secs_f64();
+                let (read, written) = disk_delta_to_mb_s(previous, current, dt_secs);
+                (Some(read), Some(written))
+            }
+            // La primera lectura solo fija la referencia; se informa 0 MB/s.
+            (_, _, Some(_)) => (Some(0.0), Some(0.0)),
+            _ => (None, None),
+        };
+        self.prev_disk = disk_totals;
+        self.last_disk = disk_totals.map(|_| now);
 
         // Red: tasa por delta de totales acumulados entre muestras; la primera muestra es 0.0
         // y solo fija la referencia.
         self.networks.refresh(true);
-        let now = Instant::now();
         let current = network_totals(&self.networks);
         let (net_down_mbps, net_up_mbps) = match (&self.prev_net, self.last_net) {
             (Some(previous), Some(last)) => {
@@ -119,17 +153,31 @@ impl ExtraSensors {
         let count = self.system.processes().len();
         let process_count = (count > 0).then_some(count as f32);
 
+        let battery_percent = battery_percent();
+        let uptime_seconds = millis_to_seconds(unsafe { GetTickCount64() });
+
         ExtraReading {
             cpu_frequency_mhz,
             swap_percent,
             swap_detail,
             disk_percent,
             disk_detail,
+            disk_read_mbps,
+            disk_write_mbps,
             net_down_mbps,
             net_up_mbps,
             process_count,
+            battery_percent,
+            uptime_seconds,
         }
     }
+}
+
+/// Carga de la batería (%) por `GetSystemPowerStatus`; `None` en equipos sin batería.
+fn battery_percent() -> Option<f32> {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut status) }.ok()?;
+    battery_percent_from_status(status.BatteryFlag, status.BatteryLifePercent)
 }
 
 /// Frecuencia actual media en MHz de los procesadores lógicos (`ProcessorInformation` de

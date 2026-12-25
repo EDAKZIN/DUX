@@ -15,6 +15,8 @@ use crate::calc::{milliwatts_to_watts, ratio_percent};
 const NVML_SUCCESS: i32 = 0;
 /// Temperatura del núcleo de la GPU (`NVML_TEMPERATURE_GPU`).
 const NVML_TEMPERATURE_GPU: u32 = 0;
+/// Reloj de gráficos en MHz (`NVML_CLOCK_GRAPHICS`).
+const NVML_CLOCK_GRAPHICS: u32 = 0;
 /// Tamaño del buffer de `nvmlDeviceGetName`.
 const DEVICE_NAME_LEN: usize = 96;
 
@@ -27,6 +29,8 @@ type NvmlGetPowerUsage = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
 type NvmlGetUtilization = unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> i32;
 type NvmlGetMemory = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32;
 type NvmlGetName = unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> i32;
+type NvmlGetFanSpeed = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
+type NvmlGetClockInfo = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
 
 /// `nvmlUtilization_t`: porcentajes de uso del núcleo y de la memoria.
 #[repr(C)]
@@ -57,6 +61,8 @@ struct Api {
     get_utilization: NvmlGetUtilization,
     get_memory: NvmlGetMemory,
     get_name: Option<NvmlGetName>,
+    get_fan_speed: Option<NvmlGetFanSpeed>,
+    get_clock_info: Option<NvmlGetClockInfo>,
 }
 
 /// VRAM de la GPU NVIDIA.
@@ -74,6 +80,8 @@ pub(super) struct NvmlReading {
     pub gpu_usage: Option<f32>,
     pub temperature_c: Option<f32>,
     pub power_w: Option<f32>,
+    pub fan_percent: Option<f32>,
+    pub clock_mhz: Option<f32>,
     pub vram: Option<NvmlVram>,
 }
 
@@ -87,6 +95,8 @@ pub(super) struct Nvml {
     get_power: NvmlGetPowerUsage,
     get_utilization: NvmlGetUtilization,
     get_memory: NvmlGetMemory,
+    get_fan_speed: Option<NvmlGetFanSpeed>,
+    get_clock_info: Option<NvmlGetClockInfo>,
 }
 
 // El handle se usa siempre desde el Mutex de `WindowsSensors`.
@@ -123,6 +133,8 @@ fn resolve(module: HMODULE) -> Option<Api> {
             get_utilization: symbol(module, s!("nvmlDeviceGetUtilizationRates"))?,
             get_memory: symbol(module, s!("nvmlDeviceGetMemoryInfo"))?,
             get_name: symbol(module, s!("nvmlDeviceGetName")),
+            get_fan_speed: symbol(module, s!("nvmlDeviceGetFanSpeed")),
+            get_clock_info: symbol(module, s!("nvmlDeviceGetClockInfo")),
         })
     }
 }
@@ -187,6 +199,8 @@ impl Nvml {
             get_power: api.get_power,
             get_utilization: api.get_utilization,
             get_memory: api.get_memory,
+            get_fan_speed: api.get_fan_speed,
+            get_clock_info: api.get_clock_info,
         })
     }
 
@@ -215,11 +229,27 @@ impl Nvml {
         (status == NVML_SUCCESS).then_some(value)
     }
 
-    /// Lee temperatura, potencia, uso y VRAM de la GPU.
+    fn fan_percent(&self) -> Option<u32> {
+        let get_fan = self.get_fan_speed?;
+        let mut value = 0u32;
+        let status = unsafe { get_fan(self.device, &mut value) };
+        (status == NVML_SUCCESS).then_some(value.min(100))
+    }
+
+    fn clock_mhz(&self) -> Option<u32> {
+        let get_clock = self.get_clock_info?;
+        let mut value = 0u32;
+        let status = unsafe { get_clock(self.device, NVML_CLOCK_GRAPHICS, &mut value) };
+        (status == NVML_SUCCESS && value > 0).then_some(value)
+    }
+
+    /// Lee temperatura, potencia, uso, ventilador, reloj y VRAM de la GPU.
     pub(super) fn sample(&self) -> NvmlReading {
         let temperature_c = self.temperature().map(|value| value as f32);
         let power_w = self.power_mw().map(milliwatts_to_watts);
         let gpu_usage = self.utilization().map(|value| value.gpu.min(100) as f32);
+        let fan_percent = self.fan_percent().map(|value| value as f32);
+        let clock_mhz = self.clock_mhz().map(|value| value as f32);
         let vram = self.memory().and_then(|memory| {
             let percent = ratio_percent(memory.used, memory.total)?;
             Some(NvmlVram {
@@ -233,6 +263,8 @@ impl Nvml {
             gpu_usage,
             temperature_c,
             power_w,
+            fan_percent,
+            clock_mhz,
             vram,
         }
     }

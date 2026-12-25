@@ -6,13 +6,14 @@ pub mod palette;
 pub mod panel;
 pub use history::{HISTORY_LEN, History};
 pub use overlay::{
-    OVERLAY_HEIGHT, OverlayField, draw_overlay, overlay_bg_alpha, overlay_fields, overlay_label,
-    overlay_size,
+    OVERLAY_HEIGHT, OverlayField, draw_overlay, draws_pill_background, overlay_bg_alpha,
+    overlay_fields, overlay_label, overlay_size,
 };
 pub use panel::{
-    METRIC_TOGGLE, METRICS_BUTTON, OVERLAY_ANCHOR, OVERLAY_ANCHORS, OVERLAY_LABELS_WHITE,
-    OVERLAY_METRIC, OVERLAY_METRICS_BUTTON, OVERLAY_OPACITIES, OVERLAY_OPACITY, OVERLAY_TOGGLE,
-    PanelAction, PerformancePanel, VIEW_COMPACT, VIEW_EXTENDED,
+    HUD_BUTTON, HUD_POPOVER, METRIC_TOGGLE, METRICS_BUTTON, MetricAlert, MetricGroup,
+    OVERLAY_ANCHOR, OVERLAY_ANCHORS, OVERLAY_LABELS_WHITE, OVERLAY_METRIC, OVERLAY_METRICS_BUTTON,
+    OVERLAY_TOGGLE, OVERLAY_TRANSPARENCIES, OVERLAY_TRANSPARENCY, PanelAction, PerformancePanel,
+    VIEW_COMPACT, VIEW_EXTENDED, metric_alert, metric_group,
 };
 
 use std::path::Path;
@@ -27,15 +28,15 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub const MAX_REFRESH_MS: u32 = 60_000;
 /// Texto fijo para valores no disponibles (clave i18n `performance.na`).
 pub const NA: &str = "N/D";
-/// Opacidad mínima del fondo de la superposición (%).
-pub const OVERLAY_OPACITY_MIN: u8 = 25;
-/// Opacidad máxima del fondo de la superposición (%).
+/// Opacidad interna mínima del fondo de la superposición (%): 0 = totalmente transparente.
+pub const OVERLAY_OPACITY_MIN: u8 = 0;
+/// Opacidad interna máxima del fondo de la superposición (%): 100 = fondo sólido.
 pub const OVERLAY_OPACITY_MAX: u8 = 100;
-/// Opacidad por defecto del fondo de la superposición (%).
+/// Opacidad por defecto del fondo de la superposición (%): 88 = 12 % de transparencia.
 pub const OVERLAY_OPACITY_DEFAULT: u8 = 88;
 
 /// Orden canónico de las métricas, el mismo del catálogo y de la vista.
-pub const METRIC_ORDER: [MetricKind; 15] = [
+pub const METRIC_ORDER: [MetricKind; 22] = [
     MetricKind::CpuUsage,
     MetricKind::CpuTemperature,
     MetricKind::CpuPower,
@@ -43,15 +44,39 @@ pub const METRIC_ORDER: [MetricKind; 15] = [
     MetricKind::GpuUsage,
     MetricKind::GpuTemperature,
     MetricKind::GpuPower,
+    MetricKind::GpuFan,
+    MetricKind::GpuClock,
     MetricKind::Fps,
     MetricKind::RamUsage,
     MetricKind::VramUsage,
     MetricKind::SwapUsage,
     MetricKind::DiskUsage,
+    MetricKind::DiskRead,
+    MetricKind::DiskWrite,
     MetricKind::NetDown,
     MetricKind::NetUp,
+    MetricKind::Ping,
     MetricKind::ProcessCount,
+    MetricKind::Battery,
+    MetricKind::Uptime,
 ];
+
+/// Métricas activas de fábrica en la superposición: el conjunto tipo Afterburner (CPU y GPU
+/// con uso, temperatura y consumo, FPS, RAM y VRAM). El resto de métricas se pueden activar
+/// en el selector de la superposición.
+pub fn default_overlay_visible() -> Vec<MetricKind> {
+    vec![
+        MetricKind::CpuUsage,
+        MetricKind::CpuTemperature,
+        MetricKind::CpuPower,
+        MetricKind::GpuUsage,
+        MetricKind::GpuTemperature,
+        MetricKind::GpuPower,
+        MetricKind::Fps,
+        MetricKind::RamUsage,
+        MetricKind::VramUsage,
+    ]
+}
 
 /// Nombre estable de una métrica para el JSON de ajustes.
 pub fn metric_key(kind: MetricKind) -> &'static str {
@@ -63,14 +88,21 @@ pub fn metric_key(kind: MetricKind) -> &'static str {
         MetricKind::GpuUsage => "gpu_usage",
         MetricKind::GpuTemperature => "gpu_temperature",
         MetricKind::GpuPower => "gpu_power",
+        MetricKind::GpuFan => "gpu_fan",
+        MetricKind::GpuClock => "gpu_clock",
         MetricKind::Fps => "fps",
         MetricKind::RamUsage => "ram_usage",
         MetricKind::VramUsage => "vram_usage",
         MetricKind::SwapUsage => "swap_usage",
         MetricKind::DiskUsage => "disk_usage",
+        MetricKind::DiskRead => "disk_read",
+        MetricKind::DiskWrite => "disk_write",
         MetricKind::NetDown => "net_down",
         MetricKind::NetUp => "net_up",
+        MetricKind::Ping => "ping",
         MetricKind::ProcessCount => "process_count",
+        MetricKind::Battery => "battery",
+        MetricKind::Uptime => "uptime",
     }
 }
 
@@ -92,14 +124,21 @@ pub fn metric_label_key(kind: MetricKind) -> &'static str {
         MetricKind::GpuUsage => "performance.metric.gpu_usage",
         MetricKind::GpuTemperature => "performance.metric.gpu_temperature",
         MetricKind::GpuPower => "performance.metric.gpu_power",
+        MetricKind::GpuFan => "performance.metric.gpu_fan",
+        MetricKind::GpuClock => "performance.metric.gpu_clock",
         MetricKind::Fps => "performance.metric.fps",
         MetricKind::RamUsage => "performance.metric.ram_usage",
         MetricKind::VramUsage => "performance.metric.vram_usage",
         MetricKind::SwapUsage => "performance.metric.swap_usage",
         MetricKind::DiskUsage => "performance.metric.disk_usage",
+        MetricKind::DiskRead => "performance.metric.disk_read",
+        MetricKind::DiskWrite => "performance.metric.disk_write",
         MetricKind::NetDown => "performance.metric.net_down",
         MetricKind::NetUp => "performance.metric.net_up",
+        MetricKind::Ping => "performance.metric.ping",
         MetricKind::ProcessCount => "performance.metric.process_count",
+        MetricKind::Battery => "performance.metric.battery",
+        MetricKind::Uptime => "performance.metric.uptime",
     }
 }
 
@@ -108,16 +147,23 @@ pub fn default_unit(kind: MetricKind) -> &'static str {
     match kind {
         MetricKind::CpuUsage
         | MetricKind::GpuUsage
+        | MetricKind::GpuFan
         | MetricKind::RamUsage
         | MetricKind::VramUsage
         | MetricKind::SwapUsage
-        | MetricKind::DiskUsage => "%",
+        | MetricKind::DiskUsage
+        | MetricKind::Battery => "%",
         MetricKind::CpuTemperature | MetricKind::GpuTemperature => "°C",
         MetricKind::CpuPower | MetricKind::GpuPower => "W",
-        MetricKind::CpuFrequency => "MHz",
+        MetricKind::CpuFrequency | MetricKind::GpuClock => "MHz",
         MetricKind::Fps => "FPS",
-        MetricKind::NetDown | MetricKind::NetUp => "MB/s",
+        MetricKind::Ping => "ms",
+        MetricKind::NetDown | MetricKind::NetUp | MetricKind::DiskRead | MetricKind::DiskWrite => {
+            "MB/s"
+        }
         MetricKind::ProcessCount => "",
+        // Segundos desde el arranque; la UI los formatea como "3 h 20 min".
+        MetricKind::Uptime => "",
     }
 }
 
@@ -211,7 +257,9 @@ pub struct PerformanceSettings {
         deserialize_with = "deserialize_visible"
     )]
     pub overlay_visible: Vec<MetricKind>,
-    /// Opacidad del fondo de la píldora en porcentaje, acotada a 25..=100.
+    /// Opacidad interna del fondo de la superposición (0..=100 %): 0 = transparente,
+    /// 100 = fondo sólido. Es el valor que se guarda en el JSON como `overlay_opacity`;
+    /// la UI muestra la inversa, [`PerformanceSettings::overlay_transparency`].
     pub overlay_opacity: u8,
     /// `true` pinta las etiquetas de métricas en blanco en vez de su color.
     pub overlay_labels_white: bool,
@@ -228,7 +276,7 @@ impl Default for PerformanceSettings {
             size: None,
             overlay: false,
             overlay_anchor: OverlayAnchor::TopCenter,
-            overlay_visible: METRIC_ORDER.to_vec(),
+            overlay_visible: default_overlay_visible(),
             overlay_opacity: OVERLAY_OPACITY_DEFAULT,
             overlay_labels_white: false,
         }
@@ -328,9 +376,21 @@ impl PerformanceSettings {
         self.overlay_visible = normalize_visible(kinds);
     }
 
-    /// Fija la opacidad del fondo de la superposición (acotada a 25..=100 %).
+    /// Fija la opacidad interna del fondo de la superposición (acotada a 0..=100 %; 0 es
+    /// totalmente transparente y 100 fondo sólido).
     pub fn set_overlay_opacity(&mut self, opacity: u8) {
         self.overlay_opacity = opacity.clamp(OVERLAY_OPACITY_MIN, OVERLAY_OPACITY_MAX);
+    }
+
+    /// Transparencia visible del fondo de la superposición (0..=100 %): 100 = transparente
+    /// (alfa 0, solo textos), 0 = fondo negro sólido (alfa 255). Inversa de `overlay_opacity`.
+    pub fn overlay_transparency(&self) -> u8 {
+        100u8.saturating_sub(self.overlay_opacity)
+    }
+
+    /// Fija la transparencia visible (0..=100 %); guarda `overlay_opacity = 100 - t`.
+    pub fn set_overlay_transparency(&mut self, transparency: u8) {
+        self.set_overlay_opacity(100 - transparency.min(100));
     }
 
     /// Alterna las etiquetas blancas de la superposición.
@@ -422,21 +482,84 @@ impl Monitor {
 }
 
 /// Valor listo para mostrar: `"42%"`, `"45°C"`, `"35.2 W"`, `"3600 MHz"`, `"12.34 MB/s"`,
-/// `"312"`, `"144 FPS"`, `"8.2 GB"` o `"N/D"`.
+/// `"312"`, `"144 FPS"`, `"12 ms"` (`"<1 ms"` por debajo de 1), `"8.2 GB"`, `"3 h 20 min"` o `"N/D"`.
 pub fn display_value(sample: &MetricSample) -> String {
     let Some(value) = sample.value.filter(|value| value.is_finite()) else {
         return NA.to_string();
     };
+    if sample.kind == MetricKind::Uptime {
+        return format_uptime(value);
+    }
     match sample.unit {
         "%" => format!("{}%", trim_number(value, 1)),
         "°C" => format!("{}°C", trim_number(value, 1)),
         "W" => format!("{} W", trim_number(value, 1)),
         "FPS" | "fps" => format!("{:.0} FPS", value.max(0.0)),
+        "ms" => format_ping_ms(value),
         "MHz" => format!("{:.0} MHz", value.max(0.0)),
         "MB/s" => format!("{} MB/s", format_mb_per_s(value)),
         "" => format!("{:.0}", value.max(0.0)),
         "GB" | "MB" => format!("{} {}", trim_number(value, 1), sample.unit),
         other => format!("{} {}", trim_number(value, 1), other),
+    }
+}
+
+/// Descompone segundos encendidos en (días, horas, minutos), saneando valores raros.
+fn uptime_parts(seconds: f32) -> (u64, u64, u64) {
+    let secs = if seconds.is_finite() {
+        seconds.max(0.0).floor() as u64
+    } else {
+        0
+    };
+    (secs / 86_400, (secs % 86_400) / 3600, (secs % 3600) / 60)
+}
+
+/// Tiempo encendido legible: `"42 min"`, `"3 h 20 min"`, `"2 d 4 h"`.
+pub fn format_uptime(seconds: f32) -> String {
+    let (days, hours, minutes) = uptime_parts(seconds);
+    if days > 0 {
+        if hours > 0 {
+            format!("{days} d {hours} h")
+        } else {
+            format!("{days} d")
+        }
+    } else if hours > 0 {
+        if minutes > 0 {
+            format!("{hours} h {minutes} min")
+        } else {
+            format!("{hours} h")
+        }
+    } else {
+        format!("{minutes} min")
+    }
+}
+
+/// Tiempo encendido compacto para tarjetas y superposición: `"42m"`, `"3h20m"`, `"2d4h"`.
+pub fn format_uptime_short(seconds: f32) -> String {
+    let (days, hours, minutes) = uptime_parts(seconds);
+    if days > 0 {
+        if hours > 0 {
+            format!("{days}d{hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        if minutes > 0 {
+            format!("{hours}h{minutes}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+/// Latencia en milisegundos sin decimales: `"12 ms"`, y `"<1 ms"` por debajo de 1 ms.
+pub fn format_ping_ms(value: f32) -> String {
+    if value < 1.0 {
+        "<1 ms".to_string()
+    } else {
+        format!("{:.0} ms", value)
     }
 }
 
@@ -509,41 +632,23 @@ mod tests {
 
     #[test]
     fn ajustes_por_defecto() {
+        // El orden de la vista sigue siempre al catálogo de contratos (crece con él).
         assert_eq!(METRIC_ORDER.as_slice(), MetricKind::ALL);
         let settings = PerformanceSettings::default();
         assert_eq!(settings.visible, METRIC_ORDER.to_vec());
-        assert_eq!(metrics_visibles_por_defecto(), settings.visible);
-        assert_eq!(METRIC_ORDER.len(), 15);
+        assert!(METRIC_ORDER.len() >= 22);
         assert!(!settings.compact);
         assert_eq!(settings.refresh_ms, 1000);
         assert_eq!(settings.position, None);
         assert_eq!(settings.size, None);
         assert!(!settings.overlay);
         assert_eq!(settings.overlay_anchor, OverlayAnchor::TopCenter);
-        assert_eq!(settings.overlay_visible, METRIC_ORDER.to_vec());
+        // La superposición arranca con el conjunto tipo Afterburner (9 métricas).
+        assert_eq!(settings.overlay_visible, default_overlay_visible());
+        assert_eq!(settings.overlay_visible.len(), 9);
         assert_eq!(settings.overlay_opacity, 88);
         assert_eq!(settings.overlay_opacity, OVERLAY_OPACITY_DEFAULT);
         assert!(!settings.overlay_labels_white);
-    }
-
-    fn metrics_visibles_por_defecto() -> Vec<MetricKind> {
-        vec![
-            MetricKind::CpuUsage,
-            MetricKind::CpuTemperature,
-            MetricKind::CpuPower,
-            MetricKind::CpuFrequency,
-            MetricKind::GpuUsage,
-            MetricKind::GpuTemperature,
-            MetricKind::GpuPower,
-            MetricKind::Fps,
-            MetricKind::RamUsage,
-            MetricKind::VramUsage,
-            MetricKind::SwapUsage,
-            MetricKind::DiskUsage,
-            MetricKind::NetDown,
-            MetricKind::NetUp,
-            MetricKind::ProcessCount,
-        ]
     }
 
     #[test]
@@ -551,21 +656,36 @@ mod tests {
         let path = temp_file("overlay-apariencia");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
 
-        // Ausentes: defaults tolerantes.
+        // Ausentes: defaults tolerantes (opacidad 88 = 12 % de transparencia).
         fs::write(&path, r#"{"compact": true}"#).unwrap();
         let loaded = PerformanceSettings::load(&path);
         assert_eq!(loaded.overlay_opacity, 88);
+        assert_eq!(loaded.overlay_transparency(), 12);
         assert!(!loaded.overlay_labels_white);
 
-        // Opacidad fuera de rango se acota; los booleanos se respetan.
+        // Valores en rango 0..=100 se respetan; los booleanos también.
         fs::write(
             &path,
             r#"{"overlay_opacity": 5, "overlay_labels_white": true}"#,
         )
         .unwrap();
         let loaded = PerformanceSettings::load(&path);
-        assert_eq!(loaded.overlay_opacity, OVERLAY_OPACITY_MIN);
+        assert_eq!(loaded.overlay_opacity, 5);
+        assert_eq!(loaded.overlay_transparency(), 95);
         assert!(loaded.overlay_labels_white);
+
+        // El extremo 0 (transparencia 100 %) es válido y se conserva.
+        fs::write(&path, r#"{"overlay_opacity": 0}"#).unwrap();
+        let loaded = PerformanceSettings::load(&path);
+        assert_eq!(loaded.overlay_opacity, 0);
+        assert_eq!(loaded.overlay_transparency(), 100);
+
+        // Los ajustes guardados antiguos 100/88/70/50 siguen siendo válidos.
+        for (opacity, transparency) in [(100, 0), (88, 12), (70, 30), (50, 50)] {
+            fs::write(&path, format!(r#"{{"overlay_opacity": {opacity}}}"#)).unwrap();
+            let loaded = PerformanceSettings::load(&path);
+            assert_eq!(loaded.overlay_transparency(), transparency);
+        }
 
         // El antiguo `overlay_clock` se ignora sin invalidar el archivo.
         fs::write(
@@ -597,15 +717,37 @@ mod tests {
     #[test]
     fn setters_de_apariencia_de_la_superposicion() {
         let mut settings = PerformanceSettings::default();
+        assert_eq!(settings.overlay_transparency(), 12);
 
         settings.set_overlay_opacity(10);
-        assert_eq!(settings.overlay_opacity, OVERLAY_OPACITY_MIN);
+        assert_eq!(settings.overlay_opacity, 10);
+        assert_eq!(settings.overlay_transparency(), 90);
         settings.set_overlay_opacity(100);
         assert_eq!(settings.overlay_opacity, OVERLAY_OPACITY_MAX);
+        settings.set_overlay_opacity(0);
+        assert_eq!(settings.overlay_opacity, OVERLAY_OPACITY_MIN);
+        assert_eq!(settings.overlay_transparency(), 100);
         settings.set_overlay_opacity(64);
         assert_eq!(settings.overlay_opacity, 64);
         settings.set_overlay_opacity(u8::MAX);
         assert_eq!(settings.overlay_opacity, OVERLAY_OPACITY_MAX);
+
+        // Transparencia visible: 100 = transparente (opacidad 0), 0 = negro sólido (100).
+        settings.set_overlay_transparency(0);
+        assert_eq!(settings.overlay_transparency(), 0);
+        assert_eq!(settings.overlay_opacity, 100);
+        settings.set_overlay_transparency(12);
+        assert_eq!(settings.overlay_opacity, 88);
+        settings.set_overlay_transparency(30);
+        assert_eq!(settings.overlay_opacity, 70);
+        settings.set_overlay_transparency(50);
+        assert_eq!(settings.overlay_opacity, 50);
+        settings.set_overlay_transparency(100);
+        assert_eq!(settings.overlay_transparency(), 100);
+        assert_eq!(settings.overlay_opacity, 0);
+        settings.set_overlay_transparency(200);
+        assert_eq!(settings.overlay_transparency(), 100);
+        assert_eq!(settings.overlay_opacity, 0);
 
         settings.toggle_overlay_labels_white();
         assert!(settings.overlay_labels_white);
@@ -614,10 +756,10 @@ mod tests {
         settings.set_overlay_labels_white(true);
         assert!(settings.overlay_labels_white);
 
-        // normalize corrige una opacidad manipulada fuera de rango.
+        // normalize corrige una opacidad manipulada fuera de rango (0 es válido).
         settings.overlay_opacity = 0;
         settings.normalize();
-        assert_eq!(settings.overlay_opacity, OVERLAY_OPACITY_MIN);
+        assert_eq!(settings.overlay_opacity, 0);
         settings.overlay_opacity = 255;
         settings.normalize();
         assert_eq!(settings.overlay_opacity, OVERLAY_OPACITY_MAX);
@@ -628,10 +770,24 @@ mod tests {
         let path = temp_file("overlay-visible");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
 
-        // Ausente: por defecto todas las metricas.
+        // Ausente: por defecto el conjunto tipo Afterburner.
         fs::write(&path, r#"{"compact": true}"#).unwrap();
         let loaded = PerformanceSettings::load(&path);
-        assert_eq!(loaded.overlay_visible, METRIC_ORDER.to_vec());
+        assert_eq!(loaded.overlay_visible, default_overlay_visible());
+        assert_eq!(
+            loaded.overlay_visible,
+            vec![
+                MetricKind::CpuUsage,
+                MetricKind::CpuTemperature,
+                MetricKind::CpuPower,
+                MetricKind::GpuUsage,
+                MetricKind::GpuTemperature,
+                MetricKind::GpuPower,
+                MetricKind::Fps,
+                MetricKind::RamUsage,
+                MetricKind::VramUsage,
+            ]
+        );
 
         // Desconocidas se ignoran; duplicadas y desordenadas se normalizan.
         fs::write(
@@ -664,15 +820,16 @@ mod tests {
     #[test]
     fn toggle_y_set_de_metricas_de_superposicion() {
         let mut settings = PerformanceSettings::default();
+        let base = default_overlay_visible();
         assert!(settings.is_overlay_visible(MetricKind::RamUsage));
 
         settings.toggle_overlay_metric(MetricKind::RamUsage);
         assert!(!settings.is_overlay_visible(MetricKind::RamUsage));
-        assert_eq!(settings.overlay_visible.len(), METRIC_ORDER.len() - 1);
+        assert_eq!(settings.overlay_visible.len(), base.len() - 1);
 
         settings.toggle_overlay_metric(MetricKind::RamUsage);
         assert!(settings.is_overlay_visible(MetricKind::RamUsage));
-        assert_eq!(settings.overlay_visible, METRIC_ORDER.to_vec());
+        assert_eq!(settings.overlay_visible, base);
 
         // Quitar una del medio y reactivarla la devuelve a su posicion canonica.
         settings.toggle_overlay_metric(MetricKind::Fps);
@@ -681,7 +838,16 @@ mod tests {
         assert!(!settings.is_overlay_visible(MetricKind::CpuUsage));
         settings.toggle_overlay_metric(MetricKind::Fps);
         settings.toggle_overlay_metric(MetricKind::CpuUsage);
-        assert_eq!(settings.overlay_visible, METRIC_ORDER.to_vec());
+        assert_eq!(settings.overlay_visible, base);
+
+        // Una metrica fuera del conjunto por defecto se anade en su posicion canonica.
+        settings.toggle_overlay_metric(MetricKind::SwapUsage);
+        assert!(settings.is_overlay_visible(MetricKind::SwapUsage));
+        let mut esperado = base.clone();
+        esperado.push(MetricKind::SwapUsage);
+        assert_eq!(settings.overlay_visible, normalize_visible(esperado));
+        settings.toggle_overlay_metric(MetricKind::SwapUsage);
+        assert_eq!(settings.overlay_visible, base);
 
         // set_overlay_visible ordena, deduplica e ignora nada (solo recibe MetricKind).
         settings.set_overlay_visible(vec![
@@ -828,8 +994,8 @@ mod tests {
             let key = metric_key(kind);
             assert_eq!(metric_from_key(key), Some(kind));
             assert!(metric_label_key(kind).starts_with("performance.metric."));
-            if kind == MetricKind::ProcessCount {
-                // Los procesos no llevan unidad visible.
+            if matches!(kind, MetricKind::ProcessCount | MetricKind::Uptime) {
+                // Los procesos no llevan unidad visible; el uptime va en segundos y se formatea.
                 assert_eq!(default_unit(kind), "");
             } else {
                 assert!(!default_unit(kind).is_empty());
@@ -847,6 +1013,18 @@ mod tests {
                 "MHz",
             ),
             (
+                MetricKind::GpuFan,
+                "gpu_fan",
+                "performance.metric.gpu_fan",
+                "%",
+            ),
+            (
+                MetricKind::GpuClock,
+                "gpu_clock",
+                "performance.metric.gpu_clock",
+                "MHz",
+            ),
+            (
                 MetricKind::SwapUsage,
                 "swap_usage",
                 "performance.metric.swap_usage",
@@ -857,6 +1035,18 @@ mod tests {
                 "disk_usage",
                 "performance.metric.disk_usage",
                 "%",
+            ),
+            (
+                MetricKind::DiskRead,
+                "disk_read",
+                "performance.metric.disk_read",
+                "MB/s",
+            ),
+            (
+                MetricKind::DiskWrite,
+                "disk_write",
+                "performance.metric.disk_write",
+                "MB/s",
             ),
             (
                 MetricKind::NetDown,
@@ -870,10 +1060,23 @@ mod tests {
                 "performance.metric.net_up",
                 "MB/s",
             ),
+            (MetricKind::Ping, "ping", "performance.metric.ping", "ms"),
             (
                 MetricKind::ProcessCount,
                 "process_count",
                 "performance.metric.process_count",
+                "",
+            ),
+            (
+                MetricKind::Battery,
+                "battery",
+                "performance.metric.battery",
+                "%",
+            ),
+            (
+                MetricKind::Uptime,
+                "uptime",
+                "performance.metric.uptime",
                 "",
             ),
         ] {
@@ -1018,26 +1221,15 @@ mod tests {
         let monitor = Monitor::new(provider, settings);
 
         let samples = monitor.sample();
+        let total = METRIC_ORDER.len();
+        assert_eq!(samples.len(), total - 1, "se oculto CpuTemperature");
         let kinds: Vec<MetricKind> = samples.iter().map(|sample| sample.kind).collect();
-        assert_eq!(
-            kinds,
-            vec![
-                MetricKind::CpuUsage,
-                MetricKind::CpuPower,
-                MetricKind::CpuFrequency,
-                MetricKind::GpuUsage,
-                MetricKind::GpuTemperature,
-                MetricKind::GpuPower,
-                MetricKind::Fps,
-                MetricKind::RamUsage,
-                MetricKind::VramUsage,
-                MetricKind::SwapUsage,
-                MetricKind::DiskUsage,
-                MetricKind::NetDown,
-                MetricKind::NetUp,
-                MetricKind::ProcessCount,
-            ]
-        );
+        let expected: Vec<MetricKind> = METRIC_ORDER
+            .iter()
+            .copied()
+            .filter(|kind| *kind != MetricKind::CpuTemperature)
+            .collect();
+        assert_eq!(kinds, expected);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let by_kind = |kind: MetricKind| samples.iter().find(|sample| sample.kind == kind).unwrap();
@@ -1061,9 +1253,16 @@ mod tests {
         for (kind, unit) in [
             (MetricKind::SwapUsage, "%"),
             (MetricKind::DiskUsage, "%"),
+            (MetricKind::DiskRead, "MB/s"),
+            (MetricKind::DiskWrite, "MB/s"),
             (MetricKind::NetDown, "MB/s"),
             (MetricKind::NetUp, "MB/s"),
+            (MetricKind::Ping, "ms"),
             (MetricKind::ProcessCount, ""),
+            (MetricKind::GpuFan, "%"),
+            (MetricKind::GpuClock, "MHz"),
+            (MetricKind::Battery, "%"),
+            (MetricKind::Uptime, ""),
         ] {
             let sample = by_kind(kind);
             assert_eq!(sample.value, None, "{kind:?}");
@@ -1115,6 +1314,18 @@ mod tests {
         assert_eq!(sample(Some(35.26), "W"), "35.3 W");
         assert_eq!(sample(Some(144.4), "FPS"), "144 FPS");
         assert_eq!(sample(Some(60.0), "fps"), "60 FPS");
+        // Ping: milisegundos sin decimales y "<1 ms" por debajo de 1.
+        assert_eq!(sample(Some(12.0), "ms"), "12 ms");
+        assert_eq!(sample(Some(12.6), "ms"), "13 ms");
+        assert_eq!(sample(Some(1.0), "ms"), "1 ms");
+        assert_eq!(sample(Some(0.4), "ms"), "<1 ms");
+        assert_eq!(sample(Some(0.0), "ms"), "<1 ms");
+        assert_eq!(sample(None, "ms"), "N/D");
+        assert_eq!(
+            display_value(&MetricSample::new(MetricKind::Ping, Some(12.0), "ms")),
+            "12 ms"
+        );
+        assert_eq!(format_ping_ms(0.0), "<1 ms");
         assert_eq!(sample(Some(8.24), "GB"), "8.2 GB");
         assert_eq!(sample(Some(512.0), "MB"), "512 MB");
         assert_eq!(sample(Some(-0.01), "%"), "0%");
@@ -1136,5 +1347,41 @@ mod tests {
         assert_eq!(sample(Some(f32::INFINITY), "W"), "N/D");
         assert_eq!(sample(Some(f32::NAN), "MB/s"), "N/D");
         assert_eq!(sample(None, ""), "N/D");
+    }
+
+    #[test]
+    fn formato_del_tiempo_encendido() {
+        assert_eq!(format_uptime(0.0), "0 min");
+        assert_eq!(format_uptime(42.0 * 60.0 + 30.0), "42 min");
+        assert_eq!(
+            format_uptime(3.0 * 3600.0 + 20.0 * 60.0 + 5.0),
+            "3 h 20 min"
+        );
+        assert_eq!(format_uptime(2.0 * 3600.0), "2 h");
+        assert_eq!(
+            format_uptime(2.0 * 86_400.0 + 4.0 * 3600.0 + 59.0 * 60.0),
+            "2 d 4 h"
+        );
+        assert_eq!(format_uptime(3.0 * 86_400.0), "3 d");
+        // Valores raros se sanean a 0 min.
+        assert_eq!(format_uptime(-5.0), "0 min");
+        assert_eq!(format_uptime(f32::NAN), "0 min");
+
+        assert_eq!(format_uptime_short(42.0 * 60.0), "42m");
+        assert_eq!(format_uptime_short(3.0 * 3600.0 + 20.0 * 60.0), "3h20m");
+        assert_eq!(format_uptime_short(2.0 * 3600.0), "2h");
+        assert_eq!(
+            format_uptime_short(2.0 * 86_400.0 + 4.0 * 3600.0 + 30.0 * 60.0),
+            "2d4h"
+        );
+        assert_eq!(format_uptime_short(3.0 * 86_400.0), "3d");
+
+        // display_value usa el formato largo para Uptime y N/D si falta el dato.
+        let sample = MetricSample::new(MetricKind::Uptime, Some(12_000.0), "");
+        assert_eq!(display_value(&sample), "3 h 20 min");
+        let ausente = MetricSample::new(MetricKind::Uptime, None, "");
+        assert_eq!(display_value(&ausente), "N/D");
+        let no_finito = MetricSample::new(MetricKind::Uptime, Some(f32::INFINITY), "");
+        assert_eq!(display_value(&no_finito), "N/D");
     }
 }

@@ -1,4 +1,4 @@
-//! Contrato de métricas del sistema (CPU, GPU, RAM, VRAM, disco, red, procesos, FPS, temperaturas y consumo).
+//! Contrato de métricas del sistema (CPU, GPU, RAM, VRAM, disco, red, ping, procesos, batería y tiempo encendido).
 
 /// Métrica que puede muestrear un proveedor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -10,14 +10,21 @@ pub enum MetricKind {
     GpuUsage,
     GpuTemperature,
     GpuPower,
+    GpuFan,
+    GpuClock,
     Fps,
     RamUsage,
     VramUsage,
     SwapUsage,
     DiskUsage,
+    DiskRead,
+    DiskWrite,
     NetDown,
     NetUp,
+    Ping,
     ProcessCount,
+    Battery,
+    Uptime,
 }
 
 impl MetricKind {
@@ -29,14 +36,21 @@ impl MetricKind {
         MetricKind::GpuUsage,
         MetricKind::GpuTemperature,
         MetricKind::GpuPower,
+        MetricKind::GpuFan,
+        MetricKind::GpuClock,
         MetricKind::Fps,
         MetricKind::RamUsage,
         MetricKind::VramUsage,
         MetricKind::SwapUsage,
         MetricKind::DiskUsage,
+        MetricKind::DiskRead,
+        MetricKind::DiskWrite,
         MetricKind::NetDown,
         MetricKind::NetUp,
+        MetricKind::Ping,
         MetricKind::ProcessCount,
+        MetricKind::Battery,
+        MetricKind::Uptime,
     ];
 }
 
@@ -45,7 +59,8 @@ impl MetricKind {
 pub struct MetricSample {
     pub kind: MetricKind,
     pub value: Option<f32>,
-    /// Unidad visible: `"%"`, `"°C"`, `"W"`, `"MHz"`, `"MB/s"`, `"MB"`, `"fps"` o `""` sin unidad.
+    /// Unidad visible: `"%"`, `"°C"`, `"W"`, `"MHz"`, `"MB/s"`, `"MB"`, `"fps"`, `"ms"` o `""` sin unidad.
+    /// El tiempo encendido (`Uptime`) va en segundos con unidad `""`.
     pub unit: &'static str,
     /// Detalle opcional (por ejemplo, el sensor o la GPU concretos).
     pub detail: Option<String>,
@@ -91,17 +106,25 @@ mod tests {
 
     #[test]
     fn catalogo_completo_en_orden_canonico() {
-        assert_eq!(MetricKind::ALL.len(), 15);
+        // 21 variantes previas + Ping = 22.
+        assert_eq!(MetricKind::ALL.len(), 22);
         let mut vistos = Vec::new();
         for kind in MetricKind::ALL {
             assert!(!vistos.contains(kind), "duplicada: {kind:?}");
             vistos.push(*kind);
         }
         assert_eq!(MetricKind::ALL[3], MetricKind::CpuFrequency);
-        assert_eq!(MetricKind::ALL[10], MetricKind::SwapUsage);
-        assert_eq!(MetricKind::ALL[11], MetricKind::DiskUsage);
-        assert_eq!(MetricKind::ALL[12], MetricKind::NetDown);
-        assert_eq!(MetricKind::ALL[13], MetricKind::NetUp);
-        assert_eq!(MetricKind::ALL[14], MetricKind::ProcessCount);
+        assert_eq!(MetricKind::ALL[7], MetricKind::GpuFan);
+        assert_eq!(MetricKind::ALL[8], MetricKind::GpuClock);
+        assert_eq!(MetricKind::ALL[12], MetricKind::SwapUsage);
+        assert_eq!(MetricKind::ALL[13], MetricKind::DiskUsage);
+        assert_eq!(MetricKind::ALL[14], MetricKind::DiskRead);
+        assert_eq!(MetricKind::ALL[15], MetricKind::DiskWrite);
+        assert_eq!(MetricKind::ALL[16], MetricKind::NetDown);
+        assert_eq!(MetricKind::ALL[17], MetricKind::NetUp);
+        assert_eq!(MetricKind::ALL[18], MetricKind::Ping);
+        assert_eq!(MetricKind::ALL[19], MetricKind::ProcessCount);
+        assert_eq!(MetricKind::ALL[20], MetricKind::Battery);
+        assert_eq!(MetricKind::ALL[21], MetricKind::Uptime);
     }
 }
