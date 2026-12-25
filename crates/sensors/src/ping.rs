@@ -9,8 +9,9 @@ use std::mem::size_of;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::activity;
 use dux_core::logging;
 use windows::Win32::NetworkManagement::IpHelper::{
     ICMP_ECHO_REPLY, IP_SUCCESS, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
@@ -101,9 +102,19 @@ fn measure_into_cache(target: Ipv4Addr, payload: &[u8]) {
 
 fn worker() {
     let payload = echo_payload(PING_PAYLOAD_LEN);
+    let mut last_measure: Option<Instant> = None;
     loop {
-        measure_into_cache(PING_TARGET, &payload);
-        thread::sleep(PING_INTERVAL);
+        if activity::recent() {
+            let due = last_measure.is_none_or(|at| at.elapsed() >= PING_INTERVAL);
+            if due {
+                measure_into_cache(PING_TARGET, &payload);
+                last_measure = Some(Instant::now());
+            }
+        } else {
+            // Sin muestras recientes no se envían ecos; al volver se mide de inmediato.
+            last_measure = None;
+        }
+        thread::sleep(activity::IDLE_POLL);
     }
 }
 

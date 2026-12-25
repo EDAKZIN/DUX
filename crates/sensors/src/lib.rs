@@ -14,6 +14,54 @@
 //! captura con `start_fps_capture()`; si no, quedan en `None` (N/D). La potencia de CPU
 //! requiere driver de kernel y también queda en `None` (N/D) sin tratar el caso como error.
 
+/// Actividad reciente de los sensores: los hilos de fondo (ping, WMI térmico) solo
+/// consultan el sistema si `sample()` se ha pedido en los últimos segundos.
+mod activity {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Margen sin muestras tras el cual los hilos de fondo dejan de consultar.
+    pub(crate) const IDLE_AFTER: Duration = Duration::from_secs(15);
+    /// Cadencia de sondeo de la marca mientras los hilos están inactivos.
+    pub(crate) const IDLE_POLL: Duration = Duration::from_millis(500);
+
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static ACTIVE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+    fn now_ms() -> u64 {
+        EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    fn is_recent(active_until_ms: u64, now_ms: u64) -> bool {
+        now_ms <= active_until_ms
+    }
+
+    /// Marca que `sample()` se acaba de pedir.
+    pub(crate) fn touch() {
+        let until = now_ms().saturating_add(IDLE_AFTER.as_millis() as u64);
+        ACTIVE_UNTIL_MS.store(until, Ordering::Relaxed);
+    }
+
+    /// `true` si hubo una muestra hace menos de [`IDLE_AFTER`].
+    pub(crate) fn recent() -> bool {
+        is_recent(ACTIVE_UNTIL_MS.load(Ordering::Relaxed), now_ms())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn marca_de_actividad_expira() {
+            assert!(!is_recent(0, 1));
+            assert!(is_recent(15_000, 0));
+            assert!(is_recent(15_000, 15_000));
+            assert!(!is_recent(15_000, 15_001));
+        }
+    }
+}
+
 mod calc;
 mod extra;
 mod fps;
@@ -209,6 +257,7 @@ impl WindowsSensors {
 
 impl MetricsProvider for WindowsSensors {
     fn sample(&self) -> Vec<MetricSample> {
+        activity::touch();
         let readings = self.sample_pdh();
         let gpu = self.sample_nvml();
         let cpu = self.sample_cpu();

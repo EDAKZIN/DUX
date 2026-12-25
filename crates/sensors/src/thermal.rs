@@ -164,6 +164,13 @@ fn wmi_worker(state: &AtomicI32, stop: &AtomicBool) {
         return;
     };
     loop {
+        // Sin muestras recientes no se consulta WMI (la isla en reposo no gasta nada).
+        while !crate::activity::recent() {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(crate::activity::IDLE_POLL);
+        }
         match query_thermal_zone_tenths() {
             Ok(readings) => {
                 let celsius =
