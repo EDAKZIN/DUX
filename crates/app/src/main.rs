@@ -633,9 +633,14 @@ impl Module {
         }
     }
 
-    fn mouse_move(&mut self, x: f32, y: f32) {
-        if let Module::Tools(panel) = self {
-            panel.mouse_move(x, y);
+    fn mouse_move(&mut self, x: f32, y: f32) -> bool {
+        match self {
+            Module::Tools(panel) => {
+                panel.mouse_move(x, y);
+                false
+            }
+            Module::ScreenTime(panel) => panel.mouse_move(x, y),
+            _ => false,
         }
     }
 
@@ -1668,8 +1673,13 @@ impl App {
                     }
                     PerfSection::Overview => {}
                 }
-            } else if let Some(module) = self.module_mut(self.active) {
-                module.mouse_move(rel_x, rel_y);
+            } else {
+                let changed = self
+                    .module_mut(self.active)
+                    .is_some_and(|module| module.mouse_move(rel_x, rel_y));
+                if changed {
+                    self.render(overlay)?;
+                }
             }
         }
         Ok(())
@@ -1677,7 +1687,13 @@ impl App {
 
     fn mouse_leave_island(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
         self.pointer = None;
-        if self.hover_tab.take().is_some() && self.expanded {
+        let mut repaint = self.hover_tab.take().is_some() && self.expanded;
+        if self.expanded && self.active == TabId::ScreenTime {
+            if let Some(Module::ScreenTime(panel)) = self.module_mut(TabId::ScreenTime) {
+                repaint |= panel.clear_hover();
+            }
+        }
+        if repaint {
             self.render(overlay)?;
         }
         Ok(())

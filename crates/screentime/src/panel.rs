@@ -553,8 +553,8 @@ impl ScreenTimePanel {
 
     /// Actualiza el hover de chips y filas con la posición del puntero en coordenadas del panel.
     /// La aplicación aún no reenvía el movimiento a este panel; queda listo para cuando lo haga.
-    pub fn mouse_move(&mut self, x: f32, y: f32) {
-        self.hover_day = self
+    pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
+        let day = self
             .hits
             .hit(x, y)
             .and_then(|hit| (hit.id == DAY).then_some(hit.extra as u32));
@@ -569,7 +569,18 @@ impl ScreenTimePanel {
         } else {
             None
         };
+        let changed = day != self.hover_day || row != self.hover_row;
+        self.hover_day = day;
         self.hover_row = row;
+        changed
+    }
+
+    /// Quita el resaltado al salir el puntero de la isla; devuelve si había algo resaltado.
+    pub fn clear_hover(&mut self) -> bool {
+        let changed = self.hover_day.is_some() || self.hover_row.is_some();
+        self.hover_day = None;
+        self.hover_row = None;
+        changed
     }
 
     /// Aplica un clic en coordenadas del panel usando las regiones de la última vista dibujada.
