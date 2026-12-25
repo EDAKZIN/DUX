@@ -30,10 +30,9 @@ pub const TOGGLE_SHOW_CLOCK: &str = "toggle.show_clock";
 pub const TOGGLE_HIDE_FULLSCREEN: &str = "toggle.hide_fullscreen";
 pub const TOGGLE_SHRINK: &str = "toggle.shrink";
 
-const SIDEBAR_W: f32 = 220.0;
-const ROW_H: f32 = 60.0;
-const ROW_GAP: f32 = 10.0;
-const ROWS_Y: f32 = 102.0;
+const SIDEBAR_W: f32 = 212.0;
+const CARD_Y: f32 = 104.0;
+const ROW_H: f32 = 64.0;
 const SWITCH_W: f32 = 44.0;
 const SEGMENTED_W: f32 = 150.0;
 
@@ -123,54 +122,70 @@ impl SettingsView {
         painter.clear(theme.window);
 
         let sidebar_w = SIDEBAR_W.min(width.max(0.0));
-        painter.rounded_rect(Rect::new(0.0, 0.0, sidebar_w, height), 0.0, theme.card)?;
+        painter.linear_gradient(
+            Rect::new(0.0, 0.0, sidebar_w, height),
+            0.0,
+            &[
+                (0.0, theme.card),
+                (1.0, theme.card.with_alpha(theme.card.3.saturating_sub(18))),
+            ],
+        )?;
         painter.rounded_rect(
             Rect::new(sidebar_w - 1.0, 0.0, 1.0, height),
             0.0,
             theme.line,
         )?;
 
-        // Cabecera de la barra lateral.
+        // Cabecera de la barra lateral: emblema, nombre y subtítulo.
+        let logo = Rect::new(18.0, 18.0, 30.0, 30.0);
+        painter.rounded_rect(logo, 9.0, theme.accent)?;
+        painter.text(
+            "D",
+            logo,
+            TextStyle::new(16.0, 700, theme.on_accent, Align::Center),
+        )?;
         painter.text(
             "DUX",
-            Rect::new(20.0, 20.0, sidebar_w - 40.0, 30.0),
-            TextStyle::new(22.0, 700, theme.text, Align::Left),
+            Rect::new(58.0, 16.0, sidebar_w - 70.0, 22.0),
+            TextStyle::new(16.0, 700, theme.text, Align::Left),
         )?;
         painter.text(
             &i18n::t("settings.title"),
-            Rect::new(20.0, 51.0, sidebar_w - 40.0, 18.0),
-            TextStyle::new(12.5, 500, theme.muted, Align::Left),
+            Rect::new(58.0, 37.0, sidebar_w - 70.0, 16.0),
+            TextStyle::new(11.5, 500, theme.muted, Align::Left),
         )?;
 
         // Navegación entre secciones.
         let general = i18n::t("settings.general");
         let island = i18n::t("settings.island");
-        widgets::tab(
+        draw_nav(
             painter,
             theme,
             NAV_GENERAL,
-            Rect::new(12.0, 96.0, 196.0, 36.0),
+            Rect::new(12.0, 84.0, sidebar_w - 24.0, 38.0),
+            "\u{E713}",
             &general,
             self.section == Section::General,
         )?;
-        widgets::tab(
+        draw_nav(
             painter,
             theme,
             NAV_ISLAND,
-            Rect::new(12.0, 140.0, 196.0, 36.0),
+            Rect::new(12.0, 128.0, sidebar_w - 24.0, 38.0),
+            "\u{E7F4}",
             &island,
             self.section == Section::Island,
         )?;
         painter.text(
             "DUX 0.1.0",
             Rect::new(20.0, height - 34.0, sidebar_w - 40.0, 18.0),
-            TextStyle::new(11.5, 400, theme.muted, Align::Left),
+            TextStyle::new(11.0, 500, theme.muted, Align::Left),
         )?;
 
         // Contenido de la sección activa.
-        let content_x = sidebar_w + 28.0;
-        let content_w = (width - content_x - 24.0).max(0.0);
-        if content_w < 80.0 {
+        let content_x = sidebar_w + 32.0;
+        let content_w = (width - content_x - 32.0).max(0.0);
+        if content_w < 100.0 {
             return Ok(());
         }
         let (title_key, hint_key) = match self.section {
@@ -179,12 +194,12 @@ impl SettingsView {
         };
         painter.text(
             &i18n::t(title_key),
-            Rect::new(content_x, 24.0, content_w, 36.0),
-            TextStyle::new(22.0, 700, theme.text, Align::Left),
+            Rect::new(content_x, 26.0, content_w, 36.0),
+            TextStyle::new(26.0, 700, theme.text, Align::Left),
         )?;
         painter.text(
             &i18n::t(hint_key),
-            Rect::new(content_x, 63.0, content_w, 20.0),
+            Rect::new(content_x, 66.0, content_w, 20.0),
             TextStyle::new(12.5, 400, theme.muted, Align::Left),
         )?;
 
@@ -193,10 +208,13 @@ impl SettingsView {
             Section::Island => self.draw_island(painter, theme, content_x, content_w)?,
         }
 
+        // Pie: recordatorio de dónde se guardan los cambios.
+        let dot = Rect::new(content_x, height - 32.0, 6.0, 6.0);
+        painter.rounded_rect(dot, 3.0, theme.accent)?;
         painter.text(
             &i18n::t("settings.saved_hint"),
-            Rect::new(content_x, height - 32.0, content_w, 18.0),
-            TextStyle::new(11.5, 400, theme.muted, Align::Left),
+            Rect::new(content_x + 12.0, height - 40.0, content_w - 12.0, 22.0),
+            TextStyle::new(11.5, 500, theme.muted, Align::Left),
         )?;
         Ok(())
     }
@@ -208,12 +226,20 @@ impl SettingsView {
         x: f32,
         width: f32,
     ) -> Result<()> {
-        let mut y = ROWS_Y;
+        let rows = 4usize;
+        painter.rounded_rect(
+            Rect::new(x, CARD_Y, width, ROW_H * rows as f32),
+            16.0,
+            theme.card,
+        )?;
+        let mut y = CARD_Y;
 
         draw_row(
             painter,
             theme,
-            Rect::new(x, y, width, ROW_H),
+            x,
+            y,
+            width,
             &i18n::t("settings.language"),
             "",
             SEGMENTED_W,
@@ -223,7 +249,7 @@ impl SettingsView {
             i18n::t("settings.language.en"),
         ];
         let selected = usize::from(self.config.general.language == "en");
-        if width >= 100.0 {
+        if width >= 240.0 {
             let labels = [languages[0].as_str(), languages[1].as_str()];
             widgets::segmented(
                 painter,
@@ -235,12 +261,15 @@ impl SettingsView {
                 selected,
             )?;
         }
-        y += ROW_H + ROW_GAP;
+        y += ROW_H;
+        draw_separator(painter, theme, x, y, width)?;
 
         draw_row(
             painter,
             theme,
-            Rect::new(x, y, width, ROW_H),
+            x,
+            y,
+            width,
             &i18n::t("settings.clock_format"),
             "",
             SEGMENTED_W,
@@ -250,7 +279,7 @@ impl SettingsView {
             ClockFormat::H24 => 0,
             ClockFormat::H12 => 1,
         };
-        if width >= 100.0 {
+        if width >= 240.0 {
             let labels = [clocks[0].as_str(), clocks[1].as_str()];
             widgets::segmented(
                 painter,
@@ -262,23 +291,29 @@ impl SettingsView {
                 selected,
             )?;
         }
-        y += ROW_H + ROW_GAP;
+        y += ROW_H;
+        draw_separator(painter, theme, x, y, width)?;
 
         draw_toggle_row(
             painter,
             theme,
-            Rect::new(x, y, width, ROW_H),
+            x,
+            y,
+            width,
             TOGGLE_START_WITH_WINDOWS,
             &i18n::t("settings.start_with_windows"),
             &i18n::t("settings.start_with_windows.hint"),
             self.config.general.start_with_windows,
         )?;
-        y += ROW_H + ROW_GAP;
+        y += ROW_H;
+        draw_separator(painter, theme, x, y, width)?;
 
         draw_toggle_row(
             painter,
             theme,
-            Rect::new(x, y, width, ROW_H),
+            x,
+            y,
+            width,
             TOGGLE_TRAY_ICON,
             &i18n::t("settings.tray_icon"),
             &i18n::t("settings.tray_icon.hint"),
@@ -293,31 +328,45 @@ impl SettingsView {
         x: f32,
         width: f32,
     ) -> Result<()> {
-        let mut y = ROWS_Y;
+        let rows = 3usize;
+        painter.rounded_rect(
+            Rect::new(x, CARD_Y, width, ROW_H * rows as f32),
+            16.0,
+            theme.card,
+        )?;
+        let mut y = CARD_Y;
         draw_toggle_row(
             painter,
             theme,
-            Rect::new(x, y, width, ROW_H),
+            x,
+            y,
+            width,
             TOGGLE_SHOW_CLOCK,
             &i18n::t("settings.show_clock"),
             "",
             self.config.island.show_clock,
         )?;
-        y += ROW_H + ROW_GAP;
+        y += ROW_H;
+        draw_separator(painter, theme, x, y, width)?;
         draw_toggle_row(
             painter,
             theme,
-            Rect::new(x, y, width, ROW_H),
+            x,
+            y,
+            width,
             TOGGLE_HIDE_FULLSCREEN,
             &i18n::t("settings.hide_fullscreen"),
             &i18n::t("settings.hide_fullscreen.hint"),
             self.config.island.hide_in_fullscreen,
         )?;
-        y += ROW_H + ROW_GAP;
+        y += ROW_H;
+        draw_separator(painter, theme, x, y, width)?;
         draw_toggle_row(
             painter,
             theme,
-            Rect::new(x, y, width, ROW_H),
+            x,
+            y,
+            width,
             TOGGLE_SHRINK,
             &i18n::t("settings.shrink"),
             &i18n::t("settings.shrink.hint"),
@@ -326,9 +375,49 @@ impl SettingsView {
     }
 }
 
+fn draw_nav(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    id: &'static str,
+    rect: Rect,
+    glyph: &str,
+    label: &str,
+    active: bool,
+) -> Result<()> {
+    if active {
+        painter.rounded_rect(rect, 10.0, theme.glass_strong)?;
+    }
+    let icon_color = if active { theme.accent } else { theme.muted };
+    painter.icon(
+        glyph,
+        Rect::new(rect.x + 14.0, rect.y, 16.0, rect.h),
+        14.0,
+        icon_color,
+        Align::Left,
+    )?;
+    let label_w = painter.measure_text(label, 13.0, 600);
+    painter.text(
+        label,
+        Rect::new(
+            rect.x + 40.0,
+            rect.y,
+            (label_w + 2.0).min(rect.w - 48.0),
+            rect.h,
+        ),
+        TextStyle::new(
+            13.0,
+            600,
+            if active { theme.text } else { theme.muted },
+            Align::Left,
+        ),
+    )?;
+    painter.region(id, rect);
+    Ok(())
+}
+
 fn segmented_rect(x: f32, y: f32, row_w: f32) -> Rect {
     Rect::new(
-        x + row_w - 16.0 - SEGMENTED_W,
+        x + row_w - 20.0 - SEGMENTED_W,
         y + (ROW_H - 32.0) / 2.0,
         SEGMENTED_W,
         32.0,
@@ -337,58 +426,80 @@ fn segmented_rect(x: f32, y: f32, row_w: f32) -> Rect {
 
 fn switch_rect(x: f32, y: f32, row_w: f32) -> Rect {
     Rect::new(
-        x + row_w - 16.0 - SWITCH_W,
+        x + row_w - 20.0 - SWITCH_W,
         y + (ROW_H - 24.0) / 2.0,
         SWITCH_W,
         24.0,
     )
 }
 
-/// Fila de tarjeta con título, descripción y el espacio del control a la derecha.
-fn draw_row(
+fn draw_separator(
     painter: &mut Painter<'_>,
     theme: &Theme,
-    row: Rect,
-    title: &str,
-    hint: &str,
-    control_w: f32,
+    x: f32,
+    y: f32,
+    width: f32,
 ) -> Result<()> {
-    if row.w < 80.0 {
-        return Ok(());
-    }
-    painter.rounded_rect(row, 12.0, theme.card)?;
-    let text_w = (row.w - 18.0 - control_w - 16.0 - 16.0).max(0.0);
-    if text_w > 20.0 {
-        painter.text(
-            title,
-            Rect::new(row.x + 18.0, row.y + 9.0, text_w, 22.0),
-            TextStyle::new(14.0, 600, theme.text, Align::Left),
-        )?;
-        if !hint.is_empty() {
-            painter.text(
-                hint,
-                Rect::new(row.x + 18.0, row.y + 31.0, text_w, 18.0),
-                TextStyle::new(12.0, 400, theme.muted, Align::Left),
-            )?;
-        }
+    if width > 40.0 {
+        painter.hline(x + 20.0, y, width - 40.0, 1.0, theme.line)?;
     }
     Ok(())
 }
 
+/// Fila de la tarjeta: título, descripción opcional y hueco del control a la derecha.
+#[allow(clippy::too_many_arguments)]
+fn draw_row(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    x: f32,
+    y: f32,
+    width: f32,
+    title: &str,
+    hint: &str,
+    control_w: f32,
+) -> Result<()> {
+    let text_w = (width - 20.0 - control_w - 20.0 - 20.0).max(0.0);
+    if text_w <= 20.0 {
+        return Ok(());
+    }
+    let has_hint = !hint.is_empty();
+    let title_y = if has_hint {
+        y + 15.0
+    } else {
+        y + (ROW_H - 22.0) / 2.0
+    };
+    painter.text(
+        title,
+        Rect::new(x + 20.0, title_y, text_w, 22.0),
+        TextStyle::new(14.0, 600, theme.text, Align::Left),
+    )?;
+    if has_hint {
+        painter.text(
+            hint,
+            Rect::new(x + 20.0, y + 37.0, text_w, 18.0),
+            TextStyle::new(12.0, 400, theme.muted, Align::Left),
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_toggle_row(
     painter: &mut Painter<'_>,
     theme: &Theme,
-    row: Rect,
+    x: f32,
+    y: f32,
+    width: f32,
     id: &'static str,
     title: &str,
     hint: &str,
     on: bool,
 ) -> Result<()> {
-    draw_row(painter, theme, row, title, hint, SWITCH_W)?;
-    if row.w < 80.0 {
+    draw_row(painter, theme, x, y, width, title, hint, SWITCH_W)?;
+    if width < 120.0 {
         return Ok(());
     }
-    widgets::switch(painter, theme, id, switch_rect(row.x, row.y, row.w), on)
+    widgets::switch(painter, theme, id, switch_rect(x, y, width), on)
 }
 
 #[cfg(test)]

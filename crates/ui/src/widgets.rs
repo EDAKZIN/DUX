@@ -5,11 +5,12 @@ use windows::core::Result;
 use crate::painter::{Align, Painter, Rect, TextStyle};
 use crate::theme::{Rgba, Theme};
 
-/// Grosor y tamaño del texto de los controles.
+/// Tamaño y grosor del texto de los controles.
 const LABEL_SIZE: f32 = 13.0;
 const LABEL_WEIGHT: u16 = 600;
 
-/// Botón de texto. El primario usa el color de acento; el secundario, el fondo de tarjeta.
+/// Botón de texto en forma de pill. El primario usa el color de acento; el secundario,
+/// un fondo translúcido resaltado.
 pub fn button(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -21,9 +22,9 @@ pub fn button(
     let (fill, color) = if primary {
         (theme.accent, theme.on_accent)
     } else {
-        (theme.card, theme.text)
+        (theme.glass_strong, theme.text)
     };
-    painter.rounded_rect(rect, 8.0, fill)?;
+    painter.rounded_rect(rect, (rect.h / 2.0).min(12.0), fill)?;
     painter.text(
         label,
         rect,
@@ -50,11 +51,14 @@ pub fn switch(
     } else {
         rect.x + 3.0
     };
+    let y = rect.y + (rect.h - knob) / 2.0;
+    // Sombra de un píxel bajo la perilla para darle volumen.
     painter.rounded_rect(
-        Rect::new(x, rect.y + (rect.h - knob) / 2.0, knob, knob),
+        Rect::new(x, y + 1.0, knob, knob),
         knob / 2.0,
-        Rgba::WHITE,
+        Rgba::BLACK.with_alpha(48),
     )?;
+    painter.rounded_rect(Rect::new(x, y, knob, knob), knob / 2.0, Rgba::WHITE)?;
     painter.region(id, rect);
     Ok(())
 }
@@ -97,7 +101,7 @@ pub fn segmented(
         painter.text(
             label,
             cell,
-            TextStyle::new(LABEL_SIZE, weight, color, Align::Center),
+            TextStyle::new(12.5, weight, color, Align::Center),
         )?;
         let id = ids.get(index).copied().unwrap_or(id_base);
         painter.region(id, cell);
@@ -115,14 +119,14 @@ pub fn tab(
     active: bool,
 ) -> Result<()> {
     if active {
-        painter.rounded_rect(rect, 8.0, theme.accent)?;
+        painter.rounded_rect(rect, 10.0, theme.accent)?;
         painter.text(
             label,
             rect,
             TextStyle::new(LABEL_SIZE, LABEL_WEIGHT, theme.on_accent, Align::Center),
         )?;
     } else {
-        painter.rounded_rect(rect, 8.0, theme.track)?;
+        painter.rounded_rect(rect, 10.0, theme.track)?;
         painter.text(
             label,
             rect,

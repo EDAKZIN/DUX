@@ -3,10 +3,12 @@
 //! Todas las coordenadas son DIPs desde la esquina superior izquierda del destino;
 //! la escala del monitor va en la transformación para que el texto no varíe entre fotogramas.
 
-use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
+use windows::Foundation::Numerics::{Matrix3x2, Vector2};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F, D2D1_GRADIENT_STOP};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, ID2D1RenderTarget,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
@@ -14,7 +16,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
     DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory,
 };
-use windows::core::{Result, w};
+use windows::core::{PCWSTR, Result, w};
 
 use crate::theme::Rgba;
 
@@ -133,6 +135,11 @@ fn d2d_color(color: Rgba) -> D2D1_COLOR_F {
     }
 }
 
+/// Cadena UTF-16 terminada en cero para nombres de fuente.
+fn wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(core::iter::once(0)).collect()
+}
+
 impl<'a> Painter<'a> {
     /// Prepara el destino en DIPs a `scale`, con origen en `origin` (píxeles del atlas), y lo limpia.
     pub(crate) fn new(
@@ -183,6 +190,22 @@ impl<'a> Painter<'a> {
         Ok(())
     }
 
+    /// Empuja un recorte rectangular en DIPs; debe compensarse con `pop_clip`.
+    pub fn push_clip(&mut self, rect: Rect) {
+        let area = rect.to_d2d();
+        unsafe {
+            self.target
+                .PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    /// Quita el último recorte empujado con `push_clip`.
+    pub fn pop_clip(&mut self) {
+        unsafe {
+            self.target.PopAxisAlignedClip();
+        }
+    }
+
     /// Línea horizontal fina con extremos redondeados, centrada verticalmente en `y`.
     pub fn hline(&mut self, x: f32, y: f32, width: f32, thickness: f32, color: Rgba) -> Result<()> {
         self.rounded_rect(
@@ -194,14 +217,99 @@ impl<'a> Painter<'a> {
 
     /// Texto de una línea, centrado verticalmente en `rect` y alineado según `style`.
     pub fn text(&mut self, text: &str, rect: Rect, style: TextStyle) -> Result<()> {
-        let align = match style.align {
+        self.text_in_font(text, rect, "Segoe UI", style)
+    }
+
+    /// Glifo de icono de una línea con la fuente de iconos del sistema (Fluent en Windows 11,
+    /// MDL2 en Windows 10), centrado en `rect` según `align`. No registra región.
+    pub fn icon(
+        &mut self,
+        glyph: &str,
+        rect: Rect,
+        size: f32,
+        color: Rgba,
+        align: Align,
+    ) -> Result<()> {
+        let font = if dux_platform::winver::is_win11() {
+            "Segoe Fluent Icons"
+        } else {
+            "Segoe MDL2 Assets"
+        };
+        let style = TextStyle::new(size, 400, color, align);
+        self.text_in_font(glyph, rect, font, style)
+    }
+
+    /// Rellena un rectángulo redondeado con un degradado lineal vertical
+    /// (posición 0 arriba, 1 abajo). Los stops se ordenan y se limitan a 0..=1.
+    pub fn linear_gradient(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        stops: &[(f32, Rgba)],
+    ) -> Result<()> {
+        if stops.is_empty() || rect.w <= 0.0 || rect.h <= 0.0 {
+            return Ok(());
+        }
+        let mut ordered: Vec<(f32, Rgba)> = stops
+            .iter()
+            .map(|(position, color)| {
+                let position = if position.is_finite() {
+                    position.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (position, *color)
+            })
+            .collect();
+        ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let gradient: Vec<D2D1_GRADIENT_STOP> = ordered
+            .iter()
+            .map(|(position, color)| D2D1_GRADIENT_STOP {
+                position: *position,
+                color: d2d_color(*color),
+            })
+            .collect();
+        let radius = radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
+        let rounded = D2D1_ROUNDED_RECT {
+            rect: rect.to_d2d(),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        let properties = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 {
+                x: rect.x,
+                y: rect.y,
+            },
+            endPoint: Vector2 {
+                x: rect.x,
+                y: rect.y + rect.h,
+            },
+        };
+        unsafe {
+            let collection = self.target.CreateGradientStopCollection(
+                &gradient,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let brush = self
+                .target
+                .CreateLinearGradientBrush(&properties, None, &collection)?;
+            self.target.FillRoundedRectangle(&rounded, &brush);
+        }
+        Ok(())
+    }
+
+    /// Dibuja una línea de texto con la fuente indicada; base común de `text` e `icon`.
+    fn text_in_font(&mut self, text: &str, rect: Rect, font: &str, style: TextStyle) -> Result<()> {
+        let alignment = match style.align {
             Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
             Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
             Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
         };
+        let font_wide = wide_null(font);
         unsafe {
             let format = self.dwrite.CreateTextFormat(
-                w!("Segoe UI"),
+                PCWSTR(font_wide.as_ptr()),
                 None,
                 DWRITE_FONT_WEIGHT(style.weight as i32),
                 DWRITE_FONT_STYLE_NORMAL,
@@ -209,7 +317,7 @@ impl<'a> Painter<'a> {
                 style.size,
                 w!("es-ES"),
             )?;
-            let _ = format.SetTextAlignment(align);
+            let _ = format.SetTextAlignment(alignment);
             let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             self.brush.SetColor(&d2d_color(style.color));

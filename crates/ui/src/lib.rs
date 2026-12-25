@@ -1,5 +1,8 @@
 //! Componentes de interfaz de DUX: dibujo, tema, widgets y regiones de interacción.
 
+pub mod form;
+pub mod input;
+pub mod list;
 pub mod painter;
 pub mod pill;
 pub mod theme;

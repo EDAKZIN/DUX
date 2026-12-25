@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use chrono::Timelike;
+use chrono::{Datelike, Timelike};
 use dux_contracts::task::{TaskEvent, TaskId};
 use dux_core::clock::ClockFormat;
 use dux_core::config::{AppConfig, ConfigStore};
@@ -270,7 +270,7 @@ impl App {
                     self.render(overlay)?;
                 }
             }
-            pill::TAB_TASKS => {
+            pill::TAB_TASKS | pill::VIEW_TASKS => {
                 if self.tab != Tab::Tasks {
                     self.tab = Tab::Tasks;
                     self.render(overlay)?;
@@ -390,16 +390,23 @@ impl App {
         }
 
         let config = self.config.current();
-        let clock = if config.island.show_clock {
+        let show_clock = config.island.show_clock;
+        let clock = if show_clock {
             self.clock.clone()
+        } else {
+            String::new()
+        };
+        let date = if show_clock {
+            date_text()
         } else {
             String::new()
         };
         let items = task_items(&self.tasks);
         let home = i18n::t("island.tabs.home");
         let tasks_tab = i18n::t("island.tasks.title");
-        let open_settings = i18n::t("island.open_settings");
         let no_tasks = i18n::t("island.tasks.empty");
+        let empty_hint = i18n::t("island.home.empty_hint");
+        let view_tasks = i18n::t("island.tasks.view");
         let cancel_all = i18n::t("island.tasks.cancel_all");
         let active_tasks = match items.len() {
             0 => no_tasks.clone(),
@@ -409,14 +416,16 @@ impl App {
         let texts = Texts {
             home: &home,
             tasks: &tasks_tab,
-            open_settings: &open_settings,
             no_tasks: &no_tasks,
+            empty_hint: &empty_hint,
+            view_tasks: &view_tasks,
             cancel_all: &cancel_all,
             active_tasks: &active_tasks,
         };
         let toast_text = self.toast.as_ref().map(|toast| toast.text.clone());
         let view = View {
             clock: &clock,
+            date: &date,
             tab: self.tab,
             tasks: &items,
             toast: toast_text.as_deref(),
@@ -774,6 +783,17 @@ fn current_clock(format: ClockFormat) -> String {
     format.format(now.hour(), now.minute())
 }
 
+/// Fecha corta para la pill cerrada, por ejemplo "lun 24 dic".
+fn date_text() -> String {
+    let now = chrono::Local::now();
+    let weekday = i18n::t(&format!(
+        "date.weekday.{}",
+        now.weekday().num_days_from_monday()
+    ));
+    let month = i18n::t(&format!("date.month.{}", now.month()));
+    format!("{weekday} {} {month}", now.day())
+}
+
 /// Milisegundos hasta el próximo cambio de minuto, con un margen para no despertar antes de tiempo.
 fn ms_to_next_minute() -> u32 {
     let now = chrono::Local::now();
@@ -900,15 +920,17 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
 
     let home = i18n::t("island.tabs.home");
     let tasks_label = i18n::t("island.tasks.title");
-    let open_settings = i18n::t("island.open_settings");
     let no_tasks = i18n::t("island.tasks.empty");
+    let empty_hint = i18n::t("island.home.empty_hint");
+    let view_tasks = i18n::t("island.tasks.view");
     let cancel_all = i18n::t("island.tasks.cancel_all");
     let active_tasks = i18n::t("island.tasks.active").replace("{n}", "2");
     let texts = Texts {
         home: &home,
         tasks: &tasks_label,
-        open_settings: &open_settings,
         no_tasks: &no_tasks,
+        empty_hint: &empty_hint,
+        view_tasks: &view_tasks,
         cancel_all: &cancel_all,
         active_tasks: &active_tasks,
     };
@@ -945,6 +967,7 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
 
     let home_view = View {
         clock: "16:37",
+        date: "lun 24 dic",
         tab: Tab::Home,
         tasks: &sample,
         toast: Some("Tarea completada: Convertir vídeo"),

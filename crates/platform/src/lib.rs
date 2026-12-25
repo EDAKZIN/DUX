@@ -1,6 +1,8 @@
 //! Plataforma Windows: ventanas, composición, entrada, DPI y ciclo de vida de la interfaz.
 
 pub mod appearance;
+pub mod clipboard;
+pub mod dialog;
 pub mod foreground;
 pub mod gfx;
 pub mod overlay;

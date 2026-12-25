@@ -36,6 +36,12 @@ pub struct Theme {
     pub line: Rgba,
     /// Errores y acciones destructivas.
     pub danger: Rgba,
+    /// Tarjetas translúcidas sobre superficies con vidrio (isla, barras de herramientas).
+    pub glass: Rgba,
+    /// Elemento translúcido resaltado o pulsado dentro de una superficie con vidrio.
+    pub glass_strong: Rgba,
+    /// Fondo suave del color de acento (insignias, círculos de icono).
+    pub accent_soft: Rgba,
     /// Indicador de tema oscuro del sistema.
     pub is_light: bool,
 }
@@ -54,6 +60,9 @@ impl Theme {
             on_accent: Rgba(12, 16, 24, 255),
             line: Rgba(255, 255, 255, 40),
             danger: Rgba(255, 107, 107, 255),
+            glass: Rgba(255, 255, 255, 14),
+            glass_strong: Rgba(255, 255, 255, 30),
+            accent_soft: Rgba(110, 168, 254, 52),
             is_light: false,
         }
     }
@@ -71,6 +80,9 @@ impl Theme {
             on_accent: Rgba(255, 255, 255, 255),
             line: Rgba(0, 0, 0, 36),
             danger: Rgba(196, 43, 43, 255),
+            glass: Rgba(0, 0, 0, 10),
+            glass_strong: Rgba(0, 0, 0, 20),
+            accent_soft: Rgba(37, 99, 235, 34),
             is_light: true,
         }
     }

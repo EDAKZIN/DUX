@@ -1,16 +1,13 @@
-//! Contenido de la isla: pill cerrada con la hora y actividad, vista expandida con
-//! pestañas Inicio/Tareas y modo reducido.
+//! Contenido de la isla: pill cerrada con hora y fecha, vista expandida con pestañas
+//! Inicio/Tareas sobre tarjetas translúcidas, y modo reducido.
 //!
 //! La isla no guarda estado: la app rellena la `View` (textos ya traducidos, tareas y
 //! aviso) y llama a `draw`; las regiones registradas se consultan con el `HitMap`.
-
-use std::f32::consts::TAU;
 
 use windows::core::Result;
 
 use crate::painter::{Align, Painter, Rect, TextStyle};
 use crate::theme::Theme;
-use crate::widgets;
 
 /// Id de la región que alterna entre pill cerrada y expandida (solo en Collapsed y Slim).
 pub const TOGGLE: &str = "toggle";
@@ -18,10 +15,12 @@ pub const TOGGLE: &str = "toggle";
 pub const TAB_HOME: &str = "tab.home";
 /// Pestaña Tareas de la isla expandida.
 pub const TAB_TASKS: &str = "tab.tasks";
-/// Botón "Abrir ajustes" de la isla expandida.
+/// Botón de ajustes de la cabecera de la isla expandida.
 pub const OPEN_SETTINGS: &str = "open.settings";
 /// Botón de cerrar (volver a la pill) de la isla expandida.
 pub const COLLAPSE: &str = "collapse";
+/// Botón "Ver tareas" de la pestaña Inicio.
+pub const VIEW_TASKS: &str = "home.tasks";
 /// Botón de cancelar una tarea; su región lleva el id de la tarea en `extra`.
 pub const TASK_CANCEL: &str = "task.cancel";
 /// Botón "Cancelar todas" de la pestaña Tareas.
@@ -29,6 +28,25 @@ pub const CANCEL_ALL: &str = "task.cancel_all";
 
 /// Máximo de tareas visibles en la pestaña Tareas antes de resumirlas en "+N".
 const MAX_TASK_ROWS: usize = 3;
+const PAD: f32 = 14.0;
+const HEADER_Y: f32 = 10.0;
+const HEADER_H: f32 = 32.0;
+const CONTENT_Y: f32 = 58.0;
+const CARD_H: f32 = 46.0;
+const CARD_GAP: f32 = 5.0;
+const FOOTER_H: f32 = 26.0;
+const HOME_CARD_H: f32 = 112.0;
+const HOME_TOAST_Y: f32 = 178.0;
+const TOAST_H: f32 = 40.0;
+
+// Glifos de Segoe MDL2 Assets / Segoe Fluent Icons.
+const ICON_HOME: &str = "\u{E80F}";
+const ICON_TASKS: &str = "\u{E8FD}";
+const ICON_SETTINGS: &str = "\u{E713}";
+const ICON_CLOSE: &str = "\u{E711}";
+const ICON_CHECK: &str = "\u{E73E}";
+const ICON_INFO: &str = "\u{E946}";
+const ICON_RIGHT: &str = "\u{E76C}";
 
 /// Tamaño y radio de la pill en DIPs.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,8 +64,8 @@ impl Shape {
     };
     pub const EXPANDED: Self = Self {
         width: 380.0,
-        height: 236.0,
-        radius: 26.0,
+        height: 250.0,
+        radius: 28.0,
     };
     /// Pill pequeña y translúcida cuando otra ventana ocupa la parte superior.
     pub const SLIM: Self = Self {
@@ -95,7 +113,7 @@ pub struct TaskItem {
     pub title: String,
     /// Fracción 0..=1 o `None` si el avance es indeterminado.
     pub fraction: Option<f32>,
-    /// Mensaje de estado opcional; si existe sustituye al porcentaje.
+    /// Mensaje de estado opcional.
     pub message: Option<String>,
 }
 
@@ -106,10 +124,12 @@ pub struct Texts<'a> {
     pub home: &'a str,
     /// Etiqueta de la pestaña Tareas ("Tareas").
     pub tasks: &'a str,
-    /// Etiqueta del botón de ajustes ("Abrir ajustes").
-    pub open_settings: &'a str,
     /// Texto cuando no hay tareas ("No hay tareas en curso").
     pub no_tasks: &'a str,
+    /// Frase de apoyo cuando no hay tareas ni avisos.
+    pub empty_hint: &'a str,
+    /// Etiqueta del botón "Ver tareas" de la pestaña Inicio.
+    pub view_tasks: &'a str,
     /// Etiqueta del botón para cancelar todas ("Cancelar todas").
     pub cancel_all: &'a str,
     /// Resumen de tareas activas ya formateado ("2 tareas activas").
@@ -121,6 +141,8 @@ pub struct Texts<'a> {
 pub struct View<'a> {
     /// Hora formateada según la configuración.
     pub clock: &'a str,
+    /// Fecha corta ("lun 24 dic") que acompaña a la hora en la pill cerrada.
+    pub date: &'a str,
     /// Pestaña activa cuando la isla está expandida.
     pub tab: Tab,
     /// Tareas activas, de la más reciente a la más antigua; la primera es la que
@@ -128,7 +150,7 @@ pub struct View<'a> {
     pub tasks: &'a [TaskItem],
     /// Aviso interno que sustituye a la hora en Collapsed/Slim y sale como tarjeta en Home.
     pub toast: Option<&'a str>,
-    /// Fase 0..=1 para animaciones (pulso del punto y barras indeterminadas).
+    /// Fase 0..=1 para las barras indeterminadas.
     pub phase: f32,
     pub texts: Texts<'a>,
 }
@@ -142,15 +164,7 @@ pub fn draw(
     content: Content,
     view: &View<'_>,
 ) -> Result<()> {
-    let fill = match content {
-        Content::Slim => theme.surface.with_alpha(160),
-        _ => theme.surface,
-    };
-    painter.rounded_rect(
-        Rect::new(0.0, 0.0, shape.width, shape.height),
-        shape.corner_radius(),
-        fill,
-    )?;
+    draw_shell(painter, theme, shape, content)?;
     match content {
         Content::Expanded => draw_expanded(painter, theme, view)?,
         Content::Collapsed => {
@@ -165,15 +179,46 @@ pub fn draw(
     Ok(())
 }
 
-/// Alfa del punto de actividad para una fase 0..=1 (entre 90 y 255).
-fn pulse_alpha(phase: f32) -> u8 {
-    let t = if phase.is_finite() {
-        phase.rem_euclid(1.0)
-    } else {
-        0.0
+/// Fondo de vidrio con un borde interior fino de 1 píxel lógico.
+fn draw_shell(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    shape: Shape,
+    content: Content,
+) -> Result<()> {
+    let bounds = Rect::new(0.0, 0.0, shape.width, shape.height);
+    let radius = shape.corner_radius();
+    let alpha = theme.surface.3;
+    let (top, bottom) = match content {
+        Content::Slim => (
+            theme.surface.with_alpha(alpha.min(150)),
+            theme.surface.with_alpha(alpha.min(136)),
+        ),
+        _ => (
+            theme.surface,
+            theme.surface.with_alpha(alpha.saturating_sub(14)),
+        ),
     };
-    let wave = 0.5 + 0.5 * (t * TAU).sin();
-    (90.0 + (255.0 - 90.0) * wave).round() as u8
+    let border = if content == Content::Slim {
+        theme
+            .line
+            .with_alpha(theme.line.3.saturating_sub(14).max(18))
+    } else {
+        theme.line
+    };
+    painter.rounded_rect(bounds, radius, border)?;
+    let inset = 0.8;
+    let inner = Rect::new(
+        inset,
+        inset,
+        (shape.width - inset * 2.0).max(0.0),
+        (shape.height - inset * 2.0).max(0.0),
+    );
+    painter.linear_gradient(
+        inner,
+        (radius - inset).max(0.0),
+        &[(0.0, top), (1.0, bottom)],
+    )
 }
 
 /// Porcentaje legible de una fracción 0..=1.
@@ -208,13 +253,9 @@ fn fit_text(painter: &Painter<'_>, text: &str, size: f32, weight: u16, max_width
     fitted
 }
 
-/// Segunda línea de una tarea: su mensaje o, si no hay, el porcentaje.
-fn task_subtitle(task: &TaskItem) -> String {
-    match (&task.message, task.fraction) {
-        (Some(message), _) if !message.is_empty() => message.clone(),
-        (_, Some(fraction)) => percent_label(fraction),
-        _ => String::new(),
-    }
+/// Mensaje no vacío de una tarea, si lo tiene.
+fn task_message(task: &TaskItem) -> Option<&str> {
+    task.message.as_deref().filter(|text| !text.is_empty())
 }
 
 /// Resumen "+N" cuando hay más tareas que filas visibles.
@@ -237,28 +278,57 @@ fn bottom_bar_rect(shape: Shape, thickness: f32) -> Rect {
     )
 }
 
+/// Barra de progreso translúcida: rellena o deslizante cuando no hay fracción.
+fn bar(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    fraction: Option<f32>,
+    phase: f32,
+) -> Result<()> {
+    let radius = rect.h / 2.0;
+    painter.rounded_rect(rect, radius, theme.glass_strong)?;
+    let (start, len) = match fraction {
+        Some(value) => (
+            0.0,
+            if value.is_finite() {
+                value.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        ),
+        None => {
+            let w = 0.34;
+            let p = if phase.is_finite() {
+                phase.rem_euclid(1.0)
+            } else {
+                0.0
+            };
+            (p * (1.0 + w) - w, w)
+        }
+    };
+    if len <= 0.0 {
+        return Ok(());
+    }
+    let x = rect.x + rect.w * start.max(0.0);
+    let end = rect.x + rect.w * (start + len).min(1.0);
+    let w = (end - x).max(0.0);
+    if w > 0.4 {
+        let r = radius.min(w / 2.0).min(rect.h / 2.0);
+        painter.rounded_rect(Rect::new(x, rect.y, w, rect.h), r, theme.accent)?;
+    }
+    Ok(())
+}
+
 fn draw_collapsed(
     painter: &mut Painter<'_>,
     theme: &Theme,
     shape: Shape,
     view: &View<'_>,
 ) -> Result<()> {
-    let active = view.tasks.first();
-    // Punto de acento a la izquierda; pulsa si hay tareas activas.
-    let dot = 6.0;
-    let dot_color = if active.is_some() {
-        theme.accent.with_alpha(pulse_alpha(view.phase))
-    } else {
-        theme.accent
-    };
-    painter.rounded_rect(
-        Rect::new(14.0, (shape.height - dot) / 2.0, dot, dot),
-        dot / 2.0,
-        dot_color,
-    )?;
-    match view.toast {
-        Some(toast) if !toast.is_empty() => {
-            let layout = Rect::new(24.0, 0.0, Shape::COLLAPSED.width - 34.0, shape.height);
+    match view.toast.filter(|text| !text.is_empty()) {
+        Some(toast) => {
+            let layout = Rect::new(12.0, 0.0, Shape::COLLAPSED.width - 24.0, shape.height);
             let text = fit_text(painter, toast, 12.5, 600, layout.w);
             painter.text(
                 &text,
@@ -266,18 +336,46 @@ fn draw_collapsed(
                 TextStyle::new(12.5, 600, theme.text, Align::Center),
             )?;
         }
-        _ => {
-            // Hora centrada sobre el ancho final y el alto actual, para que siga centrada al animar.
-            let layout = Rect::new(0.0, 0.0, Shape::COLLAPSED.width, shape.height);
-            painter.text(
-                view.clock,
-                layout,
-                TextStyle::new(14.0, 600, theme.text, Align::Center),
-            )?;
+        None => {
+            let has_clock = !view.clock.is_empty();
+            let has_date = !view.date.is_empty();
+            let h = shape.height;
+            if has_clock && has_date {
+                // Hora y fecha centradas como un solo grupo.
+                let clock_size = 14.5;
+                let date_size = 11.5;
+                let w_clock = painter.measure_text(view.clock, clock_size, 600);
+                let w_date = painter.measure_text(view.date, date_size, 500);
+                let gap = 8.0;
+                let total = w_clock + gap + w_date;
+                let x = ((Shape::COLLAPSED.width - total) / 2.0).max(8.0);
+                painter.text(
+                    view.clock,
+                    Rect::new(x, 0.0, w_clock + 2.0, h),
+                    TextStyle::new(clock_size, 600, theme.text, Align::Left),
+                )?;
+                painter.text(
+                    view.date,
+                    Rect::new(x + w_clock + gap, 0.0, w_date + 2.0, h),
+                    TextStyle::new(date_size, 500, theme.muted, Align::Left),
+                )?;
+            } else if has_clock {
+                painter.text(
+                    view.clock,
+                    Rect::new(0.0, 0.0, Shape::COLLAPSED.width, h),
+                    TextStyle::new(14.5, 600, theme.text, Align::Center),
+                )?;
+            } else if has_date {
+                painter.text(
+                    view.date,
+                    Rect::new(0.0, 0.0, Shape::COLLAPSED.width, h),
+                    TextStyle::new(11.5, 500, theme.muted, Align::Center),
+                )?;
+            }
         }
     }
-    if let Some(task) = active {
-        widgets::progress(
+    if let Some(task) = view.tasks.first() {
+        bar(
             painter,
             theme,
             bottom_bar_rect(shape, 2.0),
@@ -294,9 +392,8 @@ fn draw_slim(
     shape: Shape,
     view: &View<'_>,
 ) -> Result<()> {
-    // Sin punto de acento: solo la hora o el aviso, más pequeño.
-    match view.toast {
-        Some(toast) if !toast.is_empty() => {
+    match view.toast.filter(|text| !text.is_empty()) {
+        Some(toast) => {
             let layout = Rect::new(4.0, 0.0, Shape::SLIM.width - 8.0, shape.height);
             let text = fit_text(painter, toast, 10.5, 600, layout.w);
             painter.text(
@@ -305,17 +402,17 @@ fn draw_slim(
                 TextStyle::new(10.5, 600, theme.text, Align::Center),
             )?;
         }
-        _ => {
+        None => {
             let layout = Rect::new(0.0, 0.0, Shape::SLIM.width, shape.height);
             painter.text(
                 view.clock,
                 layout,
-                TextStyle::new(11.0, 500, theme.text.with_alpha(210), Align::Center),
+                TextStyle::new(11.5, 500, theme.text.with_alpha(220), Align::Center),
             )?;
         }
     }
     if let Some(task) = view.tasks.first() {
-        widgets::progress(
+        bar(
             painter,
             theme,
             bottom_bar_rect(shape, 2.0),
@@ -328,215 +425,298 @@ fn draw_slim(
 
 fn draw_expanded(painter: &mut Painter<'_>, theme: &Theme, view: &View<'_>) -> Result<()> {
     let width = Shape::EXPANDED.width;
-    let pad = 18.0;
-
-    // Cabecera: marca, hora y botón de cerrar.
-    painter.text(
-        "DUX",
-        Rect::new(pad, 12.0, 80.0, 34.0),
-        TextStyle::new(20.0, 700, theme.text, Align::Left),
-    )?;
-    let close_size = 28.0;
-    let close = Rect::new(width - pad - close_size, 15.0, close_size, close_size);
-    painter.rounded_rect(close, 8.0, theme.card)?;
-    painter.text(
-        "×",
-        close,
-        TextStyle::new(16.0, 600, theme.muted, Align::Center),
-    )?;
-    painter.region(COLLAPSE, close);
-    let time = Rect::new(width - pad - close_size - 8.0 - 120.0, 12.0, 120.0, 34.0);
-    painter.text(
-        view.clock,
-        time,
-        TextStyle::new(13.0, 500, theme.muted, Align::Right),
-    )?;
-
-    // Pestañas Inicio y Tareas.
-    let tab_w = 96.0;
-    let tab = Rect::new(pad, 52.0, tab_w, 30.0);
-    widgets::tab(
+    let has_tasks = !view.tasks.is_empty();
+    let home_w = tab_width(painter, view.texts.home);
+    let tasks_w = tab_width(painter, view.texts.tasks) + if has_tasks { 22.0 } else { 0.0 };
+    let home = Rect::new(PAD, HEADER_Y, home_w, HEADER_H);
+    let tasks = Rect::new(PAD + home_w + 6.0, HEADER_Y, tasks_w, HEADER_H);
+    draw_tab(
         painter,
         theme,
         TAB_HOME,
-        tab,
+        home,
+        ICON_HOME,
         view.texts.home,
         view.tab == Tab::Home,
+        None,
     )?;
-    let tab = Rect::new(pad + tab_w + 8.0, 52.0, tab_w, 30.0);
-    widgets::tab(
+    draw_tab(
         painter,
         theme,
         TAB_TASKS,
-        tab,
+        tasks,
+        ICON_TASKS,
         view.texts.tasks,
         view.tab == Tab::Tasks,
+        has_tasks.then_some(view.tasks.len()),
     )?;
-    painter.hline(pad, 91.0, width - pad * 2.0, 1.0, theme.line)?;
+
+    // Acciones a la derecha: ajustes y volver a la pill.
+    let close = Rect::new(width - PAD - 32.0, HEADER_Y, 32.0, 32.0);
+    let settings = Rect::new(close.x - 8.0 - 32.0, HEADER_Y, 32.0, 32.0);
+    draw_icon_button(painter, theme, OPEN_SETTINGS, settings, ICON_SETTINGS)?;
+    draw_icon_button(painter, theme, COLLAPSE, close, ICON_CLOSE)?;
 
     match view.tab {
-        Tab::Home => draw_home(painter, theme, view, width, pad),
-        Tab::Tasks => draw_tasks(painter, theme, view, width, pad),
+        Tab::Home => draw_home(painter, theme, view, width),
+        Tab::Tasks => draw_tasks(painter, theme, view, width),
     }
 }
 
-fn draw_home(
+fn tab_width(painter: &Painter<'_>, label: &str) -> f32 {
+    10.0 + 14.0 + 6.0 + painter.measure_text(label, 12.5, 600) + 12.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tab(
     painter: &mut Painter<'_>,
     theme: &Theme,
-    view: &View<'_>,
-    width: f32,
-    pad: f32,
+    id: &'static str,
+    rect: Rect,
+    glyph: &str,
+    label: &str,
+    active: bool,
+    badge: Option<usize>,
 ) -> Result<()> {
-    let inner = width - pad * 2.0;
-    let latest = view.tasks.first();
-    if let Some(task) = latest {
+    if active {
+        painter.rounded_rect(rect, rect.h / 2.0, theme.glass_strong)?;
+    }
+    let fg = if active { theme.text } else { theme.muted };
+    let icon_color = if active { theme.accent } else { theme.muted };
+    painter.icon(
+        glyph,
+        Rect::new(rect.x + 10.0, rect.y, 14.0, rect.h),
+        13.0,
+        icon_color,
+        Align::Left,
+    )?;
+    let label_w = painter.measure_text(label, 12.5, 600);
+    painter.text(
+        label,
+        Rect::new(rect.x + 30.0, rect.y, label_w + 2.0, rect.h),
+        TextStyle::new(12.5, 600, fg, Align::Left),
+    )?;
+    if let Some(count) = badge {
+        let d = 15.0;
+        let badge_rect = Rect::new(rect.x + rect.w - 9.0 - d, rect.y + (rect.h - d) / 2.0, d, d);
+        painter.rounded_rect(badge_rect, d / 2.0, theme.accent)?;
+        let text = if count > 99 {
+            "99+".to_string()
+        } else {
+            count.to_string()
+        };
+        painter.text(
+            &text,
+            badge_rect,
+            TextStyle::new(9.5, 700, theme.on_accent, Align::Center),
+        )?;
+    }
+    painter.region(id, rect);
+    Ok(())
+}
+
+fn draw_icon_button(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    id: &'static str,
+    rect: Rect,
+    glyph: &str,
+) -> Result<()> {
+    painter.rounded_rect(rect, 10.0, theme.glass)?;
+    painter.icon(glyph, rect, 14.0, theme.muted, Align::Center)?;
+    painter.region(id, rect);
+    Ok(())
+}
+
+fn draw_home(painter: &mut Painter<'_>, theme: &Theme, view: &View<'_>, width: f32) -> Result<()> {
+    let inner = width - PAD * 2.0;
+    let card = Rect::new(PAD, CONTENT_Y, inner, HOME_CARD_H);
+    painter.rounded_rect(card, 18.0, theme.glass)?;
+    if let Some(task) = view.tasks.first() {
         let pct = task
             .fraction
+            .filter(|value| value.is_finite())
             .map(percent_label)
             .unwrap_or_else(|| "…".to_string());
-        let title_w = inner - 64.0;
+        let pct_w = 64.0;
+        let title_w = inner - 32.0 - pct_w - 8.0;
+        let title = fit_text(painter, &task.title, 15.5, 600, title_w);
         painter.text(
-            &task.title,
-            Rect::new(pad, 94.0, title_w, 20.0),
-            TextStyle::new(13.5, 600, theme.text, Align::Left),
+            &title,
+            Rect::new(card.x + 16.0, card.y + 16.0, title_w, 26.0),
+            TextStyle::new(15.5, 600, theme.text, Align::Left),
         )?;
         painter.text(
             &pct,
-            Rect::new(pad + title_w + 4.0, 94.0, inner - title_w - 4.0, 20.0),
-            TextStyle::new(12.0, 500, theme.muted, Align::Right),
+            Rect::new(card.x + inner - 16.0 - pct_w, card.y + 16.0, pct_w, 26.0),
+            TextStyle::new(14.0, 700, theme.accent, Align::Right),
         )?;
-        widgets::progress(
+        bar(
             painter,
             theme,
-            Rect::new(pad, 120.0, inner, 6.0),
+            Rect::new(card.x + 16.0, card.y + 50.0, inner - 32.0, 6.0),
             task.fraction,
             view.phase,
+        )?;
+        let button_w = (painter.measure_text(view.texts.view_tasks, 12.0, 600) + 40.0).max(98.0);
+        painter.text(
+            view.texts.active_tasks,
+            Rect::new(
+                card.x + 16.0,
+                card.y + 70.0,
+                inner - 32.0 - button_w - 8.0,
+                28.0,
+            ),
+            TextStyle::new(11.5, 500, theme.muted, Align::Left),
+        )?;
+        let button = Rect::new(
+            card.x + inner - 16.0 - button_w,
+            card.y + 70.0,
+            button_w,
+            28.0,
+        );
+        painter.rounded_rect(button, 14.0, theme.glass_strong)?;
+        painter.text(
+            view.texts.view_tasks,
+            Rect::new(button.x, button.y, button.w - 14.0, button.h),
+            TextStyle::new(12.0, 600, theme.text, Align::Center),
+        )?;
+        painter.icon(
+            ICON_RIGHT,
+            Rect::new(button.x + button.w - 26.0, button.y, 14.0, button.h),
+            10.0,
+            theme.text,
+            Align::Center,
+        )?;
+        painter.region(VIEW_TASKS, button);
+    } else {
+        let circle = Rect::new(
+            card.x + 18.0,
+            card.y + (HOME_CARD_H - 38.0) / 2.0,
+            38.0,
+            38.0,
+        );
+        painter.rounded_rect(circle, 19.0, theme.accent_soft)?;
+        painter.icon(ICON_CHECK, circle, 16.0, theme.accent, Align::Center)?;
+        let text_x = card.x + 70.0;
+        let text_w = inner - 70.0 - 16.0;
+        painter.text(
+            view.texts.no_tasks,
+            Rect::new(text_x, card.y + 32.0, text_w, 24.0),
+            TextStyle::new(15.0, 600, theme.text, Align::Left),
+        )?;
+        let hint = fit_text(painter, view.texts.empty_hint, 11.5, 500, text_w);
+        painter.text(
+            &hint,
+            Rect::new(text_x, card.y + 58.0, text_w, 18.0),
+            TextStyle::new(11.5, 500, theme.muted, Align::Left),
         )?;
     }
 
     if let Some(toast) = view.toast.filter(|text| !text.is_empty()) {
-        let toast_w = inner;
-        let card = Rect::new(
-            pad,
-            if latest.is_some() { 136.0 } else { 100.0 },
-            toast_w,
-            26.0,
-        );
-        painter.rounded_rect(card, 10.0, theme.card)?;
-        let dot = 6.0;
-        painter.rounded_rect(
-            Rect::new(card.x + 12.0, card.y + (card.h - dot) / 2.0, dot, dot),
-            dot / 2.0,
+        let toast_card = Rect::new(PAD, HOME_TOAST_Y, inner, TOAST_H);
+        painter.rounded_rect(toast_card, 14.0, theme.glass)?;
+        painter.icon(
+            ICON_INFO,
+            Rect::new(toast_card.x + 14.0, toast_card.y, 16.0, TOAST_H),
+            13.0,
             theme.accent,
+            Align::Left,
         )?;
-        let text_rect = Rect::new(
-            card.x + 12.0 + dot + 8.0,
-            card.y,
-            toast_w - 12.0 - dot - 8.0 - 12.0,
-            card.h,
-        );
-        let fitted = fit_text(painter, toast, 12.0, 500, text_rect.w);
+        let text_w = inner - 38.0 - 14.0;
+        let fitted = fit_text(painter, toast, 12.5, 600, text_w);
         painter.text(
             &fitted,
-            text_rect,
-            TextStyle::new(12.0, 500, theme.text, Align::Left),
+            Rect::new(toast_card.x + 38.0, toast_card.y, text_w, TOAST_H),
+            TextStyle::new(12.5, 600, theme.text, Align::Left),
         )?;
     }
-
-    let status = if view.tasks.is_empty() {
-        view.texts.no_tasks
-    } else {
-        view.texts.active_tasks
-    };
-    painter.text(
-        status,
-        Rect::new(pad, 164.0, inner, 20.0),
-        TextStyle::new(12.0, 500, theme.muted, Align::Left),
-    )?;
-
-    // Botón primario "Abrir ajustes" abajo a la izquierda.
-    let label_w = painter.measure_text(view.texts.open_settings, 13.0, 600);
-    let button_w = (label_w + 32.0).max(110.0).min(inner);
-    let button = Rect::new(pad, Shape::EXPANDED.height - 16.0 - 30.0, button_w, 30.0);
-    widgets::button(
-        painter,
-        theme,
-        OPEN_SETTINGS,
-        button,
-        view.texts.open_settings,
-        true,
-    )
+    Ok(())
 }
 
-fn draw_tasks(
-    painter: &mut Painter<'_>,
-    theme: &Theme,
-    view: &View<'_>,
-    width: f32,
-    pad: f32,
-) -> Result<()> {
-    let inner = width - pad * 2.0;
+fn draw_tasks(painter: &mut Painter<'_>, theme: &Theme, view: &View<'_>, width: f32) -> Result<()> {
+    let inner = width - PAD * 2.0;
     if view.tasks.is_empty() {
+        let card = Rect::new(PAD, CONTENT_Y, inner, 148.0);
+        painter.rounded_rect(card, 18.0, theme.glass)?;
+        let circle = Rect::new(card.x + (inner - 38.0) / 2.0, card.y + 34.0, 38.0, 38.0);
+        painter.rounded_rect(circle, 19.0, theme.accent_soft)?;
+        painter.icon(ICON_CHECK, circle, 16.0, theme.accent, Align::Center)?;
         painter.text(
             view.texts.no_tasks,
-            Rect::new(pad, 108.0, inner, 56.0),
-            TextStyle::new(13.0, 500, theme.muted, Align::Center),
+            Rect::new(card.x + 12.0, card.y + 82.0, inner - 24.0, 22.0),
+            TextStyle::new(14.5, 600, theme.text, Align::Center),
+        )?;
+        let hint = fit_text(painter, view.texts.empty_hint, 11.5, 500, inner - 40.0);
+        painter.text(
+            &hint,
+            Rect::new(card.x + 20.0, card.y + 106.0, inner - 40.0, 18.0),
+            TextStyle::new(11.5, 500, theme.muted, Align::Center),
         )?;
         return Ok(());
     }
 
-    let row_h = 30.0;
-    let gap = 2.0;
-    let cancel_size = 26.0;
     for (index, task) in view.tasks.iter().take(MAX_TASK_ROWS).enumerate() {
-        let y = 96.0 + index as f32 * (row_h + gap);
-        let text_w = inner - cancel_size - 10.0;
+        let y = CONTENT_Y + index as f32 * (CARD_H + CARD_GAP);
+        let card = Rect::new(PAD, y, inner, CARD_H);
+        painter.rounded_rect(card, 14.0, theme.glass)?;
+        let right_w = 24.0 + 8.0 + 44.0;
+        let text_w = inner - 12.0 - 12.0 - right_w - 6.0;
+        let title = fit_text(painter, &task.title, 13.0, 600, text_w);
         painter.text(
-            &task.title,
-            Rect::new(pad, y - 2.0, text_w, 18.0),
+            &title,
+            Rect::new(card.x + 12.0, card.y + 4.0, text_w, 21.0),
             TextStyle::new(13.0, 600, theme.text, Align::Left),
         )?;
-        let subtitle = task_subtitle(task);
-        painter.text(
-            &subtitle,
-            Rect::new(pad, y + 12.0, text_w, 16.0),
-            TextStyle::new(11.5, 400, theme.muted, Align::Left),
-        )?;
-        // Botón de cancelar la tarea; la región lleva su id en `extra`.
-        let cancel = Rect::new(width - pad - cancel_size, y + 2.0, cancel_size, cancel_size);
-        painter.rounded_rect(cancel, 7.0, theme.card)?;
-        painter.text(
-            "×",
-            cancel,
-            TextStyle::new(15.0, 600, theme.muted, Align::Center),
-        )?;
+        if let Some(fraction) = task.fraction.filter(|value| value.is_finite()) {
+            let pct = percent_label(fraction);
+            painter.text(
+                &pct,
+                Rect::new(
+                    card.x + inner - 12.0 - 24.0 - 8.0 - 44.0,
+                    card.y + 4.0,
+                    44.0,
+                    21.0,
+                ),
+                TextStyle::new(11.5, 600, theme.accent, Align::Right),
+            )?;
+        }
+        let cancel = Rect::new(card.x + inner - 12.0 - 24.0, card.y + 4.0, 24.0, 24.0);
+        painter.rounded_rect(cancel, 8.0, theme.glass_strong)?;
+        painter.icon(ICON_CLOSE, cancel, 10.5, theme.muted, Align::Center)?;
         painter.region_with(TASK_CANCEL, cancel, task.id);
-        widgets::progress(
+        if let Some(message) = task_message(task) {
+            let sub = fit_text(painter, message, 11.0, 500, text_w);
+            painter.text(
+                &sub,
+                Rect::new(card.x + 12.0, card.y + 23.0, text_w, 16.0),
+                TextStyle::new(11.0, 500, theme.muted, Align::Left),
+            )?;
+        }
+        bar(
             painter,
             theme,
-            Rect::new(pad, y + row_h - 2.0, text_w, 2.0),
+            Rect::new(card.x + 12.0, card.y + CARD_H - 5.0, inner - 24.0, 2.5),
             task.fraction,
             view.phase,
         )?;
     }
 
-    // Pie: cancelar todas e indicador de tareas ocultas.
-    let footer_y = Shape::EXPANDED.height - 16.0 - 26.0;
-    let label_w = painter.measure_text(view.texts.cancel_all, 13.0, 600);
-    let cancel_w = (label_w + 32.0).max(104.0).min(inner);
-    widgets::button(
-        painter,
-        theme,
-        CANCEL_ALL,
-        Rect::new(pad, footer_y, cancel_w, 26.0),
+    let footer_y = Shape::EXPANDED.height - 10.0 - FOOTER_H;
+    let button_w = (painter.measure_text(view.texts.cancel_all, 12.0, 600) + 30.0).max(96.0);
+    let button = Rect::new(PAD, footer_y, button_w, FOOTER_H);
+    painter.rounded_rect(button, FOOTER_H / 2.0, theme.glass)?;
+    painter.text(
         view.texts.cancel_all,
-        false,
+        button,
+        TextStyle::new(12.0, 600, theme.danger, Align::Center),
     )?;
+    painter.region(CANCEL_ALL, button);
     if let Some(more) = hidden_tasks(view.tasks.len()) {
         painter.text(
             &more,
-            Rect::new(width - pad - 50.0, footer_y, 50.0, 26.0),
-            TextStyle::new(12.0, 500, theme.muted, Align::Right),
+            Rect::new(width - PAD - 50.0, footer_y, 50.0, FOOTER_H),
+            TextStyle::new(11.5, 600, theme.muted, Align::Right),
         )?;
     }
     Ok(())
@@ -547,17 +727,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn expanded_es_mas_grande_que_antes() {
+    fn forma_expandida_actual() {
         assert_eq!(Shape::EXPANDED.width, 380.0);
-        assert_eq!(Shape::EXPANDED.height, 236.0);
-        assert_eq!(Shape::EXPANDED.corner_radius(), 26.0);
+        assert_eq!(Shape::EXPANDED.height, 250.0);
+        assert_eq!(Shape::EXPANDED.corner_radius(), 28.0);
     }
 
     #[test]
     fn lerp_interpola_y_limita() {
         let mid = Shape::lerp(Shape::COLLAPSED, Shape::EXPANDED, 0.5);
         assert_eq!(mid.width, 265.0);
-        assert_eq!(mid.height, 135.0);
+        assert_eq!(mid.height, 142.0);
+        assert_eq!(mid.radius, 22.5);
         assert_eq!(
             Shape::lerp(Shape::SLIM, Shape::COLLAPSED, -1.0),
             Shape::SLIM
@@ -579,39 +760,30 @@ mod tests {
     }
 
     #[test]
-    fn subtitulo_prefiere_mensaje_y_luego_porcentaje() {
+    fn mensaje_vacio_se_ignora() {
         let task = TaskItem {
             id: 1,
             title: "Convertir".into(),
             fraction: Some(0.5),
             message: Some("Mitad".into()),
         };
-        assert_eq!(task_subtitle(&task), "Mitad");
+        assert_eq!(task_message(&task), Some("Mitad"));
+        let task = TaskItem {
+            message: Some(String::new()),
+            ..task
+        };
+        assert_eq!(task_message(&task), None);
         let task = TaskItem {
             message: None,
             ..task
         };
-        assert_eq!(task_subtitle(&task), "50%");
-        let task = TaskItem {
-            fraction: None,
-            ..task
-        };
-        assert_eq!(task_subtitle(&task), "");
+        assert_eq!(task_message(&task), None);
     }
 
     #[test]
     fn resumen_de_tareas_ocultas() {
         assert_eq!(hidden_tasks(3), None);
         assert_eq!(hidden_tasks(5).as_deref(), Some("+2"));
-    }
-
-    #[test]
-    fn pulso_entre_90_y_255() {
-        assert_eq!(pulse_alpha(0.0), 173);
-        assert_eq!(pulse_alpha(0.25), 255);
-        assert_eq!(pulse_alpha(0.75), 90);
-        assert_eq!(pulse_alpha(-0.75), pulse_alpha(0.25));
-        assert_eq!(pulse_alpha(f32::NAN), 173);
     }
 
     #[test]
