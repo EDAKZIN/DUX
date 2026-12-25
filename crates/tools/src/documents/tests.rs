@@ -1338,15 +1338,22 @@ fn catalogo_documentos_respeta_nomenclatura() {
                 format!("tools.{}.field.{}", descriptor.id, field.key)
             );
             if let Some(hint) = field.hint_key {
-                assert_eq!(
-                    hint,
-                    format!("tools.{}.field.{}.hint", descriptor.id, field.key)
+                assert!(
+                    crate::field_aux_key_matches(hint, descriptor.id, field.key, "hint"),
+                    "hint fuera de nomenclatura en {}: {hint}",
+                    descriptor.id
                 );
             }
             if let Some(placeholder) = field.placeholder_key {
-                assert_eq!(
-                    placeholder,
-                    format!("tools.{}.field.{}.placeholder", descriptor.id, field.key)
+                assert!(
+                    crate::field_aux_key_matches(
+                        placeholder,
+                        descriptor.id,
+                        field.key,
+                        "placeholder"
+                    ),
+                    "placeholder fuera de nomenclatura en {}: {placeholder}",
+                    descriptor.id
                 );
             }
             if let FieldKind::Choice(choices) = field.kind {
@@ -1403,22 +1410,28 @@ fn catalogo_documentos_respeta_nomenclatura() {
 
 #[test]
 fn claves_i18n_documentadas() {
-    let documented: BTreeSet<String> = include_str!("../../I18N_NEW_DOCUMENTS.md")
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .map(|(key, value)| {
-            let key = key.trim();
-            let (spanish, english) = value
-                .split_once(" | ")
-                .unwrap_or_else(|| panic!("clave sin traducción al inglés: {key}"));
-            assert!(
-                !spanish.trim().is_empty() && !english.trim().is_empty(),
-                "traducción vacía en {key}"
-            );
-            key.to_string()
-        })
-        .filter(|key| !key.is_empty() && !key.starts_with('#'))
-        .collect();
+    let parse = |source: &str| -> BTreeSet<String> {
+        source
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| {
+                let key = key.trim();
+                let (spanish, english) = value
+                    .split_once(" | ")
+                    .unwrap_or_else(|| panic!("clave sin traducción al inglés: {key}"));
+                assert!(
+                    !spanish.trim().is_empty() && !english.trim().is_empty(),
+                    "traducción vacía en {key}"
+                );
+                key.to_string()
+            })
+            .filter(|key| !key.is_empty() && !key.starts_with('#'))
+            .collect()
+    };
+    let documents_keys = parse(include_str!("../../I18N_NEW_DOCUMENTS.md"));
+    // Las claves nuevas de UX viven en su propio documento; aqui solo se validan.
+    let ux_keys = parse(include_str!("../../I18N_NEW_UX.md"));
+    let documented: BTreeSet<String> = documents_keys.union(&ux_keys).cloned().collect();
     let mut required: BTreeSet<String> = BTreeSet::new();
     for key in [
         "tools.pdf.filter.pdf",
@@ -1452,7 +1465,20 @@ fn claves_i18n_documentadas() {
     }
     let missing: Vec<&String> = required.difference(&documented).collect();
     assert!(missing.is_empty(), "claves sin documentar: {missing:#?}");
-    let extra: Vec<&String> = documented.difference(&required).collect();
+    // Las claves que I18N_NEW_UX.md marca como sustituidas siguen documentadas en su md original.
+    let obsolete: BTreeSet<String> = include_str!("../../I18N_NEW_UX.md")
+        .split("## Claves sustituidas")
+        .nth(1)
+        .unwrap_or("")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    let extra: Vec<&String> = documents_keys
+        .difference(&required)
+        .filter(|key| !obsolete.contains(*key))
+        .collect();
     assert!(
         extra.is_empty(),
         "claves sobrantes en I18N_NEW_DOCUMENTS.md: {extra:#?}"

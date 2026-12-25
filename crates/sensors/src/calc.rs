@@ -1,5 +1,7 @@
 //! Cálculos puros de métricas, separados de las llamadas Win32 para poder probarlos.
 
+use std::collections::HashMap;
+
 /// Tiempos acumulados de CPU devueltos por `GetSystemTimes` (unidades de 100 ns).
 /// En Windows el tiempo de kernel incluye el tiempo inactivo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +41,55 @@ pub fn milliwatts_to_watts(milliwatts: u32) -> f32 {
 /// Porcentaje de memoria física en uso a partir del total y el disponible.
 pub fn memory_percent(total: u64, available: u64) -> Option<f32> {
     ratio_percent(total.saturating_sub(available), total)
+}
+
+/// Porcentaje usado de un disco a partir del espacio total y el disponible.
+pub fn disk_usage_percent(total: u64, available: u64) -> Option<f32> {
+    memory_percent(total, available)
+}
+
+/// Media en MHz de las frecuencias de núcleo no nulas; `None` si todas son cero.
+pub fn average_frequency_mhz<I: IntoIterator<Item = u64>>(frequencies: I) -> Option<f32> {
+    let mut sum = 0u64;
+    let mut count = 0u32;
+    for frequency in frequencies {
+        if frequency > 0 {
+            sum = sum.saturating_add(frequency);
+            count += 1;
+        }
+    }
+    (count > 0).then(|| sum as f32 / count as f32)
+}
+
+/// Tasa en MB/s decimales (1 MB = 1_000_000 bytes) a partir de un delta de bytes y su intervalo.
+/// `None` si el intervalo no es positivo o no es finito.
+pub fn bytes_delta_to_mb_s(delta_bytes: u64, dt_secs: f64) -> Option<f32> {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 {
+        return None;
+    }
+    Some((delta_bytes as f64 / 1_000_000.0 / dt_secs) as f32)
+}
+
+/// Suma los deltas de bytes recibidos y transmitidos de las interfaces presentes en ambas
+/// lecturas. Ignora contadores que retroceden y satura la suma total.
+pub fn network_delta_bytes<'a, I>(previous: &HashMap<String, (u64, u64)>, current: I) -> (u64, u64)
+where
+    I: IntoIterator<Item = (&'a str, (u64, u64))>,
+{
+    let mut down = 0u64;
+    let mut up = 0u64;
+    for (name, (received, transmitted)) in current {
+        let Some((prev_received, prev_transmitted)) = previous.get(name) else {
+            continue;
+        };
+        if let Some(delta) = received.checked_sub(*prev_received) {
+            down = down.saturating_add(delta);
+        }
+        if let Some(delta) = transmitted.checked_sub(*prev_transmitted) {
+            up = up.saturating_add(delta);
+        }
+    }
+    (down, up)
 }
 
 /// Tipo de motor a partir del nombre de instancia de PDH:
@@ -124,6 +175,62 @@ mod tests {
         assert_eq!(memory_percent(0, 0), None);
         // VRAM: uso / presupuesto.
         assert_eq!(ratio_percent(3 * 1024, 12 * 1024), Some(25.0));
+    }
+
+    #[test]
+    fn swap_y_disco_porcentaje_desde_total_y_disponible() {
+        assert_eq!(disk_usage_percent(1000, 250), Some(75.0));
+        assert_eq!(disk_usage_percent(1000, 0), Some(100.0));
+        assert_eq!(disk_usage_percent(1000, 1000), Some(0.0));
+        // Available inconsistente mayor que el total: se acota a 0.
+        assert_eq!(disk_usage_percent(1000, 2000), Some(0.0));
+        assert_eq!(disk_usage_percent(0, 0), None);
+        assert_eq!(ratio_percent(0, 0), None);
+    }
+
+    #[test]
+    fn frecuencia_media_ignora_ceros_y_vacios() {
+        assert_eq!(
+            average_frequency_mhz([3600, 3400, 3600]),
+            Some(10600.0 / 3.0)
+        );
+        assert_eq!(average_frequency_mhz([0, 0]), None);
+        assert_eq!(average_frequency_mhz([0, 2800]), Some(2800.0));
+        let vacio: [u64; 0] = [];
+        assert_eq!(average_frequency_mhz(vacio), None);
+    }
+
+    #[test]
+    fn tasa_de_red_desde_delta_y_tiempo() {
+        assert_eq!(bytes_delta_to_mb_s(1_000_000, 1.0), Some(1.0));
+        let value = bytes_delta_to_mb_s(500_000, 0.5).unwrap();
+        assert!((value - 1.0).abs() < 0.001);
+        assert_eq!(bytes_delta_to_mb_s(0, 1.0), Some(0.0));
+        assert_eq!(bytes_delta_to_mb_s(1000, 0.0), None);
+        assert_eq!(bytes_delta_to_mb_s(1000, -1.0), None);
+        assert_eq!(bytes_delta_to_mb_s(1000, f64::NAN), None);
+        assert_eq!(bytes_delta_to_mb_s(1000, f64::INFINITY), None);
+    }
+
+    #[test]
+    fn red_suma_deltas_por_interfaz_e_ignora_nuevas_o_retrocesos() {
+        let mut previous = HashMap::new();
+        previous.insert("Ethernet".to_string(), (1_000_000u64, 2_000_000u64));
+        previous.insert("Wi-Fi".to_string(), (500_000u64, 100_000u64));
+        let current = [
+            ("Ethernet", (1_500_000u64, 2_250_000u64)),
+            ("Wi-Fi", (500_000u64, 50_000u64)),
+            ("Nueva", (9_999_999u64, 9_999_999u64)),
+        ];
+        let (down, up) = network_delta_bytes(&previous, current);
+        // Ethernet: +500_000 / +250_000; Wi-Fi: 0 / retroceso ignorado; Nueva: sin previa.
+        assert_eq!(down, 500_000);
+        assert_eq!(up, 250_000);
+        let rate = bytes_delta_to_mb_s(down, 0.25).unwrap();
+        assert!((rate - 2.0).abs() < 0.001);
+
+        let vacio: [(&str, (u64, u64)); 0] = [];
+        assert_eq!(network_delta_bytes(&previous, vacio), (0, 0));
     }
 
     #[test]

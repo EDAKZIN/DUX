@@ -136,7 +136,8 @@ impl Tool for Watermark {
                     FieldKind::Choice(WATERMARK_POSITIONS),
                     "tools.pdf.watermark.field.position",
                 )
-                .default_value("center"),
+                .default_value("center")
+                .hint("tools.pdf.watermark.hint.position"),
                 ToolField::new("size", FieldKind::Integer, "tools.pdf.watermark.field.size")
                     .default_value("48")
                     .hint("tools.pdf.watermark.field.size.hint"),
@@ -152,7 +153,7 @@ impl Tool for Watermark {
                     .placeholder("tools.pdf.watermark.field.color.placeholder"),
                 ToolField::new("pages", FieldKind::Text, "tools.pdf.watermark.field.pages")
                     .placeholder("tools.pdf.watermark.field.pages.placeholder")
-                    .hint("tools.pdf.watermark.field.pages.hint"),
+                    .hint("tools.pdf.watermark.hint.pages"),
                 ToolField::new(
                     "output",
                     FieldKind::SaveFile(FILTER_PDF),
@@ -307,7 +308,7 @@ impl Tool for PageNumbers {
                     "tools.pdf.page_numbers.field.pages",
                 )
                 .placeholder("tools.pdf.page_numbers.field.pages.placeholder")
-                .hint("tools.pdf.page_numbers.field.pages.hint"),
+                .hint("tools.pdf.page_numbers.hint.pages"),
                 ToolField::new(
                     "start",
                     FieldKind::Integer,

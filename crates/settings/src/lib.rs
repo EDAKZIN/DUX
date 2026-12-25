@@ -447,7 +447,7 @@ impl SettingsView {
             self.config.island.show_date,
         )?;
 
-        // COMPORTAMIENTO: muesca en pantalla completa.
+        // COMPORTAMIENTO: ocultar en pantalla completa.
         let top = self.draw_group_label(
             painter,
             theme,

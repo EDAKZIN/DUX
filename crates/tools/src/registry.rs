@@ -261,15 +261,22 @@ mod tests {
                     format!("tools.{}.field.{}", descriptor.id, field.key)
                 );
                 if let Some(hint) = field.hint_key {
-                    assert_eq!(
-                        hint,
-                        format!("tools.{}.field.{}.hint", descriptor.id, field.key)
+                    assert!(
+                        crate::field_aux_key_matches(hint, descriptor.id, field.key, "hint"),
+                        "hint fuera de nomenclatura en {}: {hint}",
+                        descriptor.id
                     );
                 }
                 if let Some(placeholder) = field.placeholder_key {
-                    assert_eq!(
-                        placeholder,
-                        format!("tools.{}.field.{}.placeholder", descriptor.id, field.key)
+                    assert!(
+                        crate::field_aux_key_matches(
+                            placeholder,
+                            descriptor.id,
+                            field.key,
+                            "placeholder"
+                        ),
+                        "placeholder fuera de nomenclatura en {}: {placeholder}",
+                        descriptor.id
                     );
                 }
                 if let FieldKind::Choice(choices) = field.kind {

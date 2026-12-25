@@ -282,7 +282,8 @@ impl Tool for Watermark {
                     FieldKind::Choice(POSITIONS),
                     "tools.image.watermark.field.position",
                 )
-                .default_value("bottom_right"),
+                .default_value("bottom_right")
+                .hint("tools.image.watermark.hint.position"),
                 ToolField::new(
                     "size",
                     FieldKind::Number,
@@ -295,7 +296,7 @@ impl Tool for Watermark {
                     "tools.image.watermark.field.opacity",
                 )
                 .default_value("60")
-                .hint("tools.image.watermark.field.opacity.hint"),
+                .hint("tools.image.watermark.hint.opacity"),
                 ToolField::new(
                     "color",
                     FieldKind::Text,
@@ -436,14 +437,14 @@ impl Tool for RemoveBackground {
                     "tools.image.remove_background.field.color",
                 )
                 .placeholder("tools.image.remove_background.field.color.placeholder")
-                .hint("tools.image.remove_background.field.color.hint"),
+                .hint("tools.image.remove_background.hint.color"),
                 ToolField::new(
                     "tolerance",
                     FieldKind::Number,
                     "tools.image.remove_background.field.tolerance",
                 )
                 .default_value("15")
-                .hint("tools.image.remove_background.field.tolerance.hint"),
+                .hint("tools.image.remove_background.hint.tolerance"),
                 ToolField::new(
                     "feather",
                     FieldKind::Bool,

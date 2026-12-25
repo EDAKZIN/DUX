@@ -15,7 +15,7 @@ use crate::history::History;
 use crate::palette::metric_rgba;
 use crate::{
     METRIC_ORDER, Monitor, OverlayAnchor, PerformanceSettings, default_unit, display_value,
-    metric_label_key, trim_number,
+    format_mb_per_s, metric_label_key, trim_number,
 };
 
 /// Ids de región del panel.
@@ -36,8 +36,6 @@ pub const OVERLAY_METRIC: &str = "performance.overlay.metric";
 pub const OVERLAY_OPACITY: &str = "performance.overlay.opacity";
 /// Interruptor de etiquetas blancas de métricas en la superposición.
 pub const OVERLAY_LABELS_WHITE: &str = "performance.overlay.labels_white";
-/// Interruptor de la hora local al final de la superposición.
-pub const OVERLAY_CLOCK: &str = "performance.overlay.clock";
 
 /// Posiciones de la superposición en el orden de los chips (extra de [`OVERLAY_ANCHOR`]).
 pub const OVERLAY_ANCHORS: [OverlayAnchor; 4] = [
@@ -108,12 +106,18 @@ fn metric_label(kind: MetricKind) -> String {
         MetricKind::CpuUsage => "Uso de CPU",
         MetricKind::CpuTemperature => "Temperatura de CPU",
         MetricKind::CpuPower => "Consumo de CPU",
+        MetricKind::CpuFrequency => "Frecuencia de CPU",
         MetricKind::GpuUsage => "Uso de GPU",
         MetricKind::GpuTemperature => "Temperatura de GPU",
         MetricKind::GpuPower => "Consumo de GPU",
         MetricKind::Fps => "FPS",
         MetricKind::RamUsage => "Uso de RAM",
         MetricKind::VramUsage => "Uso de VRAM",
+        MetricKind::SwapUsage => "Uso de swap",
+        MetricKind::DiskUsage => "Uso de disco",
+        MetricKind::NetDown => "Red (bajada)",
+        MetricKind::NetUp => "Red (subida)",
+        MetricKind::ProcessCount => "Procesos",
     };
     tr(metric_label_key(kind), fallback)
 }
@@ -239,6 +243,9 @@ fn value_parts(sample: &MetricSample) -> Option<(String, &'static str)> {
     };
     let parts = match unit {
         "FPS" | "fps" => (format!("{:.0}", value.max(0.0)), "FPS"),
+        "MHz" => (format!("{:.0}", value.max(0.0)), "MHz"),
+        "MB/s" => (format_mb_per_s(value), "MB/s"),
+        "" => (format!("{:.0}", value.max(0.0)), ""),
         "%" | "°C" | "W" | "GB" | "MB" => (trim_number(value, 1), unit),
         other => (trim_number(value, 1), other),
     };
@@ -529,11 +536,6 @@ impl PerformancePanel {
         self.monitor.settings().overlay_labels_white
     }
 
-    /// Verdadero si la superposición muestra la hora local al final.
-    pub fn overlay_clock(&self) -> bool {
-        self.monitor.settings().overlay_clock
-    }
-
     /// Sin campos de texto enfocados.
     pub fn is_typing(&self) -> bool {
         false
@@ -633,13 +635,6 @@ impl PerformancePanel {
         self.apply_settings(settings);
     }
 
-    /// Alterna la hora local al final de la superposición y persiste.
-    pub fn toggle_overlay_clock(&mut self) {
-        let mut settings = self.monitor.settings().clone();
-        settings.toggle_overlay_clock();
-        self.apply_settings(settings);
-    }
-
     /// Pide repintado periódico mientras el panel está abierto.
     pub fn wants_ticks(&self) -> bool {
         true
@@ -714,11 +709,6 @@ impl PerformancePanel {
                 self.show_overlay_metrics = false;
                 self.toggle_overlay_labels_white();
             }
-            OVERLAY_CLOCK => {
-                self.show_metrics = false;
-                self.show_overlay_metrics = false;
-                self.toggle_overlay_clock();
-            }
             _ => {
                 self.show_metrics = false;
                 self.show_overlay_metrics = false;
@@ -790,17 +780,21 @@ impl PerformancePanel {
     /// - Fila 1 (26 DIP embebido / 28 ventana): 4 chips de ancla (`OVERLAY_ANCHOR`, extra =
     ///   índice en [`OVERLAY_ANCHORS`]) y botón de métricas (`OVERLAY_METRICS_BUTTON`).
     /// - Fila 2 (24 DIP embebido / 26 ventana): interruptor "Etiquetas blancas"
-    ///   (`OVERLAY_LABELS_WHITE`) a la izquierda, rótulo "Opacidad" con chips 50/70/88/100 %
-    ///   (`OVERLAY_OPACITY`, extra = índice en [`OVERLAY_OPACITIES`], activo resaltado) en el
-    ///   centro y interruptor "Hora" (`OVERLAY_CLOCK`) a la derecha. Si el ancho no alcanza,
-    ///   los rótulos se recortan y los chips se omiten por debajo de 24 DIP de ancho.
+    ///   (`OVERLAY_LABELS_WHITE`) a la izquierda y rótulo "Opacidad" con chips 50/70/88/100 %
+    ///   (`OVERLAY_OPACITY`, extra = índice en [`OVERLAY_OPACITIES`], activo resaltado) a la
+    ///   derecha. Si el ancho no alcanza, los rótulos se recortan y los chips se omiten por
+    ///   debajo de 24 DIP de ancho.
     ///
     /// La rejilla empieza después y hace scroll.
     ///
     /// Regiones: `VIEW_EXTENDED`, `VIEW_COMPACT`, `METRICS_BUTTON`, `OVERLAY_TOGGLE`,
     /// `OVERLAY_ANCHOR`, `OVERLAY_METRICS_BUTTON`, `OVERLAY_LABELS_WHITE`, `OVERLAY_OPACITY`,
-    /// `OVERLAY_CLOCK`, `METRIC_TOGGLE` y `OVERLAY_METRIC` (estas dos con extra = índice en
-    /// [`METRIC_ORDER`]).
+    /// `METRIC_TOGGLE` y `OVERLAY_METRIC` (estas dos con extra = índice en [`METRIC_ORDER`]).
+    ///
+    /// Selectores de métricas: rejilla de 3 columnas × hasta 5 filas con las 15 métricas
+    /// (celdas de 27 DIP → 40 + 135 + 8 = 183 DIP de alto, ancho máximo 520 DIP). En el área
+    /// embebida (628×312) con la superposición activa el selector empieza en y≈102 y termina
+    /// en y≈285, así que cabe sin scroll; sin superposición empieza en y≈42.
     pub fn draw_embedded(
         &mut self,
         painter: &mut Painter<'_>,
@@ -1044,13 +1038,13 @@ impl PerformancePanel {
                 .add_painted(painter, OVERLAY_METRICS_BUTTON, button_rect, 0);
             top_after_bar = row_y + row_h;
 
-            // Segunda fila: "Etiquetas blancas" (izquierda), opacidad (centro) y "Hora" (derecha).
+            // Segunda fila: "Etiquetas blancas" (izquierda) y opacidad (derecha).
             let row2_y = top_after_bar + row_gap;
             let row2_h = if embedded { 24.0 } else { 26.0 };
             let switch_w = if embedded { 36.0 } else { 40.0 };
             let switch_h = if embedded { 20.0 } else { 22.0 };
             let row2_font = if embedded { 10.5 } else { 11.5 };
-            // Cada interruptor con su rótulo cabe en media fila dejando 12 DIP de centro.
+            // El interruptor con su rótulo cabe en media fila dejando 12 DIP de centro.
             let max_text_w = (((inner_w - 12.0) / 2.0) - switch_w - 8.0).max(0.0);
 
             let labels_text = tr("performance.overlay.labels_white", "Etiquetas blancas");
@@ -1085,41 +1079,9 @@ impl PerformancePanel {
             self.hits
                 .add_painted(painter, OVERLAY_LABELS_WHITE, labels_rect, 0);
 
-            let clock_text = tr("performance.overlay.clock", "Hora");
-            let clock_text_w = painter
-                .measure_text(&clock_text, row2_font, 600)
-                .min(max_text_w);
-            let clock_on = self.monitor.settings().overlay_clock;
-            let clock_group_w = clock_text_w + 8.0 + switch_w;
-            let clock_x = margin + inner_w - clock_group_w;
-            let clock_rect = Rect::new(clock_x, row2_y, clock_group_w, row2_h);
-            painter.text(
-                &ellipsize(painter, &clock_text, row2_font, 600, clock_text_w),
-                Rect::new(clock_x, row2_y, clock_text_w, row2_h),
-                TextStyle::new(
-                    row2_font,
-                    600,
-                    if clock_on { theme.text } else { theme.muted },
-                    Align::Left,
-                ),
-            )?;
-            widgets::switch(
-                painter,
-                theme,
-                OVERLAY_CLOCK,
-                Rect::new(
-                    clock_x + clock_text_w + 8.0,
-                    row2_y + (row2_h - switch_h) / 2.0,
-                    switch_w,
-                    switch_h,
-                ),
-                clock_on,
-            )?;
-            self.hits.add_painted(painter, OVERLAY_CLOCK, clock_rect, 0);
-
-            // Opacidad entre ambos interruptores: rótulo y chips 50/70/88/100 %.
+            // Opacidad a la derecha del interruptor: rótulo y chips 50/70/88/100 %.
             let mid_x = margin + labels_group_w + 12.0;
-            let mid_right = clock_x - 12.0;
+            let mid_right = margin + inner_w;
             let mid_w = (mid_right - mid_x).max(0.0);
             let opacity_text = tr("performance.overlay.opacity", "Opacidad");
             let opacity_label_w =
@@ -1308,7 +1270,8 @@ impl PerformancePanel {
                     "Métricas de la superposición",
                 )
             };
-            let panel_w = 420.0_f32.min(inner_w);
+            // 3 columnas × hasta 5 filas con las 15 métricas (máximo 183 DIP de alto embebido).
+            let panel_w = 520.0_f32.min(inner_w);
             let panel_x = margin + inner_w - panel_w;
             // Bajo la barra superior; si la fila de superposición está visible, debajo de ella.
             let panel_y = if overlay_on {
@@ -1317,9 +1280,9 @@ impl PerformancePanel {
                 bar_y + 38.0
             };
             let header_h = if embedded { 40.0 } else { 56.0 };
-            let cell_h = if embedded { 27.0 } else { 36.0 };
+            let cell_h = if embedded { 27.0 } else { 34.0 };
             let bottom_pad = if embedded { 8.0 } else { 12.0 };
-            let cols = 2usize;
+            let cols = 3usize;
             let rows = available.len().div_ceil(cols).max(1);
             let panel_h = header_h + rows as f32 * cell_h + bottom_pad;
             let rect = Rect::new(panel_x, panel_y, panel_w, panel_h);
@@ -1678,6 +1641,35 @@ mod tests {
         assert_eq!(panel.overlay_visible(), METRIC_ORDER.as_slice());
         assert!(PerformanceSettings::load(&path).is_overlay_visible(MetricKind::RamUsage));
 
+        // Las métricas nuevas usan su índice en METRIC_ORDER (extra de OVERLAY_METRIC).
+        for kind in [
+            MetricKind::CpuFrequency,
+            MetricKind::SwapUsage,
+            MetricKind::DiskUsage,
+            MetricKind::NetDown,
+            MetricKind::NetUp,
+            MetricKind::ProcessCount,
+        ] {
+            let index = METRIC_ORDER.iter().position(|item| *item == kind).unwrap();
+            assert_eq!(METRIC_ORDER[index], kind);
+            panel.hits.add(
+                OVERLAY_METRIC,
+                Rect::new(10.0, 40.0, 200.0, 26.0),
+                index as u64,
+            );
+            panel.click(20.0, 50.0);
+            assert!(!panel.settings().is_overlay_visible(kind), "{kind:?}");
+            assert!(!PerformanceSettings::load(&path).is_overlay_visible(kind));
+            panel.hits.add(
+                OVERLAY_METRIC,
+                Rect::new(10.0, 40.0, 200.0, 26.0),
+                index as u64,
+            );
+            panel.click(20.0, 50.0);
+            assert!(panel.settings().is_overlay_visible(kind), "{kind:?}");
+            assert_eq!(panel.overlay_visible(), METRIC_ORDER.as_slice());
+        }
+
         // Apagar la superposición cierra su selector.
         panel.hits.add(
             OVERLAY_METRICS_BUTTON,
@@ -1699,7 +1691,6 @@ mod tests {
         let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
         assert_eq!(panel.overlay_opacity(), 88);
         assert!(!panel.overlay_labels_white());
-        assert!(!panel.overlay_clock());
 
         // Interruptor de etiquetas blancas.
         panel
@@ -1714,20 +1705,6 @@ mod tests {
         panel.click(20.0, 20.0);
         assert!(!panel.overlay_labels_white());
         assert!(!PerformanceSettings::load(&path).overlay_labels_white);
-
-        // Interruptor de la hora local.
-        panel
-            .hits
-            .add(OVERLAY_CLOCK, Rect::new(10.0, 40.0, 100.0, 24.0), 0);
-        panel.click(20.0, 50.0);
-        assert!(panel.overlay_clock());
-        assert!(PerformanceSettings::load(&path).overlay_clock);
-        panel
-            .hits
-            .add(OVERLAY_CLOCK, Rect::new(10.0, 40.0, 100.0, 24.0), 0);
-        panel.click(20.0, 50.0);
-        assert!(!panel.overlay_clock());
-        assert!(!PerformanceSettings::load(&path).overlay_clock);
 
         // Chips de opacidad: cada indice fija su porcentaje y persiste.
         for (index, opacity) in OVERLAY_OPACITIES.iter().enumerate() {
@@ -1757,12 +1734,9 @@ mod tests {
         assert_eq!(panel.overlay_opacity(), 25);
         panel.toggle_overlay_labels_white();
         assert!(panel.overlay_labels_white());
-        panel.toggle_overlay_clock();
-        assert!(panel.overlay_clock());
         let saved = PerformanceSettings::load(&path);
         assert_eq!(saved.overlay_opacity, 25);
         assert!(saved.overlay_labels_white);
-        assert!(saved.overlay_clock);
     }
 
     #[test]
@@ -1770,17 +1744,29 @@ mod tests {
         let samples = vec![
             MetricSample::new(MetricKind::CpuUsage, Some(42.0), "%"),
             MetricSample::new(MetricKind::CpuTemperature, None, "°C"),
+            MetricSample::new(MetricKind::CpuFrequency, Some(3400.0), "MHz"),
             MetricSample::new(MetricKind::GpuUsage, Some(10.0), "%"),
             MetricSample::new(MetricKind::GpuPower, Some(f32::NAN), "W"),
             MetricSample::new(MetricKind::RamUsage, Some(50.0), "%"),
             MetricSample::new(MetricKind::VramUsage, Some(f32::INFINITY), "%"),
+            MetricSample::new(MetricKind::SwapUsage, Some(52.0), "%"),
+            MetricSample::new(MetricKind::DiskUsage, Some(90.0), "%"),
+            MetricSample::new(MetricKind::NetDown, Some(0.5), "MB/s"),
+            MetricSample::new(MetricKind::NetUp, Some(0.0), "MB/s"),
+            MetricSample::new(MetricKind::ProcessCount, Some(312.0), ""),
         ];
         assert_eq!(
             metrics_with_data(&samples),
             vec![
                 MetricKind::CpuUsage,
+                MetricKind::CpuFrequency,
                 MetricKind::GpuUsage,
-                MetricKind::RamUsage
+                MetricKind::RamUsage,
+                MetricKind::SwapUsage,
+                MetricKind::DiskUsage,
+                MetricKind::NetDown,
+                MetricKind::NetUp,
+                MetricKind::ProcessCount,
             ]
         );
         assert!(metrics_with_data(&[]).is_empty());
@@ -1891,6 +1877,47 @@ mod tests {
         assert_eq!(value_parts(&power), Some(("35.3".into(), "W")));
         assert_eq!(value_parts(&temp), Some(("45".into(), "°C")));
         assert_eq!(value_parts(&fps), Some(("144".into(), "FPS")));
+        assert_eq!(
+            value_parts(&MetricSample::new(
+                MetricKind::CpuFrequency,
+                Some(3399.6),
+                "MHz"
+            )),
+            Some(("3400".into(), "MHz"))
+        );
+        assert_eq!(
+            value_parts(&MetricSample::new(MetricKind::NetDown, Some(0.845), "MB/s")),
+            Some(("0.85".into(), "MB/s"))
+        );
+        assert_eq!(
+            value_parts(&MetricSample::new(MetricKind::NetUp, Some(123.45), "MB/s")),
+            Some(("123.4".into(), "MB/s"))
+        );
+        assert_eq!(
+            value_parts(&MetricSample::new(
+                MetricKind::ProcessCount,
+                Some(312.0),
+                ""
+            )),
+            Some(("312".into(), ""))
+        );
+        assert_eq!(
+            value_parts(&MetricSample::new(MetricKind::SwapUsage, Some(52.34), "%")),
+            Some(("52.3".into(), "%"))
+        );
+        assert_eq!(
+            value_parts(&MetricSample::new(MetricKind::DiskUsage, Some(90.01), "%")),
+            Some(("90".into(), "%"))
+        );
+        // Unidad vacía en el contrato usa la unidad por defecto (procesos: sin unidad).
+        assert_eq!(
+            value_parts(&MetricSample::new(
+                MetricKind::ProcessCount,
+                Some(282.0),
+                ""
+            )),
+            Some(("282".into(), ""))
+        );
         assert_eq!(
             value_parts(&MetricSample::new(MetricKind::CpuTemperature, None, "°C")),
             None

@@ -837,7 +837,7 @@ impl Tool for MarkdownToPdf {
                     "tools.doc.markdown_to_pdf.field.file",
                 )
                 .required()
-                .hint("tools.doc.markdown_to_pdf.field.file.hint"),
+                .hint("tools.doc.markdown_to_pdf.hint.file"),
                 ToolField::new(
                     "output",
                     FieldKind::SaveFile(FILTER_PDF),

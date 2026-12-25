@@ -17,3 +17,12 @@ mod rng;
 
 pub use context::{LocalContext, ProgressEvent, SimpleContext};
 pub use registry::ToolRegistry;
+
+/// Nomenclatura aceptada para las claves de pista (`hint`) y placeholder de un campo: la
+/// clásica `tools.<id>.field.<campo>.<sufijo>` o la nueva de UX `tools.<id>.<sufijo>.<campo>`
+/// (documentada en `I18N_NEW_UX.md`).
+#[cfg(test)]
+pub(crate) fn field_aux_key_matches(key: &str, id: &str, field: &str, suffix: &str) -> bool {
+    key == format!("tools.{id}.field.{field}.{suffix}")
+        || key == format!("tools.{id}.{suffix}.{field}")
+}

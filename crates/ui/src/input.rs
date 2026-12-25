@@ -12,9 +12,13 @@ use crate::theme::Theme;
 const TEXT_SIZE: f32 = 13.5;
 const TEXT_WEIGHT: u16 = 400;
 const PAD_X: f32 = 10.0;
-/// Alto de línea del área de texto y margen vertical interior.
+/// Alto de línea del área de texto y márgenes interiores del área (más aire que en una línea).
 const LINE_HEIGHT: f32 = 20.0;
-const AREA_PAD_Y: f32 = 8.0;
+const AREA_PAD_X: f32 = 11.0;
+const AREA_PAD_Y: f32 = 10.0;
+/// Radio de las cajas de campo y grosor del borde de foco.
+const FIELD_RADIUS: f32 = 10.0;
+const FOCUS_STROKE: f32 = 1.5;
 const SELECTION_ALPHA: u8 = 80;
 const UNDO_LIMIT: usize = 128;
 /// Grosor de la barra del cursor.
@@ -521,6 +525,8 @@ pub struct TextArea {
     pub scroll_y: f32,
     /// El cursor solo se dibuja si está enfocado y `blink_on` es verdadero.
     pub blink_on: bool,
+    /// Margen derecho reservado en la primera línea (botón superpuesto, p. ej. Pegar).
+    pub top_right_inset: f32,
 }
 
 impl TextArea {
@@ -529,6 +535,7 @@ impl TextArea {
             edit: TextEdit::new(false),
             scroll_y: 0.0,
             blink_on: true,
+            top_right_inset: 0.0,
         }
     }
 
@@ -537,6 +544,7 @@ impl TextArea {
             edit: TextEdit::new(false).with_text(text),
             scroll_y: 0.0,
             blink_on: true,
+            top_right_inset: 0.0,
         }
     }
 
@@ -561,19 +569,21 @@ impl TextArea {
             return Ok(());
         }
         draw_field_box(painter, theme, rect, focused)?;
+        let inset = if focused { FOCUS_STROKE } else { 1.0 };
         let view = Rect::new(
-            rect.x + 1.0,
-            rect.y + 1.0,
-            (rect.w - 2.0).max(0.0),
-            (rect.h - 2.0).max(0.0),
+            rect.x + inset,
+            rect.y + inset,
+            (rect.w - inset * 2.0).max(0.0),
+            (rect.h - inset * 2.0).max(0.0),
         );
-        let content_w = (rect.w - PAD_X * 2.0).max(0.0);
+        let content_w = (rect.w - AREA_PAD_X * 2.0).max(0.0);
         let view_h = (rect.h - AREA_PAD_Y * 2.0).max(0.0);
         if content_w <= 0.0 || view_h <= 0.0 {
             painter.region(id, rect);
             return Ok(());
         }
-        let base_x = rect.x + PAD_X;
+        let base_x = rect.x + AREA_PAD_X;
+        let first_w = (content_w - self.top_right_inset.max(0.0)).max(0.0);
 
         let (cursor_line, cursor_offset, scroll_y, max_scroll) = {
             let text = self.edit.text();
@@ -622,16 +632,18 @@ impl TextArea {
         if text.is_empty()
             && let Some(placeholder) = placeholder
             && !placeholder.is_empty()
+            && first_w > 0.0
         {
             let first = placeholder.lines().next().unwrap_or(placeholder);
             painter.text(
                 first,
-                Rect::new(base_x, rect.y + AREA_PAD_Y, content_w, LINE_HEIGHT),
+                Rect::new(base_x, rect.y + AREA_PAD_Y, first_w, LINE_HEIGHT),
                 TextStyle::new(TEXT_SIZE, TEXT_WEIGHT, theme.muted, Align::Left),
             )?;
         }
         let mut offset = 0usize;
         for (index, line) in text.split('\n').enumerate() {
+            let line_w = if index == 0 { first_w } else { content_w };
             let line_top = rect.y + AREA_PAD_Y + index as f32 * LINE_HEIGHT - scroll_y;
             let line_end = offset + line.len();
             if line_top + LINE_HEIGHT > view.y && line_top < view.y + view.h {
@@ -651,10 +663,10 @@ impl TextArea {
                         }
                     }
                 }
-                if !line.is_empty() {
+                if !line.is_empty() && line_w > 0.0 {
                     painter.text(
                         line,
-                        Rect::new(base_x, line_top, content_w, LINE_HEIGHT),
+                        Rect::new(base_x, line_top, line_w, LINE_HEIGHT),
                         TextStyle::new(TEXT_SIZE, TEXT_WEIGHT, theme.text, Align::Left),
                     )?;
                 }
@@ -713,22 +725,27 @@ fn area_caret_rect(base_x: f32, line_top: f32, prefix_width: f32) -> Rect {
     )
 }
 
-/// Caja común de campo de texto: borde de 1 DIP (acento si enfocado) y fondo `card`.
+/// Caja común de campo de texto: radio 10, borde de 1 DIP (`accent` a 1,5 DIP si enfocado)
+/// y fondo `card`.
 pub(crate) fn draw_field_box(
     painter: &mut Painter<'_>,
     theme: &Theme,
     rect: Rect,
     focused: bool,
 ) -> Result<()> {
-    let border = if focused { theme.accent } else { theme.line };
-    painter.rounded_rect(rect, 8.0, border)?;
+    let (border, stroke) = if focused {
+        (theme.accent, FOCUS_STROKE)
+    } else {
+        (theme.line, 1.0)
+    };
+    painter.rounded_rect(rect, FIELD_RADIUS, border)?;
     let inner = Rect::new(
-        rect.x + 1.0,
-        rect.y + 1.0,
-        (rect.w - 2.0).max(0.0),
-        (rect.h - 2.0).max(0.0),
+        rect.x + stroke,
+        rect.y + stroke,
+        (rect.w - stroke * 2.0).max(0.0),
+        (rect.h - stroke * 2.0).max(0.0),
     );
-    painter.rounded_rect(inner, 7.0, theme.card)
+    painter.rounded_rect(inner, (FIELD_RADIUS - stroke).max(0.0), theme.card)
 }
 
 /// Posición de byte de la frontera de carácter en o antes de `index`.

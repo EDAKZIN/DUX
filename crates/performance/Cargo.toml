@@ -8,6 +8,5 @@ license.workspace = true
 dux-contracts = { path = "../contracts" }
 dux-core = { path = "../core" }
 dux-ui = { path = "../ui" }
-chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

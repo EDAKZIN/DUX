@@ -10,9 +10,9 @@ pub use overlay::{
     overlay_size,
 };
 pub use panel::{
-    METRIC_TOGGLE, METRICS_BUTTON, OVERLAY_ANCHOR, OVERLAY_ANCHORS, OVERLAY_CLOCK,
-    OVERLAY_LABELS_WHITE, OVERLAY_METRIC, OVERLAY_METRICS_BUTTON, OVERLAY_OPACITIES,
-    OVERLAY_OPACITY, OVERLAY_TOGGLE, PanelAction, PerformancePanel, VIEW_COMPACT, VIEW_EXTENDED,
+    METRIC_TOGGLE, METRICS_BUTTON, OVERLAY_ANCHOR, OVERLAY_ANCHORS, OVERLAY_LABELS_WHITE,
+    OVERLAY_METRIC, OVERLAY_METRICS_BUTTON, OVERLAY_OPACITIES, OVERLAY_OPACITY, OVERLAY_TOGGLE,
+    PanelAction, PerformancePanel, VIEW_COMPACT, VIEW_EXTENDED,
 };
 
 use std::path::Path;
@@ -35,16 +35,22 @@ pub const OVERLAY_OPACITY_MAX: u8 = 100;
 pub const OVERLAY_OPACITY_DEFAULT: u8 = 88;
 
 /// Orden canónico de las métricas, el mismo del catálogo y de la vista.
-pub const METRIC_ORDER: [MetricKind; 9] = [
+pub const METRIC_ORDER: [MetricKind; 15] = [
     MetricKind::CpuUsage,
     MetricKind::CpuTemperature,
     MetricKind::CpuPower,
+    MetricKind::CpuFrequency,
     MetricKind::GpuUsage,
     MetricKind::GpuTemperature,
     MetricKind::GpuPower,
     MetricKind::Fps,
     MetricKind::RamUsage,
     MetricKind::VramUsage,
+    MetricKind::SwapUsage,
+    MetricKind::DiskUsage,
+    MetricKind::NetDown,
+    MetricKind::NetUp,
+    MetricKind::ProcessCount,
 ];
 
 /// Nombre estable de una métrica para el JSON de ajustes.
@@ -53,12 +59,18 @@ pub fn metric_key(kind: MetricKind) -> &'static str {
         MetricKind::CpuUsage => "cpu_usage",
         MetricKind::CpuTemperature => "cpu_temperature",
         MetricKind::CpuPower => "cpu_power",
+        MetricKind::CpuFrequency => "cpu_frequency",
         MetricKind::GpuUsage => "gpu_usage",
         MetricKind::GpuTemperature => "gpu_temperature",
         MetricKind::GpuPower => "gpu_power",
         MetricKind::Fps => "fps",
         MetricKind::RamUsage => "ram_usage",
         MetricKind::VramUsage => "vram_usage",
+        MetricKind::SwapUsage => "swap_usage",
+        MetricKind::DiskUsage => "disk_usage",
+        MetricKind::NetDown => "net_down",
+        MetricKind::NetUp => "net_up",
+        MetricKind::ProcessCount => "process_count",
     }
 }
 
@@ -76,12 +88,18 @@ pub fn metric_label_key(kind: MetricKind) -> &'static str {
         MetricKind::CpuUsage => "performance.metric.cpu_usage",
         MetricKind::CpuTemperature => "performance.metric.cpu_temperature",
         MetricKind::CpuPower => "performance.metric.cpu_power",
+        MetricKind::CpuFrequency => "performance.metric.cpu_frequency",
         MetricKind::GpuUsage => "performance.metric.gpu_usage",
         MetricKind::GpuTemperature => "performance.metric.gpu_temperature",
         MetricKind::GpuPower => "performance.metric.gpu_power",
         MetricKind::Fps => "performance.metric.fps",
         MetricKind::RamUsage => "performance.metric.ram_usage",
         MetricKind::VramUsage => "performance.metric.vram_usage",
+        MetricKind::SwapUsage => "performance.metric.swap_usage",
+        MetricKind::DiskUsage => "performance.metric.disk_usage",
+        MetricKind::NetDown => "performance.metric.net_down",
+        MetricKind::NetUp => "performance.metric.net_up",
+        MetricKind::ProcessCount => "performance.metric.process_count",
     }
 }
 
@@ -91,10 +109,15 @@ pub fn default_unit(kind: MetricKind) -> &'static str {
         MetricKind::CpuUsage
         | MetricKind::GpuUsage
         | MetricKind::RamUsage
-        | MetricKind::VramUsage => "%",
+        | MetricKind::VramUsage
+        | MetricKind::SwapUsage
+        | MetricKind::DiskUsage => "%",
         MetricKind::CpuTemperature | MetricKind::GpuTemperature => "°C",
         MetricKind::CpuPower | MetricKind::GpuPower => "W",
+        MetricKind::CpuFrequency => "MHz",
         MetricKind::Fps => "FPS",
+        MetricKind::NetDown | MetricKind::NetUp => "MB/s",
+        MetricKind::ProcessCount => "",
     }
 }
 
@@ -192,8 +215,6 @@ pub struct PerformanceSettings {
     pub overlay_opacity: u8,
     /// `true` pinta las etiquetas de métricas en blanco en vez de su color.
     pub overlay_labels_white: bool,
-    /// `true` añade la hora local (`HH:MM`) al final de la superposición.
-    pub overlay_clock: bool,
 }
 
 impl Default for PerformanceSettings {
@@ -210,7 +231,6 @@ impl Default for PerformanceSettings {
             overlay_visible: METRIC_ORDER.to_vec(),
             overlay_opacity: OVERLAY_OPACITY_DEFAULT,
             overlay_labels_white: false,
-            overlay_clock: false,
         }
     }
 }
@@ -321,15 +341,6 @@ impl PerformanceSettings {
     pub fn set_overlay_labels_white(&mut self, white: bool) {
         self.overlay_labels_white = white;
     }
-
-    /// Alterna la hora local al final de la superposición.
-    pub fn toggle_overlay_clock(&mut self) {
-        self.overlay_clock = !self.overlay_clock;
-    }
-
-    pub fn set_overlay_clock(&mut self, enabled: bool) {
-        self.overlay_clock = enabled;
-    }
 }
 
 /// Envuelve un proveedor de métricas y decide cuándo muestrear según los ajustes.
@@ -410,7 +421,8 @@ impl Monitor {
     }
 }
 
-/// Valor listo para mostrar: `"42%"`, `"45°C"`, `"35.2 W"`, `"144 FPS"`, `"8.2 GB"` o `"N/D"`.
+/// Valor listo para mostrar: `"42%"`, `"45°C"`, `"35.2 W"`, `"3600 MHz"`, `"12.34 MB/s"`,
+/// `"312"`, `"144 FPS"`, `"8.2 GB"` o `"N/D"`.
 pub fn display_value(sample: &MetricSample) -> String {
     let Some(value) = sample.value.filter(|value| value.is_finite()) else {
         return NA.to_string();
@@ -420,8 +432,21 @@ pub fn display_value(sample: &MetricSample) -> String {
         "°C" => format!("{}°C", trim_number(value, 1)),
         "W" => format!("{} W", trim_number(value, 1)),
         "FPS" | "fps" => format!("{:.0} FPS", value.max(0.0)),
+        "MHz" => format!("{:.0} MHz", value.max(0.0)),
+        "MB/s" => format!("{} MB/s", format_mb_per_s(value)),
+        "" => format!("{:.0}", value.max(0.0)),
         "GB" | "MB" => format!("{} {}", trim_number(value, 1), sample.unit),
         other => format!("{} {}", trim_number(value, 1), other),
+    }
+}
+
+/// Número de una tasa en MB/s (sin unidad): dos decimales por debajo de 100 y uno desde ahí.
+pub(crate) fn format_mb_per_s(value: f32) -> String {
+    let value = value.max(0.0);
+    if value < 100.0 {
+        format!("{value:.2}")
+    } else {
+        format!("{value:.1}")
     }
 }
 
@@ -484,22 +509,11 @@ mod tests {
 
     #[test]
     fn ajustes_por_defecto() {
+        assert_eq!(METRIC_ORDER.as_slice(), MetricKind::ALL);
         let settings = PerformanceSettings::default();
         assert_eq!(settings.visible, METRIC_ORDER.to_vec());
-        assert_eq!(
-            settings.visible,
-            vec![
-                MetricKind::CpuUsage,
-                MetricKind::CpuTemperature,
-                MetricKind::CpuPower,
-                MetricKind::GpuUsage,
-                MetricKind::GpuTemperature,
-                MetricKind::GpuPower,
-                MetricKind::Fps,
-                MetricKind::RamUsage,
-                MetricKind::VramUsage,
-            ]
-        );
+        assert_eq!(metrics_visibles_por_defecto(), settings.visible);
+        assert_eq!(METRIC_ORDER.len(), 15);
         assert!(!settings.compact);
         assert_eq!(settings.refresh_ms, 1000);
         assert_eq!(settings.position, None);
@@ -510,7 +524,26 @@ mod tests {
         assert_eq!(settings.overlay_opacity, 88);
         assert_eq!(settings.overlay_opacity, OVERLAY_OPACITY_DEFAULT);
         assert!(!settings.overlay_labels_white);
-        assert!(!settings.overlay_clock);
+    }
+
+    fn metrics_visibles_por_defecto() -> Vec<MetricKind> {
+        vec![
+            MetricKind::CpuUsage,
+            MetricKind::CpuTemperature,
+            MetricKind::CpuPower,
+            MetricKind::CpuFrequency,
+            MetricKind::GpuUsage,
+            MetricKind::GpuTemperature,
+            MetricKind::GpuPower,
+            MetricKind::Fps,
+            MetricKind::RamUsage,
+            MetricKind::VramUsage,
+            MetricKind::SwapUsage,
+            MetricKind::DiskUsage,
+            MetricKind::NetDown,
+            MetricKind::NetUp,
+            MetricKind::ProcessCount,
+        ]
     }
 
     #[test]
@@ -523,36 +556,42 @@ mod tests {
         let loaded = PerformanceSettings::load(&path);
         assert_eq!(loaded.overlay_opacity, 88);
         assert!(!loaded.overlay_labels_white);
-        assert!(!loaded.overlay_clock);
 
         // Opacidad fuera de rango se acota; los booleanos se respetan.
         fs::write(
             &path,
-            r#"{"overlay_opacity": 5, "overlay_labels_white": true, "overlay_clock": true}"#,
+            r#"{"overlay_opacity": 5, "overlay_labels_white": true}"#,
         )
         .unwrap();
         let loaded = PerformanceSettings::load(&path);
         assert_eq!(loaded.overlay_opacity, OVERLAY_OPACITY_MIN);
         assert!(loaded.overlay_labels_white);
-        assert!(loaded.overlay_clock);
+
+        // El antiguo `overlay_clock` se ignora sin invalidar el archivo.
+        fs::write(
+            &path,
+            r#"{"overlay_labels_white": true, "overlay_clock": true}"#,
+        )
+        .unwrap();
+        let loaded = PerformanceSettings::load(&path);
+        assert!(loaded.overlay_labels_white);
+        assert!(!path.with_file_name("performance.json.bad").exists());
 
         fs::write(&path, r#"{"overlay_opacity": 250}"#).unwrap();
         let loaded = PerformanceSettings::load(&path);
         assert_eq!(loaded.overlay_opacity, OVERLAY_OPACITY_MAX);
         assert!(!loaded.overlay_labels_white);
-        assert!(!loaded.overlay_clock);
 
-        // Roundtrip completo con los nombres estables del JSON.
+        // Roundtrip completo con los nombres estables del JSON, sin resucitar el reloj.
         let mut settings = PerformanceSettings::default();
         settings.set_overlay_opacity(70);
         settings.toggle_overlay_labels_white();
-        settings.toggle_overlay_clock();
         settings.save(&path).unwrap();
         assert_eq!(PerformanceSettings::load(&path), settings);
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"overlay_opacity\": 70"));
         assert!(text.contains("\"overlay_labels_white\": true"));
-        assert!(text.contains("\"overlay_clock\": true"));
+        assert!(!text.contains("overlay_clock"));
     }
 
     #[test]
@@ -574,13 +613,6 @@ mod tests {
         assert!(!settings.overlay_labels_white);
         settings.set_overlay_labels_white(true);
         assert!(settings.overlay_labels_white);
-
-        settings.toggle_overlay_clock();
-        assert!(settings.overlay_clock);
-        settings.toggle_overlay_clock();
-        assert!(!settings.overlay_clock);
-        settings.set_overlay_clock(true);
-        assert!(settings.overlay_clock);
 
         // normalize corrige una opacidad manipulada fuera de rango.
         settings.overlay_opacity = 0;
@@ -726,7 +758,7 @@ mod tests {
 
         settings.toggle_metric(MetricKind::GpuUsage);
         assert!(!settings.is_visible(MetricKind::GpuUsage));
-        assert_eq!(settings.visible.len(), 8);
+        assert_eq!(settings.visible.len(), METRIC_ORDER.len() - 1);
 
         settings.toggle_metric(MetricKind::GpuUsage);
         assert!(settings.is_visible(MetricKind::GpuUsage));
@@ -796,12 +828,60 @@ mod tests {
             let key = metric_key(kind);
             assert_eq!(metric_from_key(key), Some(kind));
             assert!(metric_label_key(kind).starts_with("performance.metric."));
-            assert!(!default_unit(kind).is_empty());
+            if kind == MetricKind::ProcessCount {
+                // Los procesos no llevan unidad visible.
+                assert_eq!(default_unit(kind), "");
+            } else {
+                assert!(!default_unit(kind).is_empty());
+            }
         }
         assert_eq!(metric_from_key("desconocida"), None);
         assert_eq!(metric_key(MetricKind::CpuUsage), "cpu_usage");
         assert_eq!(metric_key(MetricKind::Fps), "fps");
         assert_eq!(metric_key(MetricKind::VramUsage), "vram_usage");
+        for (kind, key, label_key, unit) in [
+            (
+                MetricKind::CpuFrequency,
+                "cpu_frequency",
+                "performance.metric.cpu_frequency",
+                "MHz",
+            ),
+            (
+                MetricKind::SwapUsage,
+                "swap_usage",
+                "performance.metric.swap_usage",
+                "%",
+            ),
+            (
+                MetricKind::DiskUsage,
+                "disk_usage",
+                "performance.metric.disk_usage",
+                "%",
+            ),
+            (
+                MetricKind::NetDown,
+                "net_down",
+                "performance.metric.net_down",
+                "MB/s",
+            ),
+            (
+                MetricKind::NetUp,
+                "net_up",
+                "performance.metric.net_up",
+                "MB/s",
+            ),
+            (
+                MetricKind::ProcessCount,
+                "process_count",
+                "performance.metric.process_count",
+                "",
+            ),
+        ] {
+            assert_eq!(metric_key(kind), key);
+            assert_eq!(metric_from_key(key), Some(kind));
+            assert_eq!(metric_label_key(kind), label_key);
+            assert_eq!(default_unit(kind), unit);
+        }
     }
 
     #[test]
@@ -919,7 +999,7 @@ mod tests {
         monitor.resume();
         assert!(!monitor.is_paused());
         assert!(monitor.tick(5000));
-        assert!(monitor.sample().len() == 9);
+        assert!(monitor.sample().len() == METRIC_ORDER.len());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -944,12 +1024,18 @@ mod tests {
             vec![
                 MetricKind::CpuUsage,
                 MetricKind::CpuPower,
+                MetricKind::CpuFrequency,
                 MetricKind::GpuUsage,
                 MetricKind::GpuTemperature,
                 MetricKind::GpuPower,
                 MetricKind::Fps,
                 MetricKind::RamUsage,
                 MetricKind::VramUsage,
+                MetricKind::SwapUsage,
+                MetricKind::DiskUsage,
+                MetricKind::NetDown,
+                MetricKind::NetUp,
+                MetricKind::ProcessCount,
             ]
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -958,6 +1044,8 @@ mod tests {
         assert_eq!(by_kind(MetricKind::CpuUsage).value, Some(25.5));
         assert_eq!(by_kind(MetricKind::CpuPower).value, None);
         assert_eq!(by_kind(MetricKind::CpuPower).unit, "W");
+        assert_eq!(by_kind(MetricKind::CpuFrequency).value, None);
+        assert_eq!(by_kind(MetricKind::CpuFrequency).unit, "MHz");
         assert_eq!(by_kind(MetricKind::GpuUsage).value, Some(40.0));
         assert_eq!(by_kind(MetricKind::VramUsage).value, None);
         assert_eq!(by_kind(MetricKind::VramUsage).unit, "%");
@@ -969,6 +1057,19 @@ mod tests {
         assert_eq!(fps.value, None);
         assert_eq!(fps.unit, "FPS");
         assert_eq!(display_value(fps), "N/D");
+        // Las nuevas ausentes se rellenan con su unidad por defecto.
+        for (kind, unit) in [
+            (MetricKind::SwapUsage, "%"),
+            (MetricKind::DiskUsage, "%"),
+            (MetricKind::NetDown, "MB/s"),
+            (MetricKind::NetUp, "MB/s"),
+            (MetricKind::ProcessCount, ""),
+        ] {
+            let sample = by_kind(kind);
+            assert_eq!(sample.value, None, "{kind:?}");
+            assert_eq!(sample.unit, unit, "{kind:?}");
+            assert_eq!(display_value(sample), "N/D");
+        }
     }
 
     #[test]
@@ -1017,8 +1118,23 @@ mod tests {
         assert_eq!(sample(Some(8.24), "GB"), "8.2 GB");
         assert_eq!(sample(Some(512.0), "MB"), "512 MB");
         assert_eq!(sample(Some(-0.01), "%"), "0%");
+        // Nuevas unidades: MHz, MB/s (dos decimales bajo 100, uno desde 100) y procesos sin unidad.
+        assert_eq!(sample(Some(3599.6), "MHz"), "3600 MHz");
+        assert_eq!(sample(Some(3400.0), "MHz"), "3400 MHz");
+        assert_eq!(sample(Some(0.0), "MHz"), "0 MHz");
+        assert_eq!(sample(Some(0.845), "MB/s"), "0.85 MB/s");
+        assert_eq!(sample(Some(12.3), "MB/s"), "12.30 MB/s");
+        assert_eq!(sample(Some(99.999), "MB/s"), "100.00 MB/s");
+        assert_eq!(sample(Some(100.0), "MB/s"), "100.0 MB/s");
+        assert_eq!(sample(Some(123.45), "MB/s"), "123.4 MB/s");
+        assert_eq!(sample(Some(-1.0), "MB/s"), "0.00 MB/s");
+        assert_eq!(sample(Some(312.0), ""), "312");
+        assert_eq!(sample(Some(312.7), ""), "313");
+        assert_eq!(sample(Some(-3.0), ""), "0");
         assert_eq!(sample(None, "%"), "N/D");
         assert_eq!(sample(Some(f32::NAN), "%"), "N/D");
         assert_eq!(sample(Some(f32::INFINITY), "W"), "N/D");
+        assert_eq!(sample(Some(f32::NAN), "MB/s"), "N/D");
+        assert_eq!(sample(None, ""), "N/D");
     }
 }

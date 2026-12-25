@@ -117,7 +117,8 @@ impl Tool for DateCalc {
                 vec![
                     ToolField::new("date", FieldKind::Text, "tools.calc.dates.field.date")
                         .required()
-                        .placeholder("tools.calc.dates.field.date.placeholder"),
+                        .placeholder("tools.calc.dates.field.date.placeholder")
+                        .hint("tools.calc.dates.hint.date"),
                     ToolField::new(
                         "operation",
                         FieldKind::Choice(DATE_OPS),
@@ -283,10 +284,12 @@ impl Tool for DateDiff {
                 vec![
                     ToolField::new("start", FieldKind::Text, "tools.calc.date_diff.field.start")
                         .required()
-                        .placeholder("tools.calc.date_diff.field.start.placeholder"),
+                        .placeholder("tools.calc.date_diff.field.start.placeholder")
+                        .hint("tools.calc.date_diff.hint.start"),
                     ToolField::new("end", FieldKind::Text, "tools.calc.date_diff.field.end")
                         .required()
-                        .placeholder("tools.calc.date_diff.field.end.placeholder"),
+                        .placeholder("tools.calc.date_diff.field.end.placeholder")
+                        .hint("tools.calc.date_diff.hint.end"),
                 ]
             }),
             custom_view: false,
@@ -616,7 +619,7 @@ impl Tool for TimeFormatConvert {
                     ToolField::new("time", FieldKind::Text, "tools.calc.time_format.field.time")
                         .required()
                         .placeholder("tools.calc.time_format.field.time.placeholder")
-                        .hint("tools.calc.time_format.field.time.hint"),
+                        .hint("tools.calc.time_format.hint.time"),
                 ]
             }),
             custom_view: false,

@@ -854,6 +854,7 @@ mod tests {
     fn md_keys() -> BTreeSet<String> {
         include_str!("../../I18N_NEW_IMAGE.md")
             .lines()
+            .chain(include_str!("../../I18N_NEW_UX.md").lines())
             .filter_map(|line| line.split_once('='))
             .map(|(key, _)| key.trim().to_string())
             .filter(|key| !key.is_empty() && !key.starts_with('#'))
@@ -891,15 +892,22 @@ mod tests {
                     format!("tools.{}.field.{}", descriptor.id, field.key)
                 );
                 if let Some(hint) = field.hint_key {
-                    assert_eq!(
-                        hint,
-                        format!("tools.{}.field.{}.hint", descriptor.id, field.key)
+                    assert!(
+                        crate::field_aux_key_matches(hint, descriptor.id, field.key, "hint"),
+                        "hint fuera de nomenclatura en {}: {hint}",
+                        descriptor.id
                     );
                 }
                 if let Some(placeholder) = field.placeholder_key {
-                    assert_eq!(
-                        placeholder,
-                        format!("tools.{}.field.{}.placeholder", descriptor.id, field.key)
+                    assert!(
+                        crate::field_aux_key_matches(
+                            placeholder,
+                            descriptor.id,
+                            field.key,
+                            "placeholder"
+                        ),
+                        "placeholder fuera de nomenclatura en {}: {placeholder}",
+                        descriptor.id
                     );
                 }
                 if let FieldKind::Choice(choices) = field.kind {
@@ -962,7 +970,10 @@ mod tests {
         required.extend(RUNTIME_KEYS.iter().map(|key| (*key).to_string()));
         let missing: Vec<&String> = required.difference(&documented).collect();
         assert!(missing.is_empty(), "claves sin documentar: {missing:?}");
-        for line in include_str!("../../I18N_NEW_IMAGE.md").lines() {
+        for line in include_str!("../../I18N_NEW_IMAGE.md")
+            .lines()
+            .chain(include_str!("../../I18N_NEW_UX.md").lines())
+        {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };

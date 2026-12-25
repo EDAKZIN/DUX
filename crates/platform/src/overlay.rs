@@ -27,6 +27,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_SHIFT,
 };
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWL_EXSTYLE, GWLP_USERDATA, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
@@ -34,11 +35,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, Result, w};
 
@@ -56,7 +57,7 @@ pub const WM_APP_TASKS: u32 = WM_APP + 4;
 const TOP_MARGIN: f32 = 8.0;
 
 /// Sucesos que la ventana entrega al manejador de la app.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// Toca redibujar (primer fotograma, exposición, cambio de tamaño...).
     Paint,
@@ -92,6 +93,8 @@ pub enum Event {
     Tasks,
     /// Cambió la apariencia del sistema (tema claro/oscuro).
     ThemeChanged,
+    /// El usuario soltó archivos sobre la ventana; rutas en orden de arrastre.
+    DropFiles(Vec<String>),
 }
 
 /// Despierta la ventana overlay desde cualquier hilo.
@@ -134,6 +137,27 @@ fn char_from_wparam(code: u32) -> Option<char> {
     } else {
         None
     }
+}
+
+/// Lee las rutas de un `HDROP` (lista terminada en doble nulo, UTF-16) sin liberarlo.
+unsafe fn dropped_paths(hdrop: HDROP) -> Vec<String> {
+    // Con 0xFFFFFFFF devuelve el número de archivos, sin tocar el búfer.
+    let count = unsafe { DragQueryFileW(hdrop, 0xFFFF_FFFF, None) };
+    let mut paths = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let len = unsafe { DragQueryFileW(hdrop, index, None) };
+        if len == 0 {
+            continue;
+        }
+        let mut buffer = vec![0u16; len as usize + 1];
+        // Con tamaño de búfer, DragQueryFileW copia la ruta y devuelve su longitud.
+        let written = unsafe { DragQueryFileW(hdrop, index, Some(&mut buffer)) };
+        if written > 0 {
+            buffer.truncate(written as usize);
+            paths.push(String::from_utf16_lossy(&buffer));
+        }
+    }
+    paths
 }
 
 /// Datos que el WNDPROC necesita; se apunta aquí desde `GWLP_USERDATA`.
@@ -202,6 +226,8 @@ impl Overlay {
                 Some(instance.into()),
                 None,
             )?;
+            // Acepta archivos arrastrados desde Explorer aunque la ventana no se active.
+            DragAcceptFiles(hwnd, true);
             let device = Arc::new(Device::new()?);
             let overlay = match Self::attach(hwnd, device) {
                 Ok(overlay) => overlay,
@@ -585,6 +611,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_RBUTTONUP => {
             state.push(Event::ContextMenu);
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
+            let paths = unsafe { dropped_paths(hdrop) };
+            unsafe {
+                DragFinish(hdrop);
+            }
+            if !paths.is_empty() {
+                state.push(Event::DropFiles(paths));
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {

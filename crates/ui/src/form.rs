@@ -4,7 +4,12 @@
 //! idioma: todas las etiquetas visibles se piden a la closure `labels` que recibe `draw`,
 //! que devuelve el texto ya traducido para una clave i18n. Además de las claves de
 //! `ToolField` (`label_key`, `hint_key`, `placeholder_key`, `Choice::label_key`), el
-//! formulario usa [`KEY_BROWSE`] y [`KEY_CHOOSE`].
+//! formulario usa las claves `ui.form.*` de este módulo (ver [`KEY_CHOOSE`] y siguientes).
+//!
+//! Los campos de ruta (`File`/`Files`/`Folder`/`SaveFile`) son una tarjeta con icono,
+//! nombre y carpeta, un botón pill «Elegir…» y un botón × para vaciarlos. Los campos
+//! multilínea llevan un botón «Pegar» en la esquina superior derecha que lee el
+//! portapapeles del sistema.
 //!
 //! Integración con el bucle de mensajes de la ventana:
 //! - `WM_KEYDOWN` -> [`FormState::key`] (código virtual Win32; las constantes `VK_*` de
@@ -18,8 +23,10 @@
 //!   campo de texto enfocado.
 //! - Parpadeo del cursor: alternar [`FormState::set_blink`] con un temporizador y redibujar.
 //!
-//! Las regiones de hit-test se registran con [`FORM_FIELD`] (`extra = índice del campo`)
-//! y [`FORM_OPTION`] (`extra = índice * FORM_OPTION_STRIDE + índice de opción`).
+//! Las regiones de hit-test se registran con [`FORM_FIELD`] (`extra = índice del campo`),
+//! [`FORM_OPTION`] (`extra = índice * FORM_OPTION_STRIDE + índice de opción`),
+//! [`FORM_CLEAR_FIELD`] (`extra = índice del campo`) y [`FORM_PASTE`] (`extra = índice del
+//! campo`).
 
 use dux_contracts::tool::{Choice, FieldKind, ToolDescriptor, ToolField, ToolInput};
 use windows::core::Result;
@@ -32,13 +39,32 @@ use crate::theme::{Rgba, Theme};
 pub const FORM_FIELD: &str = "form.field";
 /// Id de región de una opción de `Choice` (segmentada o desplegable).
 pub const FORM_OPTION: &str = "form.option";
+/// Id de región del botón × de un campo de ruta; `extra` es el índice del campo.
+pub const FORM_CLEAR_FIELD: &str = "form.clear";
+/// Id de región del botón «Pegar» de un campo multilínea; `extra` es el índice del campo.
+pub const FORM_PASTE: &str = "form.paste";
 /// Separación entre campo y opción en `extra`: `campo * FORM_OPTION_STRIDE + opción`.
 pub const FORM_OPTION_STRIDE: u64 = 1000;
 
-/// Clave i18n del botón de explorar de los campos de ruta.
+/// Clave i18n del antiguo botón de explorar; se conserva por compatibilidad pero ya no se
+/// dibuja (el botón pill usa [`KEY_CHOOSE`]).
 pub const KEY_BROWSE: &str = "ui.form.browse";
-/// Clave i18n del texto de reemplazo cuando un campo de ruta no tiene placeholder propio.
+/// Clave i18n del texto del botón pill «Elegir…» de los campos de ruta.
 pub const KEY_CHOOSE: &str = "ui.form.choose";
+/// Placeholder de un campo `File` vacío: «Elegir archivo…».
+pub const KEY_CHOOSE_FILE: &str = "ui.form.choose_file";
+/// Placeholder de un campo `Files` vacío: «Elegir archivos…».
+pub const KEY_CHOOSE_FILES: &str = "ui.form.choose_files";
+/// Placeholder de un campo `Folder` vacío: «Elegir carpeta…».
+pub const KEY_CHOOSE_FOLDER: &str = "ui.form.choose_folder";
+/// Placeholder de un campo `SaveFile` vacío: «Guardar como…».
+pub const KEY_SAVE_AS: &str = "ui.form.save_as";
+/// Texto del botón «Pegar» de los campos multilínea.
+pub const KEY_PASTE: &str = "ui.form.paste";
+/// Texto «1 archivo» del resumen de un campo `Files` con una ruta.
+pub const KEY_FILE_ONE: &str = "ui.form.file_one";
+/// Texto «archivos» del resumen de un campo `Files` con varias rutas.
+pub const KEY_FILES: &str = "ui.form.files";
 
 pub const VK_BACK: u32 = 0x08;
 pub const VK_TAB: u32 = 0x09;
@@ -68,8 +94,6 @@ const OPTION_H: f32 = 32.0;
 const DROPDOWN_GAP: f32 = 4.0;
 /// Máximo de opciones que se dibujan como control segmentado; a partir de ahí, desplegable.
 const SEGMENTED_MAX: usize = 4;
-const BROWSE_W: f32 = 88.0;
-const BROWSE_GAP: f32 = 8.0;
 const WHEEL_STEP: f32 = 56.0;
 const TEXT_PAD: f32 = 10.0;
 const LABEL_SIZE: f32 = 13.0;
@@ -77,6 +101,34 @@ const HINT_SIZE: f32 = 11.5;
 const VALUE_SIZE: f32 = 13.5;
 const BUTTON_SIZE: f32 = 12.5;
 const OPTION_ACTIVE_ALPHA: u8 = 56;
+
+// Geometría de los campos de ruta y del botón de pegar.
+const PATH_RADIUS: f32 = 10.0;
+const PATH_ICON_X: f32 = 11.0;
+const PATH_ICON_SIZE: f32 = 16.0;
+const PATH_TEXT_X: f32 = 36.0;
+const PATH_TEXT_GAP: f32 = 8.0;
+const PATH_RIGHT_MARGIN: f32 = 6.0;
+const PATH_PICK_W: f32 = 82.0;
+const PATH_PICK_H: f32 = 26.0;
+const PATH_CLEAR_W: f32 = 24.0;
+const PATH_CLEAR_GAP: f32 = 4.0;
+const PATH_MIN_PICK_W: f32 = 150.0;
+const PATH_MIN_CLEAR_W: f32 = 196.0;
+const PATH_TITLE_SIZE: f32 = 13.0;
+const PATH_SUB_SIZE: f32 = 10.5;
+const PATH_EMPTY_SIZE: f32 = 12.5;
+const PATH_CLEAR_GLYPH: &str = "\u{E711}";
+const PATH_FILE_GLYPH: &str = "\u{E8A5}";
+const PATH_FOLDER_GLYPH: &str = "\u{E8B7}";
+const PATH_SAVE_GLYPH: &str = "\u{E74E}";
+const PATH_PICK_GLYPH: &str = "\u{E8E5}";
+const PASTE_GLYPH: &str = "\u{E77F}";
+const PASTE_W: f32 = 78.0;
+const PASTE_H: f32 = 24.0;
+const PASTE_INSET: f32 = 8.0;
+const PASTE_MIN_W: f32 = 150.0;
+const PASTE_GAP: f32 = 14.0;
 
 /// Diálogo que debe abrir la app al elegir una ruta.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +144,8 @@ pub enum PickKind {
 pub enum FormAction {
     /// Un campo de ruta pidió su diálogo: `field` es la clave del campo en el descriptor.
     PickPath { field: &'static str, kind: PickKind },
+    /// El botón × de un campo de ruta pidió vaciarlo: la app debe fijar `""` en `field`.
+    ClearField { field: &'static str },
     /// Reservado para un futuro envío con Enter; hoy el formulario no lo emite.
     Submit,
 }
@@ -272,7 +326,13 @@ impl FormState {
     /// Recalcula regiones, alto de contenido y límites de scroll sin dibujar.
     pub fn layout_hits(&mut self, desc: &ToolDescriptor, area: Rect) {
         let (boxes, _, _) = self.refresh_layout(desc, area);
-        self.hits = HitMap::new(compute_hits(desc, &boxes, area, self.open_choice));
+        self.hits = HitMap::new(compute_hits(
+            desc,
+            &boxes,
+            area,
+            self.open_choice,
+            &self.fields,
+        ));
     }
 
     fn refresh_layout(&mut self, desc: &ToolDescriptor, area: Rect) -> (Vec<FieldBox>, f32, f32) {
@@ -304,7 +364,7 @@ impl FormState {
             return Ok(());
         }
         let (boxes, content_h, max_scroll) = self.refresh_layout(desc, area);
-        let hits = compute_hits(desc, &boxes, area, self.open_choice);
+        let hits = compute_hits(desc, &boxes, area, self.open_choice, &self.fields);
         let mut open_dropdown: Option<(usize, Rect)> = None;
 
         painter.push_clip(area);
@@ -336,7 +396,10 @@ impl FormState {
             }
             let focused = self.focus == Some(index);
             let control_rect = field_box.control;
-            let placeholder = field.placeholder_key.map(labels);
+            let placeholder = match field.placeholder_key {
+                Some(key) => Some(labels(key)),
+                None => placeholder_key_for(field.kind).map(labels),
+            };
             let placeholder = placeholder.as_deref();
             let state = &mut self.fields[index];
             match (field.kind, &mut state.control) {
@@ -351,6 +414,10 @@ impl FormState {
                     )?;
                 }
                 (FieldKind::Multiline, Control::Area(area_edit)) => {
+                    // El botón Pegar ocupa la esquina superior derecha; la primera línea le
+                    // reserva su ancho para no quedar tapada.
+                    let paste = paste_button_rect(control_rect);
+                    area_edit.top_right_inset = paste.map_or(0.0, |rect| rect.w + PASTE_GAP);
                     area_edit.draw(
                         painter,
                         theme,
@@ -359,6 +426,11 @@ impl FormState {
                         focused,
                         placeholder,
                     )?;
+                    area_edit.top_right_inset = 0.0;
+                    if let Some(rect) = paste {
+                        let paste_label = labels(KEY_PASTE);
+                        draw_paste_button(painter, theme, rect, &paste_label, focused)?;
+                    }
                 }
                 (FieldKind::Bool, Control::Bool(on)) => {
                     draw_switch(painter, theme, control_rect, *on)?;
@@ -378,20 +450,25 @@ impl FormState {
                     }
                 }
                 (
-                    FieldKind::File(_)
+                    kind @ (FieldKind::File(_)
                     | FieldKind::Files(_)
                     | FieldKind::Folder
-                    | FieldKind::SaveFile(_),
+                    | FieldKind::SaveFile(_)),
                     Control::Path(path),
                 ) => {
-                    let browse = labels(KEY_BROWSE);
+                    let pick = labels(KEY_CHOOSE);
+                    let one = labels(KEY_FILE_ONE);
+                    let many = labels(KEY_FILES);
                     draw_path(
                         painter,
                         theme,
                         control_rect,
                         path,
+                        kind,
                         placeholder,
-                        &browse,
+                        &pick,
+                        &one,
+                        &many,
                         focused,
                     )?;
                 }
@@ -441,6 +518,9 @@ impl FormState {
     /// - `Choice` segmentado: la opción pulsada se selecciona; el resto del control enfoca.
     /// - `Choice` desplegable: el control abre/cierra la lista; una opción la selecciona.
     /// - `File`/`Files`/`Folder`/`SaveFile`: enfoca y devuelve `PickPath`.
+    /// - Botón × de una ruta: enfoca y devuelve `ClearField` (la app limpia el valor).
+    /// - Botón «Pegar» de un multilínea: enfoca, pega el portapapeles del sistema y devuelve
+    ///   `None`.
     /// - Texto/número: enfoca. Un clic fuera cierra el desplegable y quita el foco.
     pub fn click(&mut self, x: f32, y: f32) -> Option<FormAction> {
         let Some(region) = self.hits.hit_region(x, y) else {
@@ -448,6 +528,29 @@ impl FormState {
             self.focus = None;
             return None;
         };
+        if region.id == FORM_CLEAR_FIELD {
+            let index = region.extra as usize;
+            let state = self.fields.get(index)?;
+            if !is_path_kind(state.kind) {
+                return None;
+            }
+            self.focus = Some(index);
+            self.open_choice = None;
+            return Some(FormAction::ClearField { field: state.key });
+        }
+        if region.id == FORM_PASTE {
+            let index = region.extra as usize;
+            let state = self.fields.get(index)?;
+            if !matches!(state.kind, FieldKind::Multiline) {
+                return None;
+            }
+            self.focus = Some(index);
+            self.open_choice = None;
+            if let Some(text) = dux_platform::clipboard::get_text() {
+                self.paste(&text);
+            }
+            return None;
+        }
         if region.id == FORM_OPTION {
             let field_index = (region.extra / FORM_OPTION_STRIDE) as usize;
             let option_index = (region.extra % FORM_OPTION_STRIDE) as usize;
@@ -811,13 +914,15 @@ fn clip_to_area(rect: Rect, area: Rect) -> Option<Rect> {
     (bottom > top && rect.w > 0.0).then(|| Rect::new(rect.x, top, rect.w, bottom - top))
 }
 
-/// Regiones de la vista: campos, celdas segmentadas y, si está abierto, opciones del desplegable.
-/// Todas se recortan al área del formulario para que un clic fuera no alcance controles ocultos.
+/// Regiones de la vista: campos, celdas segmentadas, botón × de rutas con valor, botón
+/// «Pegar» de multilínea y, si está abierto, opciones del desplegable. Todas se recortan al
+/// área del formulario para que un clic fuera no alcance controles ocultos.
 fn compute_hits(
     desc: &ToolDescriptor,
     boxes: &[FieldBox],
     area: Rect,
     open_choice: Option<usize>,
+    fields: &[FieldState],
 ) -> Vec<Region> {
     let mut hits = Vec::new();
     for (index, field) in desc.fields.iter().enumerate() {
@@ -828,6 +933,30 @@ fn compute_hits(
         if let Some(rect) = clip_to_area(control, area) {
             hits.push(Region {
                 id: FORM_FIELD,
+                rect,
+                extra: index as u64,
+            });
+        }
+        // El × de una ruta se registra después del campo para ganarle en el hit-test.
+        if let Some(state) = fields.get(index)
+            && let Control::Path(path) = &state.control
+            && is_path_kind(field.kind)
+            && !path_lines(path).is_empty()
+            && let Some(clear) = path_clear_rect(control)
+            && let Some(rect) = clip_to_area(clear, area)
+        {
+            hits.push(Region {
+                id: FORM_CLEAR_FIELD,
+                rect,
+                extra: index as u64,
+            });
+        }
+        if matches!(field.kind, FieldKind::Multiline)
+            && let Some(paste) = paste_button_rect(control)
+            && let Some(rect) = clip_to_area(paste, area)
+        {
+            hits.push(Region {
+                id: FORM_PASTE,
                 rect,
                 extra: index as u64,
             });
@@ -984,74 +1113,326 @@ fn draw_combo(
     Ok(())
 }
 
-fn draw_path(
+/// Verdadero para los tipos de campo que representan una ruta del sistema de archivos.
+fn is_path_kind(kind: FieldKind) -> bool {
+    matches!(
+        kind,
+        FieldKind::File(_) | FieldKind::Files(_) | FieldKind::Folder | FieldKind::SaveFile(_)
+    )
+}
+
+/// Clave del placeholder por defecto de un campo de ruta vacío.
+fn placeholder_key_for(kind: FieldKind) -> Option<&'static str> {
+    match kind {
+        FieldKind::File(_) => Some(KEY_CHOOSE_FILE),
+        FieldKind::Files(_) => Some(KEY_CHOOSE_FILES),
+        FieldKind::Folder => Some(KEY_CHOOSE_FOLDER),
+        FieldKind::SaveFile(_) => Some(KEY_SAVE_AS),
+        _ => None,
+    }
+}
+
+/// Líneas no vacías de un valor de ruta (`Files` usa una ruta por línea).
+fn path_lines(value: &str) -> Vec<&str> {
+    value
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// Separa una ruta en `(nombre, carpeta padre)`; admite `\` y `/`. Para la raíz o una
+/// ruta sin nombre devuelve la ruta recortada como nombre y padre vacío.
+fn split_path(path: &str) -> (&str, &str) {
+    let trimmed = path.trim();
+    let cut = trimmed.trim_end_matches(['\\', '/']);
+    if cut.is_empty() {
+        return (trimmed, "");
+    }
+    match cut.rfind(['\\', '/']) {
+        Some(index) => {
+            let name = cut[index + 1..].trim();
+            if name.is_empty() {
+                (cut, "")
+            } else {
+                (name, cut[..index].trim_end_matches(['\\', '/']))
+            }
+        }
+        None => (cut, ""),
+    }
+}
+
+/// Texto «1 archivo» o «N archivos» según la cuenta.
+fn files_count_label(count: usize, one: &str, many: &str) -> String {
+    if count == 1 {
+        one.to_string()
+    } else {
+        format!("{count} {many}")
+    }
+}
+
+/// Resumen visible de un campo de ruta: línea principal y línea secundaria (vacía si no
+/// hay carpeta). En `Files` con varias rutas: «N archivos» y el primer nombre con «…».
+fn path_summary(value: &str, kind: FieldKind, one: &str, many: &str) -> Option<(String, String)> {
+    let lines = path_lines(value);
+    let first = *lines.first()?;
+    let (name, parent) = split_path(first);
+    if matches!(kind, FieldKind::Files(_)) && lines.len() > 1 {
+        Some((
+            files_count_label(lines.len(), one, many),
+            format!("{name}…"),
+        ))
+    } else {
+        Some((name.to_string(), parent.to_string()))
+    }
+}
+
+/// Rect del pill «Elegir…» dentro del control; en campos muy estrechos no se dibuja.
+fn path_pick_rect(control: Rect) -> Option<Rect> {
+    if control.w < PATH_MIN_PICK_W {
+        return None;
+    }
+    Some(Rect::new(
+        control.x + control.w - PATH_RIGHT_MARGIN - PATH_PICK_W,
+        control.y + (control.h - PATH_PICK_H) / 2.0,
+        PATH_PICK_W,
+        PATH_PICK_H,
+    ))
+}
+
+/// Rect del botón × (24×24) a la izquierda del pill cuando cabe.
+fn path_clear_rect(control: Rect) -> Option<Rect> {
+    if control.w < PATH_MIN_CLEAR_W {
+        return None;
+    }
+    let pick = path_pick_rect(control)?;
+    Some(Rect::new(
+        pick.x - PATH_CLEAR_GAP - PATH_CLEAR_W,
+        control.y + (control.h - PATH_CLEAR_W) / 2.0,
+        PATH_CLEAR_W,
+        PATH_CLEAR_W,
+    ))
+}
+
+/// Rect del botón «Pegar» en la esquina superior derecha del campo multilínea.
+fn paste_button_rect(control: Rect) -> Option<Rect> {
+    if control.w < PASTE_MIN_W || control.h < PASTE_H + PASTE_INSET * 2.0 {
+        return None;
+    }
+    Some(Rect::new(
+        control.x + control.w - PASTE_INSET - PASTE_W,
+        control.y + PASTE_INSET,
+        PASTE_W,
+        PASTE_H,
+    ))
+}
+
+/// Recorta `text` para que quepa en `max_width` conservando el inicio y añadiendo «…».
+fn fit_start(painter: &Painter<'_>, text: &str, size: f32, weight: u16, max_width: f32) -> String {
+    if max_width <= 0.0 || painter.measure_text(text, size, weight) <= max_width {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut low, mut high) = (0usize, chars.len());
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        if painter.measure_text(&candidate, size, weight) <= max_width {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let mut fitted: String = chars[..low].iter().collect();
+    fitted.push('…');
+    fitted
+}
+
+/// Recorta `text` conservando el final (útil para rutas) y anteponiendo «…».
+fn fit_end(painter: &Painter<'_>, text: &str, size: f32, weight: u16, max_width: f32) -> String {
+    if max_width <= 0.0 || painter.measure_text(text, size, weight) <= max_width {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut low, mut high) = (0usize, chars.len());
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let mut candidate = String::from("…");
+        candidate.extend(&chars[chars.len() - mid..]);
+        if painter.measure_text(&candidate, size, weight) <= max_width {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let mut fitted = String::from("…");
+    if low > 0 {
+        fitted.extend(&chars[chars.len() - low..]);
+    }
+    fitted
+}
+
+/// Dibuja el botón pill «Pegar» superpuesto en la esquina superior derecha.
+fn draw_paste_button(
     painter: &mut Painter<'_>,
     theme: &Theme,
-    control: Rect,
-    value: &str,
-    placeholder: Option<&str>,
-    browse: &str,
+    rect: Rect,
+    label: &str,
     focused: bool,
 ) -> Result<()> {
-    if control.w <= 0.0 || control.h <= 0.0 {
-        return Ok(());
-    }
-    let show_button = control.w >= BROWSE_W + 72.0;
-    let box_w = if show_button {
-        (control.w - BROWSE_W - BROWSE_GAP).max(0.0)
-    } else {
-        control.w
-    };
-    let value_box = Rect::new(control.x, control.y, box_w, control.h);
-    draw_field_box(painter, theme, value_box, focused)?;
-    let (text, color) = if value.trim().is_empty() {
-        let shown = placeholder
-            .filter(|text| !text.is_empty())
-            .unwrap_or(browse);
-        (shown.to_string(), theme.muted)
-    } else {
-        (display_path_value(value), theme.text)
-    };
-    let inner_w = (box_w - 2.0 - TEXT_PAD * 2.0).max(0.0);
-    if inner_w > 0.0 && !text.is_empty() {
+    let radius = rect.h / 2.0;
+    painter.rounded_rect(rect, radius, theme.glass_strong)?;
+    painter.round_rect_stroke(
+        rect,
+        radius,
+        1.0,
+        if focused {
+            theme.accent.with_alpha(120)
+        } else {
+            theme.border
+        },
+    )?;
+    painter.icon(
+        PASTE_GLYPH,
+        Rect::new(rect.x + 8.0, rect.y, 12.0, rect.h),
+        11.0,
+        theme.muted,
+        Align::Left,
+    )?;
+    let text_x = rect.x + 23.0;
+    let text_w = (rect.w - 23.0 - 7.0).max(0.0);
+    if text_w > 0.0 {
+        let fitted = fit_start(painter, label, 11.5, 600, text_w);
         painter.text(
-            &text,
-            Rect::new(
-                value_box.x + 1.0 + TEXT_PAD,
-                value_box.y + 1.0,
-                inner_w,
-                (value_box.h - 2.0).max(0.0),
-            ),
-            TextStyle::new(VALUE_SIZE, 400, color, Align::Left),
-        )?;
-    }
-    if show_button {
-        let button = Rect::new(
-            control.x + control.w - BROWSE_W,
-            control.y,
-            BROWSE_W,
-            control.h,
-        );
-        let fill = if focused { theme.accent } else { theme.track };
-        painter.rounded_rect(button, 8.0, fill)?;
-        let color = if focused { theme.on_accent } else { theme.text };
-        painter.text(
-            browse,
-            button,
-            TextStyle::new(BUTTON_SIZE, 600, color, Align::Center),
+            &fitted,
+            Rect::new(text_x, rect.y, text_w, rect.h),
+            TextStyle::new(11.5, 600, theme.text, Align::Left),
         )?;
     }
     Ok(())
 }
 
-/// Valor visible de una ruta o lista de rutas: cada línea se separa con `, `.
-fn display_path_value(value: &str) -> String {
-    let lines: Vec<&str> = value
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    lines.join(", ")
+/// Campo de ruta: tarjeta con icono, nombre y carpeta (o placeholder), pill «Elegir…» y ×.
+#[allow(clippy::too_many_arguments)]
+fn draw_path(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    control: Rect,
+    value: &str,
+    kind: FieldKind,
+    placeholder: Option<&str>,
+    pick_label: &str,
+    one_label: &str,
+    many_label: &str,
+    focused: bool,
+) -> Result<()> {
+    if control.w <= 0.0 || control.h <= 0.0 {
+        return Ok(());
+    }
+    painter.rounded_rect(control, PATH_RADIUS, theme.card)?;
+    let (stroke, border_color) = if focused {
+        (1.5, theme.accent)
+    } else {
+        (1.0, theme.line)
+    };
+    painter.round_rect_stroke(control, PATH_RADIUS, stroke, border_color)?;
+
+    let summary = path_summary(value, kind, one_label, many_label);
+    let has_value = summary.is_some();
+    let pick = path_pick_rect(control);
+    let clear = if has_value {
+        path_clear_rect(control)
+    } else {
+        None
+    };
+
+    // Icono del tipo de campo a la izquierda.
+    let glyph = match kind {
+        FieldKind::Folder | FieldKind::Files(_) => PATH_FOLDER_GLYPH,
+        FieldKind::SaveFile(_) => PATH_SAVE_GLYPH,
+        _ => PATH_FILE_GLYPH,
+    };
+    painter.icon(
+        glyph,
+        Rect::new(control.x + PATH_ICON_X, control.y, 16.0, control.h),
+        PATH_ICON_SIZE,
+        if has_value { theme.text } else { theme.muted },
+        Align::Left,
+    )?;
+
+    let text_x = control.x + PATH_TEXT_X;
+    let text_right = clear
+        .or(pick)
+        .map_or(control.x + control.w - 12.0, |button| {
+            button.x - PATH_TEXT_GAP
+        });
+    let text_w = (text_right - text_x).max(0.0);
+    if text_w > 0.0 {
+        match summary {
+            Some((title, subtitle)) => {
+                let title = fit_start(painter, &title, PATH_TITLE_SIZE, 600, text_w);
+                if subtitle.is_empty() {
+                    painter.text(
+                        &title,
+                        Rect::new(text_x, control.y, text_w, control.h),
+                        TextStyle::new(PATH_TITLE_SIZE, 600, theme.text, Align::Left),
+                    )?;
+                } else {
+                    painter.text(
+                        &title,
+                        Rect::new(text_x, control.y + 4.5, text_w, 17.0),
+                        TextStyle::new(PATH_TITLE_SIZE, 600, theme.text, Align::Left),
+                    )?;
+                    let subtitle = fit_end(painter, &subtitle, PATH_SUB_SIZE, 400, text_w);
+                    painter.text(
+                        &subtitle,
+                        Rect::new(text_x, control.y + 21.5, text_w, 13.0),
+                        TextStyle::new(PATH_SUB_SIZE, 400, theme.muted, Align::Left),
+                    )?;
+                }
+            }
+            None => {
+                let empty = placeholder.unwrap_or("").trim();
+                if !empty.is_empty() {
+                    let empty = fit_start(painter, empty, PATH_EMPTY_SIZE, 400, text_w);
+                    painter.text(
+                        &empty,
+                        Rect::new(text_x, control.y, text_w, control.h),
+                        TextStyle::new(PATH_EMPTY_SIZE, 400, theme.muted, Align::Left),
+                    )?;
+                }
+            }
+        }
+    }
+
+    if let Some(clear) = clear {
+        painter.rounded_rect(clear, 12.0, theme.glass)?;
+        painter.icon(PATH_CLEAR_GLYPH, clear, 10.0, theme.muted, Align::Center)?;
+    }
+    if let Some(pick) = pick {
+        let radius = pick.h / 2.0;
+        painter.rounded_rect(pick, radius, theme.glass_strong)?;
+        painter.round_rect_stroke(pick, radius, 1.0, theme.border)?;
+        painter.icon(
+            PATH_PICK_GLYPH,
+            Rect::new(pick.x + 9.0, pick.y, 13.0, pick.h),
+            12.0,
+            theme.text,
+            Align::Left,
+        )?;
+        let label_x = pick.x + 26.0;
+        let label_w = (pick.w - 26.0 - 8.0).max(0.0);
+        if label_w > 0.0 {
+            let label = fit_start(painter, pick_label, 12.0, 600, label_w);
+            painter.text(
+                &label,
+                Rect::new(label_x, pick.y, label_w, pick.h),
+                TextStyle::new(12.0, 600, theme.text, Align::Left),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn draw_dropdown(
@@ -1674,5 +2055,163 @@ mod tests {
         assert_eq!(form.value("entero"), Some("3"));
         assert_eq!(form.value("numero"), Some(""));
         assert_eq!(form.value("interruptor"), Some("false"));
+    }
+
+    #[test]
+    fn clear_en_ruta_devuelve_clear_field_y_despues_desaparece() {
+        let desc = sample();
+        let mut form = FormState::new(&desc);
+        form.layout_hits(&desc, AREA);
+        assert_eq!(
+            find_rect(&form, FORM_CLEAR_FIELD, 5),
+            None,
+            "sin valor no hay ×"
+        );
+        form.set_value("archivo", r"C:\fotos\gato.png");
+        form.layout_hits(&desc, AREA);
+        let clear = find_rect(&form, FORM_CLEAR_FIELD, 5).expect("× con valor");
+        assert_eq!((clear.w, clear.h), (24.0, 24.0));
+        let (x, y) = center(clear);
+        let field = find_rect(&form, FORM_FIELD, 5).unwrap();
+        assert!(field.contains(x, y), "el × cae dentro del campo");
+        // El × gana al campo aunque esté dentro de su rectángulo.
+        assert_eq!(
+            form.click(x, y),
+            Some(FormAction::ClearField { field: "archivo" })
+        );
+        assert_eq!(form.focused(), Some("archivo"));
+        // La app limpia el valor; la región × desaparece y el campo sigue abriendo el diálogo.
+        form.set_value("archivo", "");
+        form.layout_hits(&desc, AREA);
+        assert_eq!(find_rect(&form, FORM_CLEAR_FIELD, 5), None);
+        let (fx, fy) = field_center(&form, 5);
+        assert_eq!(
+            form.click(fx, fy),
+            Some(FormAction::PickPath {
+                field: "archivo",
+                kind: PickKind::OpenFile
+            })
+        );
+    }
+
+    #[test]
+    fn clear_region_para_todas_las_rutas_con_valor() {
+        let desc = sample();
+        let mut form = FormState::new(&desc);
+        for (index, key, value) in [
+            (5, "archivo", r"C:\a\uno.txt"),
+            (6, "varios", "C:\\a\\uno.txt\nC:\\a\\dos.txt"),
+            (7, "carpeta", r"C:\a"),
+            (8, "salida", r"C:\a\salida.txt"),
+        ] {
+            form.set_value(key, value);
+            form.layout_hits(&desc, AREA);
+            let clear = find_rect(&form, FORM_CLEAR_FIELD, index as u64).expect("×");
+            let (x, y) = center(clear);
+            assert_eq!(
+                form.click(x, y),
+                Some(FormAction::ClearField { field: key })
+            );
+            form.set_value(key, "");
+            form.layout_hits(&desc, AREA);
+            assert_eq!(find_rect(&form, FORM_CLEAR_FIELD, index as u64), None);
+        }
+    }
+
+    #[test]
+    fn region_de_pegar_solo_en_multilinea() {
+        let desc = sample();
+        let mut form = FormState::new(&desc);
+        form.layout_hits(&desc, AREA);
+        let paste = find_rect(&form, FORM_PASTE, 1).expect("botón Pegar en notas");
+        assert_eq!((paste.w, paste.h), (78.0, 24.0));
+        let control = find_rect(&form, FORM_FIELD, 1).unwrap();
+        assert!(paste.x >= control.x && paste.x + paste.w <= control.x + control.w);
+        assert!(paste.y >= control.y && paste.y + paste.h <= control.y + control.h);
+        for index in [0, 2, 3, 4, 5, 6, 7, 8] {
+            assert_eq!(find_rect(&form, FORM_PASTE, index as u64), None);
+        }
+        // Si el campo queda fuera del área visible, su región de pegar también.
+        form.layout_hits(&desc, Rect::new(0.0, 0.0, 420.0, 36.0));
+        assert_eq!(find_rect(&form, FORM_PASTE, 1), None);
+        assert_eq!(find_rect(&form, FORM_FIELD, 1), None);
+    }
+
+    #[test]
+    fn resumen_de_rutas_separa_nombre_carpeta_y_cuenta() {
+        assert_eq!(split_path(r"C:\fotos\gato.png"), ("gato.png", r"C:\fotos"));
+        assert_eq!(split_path("/home/ana/nota.txt"), ("nota.txt", "/home/ana"));
+        assert_eq!(split_path("foto.png"), ("foto.png", ""));
+        assert_eq!(
+            split_path(r"C:\Users\me\Fotos\\"),
+            ("Fotos", r"C:\Users\me")
+        );
+        assert_eq!(split_path("C:\\"), ("C:", ""));
+        assert_eq!(split_path("   "), ("", ""));
+
+        // Files con una ruta se muestra como archivo normal.
+        let one = path_summary(
+            r"C:\a\foto1.png",
+            FieldKind::Files(FILTERS),
+            "1 archivo",
+            "archivos",
+        )
+        .unwrap();
+        assert_eq!(one, ("foto1.png".to_string(), r"C:\a".to_string()));
+        // Varias rutas: cuenta y primer nombre con puntos suspensivos.
+        let many = path_summary(
+            "C:\\a\\foto1.png\nC:\\a\\foto2.png\n\n",
+            FieldKind::Files(FILTERS),
+            "1 archivo",
+            "archivos",
+        )
+        .unwrap();
+        assert_eq!(many, ("2 archivos".to_string(), "foto1.png…".to_string()));
+        // Un solo archivo en Files conserva el nombre real.
+        let single = path_summary(
+            "C:\\a\\foto1.png\n",
+            FieldKind::Files(FILTERS),
+            "1 archivo",
+            "archivos",
+        )
+        .unwrap();
+        assert_eq!(single, ("foto1.png".to_string(), r"C:\a".to_string()));
+        // Vacío o solo espacios: sin resumen (se pinta el placeholder).
+        assert_eq!(
+            path_summary("  \n\n", FieldKind::File(FILTERS), "1 archivo", "archivos"),
+            None
+        );
+        assert_eq!(files_count_label(1, "1 archivo", "archivos"), "1 archivo");
+        assert_eq!(
+            files_count_label(12, "1 archivo", "archivos"),
+            "12 archivos"
+        );
+        assert_eq!(
+            placeholder_key_for(FieldKind::Folder),
+            Some(KEY_CHOOSE_FOLDER)
+        );
+        assert_eq!(placeholder_key_for(FieldKind::Text), None);
+        assert!(is_path_kind(FieldKind::SaveFile(FILTERS)));
+        assert!(!is_path_kind(FieldKind::Multiline));
+    }
+
+    #[test]
+    fn geometria_de_botones_de_ruta_y_pegar() {
+        let control = Rect::new(10.0, 20.0, 400.0, 38.0);
+        let pick = path_pick_rect(control).unwrap();
+        assert_eq!((pick.w, pick.h), (82.0, 26.0));
+        assert_eq!(pick.x + pick.w, control.x + control.w - 6.0);
+        let clear = path_clear_rect(control).unwrap();
+        assert_eq!((clear.w, clear.h), (24.0, 24.0));
+        assert!(clear.x + clear.w < pick.x);
+        assert_eq!(path_pick_rect(Rect::new(0.0, 0.0, 120.0, 38.0)), None);
+        assert_eq!(path_clear_rect(Rect::new(0.0, 0.0, 170.0, 38.0)), None);
+        let area = Rect::new(10.0, 20.0, 400.0, 132.0);
+        let paste = paste_button_rect(area).unwrap();
+        assert_eq!((paste.w, paste.h), (78.0, 24.0));
+        assert_eq!(paste.x + paste.w, area.x + area.w - 8.0);
+        assert_eq!(paste.y, area.y + 8.0);
+        assert_eq!(paste_button_rect(Rect::new(0.0, 0.0, 120.0, 132.0)), None);
+        assert_eq!(paste_button_rect(Rect::new(0.0, 0.0, 400.0, 38.0)), None);
     }
 }

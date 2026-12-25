@@ -287,7 +287,7 @@ impl Tool for Split {
                 )
                 .required(),
                 ToolField::new("ranges", FieldKind::Text, "tools.pdf.split.field.ranges")
-                    .hint("tools.pdf.split.field.ranges.hint")
+                    .hint("tools.pdf.split.hint.ranges")
                     .placeholder("tools.pdf.split.field.ranges.placeholder"),
                 ToolField::new("every", FieldKind::Integer, "tools.pdf.split.field.every")
                     .hint("tools.pdf.split.field.every.hint")
@@ -419,7 +419,7 @@ impl Tool for ExtractPages {
                 )
                 .required()
                 .placeholder("tools.pdf.extract_pages.field.pages.placeholder")
-                .hint("tools.pdf.extract_pages.field.pages.hint"),
+                .hint("tools.pdf.extract_pages.hint.pages"),
                 ToolField::new(
                     "output",
                     FieldKind::SaveFile(FILTER_PDF),
@@ -479,7 +479,7 @@ impl Tool for RemovePages {
                 )
                 .required()
                 .placeholder("tools.pdf.remove_pages.field.pages.placeholder")
-                .hint("tools.pdf.remove_pages.field.pages.hint"),
+                .hint("tools.pdf.remove_pages.hint.pages"),
                 ToolField::new(
                     "output",
                     FieldKind::SaveFile(FILTER_PDF),
@@ -546,7 +546,7 @@ impl Tool for ReorderPages {
                 )
                 .required()
                 .placeholder("tools.pdf.reorder_pages.field.order.placeholder")
-                .hint("tools.pdf.reorder_pages.field.order.hint"),
+                .hint("tools.pdf.reorder_pages.hint.order"),
                 ToolField::new(
                     "output",
                     FieldKind::SaveFile(FILTER_PDF),

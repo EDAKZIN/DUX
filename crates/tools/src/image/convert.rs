@@ -408,7 +408,7 @@ impl Tool for BatchConvert {
                     FieldKind::Files(FILTER_IMAGES),
                     "tools.image.batch_convert.field.files",
                 )
-                .hint("tools.image.batch_convert.field.files.hint"),
+                .hint("tools.image.batch_convert.hint.files"),
                 ToolField::new(
                     "folder",
                     FieldKind::Folder,

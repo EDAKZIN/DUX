@@ -1,6 +1,12 @@
 //! Panel de Herramientas: catalogo de tarjetas con categorias y busqueda, y vista de
 //! herramienta con formulario, ejecucion y resultado.
 //!
+//! Identidad visual: cada categoria tiene un color de acento suave y un glifo; la ficha de
+//! cada tarjeta y de la cabecera de la herramienta usan ese color con una variante de
+//! luminosidad (85/100/115 %) derivada de un hash FNV del id, y el tema claro lo oscurece
+//! ~62 % (`ink`). Solo se tiñen fichas, iconos de categoria, estrella favorita y una barra
+//! pequena en la tarjeta; el resto del panel sigue monocromo y de vidrio.
+//!
 //! Regiones propias: `tools.search`, `tools.search_clear`, `tools.chip` (categorias),
 //! `tools.item` (tarjetas), `tools.fav`, `tools.filters_clear`, `tools.back`, `tools.clear`,
 //! `tools.execute`, `tools.edit`, `tools.cancel`, `tools.copy`, `tools.save`, `tools.file`
@@ -72,11 +78,32 @@ const ICON_ERROR: &str = "\u{E783}";
 const ICON_TEXT: &str = "\u{E8D2}";
 const ICON_CODE: &str = "\u{E943}";
 const ICON_CALC: &str = "\u{E8EF}";
-const ICON_IMAGE: &str = "\u{E91B}";
+const ICON_IMAGE: &str = "\u{EB9F}";
 const ICON_AUDIO: &str = "\u{E8D6}";
 const ICON_VIDEO: &str = "\u{E714}";
 const ICON_GLOBE: &str = "\u{E774}";
-const ICON_MORE: &str = "\u{E712}";
+const ICON_MISC: &str = "\u{E7C3}";
+
+/// Paleta local de acento por categoría (tema oscuro). Tonos suaves que solo tiñen la
+/// ficha y el acento de la herramienta; el resto del panel sigue monocromo y de vidrio.
+const CATEGORY_PALETTE: [(Category, Rgba); 10] = [
+    (Category::Text, Rgba(0x9D, 0xB8, 0xFF, 255)),
+    (Category::Dev, Rgba(0xC4, 0xB5, 0xFD, 255)),
+    (Category::Calc, Rgba(0xFC, 0xD3, 0x4D, 255)),
+    (Category::Files, Rgba(0x7D, 0xD3, 0xFC, 255)),
+    (Category::Image, Rgba(0xF9, 0xA8, 0xD4, 255)),
+    (Category::Audio, Rgba(0x86, 0xEF, 0xAC, 255)),
+    (Category::Video, Rgba(0xFD, 0xBA, 0x74, 255)),
+    (Category::Pdf, Rgba(0xFC, 0xA5, 0xA5, 255)),
+    (Category::Network, Rgba(0x5E, 0xEA, 0xD4, 255)),
+    (Category::Misc, Rgba(0xCB, 0xD5, 0xE1, 255)),
+];
+
+/// Luminosidad (en %) de las tres variantes por herramienta dentro de su categoría.
+const VARIANT_PERCENTS: [u16; 3] = [85, 100, 115];
+/// Alfa del fondo de la ficha (20 %) y de su borde (35 %).
+const BADGE_FILL_ALPHA: u8 = 51;
+const BADGE_BORDER_ALPHA: u8 = 89;
 
 /// Accion que la app debe ejecutar tras un clic del panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,6 +237,51 @@ impl ToolsPanel {
             self.refresh_filtered();
         }
         self.open_tool(descriptor.id);
+        true
+    }
+
+    /// Rellena el primer campo de archivo de la herramienta abierta con las rutas soltadas
+    /// sobre la isla (arrastrar y soltar): `File`/`Folder`/`SaveFile` toman `paths[0]` y
+    /// `Files` une todas con `\n`. No hace nada y devuelve `false` si no hay herramienta
+    /// abierta, si está ejecutando o mostrando resultado, si no tiene campos de archivo o
+    /// si no llegan rutas. Si rellena el campo devuelve `true` (el llamador repinta).
+    pub fn accept_dropped_paths(&mut self, paths: &[String]) -> bool {
+        if paths.is_empty() || self.is_running_view() || self.is_result_view() {
+            return false;
+        }
+        let Some(descriptor) = self.selected_descriptor() else {
+            return false;
+        };
+        let Some(field) = descriptor.fields.iter().find(|field| {
+            matches!(
+                field.kind,
+                FieldKind::File(_)
+                    | FieldKind::Files(_)
+                    | FieldKind::Folder
+                    | FieldKind::SaveFile(_)
+            )
+        }) else {
+            return false;
+        };
+        let value = match field.kind {
+            FieldKind::Files(_) => paths
+                .iter()
+                .map(|path| path.trim())
+                .filter(|path| !path.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => paths
+                .first()
+                .map(|path| path.trim().to_string())
+                .unwrap_or_default(),
+        };
+        if value.is_empty() {
+            return false;
+        }
+        let Some(form) = &mut self.form else {
+            return false;
+        };
+        form.set_value(field.key, value);
         true
     }
 
@@ -650,8 +722,15 @@ impl ToolsPanel {
                 let rect = Rect::new(sidebar.x, y, sidebar.w, SIDEBAR_ITEM_H);
                 let active = *category == self.category_filter;
                 let hover = self.is_hovered(rect);
+                let accent =
+                    category.map_or(theme.accent, |item| category_accent(item, theme.is_light));
                 if active {
-                    painter.rounded_rect(rect, 8.0, theme.accent_soft)?;
+                    let fill = if category.is_some() {
+                        accent.with_alpha(40)
+                    } else {
+                        theme.accent_soft
+                    };
+                    painter.rounded_rect(rect, 8.0, fill)?;
                 } else if hover {
                     painter.rounded_rect(rect, 8.0, theme.glass)?;
                 }
@@ -660,10 +739,10 @@ impl ToolsPanel {
                     category.map_or(ICON_ALL, category_icon),
                     Rect::new(rect.x + 8.0, rect.y, 14.0, rect.h),
                     12.5,
-                    if active {
-                        theme.accent
+                    if active || hover {
+                        accent
                     } else {
-                        theme.muted_faint
+                        accent.with_alpha(150)
                     },
                     Align::Left,
                 )?;
@@ -793,6 +872,7 @@ impl ToolsPanel {
         let Some(descriptor) = self.descriptor(id) else {
             return Ok(());
         };
+        let accent = descriptor_accent(&descriptor, theme.is_light);
         let hover = self.is_hovered(card);
         painter.rounded_rect(
             card,
@@ -808,19 +888,13 @@ impl ToolsPanel {
             12.0,
             1.0,
             if hover {
-                theme.text.with_alpha(52)
+                accent.with_alpha(110)
             } else {
                 theme.border
             },
         )?;
         let badge = Rect::new(card.x + 10.0, card.y + (CARD_H - 30.0) / 2.0, 30.0, 30.0);
-        widgets::icon_badge(
-            painter,
-            badge,
-            descriptor_icon(&descriptor),
-            theme.accent,
-            14.0,
-        )?;
+        draw_badge(painter, badge, descriptor_icon(&descriptor), accent, 14.0)?;
         let text_x = card.x + 48.0;
         let name_w = (card.w - 48.0 - 32.0).max(0.0);
         let name = fit_text(painter, &i18n::t(descriptor.name_key), 12.5, 600, name_w);
@@ -858,7 +932,7 @@ impl ToolsPanel {
             star,
             12.5,
             if favorite {
-                theme.accent
+                accent
             } else if star_hover {
                 theme.text
             } else {
@@ -889,6 +963,7 @@ impl ToolsPanel {
             self.form = Some(FormState::new(&descriptor));
         }
         let favorite = self.is_favorite(descriptor.id);
+        let accent = descriptor_accent(&descriptor, theme.is_light);
 
         // Boton "Volver" al catalogo.
         let back_label = i18n::t("tools.panel.back");
@@ -921,16 +996,10 @@ impl ToolsPanel {
 
         // Ficha, nombre, descripcion y estrella de favorito.
         let star = Rect::new((width - PAD - 32.0).max(0.0), HEADER_Y + 1.0, 32.0, 32.0);
-        let badge = Rect::new(back.x + back.w + 10.0, HEADER_Y, 34.0, 34.0);
+        let badge = Rect::new(back.x + back.w + 10.0, HEADER_Y - 2.0, 36.0, 36.0);
         let text_x = badge.x + badge.w + 10.0;
         let text_w = (star.x - 10.0 - text_x).max(0.0);
-        widgets::icon_badge(
-            painter,
-            badge,
-            descriptor_icon(&descriptor),
-            theme.accent,
-            15.0,
-        )?;
+        draw_badge(painter, badge, descriptor_icon(&descriptor), accent, 16.0)?;
         let name = fit_text(painter, &i18n::t(descriptor.name_key), 17.0, 700, text_w);
         painter.text(
             &name,
@@ -951,8 +1020,8 @@ impl ToolsPanel {
         )?;
         let star_hover = self.is_hovered(star);
         if favorite {
-            painter.rounded_rect(star, 10.0, theme.accent_soft)?;
-            painter.round_rect_stroke(star, 10.0, 1.0, theme.accent)?;
+            painter.rounded_rect(star, 10.0, accent.with_alpha(38))?;
+            painter.round_rect_stroke(star, 10.0, 1.0, accent.with_alpha(110))?;
         } else {
             painter.rounded_rect(
                 star,
@@ -974,7 +1043,7 @@ impl ToolsPanel {
             star,
             14.0,
             if favorite {
-                theme.accent
+                accent
             } else if star_hover {
                 theme.text
             } else {
@@ -1020,6 +1089,7 @@ impl ToolsPanel {
                 _ => (None, None),
             };
             self.draw_running(painter, theme, card, fraction, message.as_deref())?;
+            draw_card_accent(painter, card, accent)?;
             if self.cancel_supported {
                 let label = i18n::t("common.cancel");
                 let w = (painter.measure_text(&label, 12.5, 600) + 36.0).max(96.0);
@@ -1027,7 +1097,7 @@ impl ToolsPanel {
                 self.draw_footer_button(painter, theme, CANCEL_ID, rect, &label, false)?;
             }
         } else if let Some(result) = result {
-            self.draw_result(painter, theme, card, &result)?;
+            self.draw_result(painter, theme, card, &result, accent)?;
             let clear_label = i18n::t("tools.panel.clear");
             let edit_label = i18n::t("tools.panel.edit");
             let clear_w = (painter.measure_text(&clear_label, 12.5, 600) + 34.0).max(88.0);
@@ -1038,6 +1108,7 @@ impl ToolsPanel {
             self.draw_footer_button(painter, theme, EDIT_ID, edit_rect, &edit_label, false)?;
         } else {
             widgets::glass_card(painter, theme, card, 16.0, None)?;
+            draw_card_accent(painter, card, accent)?;
             let inner = Rect::new(
                 card.x + 12.0,
                 card.y + 8.0,
@@ -1046,21 +1117,18 @@ impl ToolsPanel {
             );
             self.form_area = inner;
             if descriptor.fields.is_empty() {
-                let cx = inner.x + inner.w / 2.0;
-                let cy = inner.y + inner.h / 2.0;
-                let badge = Rect::new(cx - 18.0, (cy - 36.0).max(inner.y), 36.0, 36.0);
-                widgets::icon_badge(painter, badge, ICON_TOOLS, theme.muted, 16.0)?;
-                let hint = fit_text(
+                // Herramientas sin campos (overlays, acciones directas): descripcion completa
+                // envuelta para que se entienda como usarlas, no solo un aviso generico.
+                let description = i18n::t(descriptor.description_key);
+                let hint = i18n::t("tools.panel.no_fields");
+                draw_no_fields(
                     painter,
-                    &i18n::t("tools.panel.no_fields"),
-                    12.5,
-                    500,
-                    (inner.w - 24.0).max(0.0),
-                );
-                painter.text(
+                    theme,
+                    inner,
+                    descriptor_icon(&descriptor),
+                    accent,
+                    &description,
                     &hint,
-                    Rect::new(inner.x + 12.0, cy + 8.0, (inner.w - 24.0).max(0.0), 20.0),
-                    TextStyle::new(12.5, 500, theme.muted, Align::Center),
                 )?;
             } else if let Some(form) = &mut self.form {
                 form.draw(painter, &field_theme, &descriptor, inner, &|key| {
@@ -1139,10 +1207,13 @@ impl ToolsPanel {
         theme: &Theme,
         card: Rect,
         result: &std::result::Result<ToolOutput, String>,
+        accent: Rgba,
     ) -> Result<()> {
         widgets::glass_card(painter, theme, card, 16.0, None)?;
         let field_theme = glass_field_theme(theme);
         let is_error = result.is_err();
+        let accent = if is_error { theme.danger } else { accent };
+        draw_card_accent(painter, card, accent)?;
         let heading = i18n::t(if is_error {
             "tools.panel.error"
         } else {
@@ -1163,11 +1234,11 @@ impl ToolsPanel {
         let has_text = text.as_deref().is_some_and(|value| !value.is_empty());
 
         let badge = Rect::new(card.x + 12.0, card.y + 11.0, 24.0, 24.0);
-        widgets::icon_badge(
+        draw_badge(
             painter,
             badge,
             if is_error { ICON_ERROR } else { ICON_CHECK },
-            if is_error { theme.danger } else { theme.accent },
+            accent,
             12.0,
         )?;
 
@@ -1380,7 +1451,7 @@ impl ToolsPanel {
                     glyph,
                     Rect::new(row.x + 8.0, row.y, 14.0, row.h),
                     12.0,
-                    if is_error { theme.danger } else { theme.accent },
+                    accent,
                     Align::Left,
                 )?;
                 let path_w = (row.w - 32.0).max(0.0);
@@ -1582,8 +1653,15 @@ impl ToolsPanel {
         {
             self.search_focused = false;
             let action = self.form.as_mut().and_then(|form| form.click(x, y));
-            if let Some(FormAction::PickPath { field, kind }) = action {
-                self.pick_path(field, kind);
+            match action {
+                Some(FormAction::PickPath { field, kind }) => self.pick_path(field, kind),
+                Some(FormAction::ClearField { field }) => {
+                    // El × del campo de ruta: se limpia el valor y la proxima vista lo repinta.
+                    if let Some(form) = &mut self.form {
+                        form.set_value(field, "");
+                    }
+                }
+                _ => {}
             }
             return None;
         }
@@ -1927,7 +2005,7 @@ fn category_icon(category: Category) -> &'static str {
         Category::Video => ICON_VIDEO,
         Category::Pdf => ICON_FILE,
         Category::Network => ICON_GLOBE,
-        Category::Misc => ICON_MORE,
+        Category::Misc => ICON_MISC,
     }
 }
 
@@ -1937,6 +2015,170 @@ fn descriptor_icon(descriptor: &ToolDescriptor) -> &'static str {
         .categories
         .first()
         .map_or(ICON_TOOLS, |category| category_icon(*category))
+}
+
+/// Color base de una categoria en tema oscuro.
+fn category_color(category: Category) -> Rgba {
+    CATEGORY_PALETTE
+        .iter()
+        .find(|(item, _)| *item == category)
+        .map_or(Rgba(0xCB, 0xD5, 0xE1, 255), |(_, color)| *color)
+}
+
+/// Tinta legible del color: en tema claro lo oscurece ~62 % (conserva el 38 %) y lo deja
+/// opaco; en tema oscuro devuelve el color tal cual.
+fn ink(color: Rgba, is_light: bool) -> Rgba {
+    if is_light {
+        Rgba(
+            (u16::from(color.0) * 38 / 100) as u8,
+            (u16::from(color.1) * 38 / 100) as u8,
+            (u16::from(color.2) * 38 / 100) as u8,
+            255,
+        )
+    } else {
+        color.with_alpha(255)
+    }
+}
+
+/// Escala la luminosidad de un color en `percent` % (85, 100 o 115).
+fn shade(color: Rgba, percent: u16) -> Rgba {
+    let channel = |value: u8| ((u16::from(value) * percent / 100).min(255)) as u8;
+    Rgba(
+        channel(color.0),
+        channel(color.1),
+        channel(color.2),
+        color.3,
+    )
+}
+
+/// Hash FNV-1a de 32 bits del id de la herramienta.
+fn id_hash(id: &str) -> u32 {
+    let mut hash: u32 = 2_166_136_261;
+    for byte in id.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    hash
+}
+
+/// Variante de luminosidad (0..3) derivada del id: da matiz propio dentro de la categoria.
+fn tool_variant(id: &str) -> usize {
+    (id_hash(id) % VARIANT_PERCENTS.len() as u32) as usize
+}
+
+/// Acento de una categoria ya adaptado al tema.
+fn category_accent(category: Category, is_light: bool) -> Rgba {
+    ink(category_color(category), is_light)
+}
+
+/// Acento de una herramienta: color de su primera categoria con la variante de luminosidad
+/// que le toca por id (85/100/115 %) y oscurecido en tema claro.
+fn descriptor_accent(descriptor: &ToolDescriptor, is_light: bool) -> Rgba {
+    let category = descriptor
+        .categories
+        .first()
+        .copied()
+        .unwrap_or(Category::Misc);
+    let base = shade(
+        category_color(category),
+        VARIANT_PERCENTS[tool_variant(descriptor.id)],
+    );
+    ink(base, is_light)
+}
+
+/// Ficha de icono con identidad: fondo del color al 20 %, borde al 35 %, radio 10-11 e
+/// icono centrado en el color.
+fn draw_badge(
+    painter: &mut Painter<'_>,
+    rect: Rect,
+    glyph: &str,
+    color: Rgba,
+    glyph_size: f32,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Ok(());
+    }
+    let side = rect.w.min(rect.h);
+    let radius = (side * 0.35).clamp(10.0, 11.0).min(side / 2.0);
+    painter.rounded_rect(rect, radius, color.with_alpha(BADGE_FILL_ALPHA))?;
+    painter.round_rect_stroke(rect, radius, 1.0, color.with_alpha(BADGE_BORDER_ALPHA))?;
+    painter.icon(glyph, rect, glyph_size, color, Align::Center)
+}
+
+/// Acento pequeno de tarjeta: barra vertical de 3 DIP pegada al borde izquierdo.
+fn draw_card_accent(painter: &mut Painter<'_>, card: Rect, accent: Rgba) -> Result<()> {
+    let bar = Rect::new(card.x, card.y + 16.0, 3.0, (card.h - 32.0).max(0.0));
+    if bar.h >= 8.0 {
+        painter.rounded_rect(bar, 1.5, accent.with_alpha(200))?;
+    }
+    Ok(())
+}
+
+/// Herramienta sin campos (overlays, acciones directas): ficha de su categoria y su
+/// descripcion completa envuelta en lineas para que se entienda como usarla.
+fn draw_no_fields(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    inner: Rect,
+    glyph: &str,
+    accent: Rgba,
+    description: &str,
+    hint: &str,
+) -> Result<()> {
+    let line_h = 18.0;
+    let badge_side = 40.0_f32.min((inner.h - 30.0).max(0.0));
+    let text_w = (inner.w - 40.0).max(0.0);
+    let max_lines = ((inner.h - badge_side - 26.0 - 28.0) / line_h)
+        .floor()
+        .max(0.0) as usize;
+    let (mut lines, truncated) = if text_w > 8.0 && max_lines > 0 {
+        wrap_lines(description, text_w, max_lines, &|candidate| {
+            painter.measure_text(candidate, 12.5, 500)
+        })
+    } else {
+        (Vec::new(), false)
+    };
+    if truncated && let Some(last) = lines.last_mut() {
+        last.push('…');
+    }
+    let lines_h = lines.len() as f32 * line_h;
+    let gap = if lines.is_empty() { 0.0 } else { 8.0 };
+    let block_h = badge_side + 10.0 + lines_h + gap + 18.0;
+    let top = inner.y + ((inner.h - block_h) / 2.0).max(4.0);
+    if badge_side >= 8.0 {
+        let badge = Rect::new(
+            inner.x + (inner.w - badge_side) / 2.0,
+            top,
+            badge_side,
+            badge_side,
+        );
+        draw_badge(
+            painter,
+            badge,
+            glyph,
+            accent,
+            (badge_side * 0.45).clamp(10.0, 18.0),
+        )?;
+    }
+    let mut y = top + badge_side + 10.0;
+    for line in &lines {
+        painter.text(
+            line,
+            Rect::new(inner.x + 20.0, y, text_w, line_h),
+            TextStyle::new(12.5, 500, theme.muted, Align::Center),
+        )?;
+        y += line_h;
+    }
+    if !lines.is_empty() {
+        y += gap;
+    }
+    let hint = fit_text(painter, hint, 11.5, 500, (inner.w - 24.0).max(0.0));
+    painter.text(
+        &hint,
+        Rect::new(inner.x + 12.0, y, (inner.w - 24.0).max(0.0), 18.0),
+        TextStyle::new(11.5, 500, theme.muted_faint, Align::Center),
+    )?;
+    Ok(())
 }
 
 /// Enter ejecuta salvo en campos multilinea (donde inserta salto de linea).
@@ -2324,5 +2566,140 @@ mod tests {
         panel.cancel_requested = true;
         assert!(panel.take_cancel_request());
         assert!(!panel.take_cancel_request());
+    }
+
+    #[test]
+    fn paleta_por_categoria_y_variantes_por_herramienta() {
+        let esperados = [
+            (Category::Text, Rgba(0x9D, 0xB8, 0xFF, 255)),
+            (Category::Dev, Rgba(0xC4, 0xB5, 0xFD, 255)),
+            (Category::Calc, Rgba(0xFC, 0xD3, 0x4D, 255)),
+            (Category::Files, Rgba(0x7D, 0xD3, 0xFC, 255)),
+            (Category::Image, Rgba(0xF9, 0xA8, 0xD4, 255)),
+            (Category::Audio, Rgba(0x86, 0xEF, 0xAC, 255)),
+            (Category::Video, Rgba(0xFD, 0xBA, 0x74, 255)),
+            (Category::Pdf, Rgba(0xFC, 0xA5, 0xA5, 255)),
+            (Category::Network, Rgba(0x5E, 0xEA, 0xD4, 255)),
+            (Category::Misc, Rgba(0xCB, 0xD5, 0xE1, 255)),
+        ];
+        for (category, color) in esperados {
+            assert_eq!(category_color(category), color);
+            assert_eq!(category_accent(category, false), color);
+            // En tema claro se oscurece ~62 %: cada canal queda al 38 %.
+            let light = category_accent(category, true);
+            assert_eq!(light, ink(color, true));
+            assert_eq!(light.0, (u16::from(color.0) * 38 / 100) as u8);
+            assert!(light.0 < color.0 && light.1 < color.1 && light.2 < color.2);
+            assert_eq!(light.3, 255);
+        }
+        assert_ne!(
+            ink(Rgba(200, 200, 200, 255), true),
+            Rgba(200, 200, 200, 255)
+        );
+        assert_eq!(
+            ink(Rgba(200, 200, 200, 100), false),
+            Rgba(200, 200, 200, 255)
+        );
+
+        // Variantes de luminosidad: 85/100/115 %, deterministas por id.
+        let base = Rgba(100, 200, 100, 255);
+        assert_eq!(shade(base, 85), Rgba(85, 170, 85, 255));
+        assert_eq!(shade(base, 100), base);
+        assert_eq!(shade(base, 115), Rgba(115, 230, 115, 255));
+        assert_eq!(
+            shade(Rgba(250, 250, 250, 255), 115),
+            Rgba(255, 255, 255, 255)
+        );
+        for id in ["text.word_count", "dev.json.format", "video.scale"] {
+            assert_eq!(tool_variant(id), tool_variant(id));
+            assert!(tool_variant(id) < 3);
+        }
+        // El catalogo usa las tres variantes dentro de una misma categoria.
+        let registry = ToolRegistry::with_builtin();
+        let mut variantes = std::collections::BTreeSet::new();
+        for descriptor in registry.descriptors() {
+            if descriptor.categories == [Category::Video] {
+                variantes.insert(tool_variant(descriptor.id));
+            }
+        }
+        assert_eq!(variantes.len(), 3, "Video deberia usar las tres variantes");
+        // El acento de una herramienta es el color de su categoria con su variante.
+        let descriptor = registry
+            .descriptors()
+            .into_iter()
+            .find(|descriptor| descriptor.id == "image.convert")
+            .unwrap();
+        let expected = ink(
+            shade(
+                category_color(Category::Image),
+                VARIANT_PERCENTS[tool_variant("image.convert")],
+            ),
+            false,
+        );
+        assert_eq!(descriptor_accent(&descriptor, false), expected);
+        let light = descriptor_accent(&descriptor, true);
+        assert!(light.0 < expected.0 && light.1 < expected.1 && light.2 < expected.2);
+    }
+
+    #[test]
+    fn glifos_por_categoria() {
+        assert_eq!(category_icon(Category::Text), "\u{E8D2}");
+        assert_eq!(category_icon(Category::Dev), "\u{E943}");
+        assert_eq!(category_icon(Category::Calc), "\u{E8EF}");
+        assert_eq!(category_icon(Category::Files), "\u{E8B7}");
+        assert_eq!(category_icon(Category::Image), "\u{EB9F}");
+        assert_eq!(category_icon(Category::Audio), "\u{E8D6}");
+        assert_eq!(category_icon(Category::Video), "\u{E714}");
+        assert_eq!(category_icon(Category::Pdf), "\u{E8A5}");
+        assert_eq!(category_icon(Category::Network), "\u{E774}");
+        assert_eq!(category_icon(Category::Misc), "\u{E7C3}");
+    }
+
+    #[test]
+    fn soltar_rutas_rellena_el_primer_campo_de_archivo() {
+        let mut panel = panel("drop");
+        let paths = vec![
+            r"C:\fotos\uno.png".to_string(),
+            r"C:\fotos\dos.png".to_string(),
+        ];
+        // Sin herramienta abierta no hace nada.
+        assert!(!panel.accept_dropped_paths(&paths));
+        // Herramienta sin campos de archivo.
+        assert!(panel.select_tool("dev.color.convert"));
+        assert!(!panel.accept_dropped_paths(&paths));
+        // File: toma solo la primera ruta.
+        assert!(panel.select_tool("image.convert"));
+        assert!(!panel.accept_dropped_paths(&[]));
+        assert!(panel.accept_dropped_paths(&paths));
+        assert_eq!(
+            panel.form.as_ref().unwrap().value("file"),
+            Some(r"C:\fotos\uno.png")
+        );
+        // Files: une todas con salto de linea e ignora las vacias.
+        assert!(panel.select_tool("image.batch_convert"));
+        assert!(panel.accept_dropped_paths(&[
+            r"C:\fotos\uno.png".to_string(),
+            "  ".to_string(),
+            r"C:\fotos\dos.png".to_string(),
+        ]));
+        assert_eq!(
+            panel.form.as_ref().unwrap().value("files"),
+            Some("C:\\fotos\\uno.png\nC:\\fotos\\dos.png")
+        );
+        // Folder: el primer campo de ruta de files.change_extension es la carpeta.
+        assert!(panel.select_tool("files.change_extension"));
+        assert!(panel.accept_dropped_paths(&[r"C:\fotos".to_string()]));
+        assert_eq!(
+            panel.form.as_ref().unwrap().value("folder"),
+            Some(r"C:\fotos")
+        );
+        // Con resultado visible no se toca el formulario oculto.
+        panel.execute_selected();
+        panel.set_result(Ok(ToolOutput::text("hecho")));
+        assert!(!panel.accept_dropped_paths(&paths));
+        assert_eq!(
+            panel.form.as_ref().unwrap().value("folder"),
+            Some(r"C:\fotos")
+        );
     }
 }

@@ -1,11 +1,13 @@
-//! Sensores del sistema basados en Win32: CPU, RAM, GPU y VRAM.
+//! Sensores del sistema: CPU, RAM, GPU, VRAM y métricas ampliadas.
 //!
 //! La GPU NVIDIA se lee por NVML cargado dinámicamente (temperatura, potencia, uso y
-//! VRAM); si no hay `nvml.dll` se cae a PDH/DXGI como antes. La temperatura y potencia
-//! de CPU requieren un driver de kernel (no se leen) y los FPS requieren ETW/PresentMon:
-//! esas métricas se devuelven como `None` (N/D) sin tratar el caso como un error.
+//! VRAM); si no hay `nvml.dll` se cae a PDH/DXGI como antes. Frecuencia de CPU, swap,
+//! disco, red y número de procesos salen de `sysinfo` (ver `extra`). La temperatura y
+//! potencia de CPU requieren un driver de kernel (no se leen) y los FPS requieren
+//! ETW/PresentMon: esas métricas se devuelven como `None` (N/D) sin tratar el caso como error.
 
 mod calc;
+mod extra;
 mod nvml;
 
 pub use calc::{
@@ -19,6 +21,7 @@ use std::sync::Mutex;
 use dux_contracts::metrics::{MetricKind, MetricSample, MetricsProvider};
 use dux_core::format::human_bytes;
 use dux_core::logging;
+use extra::ExtraSensors;
 use nvml::{Nvml, NvmlReading};
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Graphics::Dxgi::{
@@ -73,6 +76,7 @@ pub struct WindowsSensors {
     prev_cpu: Mutex<Option<CpuTimes>>,
     pdh: Mutex<Option<PdhSensors>>,
     nvml: Mutex<Option<Nvml>>,
+    extra: Mutex<ExtraSensors>,
 }
 
 impl WindowsSensors {
@@ -88,6 +92,7 @@ impl WindowsSensors {
             prev_cpu: Mutex::new(None),
             pdh: Mutex::new(pdh),
             nvml: Mutex::new(Nvml::open()),
+            extra: Mutex::new(ExtraSensors::new()),
         })
     }
 
@@ -155,6 +160,11 @@ impl MetricsProvider for WindowsSensors {
         let gpu = self.sample_nvml();
         let cpu = self.sample_cpu();
         let ram = read_ram();
+        let extra = self
+            .extra
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sample();
         // NVML manda para la GPU NVIDIA; si no está, se mantiene PDH/DXGI.
         let gpu_usage = gpu.gpu_usage.or(readings.gpu);
         let vram = gpu
@@ -195,6 +205,21 @@ impl MetricsProvider for WindowsSensors {
             ));
         }
 
+        let swap_sample = {
+            let sample = MetricSample::new(MetricKind::SwapUsage, extra.swap_percent, "%");
+            match extra.swap_detail {
+                Some(detail) if extra.swap_percent.is_some() => sample.with_detail(detail),
+                _ => sample,
+            }
+        };
+        let disk_sample = {
+            let sample = MetricSample::new(MetricKind::DiskUsage, extra.disk_percent, "%");
+            match extra.disk_detail {
+                Some(detail) if extra.disk_percent.is_some() => sample.with_detail(detail),
+                _ => sample,
+            }
+        };
+
         let gpu_name = gpu.name.as_deref();
         // Mismo orden que MetricKind::ALL.
         vec![
@@ -202,6 +227,7 @@ impl MetricsProvider for WindowsSensors {
             // Requieren driver de kernel: no hay lectura fiable sin privilegios.
             MetricSample::new(MetricKind::CpuTemperature, None, "°C"),
             MetricSample::new(MetricKind::CpuPower, None, "W"),
+            MetricSample::new(MetricKind::CpuFrequency, extra.cpu_frequency_mhz, "MHz"),
             MetricSample::new(MetricKind::GpuUsage, gpu_usage, "%"),
             gpu_sample(
                 MetricKind::GpuTemperature,
@@ -210,10 +236,15 @@ impl MetricsProvider for WindowsSensors {
                 gpu_name,
             ),
             gpu_sample(MetricKind::GpuPower, gpu.power_w, "W", gpu_name),
-            ram_sample,
-            vram_sample,
             // Requiere ETW/PresentMon: no se mide por ahora.
             MetricSample::new(MetricKind::Fps, None, "FPS"),
+            ram_sample,
+            vram_sample,
+            swap_sample,
+            disk_sample,
+            MetricSample::new(MetricKind::NetDown, Some(extra.net_down_mbps), "MB/s"),
+            MetricSample::new(MetricKind::NetUp, Some(extra.net_up_mbps), "MB/s"),
+            MetricSample::new(MetricKind::ProcessCount, extra.process_count, ""),
         ]
     }
 }
@@ -471,8 +502,13 @@ mod tests {
                         | MetricKind::GpuUsage
                         | MetricKind::RamUsage
                         | MetricKind::VramUsage
+                        | MetricKind::SwapUsage
+                        | MetricKind::DiskUsage
                 ) {
                     assert!(value <= 100.0, "{:?} fuera de rango: {value}", sample.kind);
+                }
+                if sample.kind == MetricKind::ProcessCount {
+                    assert!(value >= 1.0, "procesos: {value}");
                 }
             }
         }
@@ -506,5 +542,36 @@ mod tests {
         let ram = by_kind(MetricKind::RamUsage);
         assert!(ram.value.is_some());
         assert!(ram.detail.is_some());
+
+        // Sensores ampliados con sysinfo: finitos, no negativos y con detalle donde aplica.
+        for kind in [
+            MetricKind::NetDown,
+            MetricKind::NetUp,
+            MetricKind::ProcessCount,
+        ] {
+            let sample = by_kind(kind);
+            let value = sample.value.expect("tasa o conteo presentes");
+            assert!(value.is_finite() && value >= 0.0, "{kind:?}: {value}");
+        }
+        assert!(by_kind(MetricKind::ProcessCount).value.unwrap() >= 1.0);
+        if let Some(value) = by_kind(MetricKind::CpuFrequency).value {
+            assert!(value > 0.0 && value.is_finite());
+        }
+        let swap = by_kind(MetricKind::SwapUsage);
+        if let Some(value) = swap.value {
+            assert!((0.0..=100.0).contains(&value));
+            assert!(swap.detail.is_some());
+        } else {
+            assert!(swap.detail.is_none());
+        }
+        let disk = by_kind(MetricKind::DiskUsage);
+        if let Some(value) = disk.value {
+            assert!((0.0..=100.0).contains(&value));
+            assert!(disk.detail.is_some());
+        }
+        assert_eq!(by_kind(MetricKind::NetDown).unit, "MB/s");
+        assert_eq!(by_kind(MetricKind::NetUp).unit, "MB/s");
+        assert_eq!(by_kind(MetricKind::ProcessCount).unit, "");
+        assert_eq!(by_kind(MetricKind::CpuFrequency).unit, "MHz");
     }
 }

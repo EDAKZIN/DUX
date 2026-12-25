@@ -13,6 +13,12 @@ pub const CPU_TEMP: Rgba = Rgba(253, 186, 116, 255);
 pub const GPU_TEMP: Rgba = Rgba(254, 215, 170, 255);
 pub const CPU_POWER: Rgba = Rgba(252, 211, 77, 255);
 pub const GPU_POWER: Rgba = Rgba(253, 224, 71, 255);
+pub const CPU_FREQUENCY: Rgba = Rgba(147, 197, 253, 255);
+pub const SWAP: Rgba = Rgba(165, 180, 252, 255);
+pub const DISK: Rgba = Rgba(252, 211, 77, 255);
+pub const NET_DOWN: Rgba = Rgba(134, 239, 172, 255);
+pub const NET_UP: Rgba = Rgba(253, 230, 138, 255);
+pub const PROCESS_COUNT: Rgba = Rgba(203, 213, 225, 255);
 
 /// Variantes oscurecidas para el tema claro (mejor contraste sobre blanco).
 pub const CPU_LIGHT: Rgba = Rgba(8, 145, 178, 255);
@@ -24,6 +30,12 @@ pub const CPU_TEMP_LIGHT: Rgba = Rgba(194, 65, 12, 255);
 pub const GPU_TEMP_LIGHT: Rgba = Rgba(154, 52, 18, 255);
 pub const CPU_POWER_LIGHT: Rgba = Rgba(180, 83, 9, 255);
 pub const GPU_POWER_LIGHT: Rgba = Rgba(146, 64, 14, 255);
+pub const CPU_FREQUENCY_LIGHT: Rgba = Rgba(37, 99, 235, 255);
+pub const SWAP_LIGHT: Rgba = Rgba(79, 70, 229, 255);
+pub const DISK_LIGHT: Rgba = Rgba(180, 83, 9, 255);
+pub const NET_DOWN_LIGHT: Rgba = Rgba(21, 128, 61, 255);
+pub const NET_UP_LIGHT: Rgba = Rgba(133, 77, 14, 255);
+pub const PROCESS_COUNT_LIGHT: Rgba = Rgba(71, 85, 105, 255);
 
 /// Color de una métrica; en tema claro devuelve la variante oscurecida.
 pub fn metric_color(kind: MetricKind, light: bool) -> Rgba {
@@ -34,6 +46,8 @@ pub fn metric_color(kind: MetricKind, light: bool) -> Rgba {
         (MetricKind::CpuTemperature, true) => CPU_TEMP_LIGHT,
         (MetricKind::CpuPower, false) => CPU_POWER,
         (MetricKind::CpuPower, true) => CPU_POWER_LIGHT,
+        (MetricKind::CpuFrequency, false) => CPU_FREQUENCY,
+        (MetricKind::CpuFrequency, true) => CPU_FREQUENCY_LIGHT,
         (MetricKind::GpuUsage, false) => GPU,
         (MetricKind::GpuUsage, true) => GPU_LIGHT,
         (MetricKind::GpuTemperature, false) => GPU_TEMP,
@@ -46,6 +60,16 @@ pub fn metric_color(kind: MetricKind, light: bool) -> Rgba {
         (MetricKind::RamUsage, true) => RAM_LIGHT,
         (MetricKind::VramUsage, false) => VRAM,
         (MetricKind::VramUsage, true) => VRAM_LIGHT,
+        (MetricKind::SwapUsage, false) => SWAP,
+        (MetricKind::SwapUsage, true) => SWAP_LIGHT,
+        (MetricKind::DiskUsage, false) => DISK,
+        (MetricKind::DiskUsage, true) => DISK_LIGHT,
+        (MetricKind::NetDown, false) => NET_DOWN,
+        (MetricKind::NetDown, true) => NET_DOWN_LIGHT,
+        (MetricKind::NetUp, false) => NET_UP,
+        (MetricKind::NetUp, true) => NET_UP_LIGHT,
+        (MetricKind::ProcessCount, false) => PROCESS_COUNT,
+        (MetricKind::ProcessCount, true) => PROCESS_COUNT_LIGHT,
     }
 }
 
@@ -59,6 +83,22 @@ mod tests {
     use super::*;
     use crate::METRIC_ORDER;
 
+    fn luminance(color: Rgba) -> f32 {
+        fn channel(value: u8) -> f32 {
+            let c = f32::from(value) / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(color.0) + 0.7152 * channel(color.1) + 0.0722 * channel(color.2)
+    }
+
+    fn contrast_on_white(color: Rgba) -> f32 {
+        1.05 / (luminance(color) + 0.05)
+    }
+
     #[test]
     fn todas_las_metricas_tienen_color_y_opaco() {
         for kind in METRIC_ORDER {
@@ -67,8 +107,47 @@ mod tests {
             assert_eq!(dark.3, 255);
             assert_eq!(light.3, 255);
             assert_ne!(dark, light, "la variante clara debe diferir de la oscura");
+            // La variante clara es más oscura que la base y mantiene contraste sobre blanco.
+            assert!(
+                luminance(light) < luminance(dark),
+                "{kind:?}: la clara debe oscurecerse"
+            );
+            let contrast = contrast_on_white(light);
+            assert!(
+                contrast >= 3.0,
+                "{kind:?}: contraste {contrast:.2} insuficiente sobre blanco"
+            );
         }
         assert_eq!(metric_color(MetricKind::CpuUsage, false), CPU);
         assert_eq!(metric_color(MetricKind::VramUsage, true), VRAM_LIGHT);
+    }
+
+    #[test]
+    fn metricas_nuevas_con_colores_apagados_y_variantes_claras() {
+        for (kind, dark, light) in [
+            (
+                MetricKind::CpuFrequency,
+                Rgba(147, 197, 253, 255),
+                CPU_FREQUENCY_LIGHT,
+            ),
+            (MetricKind::SwapUsage, Rgba(165, 180, 252, 255), SWAP_LIGHT),
+            (MetricKind::DiskUsage, Rgba(252, 211, 77, 255), DISK_LIGHT),
+            (
+                MetricKind::NetDown,
+                Rgba(134, 239, 172, 255),
+                NET_DOWN_LIGHT,
+            ),
+            (MetricKind::NetUp, Rgba(253, 230, 138, 255), NET_UP_LIGHT),
+            (
+                MetricKind::ProcessCount,
+                Rgba(203, 213, 225, 255),
+                PROCESS_COUNT_LIGHT,
+            ),
+        ] {
+            assert_eq!(metric_color(kind, false), dark, "{kind:?} oscuro");
+            assert_eq!(metric_color(kind, true), light, "{kind:?} claro");
+            let contrast = contrast_on_white(light);
+            assert!(contrast >= 4.5, "{kind:?}: contraste {contrast:.2}");
+        }
     }
 }

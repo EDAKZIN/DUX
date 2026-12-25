@@ -494,7 +494,8 @@ impl Tool for Split {
                     FieldKind::Choice(SPLIT_MODES),
                     "tools.video.split.field.mode",
                 )
-                .default_value("duration"),
+                .default_value("duration")
+                .hint("tools.video.split.hint.mode"),
                 ToolField::new(
                     "part_duration",
                     FieldKind::Text,
@@ -862,14 +863,14 @@ impl Tool for Resize {
                     "tools.video.resize.field.width",
                 )
                 .placeholder("tools.video.resize.field.width.placeholder")
-                .hint("tools.video.resize.field.width.hint"),
+                .hint("tools.video.resize.hint.width"),
                 ToolField::new(
                     "height",
                     FieldKind::Integer,
                     "tools.video.resize.field.height",
                 )
                 .placeholder("tools.video.resize.field.height.placeholder")
-                .hint("tools.video.resize.field.height.hint"),
+                .hint("tools.video.resize.hint.height"),
                 ToolField::new(
                     "keep_aspect",
                     FieldKind::Bool,
@@ -1303,7 +1304,7 @@ impl Tool for MakeGif {
                     "tools.video.make_gif.field.frame_ms",
                 )
                 .default_value("200")
-                .hint("tools.video.make_gif.field.frame_ms.hint"),
+                .hint("tools.video.make_gif.hint.frame_ms"),
                 ToolField::new(
                     "width",
                     FieldKind::Integer,
@@ -1439,7 +1440,7 @@ impl Tool for Scale {
                 )
                 .required()
                 .placeholder("tools.video.scale.field.percent.placeholder")
-                .hint("tools.video.scale.field.percent.hint"),
+                .hint("tools.video.scale.hint.percent"),
                 ToolField::new(
                     "output",
                     FieldKind::SaveFile(FILTER_VIDEO),
@@ -1575,7 +1576,8 @@ impl Tool for AddAudio {
                     FieldKind::Choice(ADD_AUDIO_MODES),
                     "tools.video.add_audio.field.mode",
                 )
-                .default_value("replace"),
+                .default_value("replace")
+                .hint("tools.video.add_audio.hint.mode"),
                 ToolField::new(
                     "audio_codec",
                     FieldKind::Choice(ADD_AUDIO_CODECS),

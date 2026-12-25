@@ -7,12 +7,15 @@ license.workspace = true
 [dependencies]
 dux-contracts = { path = "../contracts" }
 dux-core = { path = "../core" }
+# Solo lo necesario: sin componentes WMI ni listado de usuarios.
+sysinfo = { version = "0.38.4", default-features = false, features = ["system", "disk", "network"] }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
+    "Win32_System_Power",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }

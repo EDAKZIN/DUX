@@ -712,7 +712,7 @@ impl Tool for Normalize {
                     "tools.audio.normalize.field.mode",
                 )
                 .default_value("loudnorm")
-                .hint("tools.audio.normalize.field.mode.hint"),
+                .hint("tools.audio.normalize.hint.mode"),
                 ToolField::new(
                     "output",
                     FieldKind::SaveFile(FILTER_AUDIO),
@@ -849,7 +849,7 @@ impl Tool for ConvertChannels {
                     "tools.audio.convert_channels.field.mode",
                 )
                 .default_value("left")
-                .hint("tools.audio.convert_channels.field.mode.hint"),
+                .hint("tools.audio.convert_channels.hint.mode"),
                 ToolField::new(
                     "output",
                     FieldKind::SaveFile(FILTER_AUDIO),

@@ -113,7 +113,8 @@ impl Tool for QrRead {
                         FieldKind::File(crate::image::FILTER_IMAGES),
                         "tools.system.qr_read.field.file",
                     )
-                    .hint("tools.system.qr_read.field.file.hint"),
+                    .placeholder("tools.system.qr_read.placeholder.file")
+                    .hint("tools.system.qr_read.hint.file"),
                 ]
             }),
             custom_view: false,

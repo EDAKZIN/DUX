@@ -283,7 +283,8 @@ impl Tool for JsonToCsv {
                         "tools.dev.json.to_csv.field.json",
                     )
                     .required()
-                    .placeholder("tools.dev.json.to_csv.field.json.placeholder"),
+                    .placeholder("tools.dev.json.to_csv.field.json.placeholder")
+                    .hint("tools.dev.json.to_csv.hint.json"),
                 ]
             }),
             custom_view: false,
@@ -360,7 +361,8 @@ impl Tool for CsvToJson {
                         "tools.dev.csv.to_json.field.csv",
                     )
                     .required()
-                    .placeholder("tools.dev.csv.to_json.field.csv.placeholder"),
+                    .placeholder("tools.dev.csv.to_json.field.csv.placeholder")
+                    .hint("tools.dev.csv.to_json.hint.csv"),
                 ]
             }),
             custom_view: false,
@@ -824,13 +826,14 @@ impl Tool for UuidGenerate {
                         "tools.dev.uuid.generate.field.count",
                     )
                     .default_value("1")
-                    .hint("tools.dev.uuid.generate.field.count.hint"),
+                    .hint("tools.dev.uuid.generate.hint.count"),
                     ToolField::new(
                         "uppercase",
                         FieldKind::Bool,
                         "tools.dev.uuid.generate.field.uppercase",
                     )
-                    .default_value("false"),
+                    .default_value("false")
+                    .hint("tools.dev.uuid.generate.hint.uppercase"),
                 ]
             }),
             custom_view: false,
@@ -1077,8 +1080,8 @@ impl Tool for ColorConvert {
                         "tools.dev.color.convert.field.color",
                     )
                     .required()
-                    .placeholder("tools.dev.color.convert.field.color.placeholder")
-                    .hint("tools.dev.color.convert.field.color.hint"),
+                    .placeholder("tools.dev.color.convert.placeholder.color")
+                    .hint("tools.dev.color.convert.hint.color"),
                 ]
             }),
             custom_view: false,

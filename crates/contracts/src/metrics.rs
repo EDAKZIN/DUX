@@ -1,4 +1,4 @@
-//! Contrato de métricas del sistema (CPU, GPU, RAM, VRAM, FPS, temperaturas y consumo).
+//! Contrato de métricas del sistema (CPU, GPU, RAM, VRAM, disco, red, procesos, FPS, temperaturas y consumo).
 
 /// Métrica que puede muestrear un proveedor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -6,12 +6,18 @@ pub enum MetricKind {
     CpuUsage,
     CpuTemperature,
     CpuPower,
+    CpuFrequency,
     GpuUsage,
     GpuTemperature,
     GpuPower,
+    Fps,
     RamUsage,
     VramUsage,
-    Fps,
+    SwapUsage,
+    DiskUsage,
+    NetDown,
+    NetUp,
+    ProcessCount,
 }
 
 impl MetricKind {
@@ -19,12 +25,18 @@ impl MetricKind {
         MetricKind::CpuUsage,
         MetricKind::CpuTemperature,
         MetricKind::CpuPower,
+        MetricKind::CpuFrequency,
         MetricKind::GpuUsage,
         MetricKind::GpuTemperature,
         MetricKind::GpuPower,
+        MetricKind::Fps,
         MetricKind::RamUsage,
         MetricKind::VramUsage,
-        MetricKind::Fps,
+        MetricKind::SwapUsage,
+        MetricKind::DiskUsage,
+        MetricKind::NetDown,
+        MetricKind::NetUp,
+        MetricKind::ProcessCount,
     ];
 }
 
@@ -33,7 +45,7 @@ impl MetricKind {
 pub struct MetricSample {
     pub kind: MetricKind,
     pub value: Option<f32>,
-    /// Unidad visible: `"%"`, `"°C"`, `"W"`, `"MB"`, `"fps"`.
+    /// Unidad visible: `"%"`, `"°C"`, `"W"`, `"MHz"`, `"MB/s"`, `"MB"`, `"fps"` o `""` sin unidad.
     pub unit: &'static str,
     /// Detalle opcional (por ejemplo, el sensor o la GPU concretos).
     pub detail: Option<String>,
@@ -75,6 +87,21 @@ mod tests {
             MetricSample::new(MetricKind::GpuUsage, Some(42.0), "%").with_detail("GPU 0");
         assert_eq!(con_detalle.value, Some(42.0));
         assert_eq!(con_detalle.detail.as_deref(), Some("GPU 0"));
-        assert_eq!(MetricKind::ALL.len(), 9);
+    }
+
+    #[test]
+    fn catalogo_completo_en_orden_canonico() {
+        assert_eq!(MetricKind::ALL.len(), 15);
+        let mut vistos = Vec::new();
+        for kind in MetricKind::ALL {
+            assert!(!vistos.contains(kind), "duplicada: {kind:?}");
+            vistos.push(*kind);
+        }
+        assert_eq!(MetricKind::ALL[3], MetricKind::CpuFrequency);
+        assert_eq!(MetricKind::ALL[10], MetricKind::SwapUsage);
+        assert_eq!(MetricKind::ALL[11], MetricKind::DiskUsage);
+        assert_eq!(MetricKind::ALL[12], MetricKind::NetDown);
+        assert_eq!(MetricKind::ALL[13], MetricKind::NetUp);
+        assert_eq!(MetricKind::ALL[14], MetricKind::ProcessCount);
     }
 }

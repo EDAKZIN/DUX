@@ -34,7 +34,9 @@ use dux_platform::gfx::{BitmapTarget, Device, dwrite_factory};
 use dux_platform::hud::{Anchor, Hud};
 use dux_platform::tray::{self, MenuEntry, Tray};
 use dux_platform::window::{Panel, PanelEvent};
-use dux_platform::{Event, Overlay, appearance, clipboard, foreground, shell, startup, winver};
+use dux_platform::{
+    Event, Overlay, appearance, clipboard, foreground, input, shell, startup, winver,
+};
 use dux_screentime::{ScreenTimePanel, ScreenTimeService};
 use dux_search::SearchPanel;
 use dux_search::apps::AppsProvider;
@@ -67,6 +69,10 @@ const TIMER_HUD: usize = 9;
 const TIMER_TITLE: usize = 10;
 const TIMER_BLINK: usize = 11;
 const TIMER_REMIND: usize = 12;
+/// Vigila clics fuera de la isla abierta para colapsarla.
+const TIMER_OUTSIDE: usize = 13;
+/// Cadencia de la vigilancia de clics fuera de la isla.
+const OUTSIDE_POLL_MS: u32 = 80;
 const SMOKE_MS: u32 = 1000;
 /// Cadencia de la revisión de recordatorios de Calendario.
 const REMIND_POLL_MS: u32 = 30_000;
@@ -94,7 +100,7 @@ const TOP_MARGIN_DIP: f32 = 8.0;
 /// Periodo del parpadeo del caret.
 const BLINK_MS: u32 = 530;
 /// Cadencia fluida de Musica y cadencia normal del resto de paneles.
-const MUSIC_TICK_MS: u32 = 100;
+const MUSIC_TICK_MS: u32 = 55;
 const MODULE_TICK_MS: u32 = 1000;
 /// Conmutador Resumen/Procesos dentro de la pestana Rendimiento.
 const PERF_SUB_OVERVIEW: &str = "perf.sub.overview";
@@ -113,6 +119,11 @@ enum PerfSection {
     #[default]
     Overview,
     Processes,
+}
+
+/// Colapsar la isla abierta cuando empieza una pulsacion (flanco de bajada) fuera de ella.
+fn should_collapse_on_click(expanded: bool, was_down: bool, down: bool, inside: bool) -> bool {
+    expanded && !was_down && down && !inside
 }
 
 /// Decide si la isla abierta debe colapsarse al pasar el primer plano a otra app.
@@ -147,6 +158,7 @@ fn lerp_f32(from: f32, to: f32, t: f32) -> f32 {
 /// Forma en reposo (isla cerrada) según la presencia.
 fn rest_shape(presence: Presence) -> Shape {
     match presence {
+        Presence::Hidden => Shape::SLIM,
         Presence::Notch => Shape::NOTCH,
         Presence::Compact => Shape::SLIM,
     }
@@ -155,8 +167,8 @@ fn rest_shape(presence: Presence) -> Shape {
 /// Margen superior en DIPs según la presencia: la muesca va pegada al borde.
 fn target_margin(presence: Presence) -> f32 {
     match presence {
+        Presence::Hidden | Presence::Compact => TOP_MARGIN_DIP,
         Presence::Notch => 0.0,
-        Presence::Compact => TOP_MARGIN_DIP,
     }
 }
 
@@ -472,6 +484,14 @@ impl Module {
         }
     }
 
+    fn take_dropped_paths(&mut self, paths: &[String]) -> bool {
+        if let Module::Tools(panel) = self {
+            panel.accept_dropped_paths(paths)
+        } else {
+            false
+        }
+    }
+
     fn select_tool(&mut self, id: &str) -> bool {
         if let Module::Tools(panel) = self {
             panel.select_tool(id)
@@ -600,6 +620,10 @@ struct App {
     screentime: Arc<ScreenTimeService>,
     /// Recordatorios de Calendario ya avisados: (id de evento, hora del aviso).
     reminded: HashSet<(String, i64)>,
+    /// Estado del boton izquierdo en la ultima lectura de la vigilancia de clics.
+    left_was_down: bool,
+    /// Si `TIMER_OUTSIDE` esta armado.
+    outside_armed: bool,
     started: bool,
     smoke: bool,
 }
@@ -658,6 +682,8 @@ impl App {
             tools_registry,
             screentime,
             reminded: HashSet::new(),
+            left_was_down: false,
+            outside_armed: false,
             started: false,
             smoke,
         };
@@ -835,6 +861,12 @@ impl App {
                 self.check_reminders(overlay)?;
                 overlay.set_timer(TIMER_REMIND, REMIND_POLL_MS);
             }
+            Event::Timer(TIMER_OUTSIDE) => {
+                overlay.clear_timer(TIMER_OUTSIDE);
+                self.outside_armed = false;
+                self.poll_outside_click(overlay)?;
+            }
+            Event::DropFiles(paths) => self.drop_files(overlay, paths)?,
             Event::Timer(TIMER_MODULE) => {
                 let ticked = self.tick_active_module();
                 if ticked {
@@ -1070,6 +1102,7 @@ impl App {
         self.expanded = true;
         self.hover_tab = None;
         self.fg_at_expand = foreground::foreground_window();
+        self.left_was_down = input::left_button_down();
         self.animate_to(overlay, Shape::for_tab(self.active), TOP_MARGIN_DIP)?;
         self.sync_island_focus(overlay);
         Ok(())
@@ -1091,6 +1124,15 @@ impl App {
         self.animate_to(overlay, shape, margin)
     }
 
+    /// Fija la forma de la pestaña sin animar el tamaño: evita el temblequeo al cambiar de sección.
+    fn snap_to_tab(&mut self, overlay: &mut Overlay, tab: TabId) -> AnyResult<()> {
+        self.shape = Shape::for_tab(tab);
+        self.margin = TOP_MARGIN_DIP;
+        self.morph = None;
+        overlay.clear_timer(TIMER_ANIM);
+        self.render(overlay)
+    }
+
     fn select_tab(&mut self, overlay: &mut Overlay, tab: TabId) -> AnyResult<()> {
         if tab == self.active {
             return Ok(());
@@ -1099,7 +1141,7 @@ impl App {
         self.hover_tab = None;
         self.animate_title(overlay);
         if self.expanded {
-            self.animate_to(overlay, Shape::for_tab(tab), TOP_MARGIN_DIP)?;
+            self.snap_to_tab(overlay, tab)?;
             self.sync_island_focus(overlay);
         } else {
             self.render(overlay)?;
@@ -1374,8 +1416,57 @@ impl App {
         }
     }
 
+    /// Arma o desarma la vigilancia de clics fuera mientras la isla compacta está abierta.
+    fn sync_outside_timer(&mut self, overlay: &Overlay) {
+        let need = self.expanded && self.presence == Presence::Compact;
+        if need == self.outside_armed {
+            return;
+        }
+        self.outside_armed = need;
+        if need {
+            overlay.set_timer(TIMER_OUTSIDE, OUTSIDE_POLL_MS);
+        } else {
+            overlay.clear_timer(TIMER_OUTSIDE);
+        }
+    }
+
+    /// Un clic que empieza fuera de la isla abierta la colapsa; rearma la vigilancia.
+    fn poll_outside_click(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
+        let down = input::left_button_down();
+        let mut inside = true;
+        if self.expanded
+            && !self.left_was_down
+            && down
+            && let Some((x, y)) = input::cursor_position()
+        {
+            inside = input::point_in_window(overlay.hwnd(), x, y);
+        }
+        if should_collapse_on_click(self.expanded, self.left_was_down, down, inside) {
+            self.collapse(overlay)?;
+        }
+        self.left_was_down = down;
+        if self.expanded && self.presence == Presence::Compact {
+            overlay.set_timer(TIMER_OUTSIDE, OUTSIDE_POLL_MS);
+            self.outside_armed = true;
+        }
+        Ok(())
+    }
+
     fn render(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
         self.sync_pulse(overlay);
+        self.sync_outside_timer(overlay);
+        // En pantalla completa exclusiva no se dibuja ni se muestra la ventana.
+        if self.presence == Presence::Hidden {
+            self.morph = None;
+            overlay.clear_timer(TIMER_ANIM);
+            self.hits = HitMap::default();
+            self.arm_module_timer(overlay);
+            // La superposicion de Rendimiento es una ventana aparte: sigue visible aunque la isla se oculte.
+            self.sync_hud(false)?;
+            self.arm_hud_timer(overlay);
+            overlay.set_visible(false);
+            return Ok(());
+        }
         if self.expanded && !matches!(self.active, TabId::Home | TabId::Running) {
             let active = self.active;
             self.ensure_module(overlay, active);
@@ -1386,7 +1477,7 @@ impl App {
         {
             self.ensure_processes();
         }
-        // La ventana siempre está visible: en pantalla completa dibuja la muesca.
+        // La ventana está visible en muesca y pill compacta; solo se oculta en pantalla completa.
         overlay.set_top_margin(self.margin);
         overlay
             .set_size(self.shape.width, self.shape.height)
@@ -1445,7 +1536,9 @@ impl App {
         let expanded = self.expanded;
         let active = self.active;
         let theme = self.theme;
-        let shape = self.shape;
+        // Durante el morph se dibuja al tamaño destino y la ventana (interpolada) recorta:
+        // el contenido no se recoloca en cada fotograma.
+        let shape = self.morph.as_ref().map(|m| m.to).unwrap_or(self.shape);
         let content = pill_content(self.presence, expanded);
         let hover = if expanded { self.hover_tab } else { None };
         let title_text = tab_title(active);
@@ -1623,7 +1716,9 @@ impl App {
         if next == self.presence {
             return Ok(());
         }
-        if next == Presence::Notch && self.expanded {
+        let was_hidden = self.presence == Presence::Hidden;
+        // La muesca no se abre y lo oculto no puede quedar abierto.
+        if next != Presence::Compact && self.expanded {
             self.expanded = false;
             self.hover_tab = None;
             self.title_anim = 1.0;
@@ -1637,6 +1732,14 @@ impl App {
         self.presence = next;
         let shape = rest_shape(next);
         let margin = target_margin(next);
+        // Ocultar y salir de oculto fijan la forma final sin morph; el resto anima.
+        if next == Presence::Hidden || was_hidden {
+            self.morph = None;
+            overlay.clear_timer(TIMER_ANIM);
+            self.shape = shape;
+            self.margin = margin;
+            return self.render(overlay);
+        }
         self.animate_to(overlay, shape, margin)
     }
     /// Relee config.toml si cambió en disco y aplica los valores nuevos.
@@ -1725,6 +1828,7 @@ impl App {
                 overlay.clear_timer(TIMER_BLINK);
                 overlay.clear_timer(TIMER_ANIM);
                 overlay.clear_timer(TIMER_REMIND);
+                overlay.clear_timer(TIMER_OUTSIDE);
                 self.tasks.cancel_all();
                 overlay.close();
             }
@@ -1906,9 +2010,44 @@ impl App {
         self.active = TabId::Tools;
         self.hover_tab = None;
         if self.expanded {
-            self.animate_to(overlay, Shape::for_tab(TabId::Tools), TOP_MARGIN_DIP)?;
+            self.snap_to_tab(overlay, TabId::Tools)?;
             self.sync_island_focus(overlay);
         } else {
+            self.render(overlay)?;
+        }
+        Ok(())
+    }
+
+    /// Recibe archivos soltados sobre la isla: expande en Herramientas si hace falta
+    /// y los entrega a la herramienta abierta si acepta la ruta.
+    fn drop_files(&mut self, overlay: &mut Overlay, paths: Vec<String>) -> AnyResult<()> {
+        if self.presence != Presence::Compact || paths.is_empty() {
+            return Ok(());
+        }
+        if !self.expanded {
+            if !self.ensure_module(overlay, TabId::Tools) {
+                return Ok(());
+            }
+            let tab_changed = self.active != TabId::Tools;
+            self.active = TabId::Tools;
+            self.hover_tab = None;
+            self.expanded = true;
+            self.fg_at_expand = foreground::foreground_window();
+            self.left_was_down = input::left_button_down();
+            if tab_changed {
+                self.animate_title(overlay);
+            }
+            self.snap_to_tab(overlay, TabId::Tools)?;
+            self.sync_island_focus(overlay);
+        }
+        if self.active != TabId::Tools || !self.ensure_module(overlay, TabId::Tools) {
+            return Ok(());
+        }
+        let accepted = self
+            .module_mut(TabId::Tools)
+            .is_some_and(|module| module.take_dropped_paths(&paths));
+        if accepted {
+            self.sync_island_focus(overlay);
             self.render(overlay)?;
         }
         Ok(())
@@ -1924,13 +2063,20 @@ impl App {
             self.ensure_processes();
         }
         let tab_changed = self.active != TabId::Performance;
+        let was_expanded = self.expanded;
         self.active = TabId::Performance;
         self.hover_tab = None;
         self.expanded = true;
         if tab_changed {
             self.animate_title(overlay);
         }
-        self.animate_to(overlay, Shape::for_tab(TabId::Performance), TOP_MARGIN_DIP)?;
+        if was_expanded {
+            self.snap_to_tab(overlay, TabId::Performance)?;
+        } else {
+            self.fg_at_expand = foreground::foreground_window();
+            self.left_was_down = input::left_button_down();
+            self.animate_to(overlay, Shape::for_tab(TabId::Performance), TOP_MARGIN_DIP)?;
+        }
         self.sync_island_focus(overlay);
         Ok(())
     }
@@ -3031,13 +3177,24 @@ mod tests {
     fn formas_margenes_y_contenido_por_presencia() {
         assert_eq!(rest_shape(Presence::Compact), Shape::SLIM);
         assert_eq!(rest_shape(Presence::Notch), Shape::NOTCH);
+        assert_eq!(rest_shape(Presence::Hidden), Shape::SLIM);
         assert_eq!(target_margin(Presence::Compact), TOP_MARGIN_DIP);
         assert_eq!(target_margin(Presence::Notch), 0.0);
+        assert_eq!(target_margin(Presence::Hidden), TOP_MARGIN_DIP);
         // Abierta manda sobre la presencia; cerrada usa muesca o pill compacta.
         assert_eq!(pill_content(Presence::Compact, true), Content::Expanded);
         assert_eq!(pill_content(Presence::Notch, true), Content::Expanded);
         assert_eq!(pill_content(Presence::Compact, false), Content::Slim);
         assert_eq!(pill_content(Presence::Notch, false), Content::Notch);
+    }
+
+    #[test]
+    fn clic_fuera_colapsa_solo_si_la_isla_esta_abierta_y_el_clic_empieza_fuera() {
+        assert!(should_collapse_on_click(true, false, true, false));
+        assert!(!should_collapse_on_click(false, false, true, false));
+        assert!(!should_collapse_on_click(true, true, true, false));
+        assert!(!should_collapse_on_click(true, false, false, false));
+        assert!(!should_collapse_on_click(true, false, true, true));
     }
 
     #[test]

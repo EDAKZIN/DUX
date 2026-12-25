@@ -586,8 +586,8 @@ impl Tool for BulkRename {
                         "tools.files.bulk_rename.field.pattern",
                     )
                     .required()
-                    .placeholder("tools.files.bulk_rename.field.pattern.placeholder")
-                    .hint("tools.files.bulk_rename.field.pattern.hint"),
+                    .placeholder("tools.files.bulk_rename.placeholder.pattern")
+                    .hint("tools.files.bulk_rename.hint.pattern"),
                     ToolField::new(
                         "start",
                         FieldKind::Integer,
@@ -742,14 +742,15 @@ impl Tool for ChangeExtension {
                         "tools.files.change_extension.field.from_ext",
                     )
                     .required()
-                    .placeholder("tools.files.change_extension.field.from_ext.placeholder"),
+                    .placeholder("tools.files.change_extension.field.from_ext.placeholder")
+                    .hint("tools.files.change_extension.hint.from_ext"),
                     ToolField::new(
                         "to_ext",
                         FieldKind::Text,
                         "tools.files.change_extension.field.to_ext",
                     )
                     .placeholder("tools.files.change_extension.field.to_ext.placeholder")
-                    .hint("tools.files.change_extension.field.to_ext.hint"),
+                    .hint("tools.files.change_extension.hint.to_ext"),
                 ]
             }),
             custom_view: false,

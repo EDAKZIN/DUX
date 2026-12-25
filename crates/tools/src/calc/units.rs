@@ -690,7 +690,7 @@ impl Tool for Roman {
                     ToolField::new("value", FieldKind::Text, "tools.calc.roman.field.value")
                         .required()
                         .placeholder("tools.calc.roman.field.value.placeholder")
-                        .hint("tools.calc.roman.field.value.hint"),
+                        .hint("tools.calc.roman.hint.value"),
                 ]
             }),
             custom_view: false,
