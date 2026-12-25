@@ -10,5 +10,5 @@ pub mod text;
 pub mod tools;
 pub mod web;
 
-pub use panel::{PanelAction, SearchPanel};
+pub use panel::{FILTERS, PanelAction, SEARCH_FILTER, SearchFilter, SearchPanel};
 pub use search::*;

@@ -4,6 +4,7 @@
 
 mod tools_panel;
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{Datelike, Timelike};
-use dux_calendar::{CalendarPanel, CalendarStore};
+use dux_calendar::{CalendarPanel, CalendarReminder, CalendarStore, upcoming_reminders};
 use dux_contracts::download::DownloadFormat;
 use dux_contracts::task::{CancelToken, TaskEvent, TaskId};
 use dux_contracts::tool::ToolOutput;
@@ -60,10 +61,19 @@ const TIMER_CONFIG: usize = 4;
 const TIMER_FOREGROUND: usize = 5;
 const TIMER_PULSE: usize = 6;
 const TIMER_MODULE: usize = 7;
+// 8 estaba libre: se reutiliza para el morph de forma y margen.
+const TIMER_ANIM: usize = 8;
 const TIMER_HUD: usize = 9;
 const TIMER_TITLE: usize = 10;
 const TIMER_BLINK: usize = 11;
+const TIMER_REMIND: usize = 12;
 const SMOKE_MS: u32 = 1000;
+/// Cadencia de la revisión de recordatorios de Calendario.
+const REMIND_POLL_MS: u32 = 30_000;
+/// Margen alrededor de la ventana de aviso para absorber el desfase de los ticks.
+const REMIND_SLACK_MS: i64 = 5_000;
+/// Los avisos ya mostrados se recuerdan 24 h para no repetirlos.
+const REMIND_KEEP_MS: i64 = 24 * 60 * 60 * 1000;
 const CONFIG_POLL_MS: u32 = 1000;
 /// Espera entre lecturas de presencia para exigir dos iguales y evitar parpadeos.
 const FOREGROUND_SETTLE_MS: u32 = 400;
@@ -76,6 +86,11 @@ const SETTINGS_SIZE: (f32, f32) = dux_settings::SIZE;
 /// Duracion y paso de la animacion del titulo del apartado activo.
 const TITLE_ANIM_MS: u64 = 170;
 const TITLE_TICK_MS: u32 = 16;
+/// Duracion y paso de la animacion de forma y margen entre modos de la isla.
+const MORPH_MS: u64 = 240;
+const MORPH_TICK_MS: u32 = 16;
+/// Margen superior normal de la isla en DIPs; la muesca va pegada al borde.
+const TOP_MARGIN_DIP: f32 = 8.0;
 /// Periodo del parpadeo del caret.
 const BLINK_MS: u32 = 530;
 /// Cadencia fluida de Musica y cadencia normal del resto de paneles.
@@ -115,8 +130,45 @@ fn should_auto_collapse(
 
 /// Progreso 0..=1 de la animacion del titulo con ease-out cubico.
 fn title_progress(elapsed_ms: u64) -> f32 {
-    let t = (elapsed_ms as f32 / TITLE_ANIM_MS as f32).clamp(0.0, 1.0);
+    ease_out_cubic(elapsed_ms as f32 / TITLE_ANIM_MS as f32)
+}
+
+/// Curva ease-out cubica para animaciones con progreso 0..=1.
+fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
+}
+
+/// Interpolacion lineal entre dos valores con progreso 0..=1.
+fn lerp_f32(from: f32, to: f32, t: f32) -> f32 {
+    from + (to - from) * t.clamp(0.0, 1.0)
+}
+
+/// Forma en reposo (isla cerrada) según la presencia.
+fn rest_shape(presence: Presence) -> Shape {
+    match presence {
+        Presence::Notch => Shape::NOTCH,
+        Presence::Compact => Shape::SLIM,
+    }
+}
+
+/// Margen superior en DIPs según la presencia: la muesca va pegada al borde.
+fn target_margin(presence: Presence) -> f32 {
+    match presence {
+        Presence::Notch => 0.0,
+        Presence::Compact => TOP_MARGIN_DIP,
+    }
+}
+
+/// Contenido que dibuja la isla cerrada o abierta según la presencia.
+fn pill_content(presence: Presence, expanded: bool) -> Content {
+    if expanded {
+        Content::Expanded
+    } else if presence == Presence::Notch {
+        Content::Notch
+    } else {
+        Content::Slim
+    }
 }
 
 /// Subvista que corresponde a la region pulsada del conmutador de Rendimiento.
@@ -144,6 +196,16 @@ const BAND_HALF_DIP: f32 = 90.0;
 struct Toast {
     text: String,
     until: Instant,
+}
+
+/// Transicion animada de forma y margen de la ventana entre modos de la isla.
+#[derive(Clone, Copy, Debug)]
+struct Morph {
+    from: Shape,
+    to: Shape,
+    from_margin: f32,
+    to_margin: f32,
+    start: Instant,
 }
 
 struct SettingsWindow {
@@ -390,6 +452,14 @@ impl Module {
         }
     }
 
+    fn take_cancel_request(&mut self) -> bool {
+        if let Module::Tools(panel) = self {
+            panel.take_cancel_request()
+        } else {
+            false
+        }
+    }
+
     fn set_tool_progress(&mut self, fraction: Option<f32>, message: Option<String>) {
         if let Module::Tools(panel) = self {
             panel.set_progress(fraction, message);
@@ -498,7 +568,11 @@ struct App {
     task_events: Arc<Mutex<Vec<TaskEvent>>>,
     presence: Presence,
     gate: PresenceGate,
+    /// Forma actual de la ventana (interpolada durante el morph).
     shape: Shape,
+    /// Margen superior actual de la ventana en DIPs (interpolado durante el morph).
+    margin: f32,
+    morph: Option<Morph>,
     expanded: bool,
     active: TabId,
     hover_tab: Option<TabId>,
@@ -524,6 +598,8 @@ struct App {
     paths: Paths,
     tools_registry: Arc<ToolRegistry>,
     screentime: Arc<ScreenTimeService>,
+    /// Recordatorios de Calendario ya avisados: (id de evento, hora del aviso).
+    reminded: HashSet<(String, i64)>,
     started: bool,
     smoke: bool,
 }
@@ -552,9 +628,11 @@ impl App {
             tray,
             tasks,
             task_events,
-            presence: Presence::Normal,
-            gate: PresenceGate::new(Presence::Normal),
-            shape: Shape::COLLAPSED,
+            presence: Presence::Compact,
+            gate: PresenceGate::new(Presence::Compact),
+            shape: Shape::SLIM,
+            margin: TOP_MARGIN_DIP,
+            morph: None,
             expanded: false,
             active: TabId::Home,
             hover_tab: None,
@@ -579,15 +657,15 @@ impl App {
             paths,
             tools_registry,
             screentime,
+            reminded: HashSet::new(),
             started: false,
             smoke,
         };
         app.clock = current_clock(app.clock_format());
         app.presence = app.screen_presence(scale);
         app.gate.reset(app.presence);
-        if app.presence == Presence::Slim {
-            app.shape = Shape::SLIM;
-        }
+        app.shape = rest_shape(app.presence);
+        app.margin = target_margin(app.presence);
         app
     }
 
@@ -611,19 +689,52 @@ impl App {
         )
     }
 
-    fn rest_shape(&self) -> Shape {
-        if self.presence == Presence::Slim {
-            Shape::SLIM
-        } else {
-            Shape::COLLAPSED
+    /// Anima forma, radio y margen hasta el destino; si ya coincide, corta el morph y repinta.
+    fn animate_to(&mut self, overlay: &mut Overlay, to: Shape, to_margin: f32) -> AnyResult<()> {
+        if self.shape == to && self.margin == to_margin {
+            self.morph = None;
+            overlay.clear_timer(TIMER_ANIM);
+            return self.render(overlay);
         }
+        self.morph = Some(Morph {
+            from: self.shape,
+            to,
+            from_margin: self.margin,
+            to_margin,
+            start: Instant::now(),
+        });
+        overlay.clear_timer(TIMER_ANIM);
+        overlay.set_timer(TIMER_ANIM, MORPH_TICK_MS);
+        self.render(overlay)
+    }
+
+    /// Avanza el morph en curso; al terminar fija el destino y limpia el timer.
+    fn step_morph(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
+        let Some(morph) = self.morph else {
+            overlay.clear_timer(TIMER_ANIM);
+            return Ok(());
+        };
+        let elapsed = morph.start.elapsed().as_millis() as u64;
+        let t = (elapsed as f32 / MORPH_MS as f32).clamp(0.0, 1.0);
+        let eased = ease_out_cubic(t);
+        self.shape = Shape::lerp(morph.from, morph.to, eased);
+        self.margin = lerp_f32(morph.from_margin, morph.to_margin, eased);
+        if t >= 1.0 {
+            self.shape = morph.to;
+            self.margin = morph.to_margin;
+            self.morph = None;
+            overlay.clear_timer(TIMER_ANIM);
+        } else {
+            overlay.set_timer(TIMER_ANIM, MORPH_TICK_MS);
+        }
+        self.render(overlay)
     }
 
     fn on_event(&mut self, overlay: &mut Overlay, event: Event) -> AnyResult<()> {
         match event {
             Event::Paint => {
                 self.render(overlay)?;
-                self.start(overlay);
+                self.start(overlay)?;
             }
             Event::Click { x, y } => self.click_island(overlay, x, y)?,
             Event::Key { vk, ctrl, shift } => self.key_island(overlay, vk, ctrl, shift)?,
@@ -647,7 +758,10 @@ impl App {
                 overlay.clear_timer(TIMER_FOREGROUND);
                 self.auto_collapse_if_needed(overlay)?;
                 let scale = overlay.scale();
-                let blocked = self.expanded || overlay.owns_focus();
+                // Solo la isla abierta bloquea el cambio de modo; si esta cerrada se
+                // reevalua aunque el sistema haya cedido el foco al overlay al cerrar
+                // otra ventana.
+                let blocked = self.expanded;
                 let reading = self.screen_presence(scale);
                 match self.gate.on_reading(reading, blocked) {
                     GateAction::Idle => {}
@@ -660,14 +774,17 @@ impl App {
             Event::Timer(TIMER_CLOCK) => {
                 overlay.clear_timer(TIMER_CLOCK);
                 self.clock = current_clock(self.clock_format());
-                if self.presence != Presence::Hidden {
-                    self.render(overlay)?;
-                }
+                self.render(overlay)?;
                 overlay.set_timer(TIMER_CLOCK, ms_to_next_minute());
+            }
+            Event::Timer(TIMER_ANIM) => {
+                overlay.clear_timer(TIMER_ANIM);
+                self.step_morph(overlay)?;
             }
             Event::Timer(TIMER_CONFIG) => {
                 overlay.clear_timer(TIMER_CONFIG);
                 self.check_config(overlay)?;
+                self.clear_stray_focus(overlay)?;
                 overlay.set_timer(TIMER_CONFIG, CONFIG_POLL_MS);
             }
             Event::Timer(TIMER_PULSE) => {
@@ -700,9 +817,7 @@ impl App {
                     }
                     None => self.title_anim = 1.0,
                 }
-                if self.presence != Presence::Hidden {
-                    self.render(overlay)?;
-                }
+                self.render(overlay)?;
             }
             Event::Timer(TIMER_BLINK) => {
                 if !self.blink_armed {
@@ -712,14 +827,17 @@ impl App {
                 } else {
                     self.blink_on = !self.blink_on;
                     self.set_active_blink(self.blink_on);
-                    if self.presence != Presence::Hidden {
-                        self.render(overlay)?;
-                    }
+                    self.render(overlay)?;
                 }
+            }
+            Event::Timer(TIMER_REMIND) => {
+                overlay.clear_timer(TIMER_REMIND);
+                self.check_reminders(overlay)?;
+                overlay.set_timer(TIMER_REMIND, REMIND_POLL_MS);
             }
             Event::Timer(TIMER_MODULE) => {
                 let ticked = self.tick_active_module();
-                if ticked && self.presence != Presence::Hidden {
+                if ticked {
                     self.render(overlay)?;
                 } else {
                     self.arm_module_timer(overlay);
@@ -738,12 +856,7 @@ impl App {
             Event::Timer(_) => {}
             Event::DpiChanged => {
                 overlay.set_timer(TIMER_FOREGROUND, FOREGROUND_SETTLE_MS);
-                if self.presence != Presence::Hidden {
-                    overlay
-                        .set_size(self.shape.width, self.shape.height)
-                        .map_err(|error| format!("tamaño de ventana: {error}"))?;
-                    self.render(overlay)?;
-                }
+                self.render(overlay)?;
             }
             Event::Tasks => self.handle_tasks(overlay)?,
             Event::Panel => self.handle_panel_events(overlay)?,
@@ -753,16 +866,19 @@ impl App {
     }
 
     /// Arma los temporizadores de larga vida una sola vez, tras el primer dibujo.
-    fn start(&mut self, overlay: &Overlay) {
+    fn start(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
         if self.started {
-            return;
+            return Ok(());
         }
         self.started = true;
         overlay.set_timer(TIMER_CLOCK, ms_to_next_minute());
         overlay.set_timer(TIMER_CONFIG, CONFIG_POLL_MS);
+        overlay.set_timer(TIMER_REMIND, REMIND_POLL_MS);
         if self.smoke {
             overlay.set_timer(TIMER_SMOKE, SMOKE_MS);
         }
+        // Primer aviso inmediato para no perder recordatorios cercanos al arranque.
+        self.check_reminders(overlay)
     }
 
     /// Modulo de la pestana activa, si ya se creo.
@@ -790,12 +906,14 @@ impl App {
             TabId::Home | TabId::Running => return false,
             TabId::Tools => {
                 let favorites = self.config.current().tools.favorites.clone();
-                Module::Tools(ToolsPanel::new(
+                let mut panel = ToolsPanel::new(
                     &self.tools_registry,
                     favorites,
                     self.paths.module_file("tools_recent"),
                     Some(overlay.hwnd()),
-                ))
+                );
+                panel.set_cancel_supported(true);
+                Module::Tools(panel)
             }
             TabId::Notes => Module::Notes(NotesPanel::new(NoteStore::open(
                 self.paths.module_file("notes"),
@@ -939,20 +1057,20 @@ impl App {
         }
         self.expanded = false;
         self.hover_tab = None;
-        self.shape = self.rest_shape();
-        self.render(overlay)?;
+        let shape = rest_shape(self.presence);
+        let margin = target_margin(self.presence);
+        self.animate_to(overlay, shape, margin)?;
         Ok(true)
     }
 
     fn expand(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
-        if self.presence == Presence::Hidden {
+        if self.presence != Presence::Compact || self.expanded {
             return Ok(());
         }
         self.expanded = true;
         self.hover_tab = None;
         self.fg_at_expand = foreground::foreground_window();
-        self.shape = Shape::for_tab(self.active);
-        self.render(overlay)?;
+        self.animate_to(overlay, Shape::for_tab(self.active), TOP_MARGIN_DIP)?;
         self.sync_island_focus(overlay);
         Ok(())
     }
@@ -963,14 +1081,14 @@ impl App {
         self.title_anim = 1.0;
         self.title_anim_start = None;
         overlay.clear_timer(TIMER_TITLE);
-        self.shape = self.rest_shape();
         if overlay.owns_focus() {
             overlay.give_back();
         }
         // Al colapsar se reevalua la presencia con el historial limpio.
         overlay.set_timer(TIMER_FOREGROUND, FOREGROUND_SETTLE_MS);
-        self.render(overlay)?;
-        Ok(())
+        let shape = rest_shape(self.presence);
+        let margin = target_margin(self.presence);
+        self.animate_to(overlay, shape, margin)
     }
 
     fn select_tab(&mut self, overlay: &mut Overlay, tab: TabId) -> AnyResult<()> {
@@ -981,11 +1099,10 @@ impl App {
         self.hover_tab = None;
         self.animate_title(overlay);
         if self.expanded {
-            self.shape = Shape::for_tab(tab);
-        }
-        self.render(overlay)?;
-        if self.expanded {
+            self.animate_to(overlay, Shape::for_tab(tab), TOP_MARGIN_DIP)?;
             self.sync_island_focus(overlay);
+        } else {
+            self.render(overlay)?;
         }
         Ok(())
     }
@@ -994,7 +1111,9 @@ impl App {
         self.pointer = Some((x, y));
         let hit = self.hits.hit_region(x, y);
         if !self.expanded {
-            if let Some(region) = hit
+            // Solo la pill compacta expande; la muesca no registra regiones.
+            if self.presence == Presence::Compact
+                && let Some(region) = hit
                 && region.id == pill::TOGGLE
             {
                 self.expand(overlay)?;
@@ -1257,16 +1376,6 @@ impl App {
 
     fn render(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
         self.sync_pulse(overlay);
-        if self.presence == Presence::Hidden {
-            if overlay.is_visible() {
-                overlay.set_visible(false);
-            }
-            self.arm_module_timer(overlay);
-            self.sync_blink(overlay);
-            self.sync_hud(false)?;
-            self.arm_hud_timer(overlay);
-            return Ok(());
-        }
         if self.expanded && !matches!(self.active, TabId::Home | TabId::Running) {
             let active = self.active;
             self.ensure_module(overlay, active);
@@ -1277,10 +1386,11 @@ impl App {
         {
             self.ensure_processes();
         }
+        // La ventana siempre está visible: en pantalla completa dibuja la muesca.
+        overlay.set_top_margin(self.margin);
         overlay
             .set_size(self.shape.width, self.shape.height)
             .map_err(|error| format!("tamaño de ventana: {error}"))?;
-        // Primero se coloca al tamaño final y luego se muestra, para no parpadear.
         if !overlay.is_visible() {
             overlay.set_visible(true);
         }
@@ -1336,6 +1446,7 @@ impl App {
         let active = self.active;
         let theme = self.theme;
         let shape = self.shape;
+        let content = pill_content(self.presence, expanded);
         let hover = if expanded { self.hover_tab } else { None };
         let title_text = tab_title(active);
         let title_anim = self.title_anim;
@@ -1360,11 +1471,6 @@ impl App {
             overlay.scale(),
             |painter| {
                 if !expanded {
-                    let content = if shape == Shape::SLIM {
-                        Content::Slim
-                    } else {
-                        Content::Collapsed
-                    };
                     return pill::draw(painter, &theme, shape, content, &home_view);
                 }
                 let shell = ShellView {
@@ -1501,31 +1607,37 @@ impl App {
         }
     }
 
-    /// Aplica una presencia ya confirmada por la histeresis.
-    fn apply_presence(&mut self, overlay: &mut Overlay, next: Presence) -> AnyResult<()> {
-        self.presence = next;
-        match next {
-            Presence::Hidden => {
-                self.expanded = false;
-                self.hover_tab = None;
-                self.shape = Shape::COLLAPSED;
-                if overlay.owns_focus() {
-                    overlay.give_back();
-                }
-                if overlay.is_visible() {
-                    overlay.set_visible(false);
-                }
-                self.arm_module_timer(overlay);
-                self.sync_hud(false)?;
-                self.arm_hud_timer(overlay);
-                Ok(())
-            }
-            Presence::Slim | Presence::Normal => {
-                self.shape = self.rest_shape();
-                self.hover_tab = None;
-                self.render(overlay)
-            }
+    /// Si el sistema cedió el foco al overlay con la isla cerrada (por ejemplo al
+    /// cerrar una ventana en pantalla completa), revalida la presencia y sale de la muesca.
+    fn clear_stray_focus(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
+        if self.expanded || !overlay.owns_focus() {
+            return Ok(());
         }
+        let next = self.screen_presence(overlay.scale());
+        self.gate.reset(next);
+        self.apply_presence(overlay, next)
+    }
+
+    /// Aplica una presencia ya confirmada por la histeresis y anima hasta el nuevo modo.
+    fn apply_presence(&mut self, overlay: &mut Overlay, next: Presence) -> AnyResult<()> {
+        if next == self.presence {
+            return Ok(());
+        }
+        if next == Presence::Notch && self.expanded {
+            self.expanded = false;
+            self.hover_tab = None;
+            self.title_anim = 1.0;
+            self.title_anim_start = None;
+            overlay.clear_timer(TIMER_TITLE);
+            if overlay.owns_focus() {
+                overlay.give_back();
+            }
+            overlay.set_timer(TIMER_FOREGROUND, FOREGROUND_SETTLE_MS);
+        }
+        self.presence = next;
+        let shape = rest_shape(next);
+        let margin = target_margin(next);
+        self.animate_to(overlay, shape, margin)
     }
     /// Relee config.toml si cambió en disco y aplica los valores nuevos.
     fn check_config(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
@@ -1550,6 +1662,7 @@ impl App {
         let config = self.config.current().clone();
         i18n::set_language(&config.general.language);
         self.tray.set_visible(config.general.show_tray_icon);
+        self.screentime.set_enabled(config.screentime.enabled);
         self.clock = current_clock(config.general.clock_format);
         if let Some(win) = &mut self.settings {
             win.view.set_config(&config);
@@ -1559,13 +1672,16 @@ impl App {
             self.paint_settings()?;
         }
         let next = self.screen_presence(overlay.scale());
-        if self.expanded || overlay.owns_focus() {
-            if self.presence != Presence::Hidden {
-                self.render(overlay)?;
-            }
+        if self.expanded {
+            self.render(overlay)?;
         } else {
             self.gate.reset(next);
-            self.apply_presence(overlay, next)?;
+            if next != self.presence {
+                self.apply_presence(overlay, next)?;
+            } else {
+                // Cambio ajeno a la presencia: repintar con la configuración nueva.
+                self.render(overlay)?;
+            }
         }
         Ok(())
     }
@@ -1581,11 +1697,7 @@ impl App {
         }
         self.paint_settings()?;
         self.sync_hud(false)?;
-        if self.presence != Presence::Hidden {
-            self.render(overlay)?;
-        } else {
-            self.arm_hud_timer(overlay);
-        }
+        self.render(overlay)?;
         Ok(())
     }
 
@@ -1611,6 +1723,8 @@ impl App {
                 overlay.clear_timer(TIMER_HUD);
                 overlay.clear_timer(TIMER_TITLE);
                 overlay.clear_timer(TIMER_BLINK);
+                overlay.clear_timer(TIMER_ANIM);
+                overlay.clear_timer(TIMER_REMIND);
                 self.tasks.cancel_all();
                 overlay.close();
             }
@@ -1693,7 +1807,29 @@ impl App {
         let mut repaint = false;
         for event in events {
             match event {
-                PanelEvent::Paint | PanelEvent::DpiChanged => repaint = true,
+                PanelEvent::Paint => {
+                    // Sin posición de ratón en el repintado: se limpia el hover anterior.
+                    if let Some(win) = &mut self.settings
+                        && win.view.hover().is_some()
+                    {
+                        win.view.set_hover(None);
+                    }
+                    repaint = true;
+                }
+                PanelEvent::DpiChanged => repaint = true,
+                PanelEvent::MouseMove { x, y } => {
+                    let hit = self
+                        .settings
+                        .as_ref()
+                        .and_then(|win| win.hits.hit_region(x, y))
+                        .map(|region| region.id);
+                    if let Some(win) = &mut self.settings
+                        && win.view.hover() != hit
+                    {
+                        win.view.set_hover(hit);
+                        repaint = true;
+                    }
+                }
                 PanelEvent::CloseRequested | PanelEvent::Escape => {
                     self.settings = None;
                     return Ok(());
@@ -1706,13 +1842,17 @@ impl App {
                     else {
                         continue;
                     };
+                    let id = region.id;
                     let next = match &mut self.settings {
-                        Some(win) => win.view.click(region.id),
+                        Some(win) => {
+                            win.view.set_hover(Some(id));
+                            win.view.click(id)
+                        }
                         None => None,
                     };
                     if let Some(next) = next {
                         let mut accepted = true;
-                        if region.id == TOGGLE_START_WITH_WINDOWS
+                        if id == TOGGLE_START_WITH_WINDOWS
                             && let Err(error) =
                                 appearance::set_start_with_windows(next.general.start_with_windows)
                         {
@@ -1766,18 +1906,17 @@ impl App {
         self.active = TabId::Tools;
         self.hover_tab = None;
         if self.expanded {
-            self.shape = Shape::for_tab(TabId::Tools);
-        }
-        self.render(overlay)?;
-        if self.expanded {
+            self.animate_to(overlay, Shape::for_tab(TabId::Tools), TOP_MARGIN_DIP)?;
             self.sync_island_focus(overlay);
+        } else {
+            self.render(overlay)?;
         }
         Ok(())
     }
 
     /// Abre la isla en Rendimiento con la subvista indicada, expandiendola si hace falta.
     fn open_performance(&mut self, overlay: &mut Overlay, section: PerfSection) -> AnyResult<()> {
-        if self.presence == Presence::Hidden {
+        if self.presence != Presence::Compact {
             return Ok(());
         }
         self.perf_section = section;
@@ -1788,11 +1927,10 @@ impl App {
         self.active = TabId::Performance;
         self.hover_tab = None;
         self.expanded = true;
-        self.shape = Shape::for_tab(TabId::Performance);
         if tab_changed {
             self.animate_title(overlay);
         }
-        self.render(overlay)?;
+        self.animate_to(overlay, Shape::for_tab(TabId::Performance), TOP_MARGIN_DIP)?;
         self.sync_island_focus(overlay);
         Ok(())
     }
@@ -1817,6 +1955,8 @@ impl App {
                     let nav = match rest {
                         "island" => Some(dux_settings::NAV_ISLAND),
                         "general" => Some(dux_settings::NAV_GENERAL),
+                        "screentime" => Some(dux_settings::NAV_SCREENTIME),
+                        "about" => Some(dux_settings::NAV_ABOUT),
                         _ => None,
                     };
                     if let Some(nav) = nav
@@ -1856,6 +1996,12 @@ impl App {
             .and_then(|module| module.take_tool_run());
         if let Some(request) = request {
             self.start_tool_run(request);
+        }
+        let cancel_requested = self
+            .module_mut(TabId::Tools)
+            .is_some_and(|module| module.take_cancel_request());
+        if cancel_requested && let Some(run) = &self.tools_task {
+            self.tasks.cancel(run.task_id);
         }
         self.launch_pending_probe(overlay.waker());
         self.arm_module_timer(overlay);
@@ -2001,6 +2147,33 @@ impl App {
         }
 
         self.render(overlay)?;
+        Ok(())
+    }
+
+    /// Revisa los recordatorios de Calendario y muestra un aviso en la isla por cada nuevo.
+    fn check_reminders(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
+        let path = self.paths.module_file("calendar");
+        let events: Vec<dux_calendar::CalendarEvent> = match self.module_mut(TabId::Calendar) {
+            Some(Module::Calendar(panel)) => panel.store().list().into_iter().cloned().collect(),
+            _ => CalendarStore::open(&path)
+                .list()
+                .into_iter()
+                .cloned()
+                .collect(),
+        };
+        let now_ms = unix_now_ms();
+        let reminders = upcoming_reminders(
+            &events,
+            now_ms - REMIND_SLACK_MS,
+            now_ms + i64::from(REMIND_POLL_MS) + REMIND_SLACK_MS,
+        );
+        if let Some(text) = collect_reminder_toasts(&mut self.reminded, &reminders, now_ms) {
+            self.toast = Some(Toast {
+                text,
+                until: Instant::now() + Duration::from_millis(TOAST_MS),
+            });
+            self.render(overlay)?;
+        }
         Ok(())
     }
 
@@ -2317,6 +2490,35 @@ fn band_half_px(scale: f32) -> i32 {
     (BAND_HALF_DIP * scale).round() as i32
 }
 
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Poda avisos antiguos, marca los nuevos como avisados y devuelve el texto del
+/// último pendiente (si caen varios en el mismo tick, prevalece el más tardío).
+fn collect_reminder_toasts(
+    reminded: &mut HashSet<(String, i64)>,
+    reminders: &[CalendarReminder],
+    now_ms: i64,
+) -> Option<String> {
+    reminded.retain(|(_, at_ms)| *at_ms >= now_ms.saturating_sub(REMIND_KEEP_MS));
+    let mut toast = None;
+    for reminder in reminders {
+        let key = (reminder.event_id.clone(), reminder.at_ms);
+        if reminded.insert(key) {
+            toast = Some(format!(
+                "{}: {}",
+                i18n::t("calendar.reminder.toast"),
+                reminder.title
+            ));
+        }
+    }
+    toast
+}
+
 fn mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|meta| meta.modified()).ok()
 }
@@ -2407,9 +2609,10 @@ fn run(smoke: bool, demo: bool, initial_tab: Option<TabId>) -> AnyResult<u8> {
     let mut tray = Tray::new(overlay.hwnd());
     tray.set_visible(config.current().general.show_tray_icon);
     let tools_registry = Arc::new(ToolRegistry::with_builtin());
+    let screentime_enabled = config.current().screentime.enabled;
     let screentime = Arc::new(ScreenTimeService::new(
         paths.module_file("screentime"),
-        true,
+        screentime_enabled,
     ));
     screentime.start();
     let mut app = App::new(
@@ -2477,7 +2680,8 @@ fn variant(path: &Path, suffix: &str) -> PathBuf {
     }
 }
 
-/// `--snapshot <ruta.png>`: dibuja la isla fuera de pantalla (Inicio, Tareas, pill y reducida).
+/// `--snapshot <ruta.png>`: dibuja la isla fuera de pantalla (Inicio, Tareas, pill,
+/// reducida, muescas y Buscar).
 fn snapshot_to(path: &Path) -> AnyResult<()> {
     let _queue = startup::ui_thread().map_err(|e| format!("hilo de UI: {e}"))?;
     let dwrite = dwrite_factory().map_err(|e| format!("DirectWrite: {e}"))?;
@@ -2572,6 +2776,15 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
     save(Shape::COLLAPSED, Content::Collapsed, &pill_view, &pill_path)?;
     let slim_path = variant(path, "-slim");
     save(Shape::SLIM, Content::Slim, &slim_view, &slim_path)?;
+    // Muesca de pantalla completa: con tarea activa (barra) y en reposo (punto).
+    let notch_path = variant(path, "-notch");
+    let notch_view = View {
+        tasks: &sample,
+        ..pill_view
+    };
+    save(Shape::NOTCH, Content::Notch, &notch_view, &notch_path)?;
+    let notch_idle_path = variant(path, "-notch-idle");
+    save(Shape::NOTCH, Content::Notch, &pill_view, &notch_idle_path)?;
 
     // Captura compuesta de una pestana embebida (Buscar) para comprobar el modo compacto.
     let search_path = variant(path, "-search");
@@ -2606,11 +2819,13 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
     }
 
     eprintln!(
-        "dux: capturas en {}, {}, {}, {} y {}",
+        "dux: capturas en {}, {}, {}, {}, {}, {} y {}",
         path.display(),
         tasks_path.display(),
         pill_path.display(),
         slim_path.display(),
+        notch_path.display(),
+        notch_idle_path.display(),
         search_path.display()
     );
     Ok(())
@@ -2648,10 +2863,20 @@ fn snapshot_settings_to(path: &Path) -> AnyResult<()> {
     island.click(dux_settings::NAV_ISLAND);
     let island_path = variant(path, "-island");
     save(&island, &island_path)?;
+    let mut screentime = SettingsView::new(&config);
+    screentime.click(dux_settings::NAV_SCREENTIME);
+    let screentime_path = variant(path, "-screentime");
+    save(&screentime, &screentime_path)?;
+    let mut about = SettingsView::new(&config);
+    about.click(dux_settings::NAV_ABOUT);
+    let about_path = variant(path, "-about");
+    save(&about, &about_path)?;
     eprintln!(
-        "dux: capturas en {} y {}",
+        "dux: capturas en {}, {}, {} y {}",
         path.display(),
-        island_path.display()
+        island_path.display(),
+        screentime_path.display(),
+        about_path.display()
     );
     Ok(())
 }
@@ -2729,6 +2954,41 @@ mod tests {
     }
 
     #[test]
+    fn recordatorios_no_se_repiten_y_podan_los_antiguos() {
+        let mut reminded = HashSet::new();
+        let reminder = CalendarReminder {
+            event_id: "e1".into(),
+            title: "Cita".into(),
+            at_ms: 1_000_000,
+        };
+        let first =
+            collect_reminder_toasts(&mut reminded, std::slice::from_ref(&reminder), 1_000_000)
+                .expect("el primer aviso debe mostrarse");
+        assert!(first.contains("Cita"), "texto inesperado: {first}");
+        assert!(reminded.contains(&("e1".to_string(), 1_000_000)));
+        // El mismo aviso en el siguiente tick no se repite.
+        assert_eq!(
+            collect_reminder_toasts(&mut reminded, std::slice::from_ref(&reminder), 1_030_000),
+            None
+        );
+        // Otra ocurrencia del mismo evento sí avisa.
+        let next = CalendarReminder {
+            at_ms: 2_000_000,
+            ..reminder
+        };
+        assert!(
+            collect_reminder_toasts(&mut reminded, std::slice::from_ref(&next), 2_000_000)
+                .is_some()
+        );
+        // Pasadas 24 h, las entradas antiguas se podan; las recientes se conservan.
+        let later = 1_000_000 + REMIND_KEEP_MS + 1;
+        assert_eq!(collect_reminder_toasts(&mut reminded, &[], later), None);
+        assert!(!reminded.contains(&("e1".to_string(), 1_000_000)));
+        assert!(reminded.contains(&("e1".to_string(), 2_000_000)));
+        assert!(reminded.len() <= 2);
+    }
+
+    #[test]
     fn conmutador_de_rendimiento_resuelve_region_y_cabe() {
         assert_eq!(
             perf_section_for(PERF_SUB_OVERVIEW),
@@ -2747,48 +3007,82 @@ mod tests {
     }
 
     #[test]
-    fn histeresis_exige_dos_lecturas_iguales() {
-        let mut gate = PresenceGate::new(Presence::Normal);
-        assert_eq!(gate.on_reading(Presence::Slim, false), GateAction::Wait);
-        // Un cambio transitorio de vuelta a la presencia aplicada no aplica nada.
-        assert_eq!(gate.on_reading(Presence::Normal, false), GateAction::Idle);
-        // Alternar sin dos iguales seguidas nunca aplica.
-        for reading in [
-            Presence::Slim,
-            Presence::Normal,
-            Presence::Slim,
-            Presence::Normal,
-        ] {
-            assert_ne!(
-                gate.on_reading(reading, false),
-                GateAction::Apply(Presence::Slim)
-            );
+    fn ease_out_cubico_es_monotono_y_termina_en_uno() {
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert!((ease_out_cubic(0.5) - 0.875).abs() < 0.001);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert_eq!(ease_out_cubic(-2.0), 0.0);
+        assert_eq!(ease_out_cubic(3.0), 1.0);
+        let mut prev = 0.0;
+        for step in 0..=240 {
+            let value = ease_out_cubic(step as f32 / 240.0);
+            assert!(value >= prev, "no monótona en {step}");
+            assert!((0.0..=1.0).contains(&value));
+            prev = value;
         }
-        assert_eq!(gate.on_reading(Presence::Slim, false), GateAction::Wait);
-        assert_eq!(
-            gate.on_reading(Presence::Slim, false),
-            GateAction::Apply(Presence::Slim)
-        );
-        assert_eq!(gate.on_reading(Presence::Slim, false), GateAction::Idle);
+        assert_eq!(lerp_f32(8.0, 0.0, 0.0), 8.0);
+        assert_eq!(lerp_f32(8.0, 0.0, 0.5), 4.0);
+        assert_eq!(lerp_f32(8.0, 0.0, 1.0), 0.0);
+        assert_eq!(lerp_f32(8.0, 0.0, -1.0), 8.0);
+        assert_eq!(lerp_f32(8.0, 0.0, 4.0), 0.0);
     }
 
     #[test]
-    fn histeresis_descarta_pendiente_distinta_y_respeta_bloqueo() {
-        let mut gate = PresenceGate::new(Presence::Normal);
-        assert_eq!(gate.on_reading(Presence::Slim, false), GateAction::Wait);
-        // Llega otra lectura distinta: la pendiente se sustituye.
-        assert_eq!(gate.on_reading(Presence::Hidden, false), GateAction::Wait);
-        // Dos lecturas iguales a la última sí aplican.
+    fn formas_margenes_y_contenido_por_presencia() {
+        assert_eq!(rest_shape(Presence::Compact), Shape::SLIM);
+        assert_eq!(rest_shape(Presence::Notch), Shape::NOTCH);
+        assert_eq!(target_margin(Presence::Compact), TOP_MARGIN_DIP);
+        assert_eq!(target_margin(Presence::Notch), 0.0);
+        // Abierta manda sobre la presencia; cerrada usa muesca o pill compacta.
+        assert_eq!(pill_content(Presence::Compact, true), Content::Expanded);
+        assert_eq!(pill_content(Presence::Notch, true), Content::Expanded);
+        assert_eq!(pill_content(Presence::Compact, false), Content::Slim);
+        assert_eq!(pill_content(Presence::Notch, false), Content::Notch);
+    }
+
+    #[test]
+    fn histeresis_exige_dos_lecturas_iguales() {
+        let mut gate = PresenceGate::new(Presence::Compact);
+        assert_eq!(gate.on_reading(Presence::Notch, false), GateAction::Wait);
+        // Un cambio transitorio de vuelta a la presencia aplicada no aplica nada.
+        assert_eq!(gate.on_reading(Presence::Compact, false), GateAction::Idle);
+        // Alternar sin dos iguales seguidas nunca aplica.
+        for reading in [
+            Presence::Notch,
+            Presence::Compact,
+            Presence::Notch,
+            Presence::Compact,
+        ] {
+            assert_ne!(
+                gate.on_reading(reading, false),
+                GateAction::Apply(Presence::Notch)
+            );
+        }
+        assert_eq!(gate.on_reading(Presence::Notch, false), GateAction::Wait);
         assert_eq!(
-            gate.on_reading(Presence::Hidden, false),
-            GateAction::Apply(Presence::Hidden)
+            gate.on_reading(Presence::Notch, false),
+            GateAction::Apply(Presence::Notch)
+        );
+        assert_eq!(gate.on_reading(Presence::Notch, false), GateAction::Idle);
+    }
+
+    #[test]
+    fn histeresis_descarta_pendiente_y_respeta_bloqueo() {
+        let mut gate = PresenceGate::new(Presence::Compact);
+        assert_eq!(gate.on_reading(Presence::Notch, false), GateAction::Wait);
+        // Volver a la presencia aplicada descarta la pendiente.
+        assert_eq!(gate.on_reading(Presence::Compact, false), GateAction::Idle);
+        assert_eq!(gate.on_reading(Presence::Notch, false), GateAction::Wait);
+        assert_eq!(
+            gate.on_reading(Presence::Notch, false),
+            GateAction::Apply(Presence::Notch)
         );
         // Con la isla abierta o con foco no se aplica y se descarta la pendiente.
-        assert_eq!(gate.on_reading(Presence::Slim, true), GateAction::Rearm);
-        assert_eq!(gate.on_reading(Presence::Slim, false), GateAction::Wait);
+        assert_eq!(gate.on_reading(Presence::Compact, true), GateAction::Rearm);
+        assert_eq!(gate.on_reading(Presence::Compact, false), GateAction::Wait);
         assert_eq!(
-            gate.on_reading(Presence::Slim, false),
-            GateAction::Apply(Presence::Slim)
+            gate.on_reading(Presence::Compact, false),
+            GateAction::Apply(Presence::Compact)
         );
     }
 }

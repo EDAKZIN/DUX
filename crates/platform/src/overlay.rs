@@ -52,7 +52,7 @@ const WINDOW_TITLE: PCWSTR = w!("DUX");
 pub const WM_APP_PANEL: u32 = WM_APP + 3;
 /// Aviso desde hilos de trabajo: hay tareas que revisar.
 pub const WM_APP_TASKS: u32 = WM_APP + 4;
-/// Margen entre el borde superior del área de trabajo y la ventana, en DIPs.
+/// Margen superior por defecto entre el área de trabajo y la ventana, en DIPs.
 const TOP_MARGIN: f32 = 8.0;
 
 /// Sucesos que la ventana entrega al manejador de la app.
@@ -167,6 +167,8 @@ pub struct Overlay {
     state: Box<WindowState>,
     size_px: (u32, u32),
     size_dip: (f32, f32),
+    /// Separación superior respecto al área de trabajo del monitor primario, en DIPs.
+    top_margin: f32,
 }
 
 impl Overlay {
@@ -253,6 +255,7 @@ impl Overlay {
                 state,
                 size_px: (1, 1),
                 size_dip: (0.0, 0.0),
+                top_margin: TOP_MARGIN,
             })
         }
     }
@@ -402,6 +405,21 @@ impl Overlay {
         Ok(())
     }
 
+    /// Cambia el margen superior respecto al área de trabajo (DIPs) y recoloca la ventana.
+    /// Con 0.0 la ventana queda pegada al borde superior del área de trabajo.
+    pub fn set_top_margin(&mut self, dip: f32) {
+        let dip = if dip.is_finite() {
+            dip.max(0.0)
+        } else {
+            TOP_MARGIN
+        };
+        if dip == self.top_margin {
+            return;
+        }
+        self.top_margin = dip;
+        self.place(self.size_px.0 as i32, self.size_px.1 as i32);
+    }
+
     fn place(&self, width_px: i32, height_px: i32) {
         unsafe {
             let mut info = MONITORINFO {
@@ -411,13 +429,13 @@ impl Overlay {
             let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
             let (x, y) = if GetMonitorInfoW(monitor, &mut info).as_bool() {
                 let work = info.rcWork;
-                let margin = (TOP_MARGIN * self.scale()).round() as i32;
+                let margin = (self.top_margin * self.scale()).round() as i32;
                 (
                     work.left + (work.right - work.left - width_px) / 2,
                     work.top + margin,
                 )
             } else {
-                (0, (TOP_MARGIN * self.scale()).round() as i32)
+                (0, (self.top_margin * self.scale()).round() as i32)
             };
             let _ = SetWindowPos(
                 self.state.hwnd,

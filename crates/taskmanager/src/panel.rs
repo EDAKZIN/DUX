@@ -1,5 +1,8 @@
-//! Panel del Administrador de tareas: procesos en ejecución, búsqueda, orden y terminación.
+//! Panel del Administrador de tareas: una sola lista de procesos ordenada por CPU, con
+//! búsqueda, iconos de proceso y terminación en dos clics.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use dux_core::format::human_bytes;
@@ -9,20 +12,27 @@ use dux_ui::painter::{Align, Painter, Rect, Region, TextStyle};
 use dux_ui::widgets;
 use dux_ui::{Result, Theme};
 
-use crate::sampler::{ProcessInfo, ProcessSampler, ProcessSort, sort_processes};
+use crate::sampler::{
+    ProcessInfo, ProcessSampler, ProcessSort, process_image_path, sort_processes,
+};
 
 /// Intervalo mínimo entre muestras automáticas.
 pub const REFRESH_INTERVAL: Duration = Duration::from_millis(1000);
-/// Máximo de filas que se muestran en la lista (el resto se acota con la búsqueda).
-pub const MAX_ROWS: usize = 50;
+/// Máximo de procesos que se listan; la lista tiene scroll para el resto.
+pub const MAX_ROWS: usize = 80;
 
 /// Ids de región del panel.
 pub const SEARCH: &str = "taskmanager.search";
 pub const REFRESH: &str = "taskmanager.refresh";
-pub const SORT_CPU: &str = "taskmanager.sort.cpu";
-pub const SORT_MEMORY: &str = "taskmanager.sort.memory";
 pub const ROW: &str = "taskmanager.row";
 pub const KILL: &str = "taskmanager.kill";
+
+/// Lado del icono de proceso en DIP.
+const ICON_DIP: f32 = 16.0;
+/// Lado del PNG que se pide a Windows (nítido también con escalado DPI).
+const ICON_PIXELS: u32 = 32;
+/// Entradas máximas de la caché de iconos antes de vaciarla.
+const ICON_CACHE_LIMIT: usize = 400;
 
 /// Acciones que el panel delega en la aplicación.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,6 +69,58 @@ impl Hits {
             .rev()
             .find(|region| region.rect.contains(x, y))
             .copied()
+    }
+}
+
+/// Ruta del ejecutable recordada para un PID; el nombre detecta reutilizaciones del PID.
+struct CachedPath {
+    name: String,
+    path: Option<PathBuf>,
+}
+
+/// Columnas de la cabecera y de las filas; las cifras van alineadas a la derecha.
+struct Columns {
+    icon_x: f32,
+    name_x: f32,
+    name_w: f32,
+    pid_x: f32,
+    pid_w: f32,
+    cpu_x: f32,
+    cpu_w: f32,
+    mem_x: f32,
+    mem_w: f32,
+    kill_x: f32,
+    kill_w: f32,
+}
+
+impl Columns {
+    /// Calcula las columnas dentro de la tarjeta; `compact` reduce anchos y el botón Terminar.
+    fn new(card: Rect, compact: bool) -> Self {
+        let kill_w = if compact { 74.0 } else { 88.0 };
+        let kill_x = card.x + card.w - 16.0 - kill_w;
+        let mem_w = if compact { 70.0 } else { 84.0 };
+        let mem_x = kill_x - 10.0 - mem_w;
+        let cpu_w = if compact { 56.0 } else { 72.0 };
+        let cpu_x = mem_x - 8.0 - cpu_w;
+        let pid_w = if compact { 44.0 } else { 56.0 };
+        let pid_x = cpu_x - 8.0 - pid_w;
+        // La lista empieza en `card.x + 6`: el icono deja 10 DIP de margen y el nombre 8.
+        let icon_x = card.x + 16.0;
+        let name_x = icon_x + ICON_DIP + 8.0;
+        let name_w = (pid_x - 10.0 - name_x).max(20.0);
+        Self {
+            icon_x,
+            name_x,
+            name_w,
+            pid_x,
+            pid_w,
+            cpu_x,
+            cpu_w,
+            mem_x,
+            mem_w,
+            kill_x,
+            kill_w,
+        }
     }
 }
 
@@ -134,6 +196,53 @@ fn map_edit_key(vk: u32) -> Option<Key> {
     }
 }
 
+/// Inicial en mayúscula del nombre para la ficha de respaldo del icono.
+fn initial_of(name: &str) -> String {
+    name.chars()
+        .find(|ch| ch.is_alphanumeric())
+        .map(|ch| ch.to_uppercase().collect())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+/// Ruta del ejecutable del proceso, resuelta solo la primera vez que aparece el PID y
+/// guardada en `cache`; un fallo también se recuerda para no repetir la consulta. Si el PID
+/// reaparece con otro nombre se vuelve a resolver.
+fn cached_image_path(
+    cache: &mut HashMap<u32, CachedPath>,
+    pid: u32,
+    name: &str,
+) -> Option<PathBuf> {
+    if let Some(cached) = cache.get(&pid)
+        && cached.name == name
+    {
+        return cached.path.clone();
+    }
+    let path = process_image_path(pid).map(PathBuf::from);
+    cache.insert(
+        pid,
+        CachedPath {
+            name: name.to_string(),
+            path: path.clone(),
+        },
+    );
+    path
+}
+
+/// PNG del icono por ruta de ejecutable; los fallos se guardan como `None`. Si la caché
+/// supera [`ICON_CACHE_LIMIT`] se vacía antes de añadir una ruta nueva.
+fn cached_icon<'a>(
+    cache: &'a mut HashMap<PathBuf, Option<Vec<u8>>>,
+    path: &Path,
+) -> Option<&'a [u8]> {
+    if cache.len() >= ICON_CACHE_LIMIT && !cache.contains_key(path) {
+        cache.clear();
+    }
+    cache
+        .entry(path.to_path_buf())
+        .or_insert_with(|| dux_platform::icons::file_icon_png(path, ICON_PIXELS))
+        .as_deref()
+}
+
 /// Indica si un proceso coincide con la búsqueda: nombre (sin distinguir mayúsculas) o PID.
 pub fn search_matches(process: &ProcessInfo, query: &str) -> bool {
     let query = query.trim().to_lowercase();
@@ -143,22 +252,14 @@ pub fn search_matches(process: &ProcessInfo, query: &str) -> bool {
     process.name.to_lowercase().contains(&query) || process.pid.to_string().contains(&query)
 }
 
-/// Filtra por `query` y ordena por CPU o memoria (el orden por nombre se trata como CPU).
-pub fn filter_and_sort(
-    processes: &[ProcessInfo],
-    query: &str,
-    sort: ProcessSort,
-) -> Vec<ProcessInfo> {
+/// Filtra por `query` y ordena siempre por CPU descendente (empates: memoria y nombre).
+pub fn filter_processes(processes: &[ProcessInfo], query: &str) -> Vec<ProcessInfo> {
     let mut filtered: Vec<ProcessInfo> = processes
         .iter()
         .filter(|process| search_matches(process, query))
         .cloned()
         .collect();
-    let sort = match sort {
-        ProcessSort::Memory => ProcessSort::Memory,
-        _ => ProcessSort::Cpu,
-    };
-    sort_processes(&mut filtered, sort);
+    sort_processes(&mut filtered, ProcessSort::Cpu);
     filtered
 }
 
@@ -179,12 +280,16 @@ pub fn format_memory(bytes: u64) -> String {
 
 /// Panel del Administrador de tareas. La primera muestra se toma en `new` (dos seguidas para
 /// que el porcentaje de CPU sea real) y después se refresca desde `tick` cada segundo.
+///
+/// Hay una sola vista con todos los procesos ordenados por CPU descendente. Las rutas de los
+/// ejecutables se resuelven una vez por PID al dibujar (solo para las filas visibles) y los
+/// iconos se cachean como PNG por ruta, de modo que cada tick no vuelve a abrir procesos ni
+/// a pedir iconos ya conocidos.
 pub struct TaskManagerPanel {
     sampler: ProcessSampler,
     processes: Vec<ProcessInfo>,
     last_sample: Instant,
     search: TextField,
-    sort: ProcessSort,
     selected: Option<u32>,
     confirm_kill: Option<u32>,
     error: Option<String>,
@@ -195,6 +300,10 @@ pub struct TaskManagerPanel {
     /// Región bajo el puntero para resaltar filas o el botón de actualizar.
     hover: Option<(&'static str, u64)>,
     hits: Hits,
+    /// Ruta del ejecutable por PID (ver [`cached_image_path`]).
+    paths: HashMap<u32, CachedPath>,
+    /// Icono PNG por ruta de ejecutable, o `None` si no se pudo obtener.
+    icons: HashMap<PathBuf, Option<Vec<u8>>>,
 }
 
 impl Default for TaskManagerPanel {
@@ -215,7 +324,6 @@ impl TaskManagerPanel {
             processes,
             last_sample: Instant::now(),
             search: TextField::new(true),
-            sort: ProcessSort::Cpu,
             selected: None,
             confirm_kill: None,
             error: None,
@@ -224,6 +332,8 @@ impl TaskManagerPanel {
             row_h: ROW_H,
             hover: None,
             hits: Hits::default(),
+            paths: HashMap::new(),
+            icons: HashMap::new(),
         }
     }
 
@@ -231,6 +341,13 @@ impl TaskManagerPanel {
     pub fn refresh(&mut self) {
         self.processes = self.sampler.sample();
         self.last_sample = Instant::now();
+        // Solo se conservan las rutas de procesos que siguen existiendo con el mismo nombre.
+        let processes = &self.processes;
+        self.paths.retain(|pid, cached| {
+            processes
+                .iter()
+                .any(|process| process.pid == *pid && process.name == cached.name)
+        });
         if let Some(pid) = self.confirm_kill
             && !self.processes.iter().any(|process| process.pid == pid)
         {
@@ -243,27 +360,9 @@ impl TaskManagerPanel {
         }
     }
 
-    /// Criterio de orden actual (siempre `Cpu` o `Memory`).
-    pub fn sort(&self) -> ProcessSort {
-        self.sort
-    }
-
-    /// Cambia el orden entre CPU y memoria y limpia la confirmación pendiente.
-    pub fn set_sort(&mut self, sort: ProcessSort) {
-        let sort = match sort {
-            ProcessSort::Memory => ProcessSort::Memory,
-            _ => ProcessSort::Cpu,
-        };
-        if self.sort != sort {
-            self.sort = sort;
-            self.list.scroll = 0.0;
-        }
-        self.confirm_kill = None;
-    }
-
-    /// Procesos filtrados, ordenados y acotados a [`MAX_ROWS`].
+    /// Procesos filtrados, ordenados por CPU descendente y acotados a [`MAX_ROWS`].
     pub fn visible_processes(&self) -> Vec<ProcessInfo> {
-        let mut visible = filter_and_sort(&self.processes, self.search.edit.text(), self.sort);
+        let mut visible = filter_processes(&self.processes, self.search.edit.text());
         visible.truncate(MAX_ROWS);
         visible
     }
@@ -303,8 +402,6 @@ impl TaskManagerPanel {
     fn hit_id_click(&mut self, id: &str, extra: u64) {
         match id {
             SEARCH => {}
-            SORT_CPU => self.set_sort(ProcessSort::Cpu),
-            SORT_MEMORY => self.set_sort(ProcessSort::Memory),
             REFRESH => {
                 self.confirm_kill = None;
                 self.error = None;
@@ -441,8 +538,8 @@ impl TaskManagerPanel {
     }
 
     /// Dibuja la vista embebida en la isla: sin `clear` ni cabecera grande, con barra
-    /// superior compacta (búsqueda, orden y Actualizar), filas de 30 DIP y pie de contador.
-    /// Registra las mismas regiones que `draw`.
+    /// superior compacta (búsqueda y Actualizar), filas de 30 DIP con icono de 16 DIP y pie de
+    /// contador. Registra las mismas regiones que `draw`.
     pub fn draw_embedded(
         &mut self,
         painter: &mut Painter<'_>,
@@ -486,19 +583,14 @@ impl TaskManagerPanel {
         let row_h = if embedded { 30.0 } else { ROW_H };
         self.row_h = row_h;
 
-        // Barra superior: buscador a la izquierda, orden (y Actualizar en embebido) a la derecha.
+        // Barra superior: buscador a la izquierda; en embebido, Actualizar a la derecha.
         let gap = if embedded { 8.0 } else { 12.0 };
         let refresh_w = if embedded {
             86.0_f32.min(inner_w * 0.22)
         } else {
-            118.0_f32.min(inner_w)
+            0.0
         };
-        let seg_w = if embedded {
-            132.0_f32.min(inner_w * 0.3)
-        } else {
-            196.0_f32.min(inner_w * 0.4)
-        };
-        let reserved = seg_w + gap + if embedded { refresh_w + gap } else { 0.0 };
+        let reserved = if embedded { refresh_w + gap } else { 0.0 };
         let search_w = (inner_w - reserved).max(80.0);
         let search_rect = Rect::new(margin, bar_y, search_w, bar_h);
         let placeholder = tr("taskmanager.search_hint", "Buscar por nombre o PID");
@@ -511,35 +603,6 @@ impl TaskManagerPanel {
             Some(&placeholder),
         )?;
         self.hits.add(SEARCH, search_rect, 0);
-
-        let seg_x = margin + search_w + gap;
-        let seg_rect = Rect::new(seg_x, bar_y + 2.0, seg_w, bar_h - 4.0);
-        let cpu_label = tr("taskmanager.sort.cpu", "CPU");
-        let memory_label = tr("taskmanager.sort.memory", "Memoria");
-        let labels = [cpu_label.as_str(), memory_label.as_str()];
-        let selected_sort = usize::from(self.sort == ProcessSort::Memory);
-        widgets::segmented(
-            painter,
-            theme,
-            SORT_CPU,
-            &[SORT_CPU, SORT_MEMORY],
-            seg_rect,
-            &labels,
-            selected_sort,
-        )?;
-        let cell_w = seg_rect.w / 2.0;
-        for (index, id) in [SORT_CPU, SORT_MEMORY].into_iter().enumerate() {
-            self.hits.add(
-                id,
-                Rect::new(
-                    seg_rect.x + cell_w * index as f32,
-                    seg_rect.y,
-                    cell_w,
-                    seg_rect.h,
-                ),
-                0,
-            );
-        }
 
         if embedded {
             let refresh_rect = Rect::new(margin + inner_w - refresh_w, bar_y, refresh_w, bar_h);
@@ -585,7 +648,7 @@ impl TaskManagerPanel {
             y + 20.0 + 8.0
         };
 
-        // Tarjeta con cabecera de columnas y lista virtualizada.
+        // Tarjeta con cabecera de columnas fijas (sin orden clicable) y lista virtualizada.
         let filtered = self.visible_processes();
         let shown = filtered.len();
         let total = self.processes.len();
@@ -599,45 +662,36 @@ impl TaskManagerPanel {
                 painter.rounded_rect(card, 16.0, theme.card)?;
             }
 
-            let kill_w = 88.0;
-            let kill_x = card.x + card.w - 16.0 - kill_w;
-            let mem_right = kill_x - 12.0;
-            let cpu_right = mem_right - 96.0;
-            let pid_right = cpu_right - 88.0;
-            let name_x = card.x + 42.0;
-            let name_w = (pid_right - 62.0 - name_x).max(20.0);
+            let cols = Columns::new(card, embedded);
             let header_y = card.y + if embedded { 2.0 } else { 4.0 };
             let header_h = if embedded { 22.0 } else { 28.0 };
             let header_size = if embedded { 10.5 } else { 11.5 };
-
-            let header_style = |active: bool| {
-                let color = if active { theme.accent } else { theme.muted };
-                TextStyle::new(header_size, 600, color, Align::Right)
-            };
+            let header_style = TextStyle::new(header_size, 600, theme.muted, Align::Right);
             painter.text(
                 &tr("taskmanager.col.name", "Proceso"),
-                Rect::new(card.x + 16.0, header_y, name_w + 20.0, header_h),
+                Rect::new(
+                    cols.icon_x,
+                    header_y,
+                    (cols.pid_x - 4.0 - cols.icon_x).max(20.0),
+                    header_h,
+                ),
                 TextStyle::new(header_size, 600, theme.muted, Align::Left),
             )?;
             painter.text(
                 &tr("taskmanager.col.pid", "PID"),
-                Rect::new(pid_right - 62.0, header_y, 62.0, header_h),
-                header_style(false),
+                Rect::new(cols.pid_x, header_y, cols.pid_w, header_h),
+                header_style,
             )?;
-            let cpu_header = Rect::new(cpu_right - 96.0, header_y, 88.0, header_h);
             painter.text(
                 &tr("taskmanager.col.cpu", "CPU %"),
-                cpu_header,
-                header_style(self.sort == ProcessSort::Cpu),
+                Rect::new(cols.cpu_x, header_y, cols.cpu_w, header_h),
+                header_style,
             )?;
-            self.hits.add(SORT_CPU, cpu_header, 0);
-            let memory_header = Rect::new(mem_right - 96.0, header_y, 96.0, header_h);
             painter.text(
                 &tr("taskmanager.col.memory", "Memoria"),
-                memory_header,
-                header_style(self.sort == ProcessSort::Memory),
+                Rect::new(cols.mem_x, header_y, cols.mem_w, header_h),
+                header_style,
             )?;
-            self.hits.add(SORT_MEMORY, memory_header, 0);
             let rule_y = if embedded {
                 card.y + 23.0
             } else {
@@ -677,7 +731,10 @@ impl TaskManagerPanel {
                 let name_size = if embedded { 12.5 } else { 13.0 };
                 let value_size = if embedded { 12.0 } else { 12.5 };
                 let kill_h = if embedded { 24.0 } else { 26.0 };
+                let kill_size = if embedded { 11.0 } else { 11.5 };
                 let hits = &mut self.hits;
+                let paths = &mut self.paths;
+                let icons = &mut self.icons;
                 list::draw_list(
                     painter,
                     theme,
@@ -718,52 +775,56 @@ impl TaskManagerPanel {
                             )?;
                         }
 
-                        // Icono con la inicial del ejecutable.
-                        let avatar_side = 22.0_f32.min(row_h - 4.0);
-                        let avatar = Rect::new(
-                            row.x + 8.0,
-                            row.y + (row_h - avatar_side) / 2.0,
-                            avatar_side,
-                            avatar_side,
+                        // Icono de 16 DIP: PNG del ejecutable o ficha con la inicial.
+                        let icon_rect = Rect::new(
+                            cols.icon_x,
+                            row.y + (row_h - ICON_DIP) / 2.0,
+                            ICON_DIP,
+                            ICON_DIP,
                         );
-                        painter.rounded_rect(avatar, 7.0, theme.accent_soft)?;
-                        let initial: String = process
-                            .name
-                            .chars()
-                            .next()
-                            .map(|ch| ch.to_uppercase().collect())
-                            .unwrap_or_else(|| "?".to_string());
-                        painter.text(
-                            &initial,
-                            avatar,
-                            TextStyle::new(11.0, 700, theme.accent, Align::Center),
-                        )?;
+                        let icon = cached_image_path(paths, process.pid, &process.name)
+                            .as_deref()
+                            .and_then(|path| cached_icon(icons, path));
+                        let icon_painted =
+                            icon.is_some_and(|bytes| painter.image(icon_rect, 3.5, bytes).is_ok());
+                        if !icon_painted {
+                            painter.rounded_rect(icon_rect, 4.0, theme.accent_soft)?;
+                            painter.text(
+                                &initial_of(&process.name),
+                                icon_rect,
+                                TextStyle::new(9.5, 700, theme.accent, Align::Center),
+                            )?;
+                        }
 
-                        let name = ellipsize(painter, &process.name, name_size, 500, name_w);
+                        let name = ellipsize(painter, &process.name, name_size, 500, cols.name_w);
                         painter.text(
                             &name,
-                            Rect::new(name_x, row.y, name_w, row_h),
+                            Rect::new(cols.name_x, row.y, cols.name_w, row_h),
                             TextStyle::new(name_size, 500, theme.text, Align::Left),
                         )?;
                         painter.text(
                             &process.pid.to_string(),
-                            Rect::new(pid_right - 62.0, row.y, 62.0, row_h),
+                            Rect::new(cols.pid_x, row.y, cols.pid_w, row_h),
                             TextStyle::new(value_size, 400, theme.muted, Align::Right),
                         )?;
                         painter.text(
                             &format_cpu(process.cpu_percent),
-                            Rect::new(cpu_right - 88.0, row.y, 88.0, row_h),
+                            Rect::new(cols.cpu_x, row.y, cols.cpu_w, row_h),
                             TextStyle::new(value_size, 600, theme.text, Align::Right),
                         )?;
                         painter.text(
                             &format_memory(process.memory_bytes),
-                            Rect::new(mem_right - 96.0, row.y, 96.0, row_h),
+                            Rect::new(cols.mem_x, row.y, cols.mem_w, row_h),
                             TextStyle::new(value_size, 500, theme.text, Align::Right),
                         )?;
 
                         let confirming = confirm == Some(process.pid);
-                        let button =
-                            Rect::new(kill_x, row.y + (row_h - kill_h) / 2.0, kill_w, kill_h);
+                        let button = Rect::new(
+                            cols.kill_x,
+                            row.y + (row_h - kill_h) / 2.0,
+                            cols.kill_w,
+                            kill_h,
+                        );
                         let hovered_kill = hover == Some((KILL, u64::from(process.pid)));
                         let (fill, color) = if confirming {
                             (theme.danger, theme.on_accent)
@@ -785,7 +846,7 @@ impl TaskManagerPanel {
                                 &kill_label
                             },
                             button,
-                            TextStyle::new(11.5, 600, color, Align::Center),
+                            TextStyle::new(kill_size, 600, color, Align::Center),
                         )?;
                         hits.add_painted(painter, KILL, button, u64::from(process.pid));
                         Ok(())
@@ -867,48 +928,44 @@ mod tests {
     #[test]
     fn busqueda_por_nombre_y_pid() {
         let processes = sample_processes();
-        let all: Vec<u32> = filter_and_sort(&processes, "", ProcessSort::Cpu)
-            .iter()
-            .map(|process| process.pid)
-            .collect();
-        assert_eq!(all.len(), 5);
+        let pids = |query: &str| -> Vec<u32> {
+            filter_processes(&processes, query)
+                .iter()
+                .map(|process| process.pid)
+                .collect()
+        };
         assert_eq!(
-            all,
+            pids(""),
             vec![120, 340, 1200, 1205, 4],
-            "orden por CPU por defecto"
+            "orden fijo por CPU"
         );
-
-        let chrome: Vec<u32> = filter_and_sort(&processes, "CHROME", ProcessSort::Cpu)
-            .iter()
-            .map(|process| process.pid)
-            .collect();
-        assert_eq!(chrome, vec![120]);
-
-        // El PID también sirve como búsqueda parcial.
-        let by_pid: Vec<u32> = filter_and_sort(&processes, "120", ProcessSort::Cpu)
-            .iter()
-            .map(|process| process.pid)
-            .collect();
-        assert_eq!(by_pid, vec![120, 1200, 1205]);
-
-        assert!(filter_and_sort(&processes, "no-existe", ProcessSort::Cpu).is_empty());
+        assert_eq!(pids("CHROME"), vec![120]);
+        // El PID también sirve como búsqueda parcial y el orden se conserva.
+        assert_eq!(pids("120"), vec![120, 1200, 1205]);
+        assert!(pids("no-existe").is_empty());
     }
 
     #[test]
-    fn orden_por_memoria_y_empates() {
-        let processes = sample_processes();
-        let by_memory: Vec<u32> = filter_and_sort(&processes, "", ProcessSort::Memory)
+    fn orden_fijo_por_cpu_descendente_y_empates() {
+        let processes = vec![
+            fake(1, "zeta.exe", 100, 5.0),
+            fake(2, "alfa.exe", 100, 5.0),
+            fake(3, "beta.exe", 300, 5.0),
+            fake(4, "gamma.exe", 900, 50.0),
+        ];
+        let pids: Vec<u32> = filter_processes(&processes, "")
             .iter()
             .map(|process| process.pid)
             .collect();
-        assert_eq!(by_memory, vec![340, 120, 1205, 1200, 4]);
+        // CPU descendente; a igual CPU, más memoria y después nombre.
+        assert_eq!(pids, vec![4, 3, 2, 1]);
 
-        // El orden por nombre se trata como CPU.
-        let as_cpu: Vec<u32> = filter_and_sort(&processes, "", ProcessSort::Name)
+        // El filtro no cambia el orden fijo (beta.exe antes que zeta.exe por memoria).
+        let filtered: Vec<u32> = filter_processes(&processes, "eta")
             .iter()
             .map(|process| process.pid)
             .collect();
-        assert_eq!(as_cpu, vec![120, 340, 1200, 1205, 4]);
+        assert_eq!(filtered, vec![3, 1]);
     }
 
     #[test]
@@ -929,7 +986,16 @@ mod tests {
         let mut panel = TaskManagerPanel::new();
         assert!(panel.wants_ticks());
         assert!(panel.processes.iter().any(|p| p.pid == std::process::id()));
-        assert_eq!(panel.sort(), ProcessSort::Cpu);
+
+        // La vista única está ordenada por CPU descendente y acotada a MAX_ROWS.
+        let visible = panel.visible_processes();
+        assert!(!visible.is_empty());
+        assert!(visible.len() <= MAX_ROWS);
+        assert!(
+            visible
+                .windows(2)
+                .all(|pair| pair[0].cpu_percent >= pair[1].cpu_percent)
+        );
 
         assert!(panel.char_input('c'));
         assert!(panel.char_input('h'));
@@ -941,11 +1007,24 @@ mod tests {
         // Retroceso y Escape limpian el estado sin fallar.
         assert!(panel.key(0x08, false, false));
         assert!(!panel.key(0x1B, false, false));
-        panel.set_sort(ProcessSort::Memory);
-        assert_eq!(panel.sort(), ProcessSort::Memory);
-        panel.set_sort(ProcessSort::Name);
-        assert_eq!(panel.sort(), ProcessSort::Cpu);
         panel.tick();
+    }
+
+    #[test]
+    fn visible_processes_acota_al_maximo_y_mantiene_orden() {
+        let mut panel = TaskManagerPanel::new();
+        let total = MAX_ROWS + 20;
+        panel.processes = (0..total)
+            .map(|index| fake(index as u32 + 1, "x.exe", 0, index as f32))
+            .collect();
+        let visible = panel.visible_processes();
+        assert_eq!(visible.len(), MAX_ROWS);
+        assert_eq!(visible[0].pid, total as u32, "mayor CPU primero");
+        assert!(
+            visible
+                .windows(2)
+                .all(|pair| pair[0].cpu_percent >= pair[1].cpu_percent)
+        );
     }
 
     #[test]
@@ -991,5 +1070,110 @@ mod tests {
         assert_eq!(panel.search.edit.text(), "x");
         assert!(panel.key(0x08, false, false));
         assert_eq!(panel.search.edit.text(), "");
+    }
+
+    #[test]
+    fn cache_de_rutas_resuelve_una_vez_por_pid() {
+        let mut cache = HashMap::new();
+        let own = std::process::id();
+        let path = cached_image_path(&mut cache, own, "dux.exe").expect("ruta del proceso actual");
+        assert!(path.to_string_lossy().to_lowercase().ends_with(".exe"));
+        assert_eq!(cache.len(), 1);
+        // La segunda consulta con el mismo nombre sale de la caché.
+        assert_eq!(cached_image_path(&mut cache, own, "dux.exe"), Some(path));
+        // Otro nombre para el mismo PID invalida la entrada y se vuelve a resolver.
+        cached_image_path(&mut cache, own, "otro.exe");
+        assert_eq!(
+            cache.get(&own).map(|cached| cached.name.as_str()),
+            Some("otro.exe")
+        );
+    }
+
+    #[test]
+    fn cache_de_iconos_se_vacia_al_superar_el_limite() {
+        let mut cache: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
+        for index in 0..ICON_CACHE_LIMIT {
+            cache.insert(PathBuf::from(format!("proceso-{index}.exe")), None);
+        }
+        // Una ruta nueva con la caché llena la vacía y guarda solo la nueva entrada.
+        assert_eq!(cached_icon(&mut cache, Path::new("nuevo.exe")), None);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(Path::new("nuevo.exe")));
+    }
+
+    #[test]
+    fn dibujo_embebido_registra_regiones_e_iconos() {
+        use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+        use dux_ui::paint_target;
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let Ok(target) = BitmapTarget::new(628, 294) else {
+            return;
+        };
+        let Ok(dwrite) = dwrite_factory() else {
+            return;
+        };
+        let mut panel = TaskManagerPanel::new();
+        let theme = Theme::dark();
+        let size = (628.0, 294.0);
+        let hits = target
+            .draw(|rt| {
+                paint_target(rt, &dwrite, 1.0, |painter| {
+                    panel.draw_embedded(painter, &theme, size)
+                })
+            })
+            .expect("dibujo embebido");
+        let regions = hits.regions();
+        assert!(regions.iter().any(|region| region.id == SEARCH));
+        assert!(regions.iter().any(|region| region.id == REFRESH));
+        assert!(regions.iter().any(|region| region.id == ROW));
+        assert!(
+            regions
+                .iter()
+                .all(|region| !region.id.starts_with("taskmanager.sort")),
+            "sin cabeceras de orden"
+        );
+
+        // Regiones propias del panel: ROW y KILL llevan el PID como dato.
+        let listed: Vec<u64> = panel
+            .visible_processes()
+            .iter()
+            .map(|process| u64::from(process.pid))
+            .collect();
+        let rows: Vec<Region> = panel
+            .hits
+            .regions
+            .iter()
+            .filter(|region| region.id == ROW)
+            .copied()
+            .collect();
+        assert!(!rows.is_empty(), "debe haber filas visibles");
+        for row in &rows {
+            assert!(listed.contains(&row.extra), "fila de un proceso listado");
+        }
+        let kills: Vec<&Region> = panel
+            .hits
+            .regions
+            .iter()
+            .filter(|region| region.id == KILL)
+            .collect();
+        assert_eq!(
+            kills.len(),
+            rows.len(),
+            "un botón Terminar por fila visible"
+        );
+        for kill in &kills {
+            assert!(
+                rows.iter().any(|row| row.extra == kill.extra),
+                "cada botón Terminar pertenece a una fila visible"
+            );
+        }
+        // Solo se consultan rutas de las filas dibujadas y sus iconos son PNG válidos.
+        assert!(panel.paths.len() <= rows.len());
+        for bytes in panel.icons.values().flatten() {
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        }
+        assert!(panel.icons.len() <= ICON_CACHE_LIMIT);
     }
 }

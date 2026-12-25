@@ -6,12 +6,13 @@ pub mod palette;
 pub mod panel;
 pub use history::{HISTORY_LEN, History};
 pub use overlay::{
-    OVERLAY_HEIGHT, OverlayField, draw_overlay, overlay_fields, overlay_label, overlay_size,
+    OVERLAY_HEIGHT, OverlayField, draw_overlay, overlay_bg_alpha, overlay_fields, overlay_label,
+    overlay_size,
 };
 pub use panel::{
-    METRIC_TOGGLE, METRICS_BUTTON, OVERLAY_ANCHOR, OVERLAY_ANCHORS, OVERLAY_METRIC,
-    OVERLAY_METRICS_BUTTON, OVERLAY_TOGGLE, PanelAction, PerformancePanel, VIEW_COMPACT,
-    VIEW_EXTENDED,
+    METRIC_TOGGLE, METRICS_BUTTON, OVERLAY_ANCHOR, OVERLAY_ANCHORS, OVERLAY_CLOCK,
+    OVERLAY_LABELS_WHITE, OVERLAY_METRIC, OVERLAY_METRICS_BUTTON, OVERLAY_OPACITIES,
+    OVERLAY_OPACITY, OVERLAY_TOGGLE, PanelAction, PerformancePanel, VIEW_COMPACT, VIEW_EXTENDED,
 };
 
 use std::path::Path;
@@ -26,6 +27,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub const MAX_REFRESH_MS: u32 = 60_000;
 /// Texto fijo para valores no disponibles (clave i18n `performance.na`).
 pub const NA: &str = "N/D";
+/// Opacidad mínima del fondo de la superposición (%).
+pub const OVERLAY_OPACITY_MIN: u8 = 25;
+/// Opacidad máxima del fondo de la superposición (%).
+pub const OVERLAY_OPACITY_MAX: u8 = 100;
+/// Opacidad por defecto del fondo de la superposición (%).
+pub const OVERLAY_OPACITY_DEFAULT: u8 = 88;
 
 /// Orden canónico de las métricas, el mismo del catálogo y de la vista.
 pub const METRIC_ORDER: [MetricKind; 9] = [
@@ -181,6 +188,12 @@ pub struct PerformanceSettings {
         deserialize_with = "deserialize_visible"
     )]
     pub overlay_visible: Vec<MetricKind>,
+    /// Opacidad del fondo de la píldora en porcentaje, acotada a 25..=100.
+    pub overlay_opacity: u8,
+    /// `true` pinta las etiquetas de métricas en blanco en vez de su color.
+    pub overlay_labels_white: bool,
+    /// `true` añade la hora local (`HH:MM`) al final de la superposición.
+    pub overlay_clock: bool,
 }
 
 impl Default for PerformanceSettings {
@@ -195,6 +208,9 @@ impl Default for PerformanceSettings {
             overlay: false,
             overlay_anchor: OverlayAnchor::TopCenter,
             overlay_visible: METRIC_ORDER.to_vec(),
+            overlay_opacity: OVERLAY_OPACITY_DEFAULT,
+            overlay_labels_white: false,
+            overlay_clock: false,
         }
     }
 }
@@ -225,6 +241,9 @@ impl PerformanceSettings {
         self.refresh_ms = self.refresh_ms.clamp(MIN_REFRESH_MS, MAX_REFRESH_MS);
         self.visible = normalize_visible(self.visible.iter().copied());
         self.overlay_visible = normalize_visible(self.overlay_visible.iter().copied());
+        self.overlay_opacity = self
+            .overlay_opacity
+            .clamp(OVERLAY_OPACITY_MIN, OVERLAY_OPACITY_MAX);
     }
 
     pub fn normalized(mut self) -> Self {
@@ -287,6 +306,29 @@ impl PerformanceSettings {
     /// Reemplaza las métricas de la superposición, ordenadas, sin duplicados y sin desconocidas.
     pub fn set_overlay_visible(&mut self, kinds: Vec<MetricKind>) {
         self.overlay_visible = normalize_visible(kinds);
+    }
+
+    /// Fija la opacidad del fondo de la superposición (acotada a 25..=100 %).
+    pub fn set_overlay_opacity(&mut self, opacity: u8) {
+        self.overlay_opacity = opacity.clamp(OVERLAY_OPACITY_MIN, OVERLAY_OPACITY_MAX);
+    }
+
+    /// Alterna las etiquetas blancas de la superposición.
+    pub fn toggle_overlay_labels_white(&mut self) {
+        self.overlay_labels_white = !self.overlay_labels_white;
+    }
+
+    pub fn set_overlay_labels_white(&mut self, white: bool) {
+        self.overlay_labels_white = white;
+    }
+
+    /// Alterna la hora local al final de la superposición.
+    pub fn toggle_overlay_clock(&mut self) {
+        self.overlay_clock = !self.overlay_clock;
+    }
+
+    pub fn set_overlay_clock(&mut self, enabled: bool) {
+        self.overlay_clock = enabled;
     }
 }
 
@@ -465,6 +507,88 @@ mod tests {
         assert!(!settings.overlay);
         assert_eq!(settings.overlay_anchor, OverlayAnchor::TopCenter);
         assert_eq!(settings.overlay_visible, METRIC_ORDER.to_vec());
+        assert_eq!(settings.overlay_opacity, 88);
+        assert_eq!(settings.overlay_opacity, OVERLAY_OPACITY_DEFAULT);
+        assert!(!settings.overlay_labels_white);
+        assert!(!settings.overlay_clock);
+    }
+
+    #[test]
+    fn apariencia_de_la_superposicion_serde_defaults_y_clamps() {
+        let path = temp_file("overlay-apariencia");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Ausentes: defaults tolerantes.
+        fs::write(&path, r#"{"compact": true}"#).unwrap();
+        let loaded = PerformanceSettings::load(&path);
+        assert_eq!(loaded.overlay_opacity, 88);
+        assert!(!loaded.overlay_labels_white);
+        assert!(!loaded.overlay_clock);
+
+        // Opacidad fuera de rango se acota; los booleanos se respetan.
+        fs::write(
+            &path,
+            r#"{"overlay_opacity": 5, "overlay_labels_white": true, "overlay_clock": true}"#,
+        )
+        .unwrap();
+        let loaded = PerformanceSettings::load(&path);
+        assert_eq!(loaded.overlay_opacity, OVERLAY_OPACITY_MIN);
+        assert!(loaded.overlay_labels_white);
+        assert!(loaded.overlay_clock);
+
+        fs::write(&path, r#"{"overlay_opacity": 250}"#).unwrap();
+        let loaded = PerformanceSettings::load(&path);
+        assert_eq!(loaded.overlay_opacity, OVERLAY_OPACITY_MAX);
+        assert!(!loaded.overlay_labels_white);
+        assert!(!loaded.overlay_clock);
+
+        // Roundtrip completo con los nombres estables del JSON.
+        let mut settings = PerformanceSettings::default();
+        settings.set_overlay_opacity(70);
+        settings.toggle_overlay_labels_white();
+        settings.toggle_overlay_clock();
+        settings.save(&path).unwrap();
+        assert_eq!(PerformanceSettings::load(&path), settings);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"overlay_opacity\": 70"));
+        assert!(text.contains("\"overlay_labels_white\": true"));
+        assert!(text.contains("\"overlay_clock\": true"));
+    }
+
+    #[test]
+    fn setters_de_apariencia_de_la_superposicion() {
+        let mut settings = PerformanceSettings::default();
+
+        settings.set_overlay_opacity(10);
+        assert_eq!(settings.overlay_opacity, OVERLAY_OPACITY_MIN);
+        settings.set_overlay_opacity(100);
+        assert_eq!(settings.overlay_opacity, OVERLAY_OPACITY_MAX);
+        settings.set_overlay_opacity(64);
+        assert_eq!(settings.overlay_opacity, 64);
+        settings.set_overlay_opacity(u8::MAX);
+        assert_eq!(settings.overlay_opacity, OVERLAY_OPACITY_MAX);
+
+        settings.toggle_overlay_labels_white();
+        assert!(settings.overlay_labels_white);
+        settings.toggle_overlay_labels_white();
+        assert!(!settings.overlay_labels_white);
+        settings.set_overlay_labels_white(true);
+        assert!(settings.overlay_labels_white);
+
+        settings.toggle_overlay_clock();
+        assert!(settings.overlay_clock);
+        settings.toggle_overlay_clock();
+        assert!(!settings.overlay_clock);
+        settings.set_overlay_clock(true);
+        assert!(settings.overlay_clock);
+
+        // normalize corrige una opacidad manipulada fuera de rango.
+        settings.overlay_opacity = 0;
+        settings.normalize();
+        assert_eq!(settings.overlay_opacity, OVERLAY_OPACITY_MIN);
+        settings.overlay_opacity = 255;
+        settings.normalize();
+        assert_eq!(settings.overlay_opacity, OVERLAY_OPACITY_MAX);
     }
 
     #[test]

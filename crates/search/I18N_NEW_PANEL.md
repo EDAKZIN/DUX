@@ -12,6 +12,26 @@ search.suggestions = 2+2 · 15% de 200 · nombre de una app | 2+2 · 15% of 200 
 search.empty = Sin resultados | No results
 search.empty_hint = Prueba con otra palabra o escribe una operación | Try another word or type a calculation
 
+## Filtros (chips bajo la caja de búsqueda, en orden `FILTERS`)
+
+search.filter.all = Todo | All
+search.filter.apps = Apps | Apps
+search.filter.files = Archivos | Files
+search.filter.settings = Ajustes | Settings
+search.filter.tools = Herramientas | Tools
+search.filter.web = Web | Web
+search.filter.calc = Calculadora | Calculator
+
+## Secciones de la vista "Todo" (se dibujan en mayúsculas)
+
+search.section.calc = Calculadora | Calculator
+search.section.apps = Apps | Apps
+search.section.files = Archivos | Files
+search.section.settings = Ajustes | Settings
+search.section.tools = Herramientas | Tools
+search.section.other = Otros | Other
+search.section.web = Web | Web
+
 ## Etiquetas de tipo (subtítulo de respaldo si el resultado no trae uno)
 
 search.kind.calc = Cálculo | Calculation

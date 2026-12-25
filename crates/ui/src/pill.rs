@@ -206,11 +206,17 @@ impl Shape {
         height: 250.0,
         radius: 28.0,
     };
-    /// Pill pequeña y translúcida cuando otra ventana ocupa la parte superior.
+    /// Pill pequeña y translúcida: único modo cerrado de la isla.
     pub const SLIM: Self = Self {
         width: 96.0,
         height: 24.0,
         radius: 12.0,
+    };
+    /// Muesca que cuelga del borde superior en pantalla completa (sin regiones).
+    pub const NOTCH: Self = Self {
+        width: 84.0,
+        height: 10.0,
+        radius: 6.0,
     };
 
     /// Tamaño de la isla para la pestaña: ancho y alto de la tabla, radio 28,
@@ -246,6 +252,7 @@ pub enum Content {
     Collapsed,
     Expanded,
     Slim,
+    Notch,
 }
 
 /// Pestaña de la vista de contenido integrada para `draw` y `--snapshot`.
@@ -568,8 +575,8 @@ fn draw_icon_button(
     Ok(())
 }
 
-/// Dibuja la isla en los modos de compatibilidad con `--snapshot`: pill cerrada,
-/// pill reducida o vista expandida con Inicio/Tareas dentro del shell.
+/// Dibuja la isla con `--snapshot` y pruebas: pill compacta (`Slim`), muesca,
+/// pill heredada (`Collapsed`) o vista expandida con Inicio/Tareas dentro del shell.
 pub fn draw(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -579,6 +586,7 @@ pub fn draw(
 ) -> Result<()> {
     match content {
         Content::Expanded => draw_expanded(painter, theme, shape, view),
+        Content::Notch => draw_notch(painter, theme, shape, view),
         Content::Collapsed | Content::Slim => {
             let slim = content == Content::Slim || is_slim(shape);
             draw_island_glass(painter, theme, shape, slim)?;
@@ -792,6 +800,67 @@ fn draw_collapsed(
     Ok(())
 }
 
+/// Rectángulos de la muesca: exterior, relleno interior y radio efectivo.
+/// Ambos rectángulos se extienden por encima del borde (y negativa) para que las
+/// esquinas superiores queden rectas y solo se redondeen las inferiores.
+fn notch_rects(shape: Shape) -> (Rect, Rect, f32) {
+    let r = shape.corner_radius();
+    let outer = Rect::new(0.0, -r, shape.width, shape.height + r);
+    let inset = 0.8_f32
+        .min(r)
+        .min(shape.width / 2.0)
+        .min(shape.height / 2.0);
+    let inner = Rect::new(
+        inset,
+        -r - 1.0,
+        (shape.width - inset * 2.0).max(0.0),
+        shape.height + r + 1.0 - inset,
+    );
+    (outer, inner, (r - inset).max(0.0))
+}
+
+/// Muesca pegada al borde superior en pantalla completa: vidrio plano, borde
+/// fino y, debajo, barra de carga o punto. No registra regiones y ignora el aviso.
+fn draw_notch(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    shape: Shape,
+    view: &View<'_>,
+) -> Result<()> {
+    if shape.width <= 0.0 || shape.height <= 0.0 {
+        return Ok(());
+    }
+    let r = shape.corner_radius();
+    let (outer, inner, inner_radius) = notch_rects(shape);
+    painter.rounded_rect(outer, r, theme.border)?;
+    if inner.w > 0.0 && inner.h > 0.0 {
+        painter.rounded_rect(inner, inner_radius, theme.surface_top)?;
+    }
+    if let Some(task) = view.tasks.first() {
+        bar(
+            painter,
+            theme,
+            bottom_bar_rect(shape, 2.0),
+            task.fraction,
+            view.phase,
+            theme.load,
+        )?;
+    } else {
+        let dot = 4.0_f32.min(shape.width).min(shape.height);
+        painter.rounded_rect(
+            Rect::new(
+                (shape.width - dot) / 2.0,
+                (shape.height - dot) / 2.0,
+                dot,
+                dot,
+            ),
+            dot / 2.0,
+            theme.muted,
+        )?;
+    }
+    Ok(())
+}
+
 fn draw_slim(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -800,6 +869,8 @@ fn draw_slim(
     accent: Rgba,
 ) -> Result<()> {
     let width = shape.width;
+    let h = shape.height;
+    let clock_style = TextStyle::new(11.5, 500, theme.text.with_alpha(220), Align::Center);
     match view.toast.filter(|text| !text.is_empty()) {
         Some(toast) => {
             let layout = Rect::new(4.0, 0.0, (width - 8.0).max(0.0), shape.height);
@@ -811,12 +882,44 @@ fn draw_slim(
             )?;
         }
         None => {
-            let layout = Rect::new(0.0, 0.0, width, shape.height);
-            painter.text(
-                view.clock,
-                layout,
-                TextStyle::new(11.5, 500, theme.text.with_alpha(220), Align::Center),
-            )?;
+            let has_clock = !view.clock.is_empty();
+            let has_date = !view.date.is_empty();
+            let clock_size = 11.5;
+            let date_size = 9.5;
+            let gap = 4.0;
+            let w_clock = if has_clock {
+                painter.measure_text(view.clock, clock_size, 500)
+            } else {
+                0.0
+            };
+            let w_date = if has_date {
+                painter.measure_text(view.date, date_size, 500)
+            } else {
+                0.0
+            };
+            if has_clock && has_date && w_clock + gap + w_date <= Shape::SLIM.width - 8.0 {
+                // Hora y fecha centradas como un solo grupo.
+                let total = w_clock + gap + w_date;
+                let x = ((width - total) / 2.0).max(4.0);
+                painter.text(
+                    view.clock,
+                    Rect::new(x, 0.0, w_clock + 2.0, h),
+                    TextStyle::new(clock_size, 500, theme.text.with_alpha(220), Align::Left),
+                )?;
+                painter.text(
+                    view.date,
+                    Rect::new(x + w_clock + gap, 0.0, w_date + 2.0, h),
+                    TextStyle::new(date_size, 500, theme.muted, Align::Left),
+                )?;
+            } else if has_clock {
+                painter.text(view.clock, Rect::new(0.0, 0.0, width, h), clock_style)?;
+            } else if has_date {
+                painter.text(
+                    view.date,
+                    Rect::new(0.0, 0.0, width, h),
+                    TextStyle::new(date_size, 500, theme.muted, Align::Center),
+                )?;
+            }
         }
     }
     if let Some(task) = view.tasks.first() {
@@ -1087,6 +1190,11 @@ mod tests {
         assert_eq!(Shape::SLIM.width, 96.0);
         assert_eq!(Shape::SLIM.height, 24.0);
         assert_eq!(Shape::SLIM.corner_radius(), 12.0);
+        assert_eq!(Shape::NOTCH.width, 84.0);
+        assert_eq!(Shape::NOTCH.height, 10.0);
+        assert_eq!(Shape::NOTCH.radius, 6.0);
+        // El radio efectivo se limita a media altura (5).
+        assert_eq!(Shape::NOTCH.corner_radius(), 5.0);
         assert_eq!(Shape::EXPANDED.width, 380.0);
         assert_eq!(Shape::EXPANDED.height, 250.0);
         assert_eq!(Shape::EXPANDED.corner_radius(), 28.0);
@@ -1310,6 +1418,24 @@ mod tests {
         assert_eq!(tiny.h, 24.0);
         assert!(tiny.x.abs() < 0.001);
         assert!((tiny.w - 96.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn muesca_se_extiende_arriba_y_redondea_solo_abajo() {
+        let (outer, inner, inner_radius) = notch_rects(Shape::NOTCH);
+        assert_eq!(outer, Rect::new(0.0, -5.0, 84.0, 15.0));
+        assert_eq!(inner.x, 0.8);
+        assert_eq!(inner.y, -6.0);
+        assert_eq!(inner.w, 82.4);
+        assert_eq!(inner.y + inner.h, 9.2);
+        assert!((inner_radius - 4.2).abs() < 0.001);
+        // El borde inferior queda a 0.8 DIP del fondo de la muesca.
+        assert!((outer.y + outer.h - (inner.y + inner.h) - 0.8).abs() < 0.001);
+        // La barra inferior cabe dentro de las esquinas redondeadas.
+        let bar = bottom_bar_rect(Shape::NOTCH, 2.0);
+        assert_eq!(bar.y, 8.0);
+        assert_eq!(bar.h, 2.0);
+        assert!(bar.x > 0.0 && bar.x + bar.w < 84.0);
     }
 
     #[test]

@@ -8,7 +8,9 @@ pub mod files;
 pub mod image;
 pub mod media;
 pub mod misc;
+pub mod network;
 pub mod registry;
+pub mod system;
 pub mod text;
 
 mod rng;

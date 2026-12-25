@@ -25,6 +25,13 @@ performance.overlay.anchor.bottom_left = Abajo izquierda | Bottom left
 performance.hidden_metrics = Sin datos en este equipo: {list} | No data on this device: {list}
 performance.no_data = Sin datos disponibles en este equipo | No data available on this device
 
+## Apariencia configurable de la superposición
+
+performance.overlay.labels_white = Etiquetas blancas | White labels
+performance.overlay.opacity = Opacidad | Opacity
+performance.overlay.clock = Hora | Time
+performance.overlay.clock_label = HORA | TIME
+
 Notas:
 - `performance.save_error` se concatena con el error de `PerformanceSettings::save`.
 - El selector usa `performance.extended` / `performance.compact` como etiquetas del segmentado.
@@ -43,3 +50,9 @@ Notas:
   visibles sin sensor separados por comas; solo se pinta si queda alguna tarjeta con dato.
 - `performance.no_data` sustituye a la rejilla cuando todas las métricas visibles carecen de dato.
 - Los rótulos cortos de la píldora (`CPU`, `GPU`, `FPS`, `RAM`, `VRAM`) no usan claves i18n.
+- `performance.overlay.labels_white`, `performance.overlay.opacity` y `performance.overlay.clock`
+  son los rótulos de los controles de la segunda fila de configuración de la superposición
+  (regiones `performance.overlay.labels_white`, `performance.overlay.opacity` con extra =
+  índice en `OVERLAY_OPACITIES = [50, 70, 88, 100]` y `performance.overlay.clock`).
+- `performance.overlay.clock_label` es la etiqueta corta del campo de hora local que se añade
+  al final de la píldora cuando `overlay_clock` está activo; el valor se pinta como `HH:MM`.

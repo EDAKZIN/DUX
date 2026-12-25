@@ -13,7 +13,7 @@ impl ToolRegistry {
         Self { tools: Vec::new() }
     }
 
-    /// Registro con todas las herramientas integradas (tanda 1 e imágenes).
+    /// Registro con todas las herramientas integradas (tandas 1 a 5).
     pub fn with_builtin() -> Self {
         let mut registry = Self::new();
         let builtin = [
@@ -25,6 +25,8 @@ impl ToolRegistry {
             crate::image::tools(),
             crate::media::tools(),
             crate::documents::tools(),
+            crate::network::tools(),
+            crate::system::tools(),
         ];
         for tool in builtin.into_iter().flatten() {
             let added = registry.register(tool);
@@ -182,12 +184,16 @@ mod tests {
         let image_count = crate::image::tools().len();
         let media_count = crate::media::tools().len();
         let documents_count = crate::documents::tools().len();
+        let network_count = crate::network::tools().len();
+        let system_count = crate::system::tools().len();
         assert_eq!(image_count, 20);
         assert_eq!(media_count, 25);
         assert_eq!(documents_count, 18);
+        assert_eq!(network_count, 1);
+        assert_eq!(system_count, 4);
         assert_eq!(
             registry.len(),
-            48 + image_count + media_count + documents_count
+            48 + image_count + media_count + documents_count + network_count + system_count
         );
         assert!(!registry.is_empty());
         let expected = [
@@ -199,7 +205,8 @@ mod tests {
             (Category::Video, 16),
             (Category::Audio, 9),
             (Category::Pdf, documents_count),
-            (Category::Misc, 1),
+            (Category::Network, network_count),
+            (Category::Misc, 1 + system_count),
         ];
         let mut total_by_category = 0;
         for (category, count) in expected {
@@ -235,6 +242,7 @@ mod tests {
                     Category::Video,
                     Category::Audio,
                     Category::Pdf,
+                    Category::Network,
                     Category::Misc
                 ]
                 .contains(category)),
@@ -291,7 +299,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(ids.len(), 48 + image_count + media_count + documents_count);
+        assert_eq!(
+            ids.len(),
+            48 + image_count + media_count + documents_count + network_count + system_count
+        );
     }
 
     #[test]

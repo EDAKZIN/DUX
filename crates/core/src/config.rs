@@ -17,6 +17,7 @@ pub const MAX_DOWNLOAD_CONCURRENCY: u8 = 8;
 pub struct AppConfig {
     pub general: GeneralConfig,
     pub island: IslandConfig,
+    pub screentime: ScreentimeConfig,
     pub tools: ToolsConfig,
     pub downloads: DownloadsConfig,
     pub performance: PerformanceConfig,
@@ -49,8 +50,6 @@ pub struct IslandConfig {
     /// Acompaña a la hora con la fecha corta en la pill cerrada.
     pub show_date: bool,
     pub hide_in_fullscreen: bool,
-    /// Reduce la isla cuando una ventana maximizada o ajustada ocupa la parte superior.
-    pub shrink_on_maximized: bool,
 }
 
 impl Default for IslandConfig {
@@ -59,8 +58,20 @@ impl Default for IslandConfig {
             show_clock: true,
             show_date: true,
             hide_in_fullscreen: true,
-            shrink_on_maximized: true,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreentimeConfig {
+    /// Registra el tiempo de uso por aplicación.
+    pub enabled: bool,
+}
+
+impl Default for ScreentimeConfig {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
@@ -173,8 +184,8 @@ pub fn save(path: &Path, config: &AppConfig) -> Result<(), ConfigError> {
         "# Configuración de DUX.\n\
          # general.clock_format: \"24h\" o \"12h\".\n\
          # island.show_date: mostrar la fecha junto a la hora en la isla.\n\
-         # island.hide_in_fullscreen: ocultar la isla con una app en pantalla completa.\n\
-         # island.shrink_on_maximized: reducirla cuando una ventana maximizada ocupa la parte superior.\n\n{body}"
+         # island.hide_in_fullscreen: en pantalla completa, dejar la isla como una muesca en el borde superior.\n\
+         # screentime.enabled: registrar el tiempo de uso por aplicación.\n\n{body}"
     );
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| ConfigError::Io(error.to_string()))?;
@@ -270,9 +281,28 @@ mod tests {
         assert_eq!(config.general.language, "es");
         assert_eq!(config.general.clock_format, ClockFormat::H24);
         assert!(config.island.hide_in_fullscreen);
-        assert!(config.island.shrink_on_maximized);
         assert!(config.island.show_date);
+        assert!(config.screentime.enabled);
         assert_eq!(config.downloads.concurrency, 2);
+    }
+
+    #[test]
+    fn screentime_se_lee_y_guarda_en_toml() {
+        let path = temp_file("screentime");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Sin la sección se usa el valor por defecto (activo).
+        fs::write(&path, "[general]\nlanguage = \"es\"\n").unwrap();
+        assert!(load(&path).unwrap().screentime.enabled);
+
+        fs::write(&path, "[screentime]\nenabled = false\n").unwrap();
+        let disabled = load(&path).unwrap();
+        assert!(!disabled.screentime.enabled);
+
+        let mut store = ConfigStore::open(&path);
+        store.set(disabled.clone()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[screentime]\nenabled = false"));
+        assert_eq!(load(&path).unwrap(), disabled);
     }
 
     #[test]
@@ -290,22 +320,22 @@ mod tests {
         assert_eq!(config.general.clock_format, ClockFormat::H24);
         assert_eq!(config.downloads.concurrency, 4);
         assert_eq!(config.performance.refresh_ms, 1000);
-        assert!(config.island.shrink_on_maximized);
+        assert!(config.island.hide_in_fullscreen);
     }
 
     #[test]
     fn nuevas_opciones_de_isla_y_reloj() {
         let path = temp_file("opciones");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // La clave antigua shrink_on_maximized se ignora sin fallar.
         fs::write(
             &path,
-            "[general]\nclock_format = \"12h\"\n[island]\nhide_in_fullscreen = false\nshrink_on_maximized = false\nshow_date = false\n",
+            "[general]\nclock_format = \"12h\"\n[island]\nhide_in_fullscreen = false\nshow_date = false\nshrink_on_maximized = false\n",
         )
         .unwrap();
         let config = load(&path).unwrap();
         assert_eq!(config.general.clock_format, ClockFormat::H12);
         assert!(!config.island.hide_in_fullscreen);
-        assert!(!config.island.shrink_on_maximized);
         assert!(!config.island.show_date);
 
         fs::write(&path, "[general]\nclock_format = \"36h\"\n").unwrap();
@@ -349,7 +379,6 @@ mod tests {
         config.general.language = "en".into();
         config.general.clock_format = ClockFormat::H12;
         config.island.show_clock = false;
-        config.island.shrink_on_maximized = false;
         store.set(config.clone()).unwrap();
         let reopened = ConfigStore::open(&path);
         assert_eq!(reopened.current(), &config);

@@ -23,3 +23,5 @@ Notas:
 - `taskmanager.error.*` se muestran tal cual las devuelve `ProcessSampler::terminate` (ya traducidas).
 - `taskmanager.kill` es la etiqueta normal del botón por fila; `taskmanager.confirm_kill` la del
   primer clic (confirmación de dos clics).
+- `taskmanager.sort.cpu` y `taskmanager.sort.memory` ya no se usan: la vista es única y el orden
+  es fijo por CPU descendente (no hay claves nuevas que integrar).

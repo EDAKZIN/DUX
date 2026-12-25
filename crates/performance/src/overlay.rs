@@ -1,13 +1,17 @@
 //! Superposición de presentación tipo Afterburner: píldora negra horizontal con los
 //! valores visibles en una línea. Se dibuja desde (0, 0) y devuelve el ancho usado.
 
+use chrono::Timelike;
 use dux_contracts::metrics::{MetricKind, MetricSample};
 use dux_ui::Result;
 use dux_ui::painter::{Align, Painter, Rect, TextStyle};
 use dux_ui::theme::{Rgba, Theme};
 
 use crate::palette::metric_color;
-use crate::{METRIC_ORDER, PerformanceSettings, default_unit, trim_number};
+use crate::{
+    METRIC_ORDER, OVERLAY_OPACITY_DEFAULT, OVERLAY_OPACITY_MAX, OVERLAY_OPACITY_MIN,
+    PerformanceSettings, default_unit, trim_number,
+};
 
 /// Alto fijo de la píldora en DIPs.
 pub const OVERLAY_HEIGHT: f32 = 34.0;
@@ -39,6 +43,10 @@ const UNIT_COLOR: Rgba = Rgba(255, 255, 255, 140);
 const NODATA_COLOR: Rgba = Rgba(255, 255, 255, 140);
 /// Alfa de la etiqueta de color de cada métrica.
 const LABEL_ALPHA: u8 = 190;
+/// Etiqueta blanca opcional: `theme.text` oscuro al 90 % (la píldora siempre es oscura).
+const LABEL_WHITE: Rgba = VALUE_COLOR.with_alpha(230);
+/// Etiqueta neutra del reloj (`theme.muted` oscuro).
+const CLOCK_LABEL_COLOR: Rgba = Rgba(154, 163, 178, 230);
 
 /// Campo visible de la píldora: `(etiqueta, color, valor, unidad)`.
 pub type OverlayField = (&'static str, Rgba, String, &'static str);
@@ -73,8 +81,42 @@ fn short_value(value: f32, unit: &'static str) -> (String, &'static str) {
     }
 }
 
+/// Alfa (0..255) del fondo de la píldora para un porcentaje de opacidad, acotado a 25..=100.
+pub fn overlay_bg_alpha(opacity: u8) -> u8 {
+    let percent = opacity.clamp(OVERLAY_OPACITY_MIN, OVERLAY_OPACITY_MAX) as f32;
+    (percent * 255.0 / 100.0).round() as u8
+}
+
+/// Alfa de un trazo base atenuado en proporción a la opacidad respecto al 88 % por defecto.
+fn scaled_alpha(base: u8, opacity: u8) -> u8 {
+    let percent = opacity.clamp(OVERLAY_OPACITY_MIN, OVERLAY_OPACITY_MAX) as f32;
+    ((base as f32) * percent / OVERLAY_OPACITY_DEFAULT as f32).round() as u8
+}
+
+/// Etiqueta de la hora local en la superposición (clave `performance.overlay.clock_label`).
+fn clock_label() -> &'static str {
+    let fallback = if dux_core::i18n::language() == "en" {
+        "TIME"
+    } else {
+        "HORA"
+    };
+    if tr("performance.overlay.clock_label", fallback) == "TIME" {
+        "TIME"
+    } else {
+        "HORA"
+    }
+}
+
+/// Hora local actual como `HH:MM`.
+fn clock_value() -> String {
+    let now = chrono::Local::now();
+    format!("{:02}:{:02}", now.hour(), now.minute())
+}
+
 /// Campos visibles de la píldora en orden canónico: solo métricas visibles en el panel y
-/// activas en la superposición, con valor finito. Las ausentes se omiten. Lógica pura.
+/// activas en la superposición, con valor finito. Las ausentes se omiten. Con
+/// `overlay_clock` se añade al final un campo con la hora local `HH:MM`, que no depende de
+/// `samples`. Lógica pura.
 pub fn overlay_fields(
     samples: &[MetricSample],
     settings: &PerformanceSettings,
@@ -96,18 +138,22 @@ pub fn overlay_fields(
             sample.unit
         };
         let (value_text, unit_text) = short_value(value, unit);
-        // El fondo de la píldora siempre es oscuro: usa la paleta oscura y el alfa de etiqueta.
-        fields.push((
-            overlay_label(kind),
-            metric_color(kind, false).with_alpha(LABEL_ALPHA),
-            value_text,
-            unit_text,
-        ));
+        // El fondo de la píldora siempre es oscuro: paleta oscura y etiqueta blanca opcional.
+        let color = if settings.overlay_labels_white {
+            LABEL_WHITE
+        } else {
+            metric_color(kind, false).with_alpha(LABEL_ALPHA)
+        };
+        fields.push((overlay_label(kind), color, value_text, unit_text));
+    }
+    if settings.overlay_clock {
+        fields.push((clock_label(), CLOCK_LABEL_COLOR, clock_value(), ""));
     }
     fields
 }
 
-/// Ancho estimado de los campos visibles con holgura para que no se recorte el último valor.
+/// Ancho estimado de los campos visibles (incluido el reloj si está activo) con holgura
+/// para que no se recorte el último valor.
 fn estimated_width(fields: &[OverlayField]) -> f32 {
     if fields.is_empty() {
         return NODATA_ESTIMATE;
@@ -132,7 +178,9 @@ pub fn overlay_size(samples: &[MetricSample], settings: &PerformanceSettings) ->
     (estimated_width(&fields).max(1.0), OVERLAY_HEIGHT)
 }
 
-/// Dibuja la píldora desde (0, 0) y devuelve el ancho real medido en DIPs.
+/// Dibuja la píldora desde (0, 0) y devuelve el ancho real medido en DIPs. El fondo y el
+/// borde siguen `overlay_opacity`; las etiquetas usan el color de cada métrica o blanco
+/// según `overlay_labels_white`; los valores son siempre blancos.
 pub fn draw_overlay(
     painter: &mut Painter<'_>,
     _theme: &Theme,
@@ -141,6 +189,7 @@ pub fn draw_overlay(
 ) -> Result<f32> {
     let fields = overlay_fields(samples, settings);
     let nodata = tr("performance.overlay.nodata", "Sin datos");
+    let opacity = settings.overlay_opacity;
 
     // Primera pasada: medir el ancho total con la fuente real.
     let mut total = OVERLAY_PAD_X * 2.0;
@@ -161,9 +210,15 @@ pub fn draw_overlay(
     let width = total.max(estimated_width(&fields)).max(1.0);
     let radius = OVERLAY_HEIGHT / 2.0;
     let pill = Rect::new(0.0, 0.0, width, OVERLAY_HEIGHT);
-    painter.rounded_rect(pill, radius, PILL_BORDER)?;
+    let border = PILL_BORDER.with_alpha(scaled_alpha(PILL_BORDER.3, opacity));
+    let sep_color = PILL_SEP.with_alpha(scaled_alpha(PILL_SEP.3, opacity));
+    painter.rounded_rect(pill, radius, border)?;
     let inner = Rect::new(1.0, 1.0, (width - 2.0).max(0.0), OVERLAY_HEIGHT - 2.0);
-    painter.rounded_rect(inner, radius - 1.0, PILL_BG)?;
+    painter.rounded_rect(
+        inner,
+        radius - 1.0,
+        PILL_BG.with_alpha(overlay_bg_alpha(opacity)),
+    )?;
 
     if fields.is_empty() {
         // Sin métricas con dato: la píldora queda con "Sin datos" centrado.
@@ -184,7 +239,7 @@ pub fn draw_overlay(
             painter.rounded_rect(
                 Rect::new(sep_x, (OVERLAY_HEIGHT - 14.0) / 2.0, 1.0, 14.0),
                 0.5,
-                PILL_SEP,
+                sep_color,
             )?;
             x = sep_x + 1.0 + SEP_GAP;
         }
@@ -345,5 +400,97 @@ mod tests {
         let (width, height) = overlay_size(&sin_datos, &settings);
         assert_eq!(width, 96.0);
         assert_eq!(height, 34.0);
+    }
+
+    #[test]
+    fn alfa_de_fondo_y_bordes_por_opacidad() {
+        assert_eq!(overlay_bg_alpha(100), 255);
+        assert_eq!(overlay_bg_alpha(88), 224);
+        assert_eq!(overlay_bg_alpha(70), 179);
+        assert_eq!(overlay_bg_alpha(50), 128);
+        assert_eq!(overlay_bg_alpha(25), 64);
+        // Fuera de rango se acota al minimo y al maximo.
+        assert_eq!(overlay_bg_alpha(0), 64);
+        assert_eq!(overlay_bg_alpha(u8::MAX), 255);
+        // Borde y separador conservan su alfa al 88 % y se atenuan con opacidades menores.
+        assert_eq!(scaled_alpha(PILL_BORDER.3, 88), PILL_BORDER.3);
+        assert_eq!(scaled_alpha(PILL_SEP.3, 88), PILL_SEP.3);
+        assert!(scaled_alpha(PILL_BORDER.3, 50) < PILL_BORDER.3);
+        assert!(scaled_alpha(PILL_SEP.3, 25) < PILL_SEP.3);
+        assert!(scaled_alpha(PILL_BORDER.3, 100) >= PILL_BORDER.3);
+        assert_eq!(PILL_BG.with_alpha(overlay_bg_alpha(88)).3, 224);
+    }
+
+    #[test]
+    fn etiquetas_blancas_cambian_color_y_conservan_el_layout() {
+        let samples = base_samples();
+        let mut normal = PerformanceSettings::default();
+        let mut white = PerformanceSettings::default();
+        white.set_overlay_labels_white(true);
+
+        let base_fields = overlay_fields(&samples, &normal);
+        let white_fields = overlay_fields(&samples, &white);
+        assert_eq!(white_fields.len(), base_fields.len());
+        assert_eq!(
+            overlay_size(&samples, &normal),
+            overlay_size(&samples, &white)
+        );
+        for (plain, blanco) in base_fields.iter().zip(&white_fields) {
+            assert_eq!(plain.0, blanco.0);
+            assert_eq!(plain.2, blanco.2);
+            assert_eq!(plain.3, blanco.3);
+            assert_eq!(plain.1.3, LABEL_ALPHA);
+            assert_eq!(blanco.1, LABEL_WHITE);
+            assert_eq!(blanco.1.3, 230);
+            assert_ne!(blanco.1, plain.1);
+        }
+        // El toggle vuelve al color de cada metrica.
+        normal.toggle_overlay_labels_white();
+        assert!(normal.overlay_labels_white);
+        normal.toggle_overlay_labels_white();
+        assert_eq!(overlay_fields(&samples, &normal), base_fields);
+    }
+
+    #[test]
+    fn reloj_al_final_independiente_de_muestras_y_afecta_el_tamano() {
+        let samples = base_samples();
+        let mut sin = PerformanceSettings::default();
+        let mut con = PerformanceSettings::default();
+        con.set_overlay_clock(true);
+
+        let fields = overlay_fields(&samples, &con);
+        let base = overlay_fields(&samples, &sin);
+        assert_eq!(fields.len(), base.len() + 1);
+        let (label, color, value, unit) = &fields[fields.len() - 1];
+        assert!(["HORA", "TIME"].contains(label), "etiqueta {label}");
+        assert_eq!(*color, CLOCK_LABEL_COLOR);
+        assert_eq!(*unit, "");
+        assert_eq!(value.len(), 5, "HH:MM: {value}");
+        let bytes = value.as_bytes();
+        assert_eq!(bytes[2], b':');
+        assert!(bytes[..2].iter().all(|byte| byte.is_ascii_digit()));
+        assert!(bytes[3..].iter().all(|byte| byte.is_ascii_digit()));
+        assert_eq!(&fields[..base.len()], base.as_slice());
+
+        // El reloj cuenta en el ancho estimado.
+        let (sin_w, sin_h) = overlay_size(&samples, &sin);
+        let (con_w, con_h) = overlay_size(&samples, &con);
+        assert!(con_w > sin_w, "{con_w} <= {sin_w}");
+        assert_eq!(sin_h, OVERLAY_HEIGHT);
+        assert_eq!(con_h, OVERLAY_HEIGHT);
+
+        // Sin muestras ni metricas visibles el reloj sigue apareciendo y se mide.
+        let vacio: Vec<MetricSample> = Vec::new();
+        sin.visible.clear();
+        con.visible.clear();
+        assert!(overlay_fields(&vacio, &sin).is_empty());
+        let solo_reloj = overlay_fields(&vacio, &con);
+        assert_eq!(solo_reloj.len(), 1);
+        assert_eq!(solo_reloj[0].0, *label);
+        assert_eq!(solo_reloj[0].3, "");
+        let (vacio_w, _) = overlay_size(&vacio, &sin);
+        let (reloj_w, _) = overlay_size(&vacio, &con);
+        assert_eq!(vacio_w, NODATA_ESTIMATE);
+        assert!(reloj_w > vacio_w, "{reloj_w} <= {vacio_w}");
     }
 }

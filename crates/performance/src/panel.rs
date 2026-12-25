@@ -32,6 +32,12 @@ pub const OVERLAY_ANCHOR: &str = "performance.overlay.anchor";
 pub const OVERLAY_METRICS_BUTTON: &str = "performance.overlay.metrics";
 /// Interruptor de una métrica en la superposición; `extra` es el índice en [`METRIC_ORDER`].
 pub const OVERLAY_METRIC: &str = "performance.overlay.metric";
+/// Chips de opacidad del fondo de la superposición; `extra` es el índice en [`OVERLAY_OPACITIES`].
+pub const OVERLAY_OPACITY: &str = "performance.overlay.opacity";
+/// Interruptor de etiquetas blancas de métricas en la superposición.
+pub const OVERLAY_LABELS_WHITE: &str = "performance.overlay.labels_white";
+/// Interruptor de la hora local al final de la superposición.
+pub const OVERLAY_CLOCK: &str = "performance.overlay.clock";
 
 /// Posiciones de la superposición en el orden de los chips (extra de [`OVERLAY_ANCHOR`]).
 pub const OVERLAY_ANCHORS: [OverlayAnchor; 4] = [
@@ -40,6 +46,9 @@ pub const OVERLAY_ANCHORS: [OverlayAnchor; 4] = [
     OverlayAnchor::BottomRight,
     OverlayAnchor::BottomLeft,
 ];
+
+/// Porcentajes de los chips de opacidad (extra de [`OVERLAY_OPACITY`]).
+pub const OVERLAY_OPACITIES: [u8; 4] = [50, 70, 88, 100];
 
 // Geometría de las tarjetas y la rejilla.
 const CARD_GAP: f32 = 10.0;
@@ -510,6 +519,21 @@ impl PerformancePanel {
         &self.monitor.settings().overlay_visible
     }
 
+    /// Opacidad vigente del fondo de la superposición (%).
+    pub fn overlay_opacity(&self) -> u8 {
+        self.monitor.settings().overlay_opacity
+    }
+
+    /// Verdadero si las etiquetas de la superposición se pintan en blanco.
+    pub fn overlay_labels_white(&self) -> bool {
+        self.monitor.settings().overlay_labels_white
+    }
+
+    /// Verdadero si la superposición muestra la hora local al final.
+    pub fn overlay_clock(&self) -> bool {
+        self.monitor.settings().overlay_clock
+    }
+
     /// Sin campos de texto enfocados.
     pub fn is_typing(&self) -> bool {
         false
@@ -591,6 +615,31 @@ impl PerformancePanel {
         self.apply_settings(settings);
     }
 
+    /// Fija la opacidad del fondo de la superposición (acotada a 25..=100 %), persiste y
+    /// conserva el resto de ajustes.
+    pub fn set_overlay_opacity(&mut self, opacity: u8) {
+        let mut settings = self.monitor.settings().clone();
+        settings.set_overlay_opacity(opacity);
+        if settings == *self.monitor.settings() {
+            return;
+        }
+        self.apply_settings(settings);
+    }
+
+    /// Alterna las etiquetas blancas de la superposición y persiste.
+    pub fn toggle_overlay_labels_white(&mut self) {
+        let mut settings = self.monitor.settings().clone();
+        settings.toggle_overlay_labels_white();
+        self.apply_settings(settings);
+    }
+
+    /// Alterna la hora local al final de la superposición y persiste.
+    pub fn toggle_overlay_clock(&mut self) {
+        let mut settings = self.monitor.settings().clone();
+        settings.toggle_overlay_clock();
+        self.apply_settings(settings);
+    }
+
     /// Pide repintado periódico mientras el panel está abierto.
     pub fn wants_ticks(&self) -> bool {
         true
@@ -652,6 +701,23 @@ impl PerformancePanel {
                 if let Some(kind) = METRIC_ORDER.get(hit.extra as usize) {
                     self.toggle_overlay_metric(*kind);
                 }
+            }
+            OVERLAY_OPACITY => {
+                self.show_metrics = false;
+                self.show_overlay_metrics = false;
+                if let Some(opacity) = OVERLAY_OPACITIES.get(hit.extra as usize) {
+                    self.set_overlay_opacity(*opacity);
+                }
+            }
+            OVERLAY_LABELS_WHITE => {
+                self.show_metrics = false;
+                self.show_overlay_metrics = false;
+                self.toggle_overlay_labels_white();
+            }
+            OVERLAY_CLOCK => {
+                self.show_metrics = false;
+                self.show_overlay_metrics = false;
+                self.toggle_overlay_clock();
             }
             _ => {
                 self.show_metrics = false;
@@ -719,14 +785,22 @@ impl PerformancePanel {
     /// Dibuja la vista embebida en la isla: sin `clear` ni cabecera, desde (0, 0) y con
     /// tarjetas de vidrio.
     ///
-    /// Layout: barra superior de 32 DIP (Extendido/Compacto, aviso o título compacto,
-    /// Superposición y Métricas). Con la superposición activa se añade debajo una segunda
-    /// fila de 26 DIP con los 4 chips de posición (`OVERLAY_ANCHOR`, extra = índice en
-    /// [`OVERLAY_ANCHORS`]) y el botón de métricas de la superposición
-    /// (`OVERLAY_METRICS_BUTTON`); la rejilla empieza después y hace scroll.
+    /// Layout: barra superior de 32 DIP y, con la superposición activa, dos filas compactas
+    /// de configuración debajo:
+    /// - Fila 1 (26 DIP embebido / 28 ventana): 4 chips de ancla (`OVERLAY_ANCHOR`, extra =
+    ///   índice en [`OVERLAY_ANCHORS`]) y botón de métricas (`OVERLAY_METRICS_BUTTON`).
+    /// - Fila 2 (24 DIP embebido / 26 ventana): interruptor "Etiquetas blancas"
+    ///   (`OVERLAY_LABELS_WHITE`) a la izquierda, rótulo "Opacidad" con chips 50/70/88/100 %
+    ///   (`OVERLAY_OPACITY`, extra = índice en [`OVERLAY_OPACITIES`], activo resaltado) en el
+    ///   centro y interruptor "Hora" (`OVERLAY_CLOCK`) a la derecha. Si el ancho no alcanza,
+    ///   los rótulos se recortan y los chips se omiten por debajo de 24 DIP de ancho.
+    ///
+    /// La rejilla empieza después y hace scroll.
+    ///
     /// Regiones: `VIEW_EXTENDED`, `VIEW_COMPACT`, `METRICS_BUTTON`, `OVERLAY_TOGGLE`,
-    /// `OVERLAY_ANCHOR`, `OVERLAY_METRICS_BUTTON`, `METRIC_TOGGLE` y `OVERLAY_METRIC`
-    /// (estas dos con extra = índice en [`METRIC_ORDER`]).
+    /// `OVERLAY_ANCHOR`, `OVERLAY_METRICS_BUTTON`, `OVERLAY_LABELS_WHITE`, `OVERLAY_OPACITY`,
+    /// `OVERLAY_CLOCK`, `METRIC_TOGGLE` y `OVERLAY_METRIC` (estas dos con extra = índice en
+    /// [`METRIC_ORDER`]).
     pub fn draw_embedded(
         &mut self,
         painter: &mut Painter<'_>,
@@ -891,15 +965,15 @@ impl PerformancePanel {
             )?;
         }
 
-        // Fila de configuración de la superposición (solo si está activa): chips de posición
-        // a la izquierda y botón de métricas a la derecha. En embebido va como segunda línea
-        // de 26 DIP bajo la barra superior y empuja la rejilla.
+        // Fila de configuración de la superposición (solo si está activa). En embebido son
+        // dos líneas compactas bajo la barra superior que empujan la rejilla (con scroll).
         let available = metrics_with_data(&self.samples);
         let mut top_after_bar = bar_y + 32.0;
         if overlay_on {
             let row_y = top_after_bar + 6.0;
             let row_h = if embedded { 26.0 } else { 28.0 };
             let gap = if embedded { 4.0 } else { 6.0 };
+            let row_gap = if embedded { 4.0 } else { 6.0 };
             let chip_font = if embedded { 10.5 } else { 11.5 };
             let button_text = tr(
                 "performance.overlay.metrics",
@@ -969,6 +1043,130 @@ impl PerformancePanel {
             self.hits
                 .add_painted(painter, OVERLAY_METRICS_BUTTON, button_rect, 0);
             top_after_bar = row_y + row_h;
+
+            // Segunda fila: "Etiquetas blancas" (izquierda), opacidad (centro) y "Hora" (derecha).
+            let row2_y = top_after_bar + row_gap;
+            let row2_h = if embedded { 24.0 } else { 26.0 };
+            let switch_w = if embedded { 36.0 } else { 40.0 };
+            let switch_h = if embedded { 20.0 } else { 22.0 };
+            let row2_font = if embedded { 10.5 } else { 11.5 };
+            // Cada interruptor con su rótulo cabe en media fila dejando 12 DIP de centro.
+            let max_text_w = (((inner_w - 12.0) / 2.0) - switch_w - 8.0).max(0.0);
+
+            let labels_text = tr("performance.overlay.labels_white", "Etiquetas blancas");
+            let labels_text_w = painter
+                .measure_text(&labels_text, row2_font, 600)
+                .min(max_text_w);
+            let labels_on = self.monitor.settings().overlay_labels_white;
+            let labels_group_w = labels_text_w + 8.0 + switch_w;
+            let labels_rect = Rect::new(margin, row2_y, labels_group_w, row2_h);
+            painter.text(
+                &ellipsize(painter, &labels_text, row2_font, 600, labels_text_w),
+                Rect::new(margin, row2_y, labels_text_w, row2_h),
+                TextStyle::new(
+                    row2_font,
+                    600,
+                    if labels_on { theme.text } else { theme.muted },
+                    Align::Left,
+                ),
+            )?;
+            widgets::switch(
+                painter,
+                theme,
+                OVERLAY_LABELS_WHITE,
+                Rect::new(
+                    margin + labels_text_w + 8.0,
+                    row2_y + (row2_h - switch_h) / 2.0,
+                    switch_w,
+                    switch_h,
+                ),
+                labels_on,
+            )?;
+            self.hits
+                .add_painted(painter, OVERLAY_LABELS_WHITE, labels_rect, 0);
+
+            let clock_text = tr("performance.overlay.clock", "Hora");
+            let clock_text_w = painter
+                .measure_text(&clock_text, row2_font, 600)
+                .min(max_text_w);
+            let clock_on = self.monitor.settings().overlay_clock;
+            let clock_group_w = clock_text_w + 8.0 + switch_w;
+            let clock_x = margin + inner_w - clock_group_w;
+            let clock_rect = Rect::new(clock_x, row2_y, clock_group_w, row2_h);
+            painter.text(
+                &ellipsize(painter, &clock_text, row2_font, 600, clock_text_w),
+                Rect::new(clock_x, row2_y, clock_text_w, row2_h),
+                TextStyle::new(
+                    row2_font,
+                    600,
+                    if clock_on { theme.text } else { theme.muted },
+                    Align::Left,
+                ),
+            )?;
+            widgets::switch(
+                painter,
+                theme,
+                OVERLAY_CLOCK,
+                Rect::new(
+                    clock_x + clock_text_w + 8.0,
+                    row2_y + (row2_h - switch_h) / 2.0,
+                    switch_w,
+                    switch_h,
+                ),
+                clock_on,
+            )?;
+            self.hits.add_painted(painter, OVERLAY_CLOCK, clock_rect, 0);
+
+            // Opacidad entre ambos interruptores: rótulo y chips 50/70/88/100 %.
+            let mid_x = margin + labels_group_w + 12.0;
+            let mid_right = clock_x - 12.0;
+            let mid_w = (mid_right - mid_x).max(0.0);
+            let opacity_text = tr("performance.overlay.opacity", "Opacidad");
+            let opacity_label_w =
+                (painter.measure_text(&opacity_text, row2_font, 600) + 6.0).min(mid_w);
+            if opacity_label_w > 0.0 {
+                painter.text(
+                    &ellipsize(painter, &opacity_text, row2_font, 600, opacity_label_w),
+                    Rect::new(mid_x, row2_y, opacity_label_w, row2_h),
+                    TextStyle::new(row2_font, 600, theme.muted, Align::Left),
+                )?;
+            }
+            let chips_x = mid_x + opacity_label_w;
+            let chips_w = (mid_right - chips_x).max(0.0);
+            let chip_gap = if embedded { 4.0 } else { 6.0 };
+            let opacity_chip_w =
+                ((chips_w - chip_gap * 3.0) / 4.0).min(if embedded { 54.0 } else { 62.0 });
+            if opacity_chip_w >= 24.0 {
+                let current = self.monitor.settings().overlay_opacity;
+                for (index, value) in OVERLAY_OPACITIES.iter().enumerate() {
+                    let rect = Rect::new(
+                        chips_x + index as f32 * (opacity_chip_w + chip_gap),
+                        row2_y,
+                        opacity_chip_w,
+                        row2_h,
+                    );
+                    let active = current == *value;
+                    let (fill, color) = if active {
+                        (theme.accent, theme.on_accent)
+                    } else if embedded {
+                        (theme.glass_strong, theme.muted)
+                    } else {
+                        (theme.card, theme.muted)
+                    };
+                    painter.rounded_rect(rect, row2_h / 2.0, fill)?;
+                    if !active {
+                        painter.round_rect_stroke(rect, row2_h / 2.0, 1.0, theme.border)?;
+                    }
+                    painter.text(
+                        &format!("{value}%"),
+                        rect,
+                        TextStyle::new(row2_font, 600, color, Align::Center),
+                    )?;
+                    self.hits
+                        .add_painted(painter, OVERLAY_OPACITY, rect, index as u64);
+                }
+            }
+            top_after_bar = row2_y + row2_h;
         }
 
         // Solo se dibujan las métricas con dato; las demás se listan en el pie.
@@ -1490,6 +1688,81 @@ mod tests {
         assert!(panel.show_overlay_metrics());
         panel.set_overlay(false);
         assert!(!panel.show_overlay_metrics());
+    }
+
+    #[test]
+    fn controles_de_apariencia_de_la_superposicion_por_clic() {
+        assert_eq!(OVERLAY_OPACITIES, [50, 70, 88, 100]);
+        let path = temp_file("apariencia-overlay");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
+        let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
+        assert_eq!(panel.overlay_opacity(), 88);
+        assert!(!panel.overlay_labels_white());
+        assert!(!panel.overlay_clock());
+
+        // Interruptor de etiquetas blancas.
+        panel
+            .hits
+            .add(OVERLAY_LABELS_WHITE, Rect::new(10.0, 10.0, 140.0, 24.0), 0);
+        assert_eq!(panel.click(20.0, 20.0), None);
+        assert!(panel.overlay_labels_white());
+        assert!(PerformanceSettings::load(&path).overlay_labels_white);
+        panel
+            .hits
+            .add(OVERLAY_LABELS_WHITE, Rect::new(10.0, 10.0, 140.0, 24.0), 0);
+        panel.click(20.0, 20.0);
+        assert!(!panel.overlay_labels_white());
+        assert!(!PerformanceSettings::load(&path).overlay_labels_white);
+
+        // Interruptor de la hora local.
+        panel
+            .hits
+            .add(OVERLAY_CLOCK, Rect::new(10.0, 40.0, 100.0, 24.0), 0);
+        panel.click(20.0, 50.0);
+        assert!(panel.overlay_clock());
+        assert!(PerformanceSettings::load(&path).overlay_clock);
+        panel
+            .hits
+            .add(OVERLAY_CLOCK, Rect::new(10.0, 40.0, 100.0, 24.0), 0);
+        panel.click(20.0, 50.0);
+        assert!(!panel.overlay_clock());
+        assert!(!PerformanceSettings::load(&path).overlay_clock);
+
+        // Chips de opacidad: cada indice fija su porcentaje y persiste.
+        for (index, opacity) in OVERLAY_OPACITIES.iter().enumerate() {
+            panel.hits.add(
+                OVERLAY_OPACITY,
+                Rect::new(10.0, 80.0, 50.0, 24.0),
+                index as u64,
+            );
+            panel.click(20.0, 90.0);
+            assert_eq!(panel.overlay_opacity(), *opacity, "indice {index}");
+            assert_eq!(PerformanceSettings::load(&path).overlay_opacity, *opacity);
+        }
+
+        // Indice fuera de rango: conserva la opacidad actual.
+        panel
+            .hits
+            .add(OVERLAY_OPACITY, Rect::new(10.0, 80.0, 50.0, 24.0), 9);
+        panel.click(20.0, 90.0);
+        assert_eq!(panel.overlay_opacity(), 100);
+        assert!(panel.notice.is_none());
+
+        // Setters directos: acotan la opacidad y guardan los booleanos.
+        panel.set_overlay_opacity(10);
+        assert_eq!(panel.overlay_opacity(), 25);
+        assert_eq!(PerformanceSettings::load(&path).overlay_opacity, 25);
+        panel.set_overlay_opacity(25);
+        assert_eq!(panel.overlay_opacity(), 25);
+        panel.toggle_overlay_labels_white();
+        assert!(panel.overlay_labels_white());
+        panel.toggle_overlay_clock();
+        assert!(panel.overlay_clock());
+        let saved = PerformanceSettings::load(&path);
+        assert_eq!(saved.overlay_opacity, 25);
+        assert!(saved.overlay_labels_white);
+        assert!(saved.overlay_clock);
     }
 
     #[test]

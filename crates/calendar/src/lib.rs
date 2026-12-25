@@ -9,6 +9,7 @@ mod ics;
 mod model;
 mod panel;
 mod recurrence;
+mod reminder;
 mod store;
 mod time;
 
@@ -19,6 +20,7 @@ pub use panel::{
     parse_local_datetime, parse_quick, shift_month,
 };
 pub use recurrence::{expand_event, expand_range};
+pub use reminder::{CalendarReminder, upcoming_reminders};
 pub use store::{CalendarError, CalendarStore};
 pub use time::local_day_bounds;
 

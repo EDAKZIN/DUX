@@ -1,8 +1,10 @@
-//! Ventana de Herramientas: catalogo con busqueda, favoritos y formulario declarativo.
+//! Panel de Herramientas: catalogo de tarjetas con categorias y busqueda, y vista de
+//! herramienta con formulario, ejecucion y resultado.
 //!
-//! Regiones registradas por el propio panel: `tools.search`, `tools.chip`, `tools.fav`,
-//! `tools.execute`, `tools.clear`, `tools.copy`, `tools.save`, `tools.back`, `tools.file`
-//! y `tools.folder`.
+//! Regiones propias: `tools.search`, `tools.search_clear`, `tools.chip` (categorias),
+//! `tools.item` (tarjetas), `tools.fav`, `tools.filters_clear`, `tools.back`, `tools.clear`,
+//! `tools.execute`, `tools.edit`, `tools.cancel`, `tools.copy`, `tools.save`, `tools.file`
+//! y `tools.folder`. Las del formulario las registra `FormState` (`form.*`).
 
 use dux_contracts::tool::{Category, FieldKind, ToolDescriptor, ToolField, ToolInput, ToolOutput};
 use dux_core::{i18n, logging, storage};
@@ -10,20 +12,23 @@ use dux_platform::dialog;
 use dux_tools::ToolRegistry;
 use dux_ui::form::{FormAction, FormState, PickKind};
 use dux_ui::input::{Key, TextField};
-use dux_ui::list::{ListState, draw_list};
 use dux_ui::painter::{Align, Painter, Rect, Region, TextStyle};
 use dux_ui::widgets;
-use dux_ui::{Result, Theme};
+use dux_ui::{Result, Rgba, Theme};
 use std::fs;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 
 pub const SEARCH_ID: &str = "tools.search";
+pub const SEARCH_CLEAR_ID: &str = "tools.search_clear";
 pub const CHIP_ID: &str = "tools.chip";
 pub const ITEM_ID: &str = "tools.item";
 pub const FAV_ID: &str = "tools.fav";
+pub const FILTERS_CLEAR_ID: &str = "tools.filters_clear";
 pub const EXECUTE_ID: &str = "tools.execute";
 pub const CLEAR_ID: &str = "tools.clear";
+pub const EDIT_ID: &str = "tools.edit";
+pub const CANCEL_ID: &str = "tools.cancel";
 pub const COPY_ID: &str = "tools.copy";
 pub const SAVE_ID: &str = "tools.save";
 pub const BACK_ID: &str = "tools.back";
@@ -31,25 +36,47 @@ pub const FILE_ID: &str = "tools.file";
 pub const FOLDER_ID: &str = "tools.folder";
 
 const PAD: f32 = 12.0;
-const SIDEBAR_W: f32 = 232.0;
-const COL_GAP: f32 = 12.0;
-const SEARCH_H: f32 = 32.0;
-const CHIP_H: f32 = 22.0;
-const CHIP_GAP: f32 = 5.0;
-const ROW_H: f32 = 43.0;
-const FOOTER_H: f32 = 30.0;
-const TOOL_HEADER_H: f32 = 50.0;
-const LINE_H: f32 = 18.0;
-const MAX_RESULT_LINES: usize = 9;
+const HEADER_Y: f32 = 8.0;
+const HEADER_H: f32 = 34.0;
+const CONTENT_TOP: f32 = 52.0;
+const FOOTER_H: f32 = 34.0;
+const SEARCH_W: f32 = 252.0;
+const SIDEBAR_W: f32 = 136.0;
+const SIDEBAR_GAP: f32 = 10.0;
+const SIDEBAR_ITEM_H: f32 = 23.0;
+const CARD_MIN_W: f32 = 196.0;
+const CARD_H: f32 = 56.0;
+const CARD_GAP: f32 = 8.0;
+const SCROLLBAR_W: f32 = 8.0;
+const LINK_H: f32 = 24.0;
+const LINK_GAP: f32 = 2.0;
+const LINE_H: f32 = 19.0;
+const RESULT_FONT: f32 = 12.5;
+const MAX_RESULT_LINES: usize = 8;
+const MAX_WRAP_LINES: usize = 320;
 const RECENT_LIMIT: usize = 12;
 const MAX_LINKS: usize = 4;
 const TXT_FILTER: &[&str] = &["txt"];
+
 const ICON_TOOLS: &str = "\u{E90F}";
+const ICON_ALL: &str = "\u{E71D}";
+const ICON_SEARCH: &str = "\u{E721}";
+const ICON_BACK: &str = "\u{E76B}";
+const ICON_CLOSE: &str = "\u{E711}";
 const ICON_STAR: &str = "\u{E734}";
 const ICON_STAR_FILLED: &str = "\u{E735}";
 const ICON_FILE: &str = "\u{E8A5}";
 const ICON_FOLDER: &str = "\u{E8B7}";
 const ICON_CHECK: &str = "\u{E73E}";
+const ICON_ERROR: &str = "\u{E783}";
+const ICON_TEXT: &str = "\u{E8D2}";
+const ICON_CODE: &str = "\u{E943}";
+const ICON_CALC: &str = "\u{E8EF}";
+const ICON_IMAGE: &str = "\u{E91B}";
+const ICON_AUDIO: &str = "\u{E8D6}";
+const ICON_VIDEO: &str = "\u{E714}";
+const ICON_GLOBE: &str = "\u{E774}";
+const ICON_MORE: &str = "\u{E712}";
 
 /// Accion que la app debe ejecutar tras un clic del panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,16 +106,7 @@ enum RunStatus {
     },
 }
 
-enum RightView {
-    Form,
-    Running {
-        fraction: Option<f32>,
-        message: Option<String>,
-    },
-    Done(std::result::Result<ToolOutput, String>),
-}
-
-/// Estado de la ventana de Herramientas.
+/// Estado del panel de Herramientas.
 pub struct ToolsPanel {
     descriptors: Vec<ToolDescriptor>,
     categories_present: Vec<Category>,
@@ -97,24 +115,29 @@ pub struct ToolsPanel {
     favorites_dirty: bool,
     recent: Vec<String>,
     recent_path: PathBuf,
+    /// Herramienta abierta; `None` muestra el catalogo.
     selected_id: Option<&'static str>,
     filtered: Vec<&'static str>,
     search: TextField,
     search_focused: bool,
     category_filter: Option<Category>,
-    list: ListState,
     form: Option<FormState>,
     status: RunStatus,
     phase: f32,
     run_request: Option<ToolRunRequest>,
+    cancel_requested: bool,
+    cancel_supported: bool,
     regions: Vec<Region>,
     link_targets: Vec<String>,
     result_scroll: f32,
     result_max_scroll: f32,
-    list_rect: Rect,
+    grid_scroll: f32,
+    grid_max_scroll: f32,
+    grid_rect: Rect,
+    sidebar_rect: Rect,
     form_area: Rect,
     pointer: (f32, f32),
-    row_h: f32,
+    pointer_seen: bool,
 }
 
 impl ToolsPanel {
@@ -149,25 +172,29 @@ impl ToolsPanel {
             search: TextField::new(true),
             search_focused: false,
             category_filter: None,
-            list: ListState::new(),
             form: None,
             status: RunStatus::Idle,
             phase: 0.0,
             run_request: None,
+            cancel_requested: false,
+            cancel_supported: false,
             regions: Vec::new(),
             link_targets: Vec::new(),
             result_scroll: 0.0,
             result_max_scroll: 0.0,
-            list_rect: Rect::default(),
+            grid_scroll: 0.0,
+            grid_max_scroll: 0.0,
+            grid_rect: Rect::default(),
+            sidebar_rect: Rect::default(),
             form_area: Rect::default(),
             pointer: (0.0, 0.0),
-            row_h: ROW_H,
+            pointer_seen: false,
         };
         panel.refresh_filtered();
         panel
     }
 
-    /// Selecciona una herramienta por id (por ejemplo desde Buscar); limpia filtros si hace falta.
+    /// Abre una herramienta por id (por ejemplo desde Buscar); limpia filtros si hace falta.
     pub fn select_tool(&mut self, id: &str) -> bool {
         let Some(descriptor) = self
             .descriptors
@@ -180,11 +207,9 @@ impl ToolsPanel {
         if !self.filtered.contains(&descriptor.id) {
             self.search.edit.set_text("");
             self.category_filter = None;
+            self.refresh_filtered();
         }
-        self.selected_id = Some(descriptor.id);
-        self.form = Some(FormState::new(&descriptor));
-        self.result_scroll = 0.0;
-        self.refresh_filtered();
+        self.open_tool(descriptor.id);
         true
     }
 
@@ -201,6 +226,19 @@ impl ToolsPanel {
         } else {
             None
         }
+    }
+
+    /// Habilita el boton "Cancelar" durante la ejecucion (gancho para la app: debe
+    /// consumir [`Self::take_cancel_request`] y cancelar la tarea en su gestor).
+    #[allow(dead_code)]
+    pub fn set_cancel_supported(&mut self, supported: bool) {
+        self.cancel_supported = supported;
+    }
+
+    /// Verdadero una sola vez tras pulsar "Cancelar" en una ejecucion activa.
+    #[allow(dead_code)]
+    pub fn take_cancel_request(&mut self) -> bool {
+        std::mem::take(&mut self.cancel_requested)
     }
 
     pub fn set_progress(&mut self, fraction: Option<f32>, message: Option<String>) {
@@ -233,11 +271,15 @@ impl ToolsPanel {
 
     /// Verdadero si hay un campo del formulario o la busqueda con foco de texto.
     pub fn is_typing(&self) -> bool {
-        self.search_focused
-            || self
-                .form
-                .as_ref()
-                .is_some_and(|form| form.focused().is_some())
+        if self.search_focused && self.selected_id.is_none() {
+            return true;
+        }
+        if self.is_result_view() || self.is_running_view() {
+            return false;
+        }
+        self.form
+            .as_ref()
+            .is_some_and(|form| form.focused().is_some())
     }
 
     /// Enciende o apaga el cursor de la busqueda y del formulario (parpadeo de la app).
@@ -260,6 +302,7 @@ impl ToolsPanel {
 
     pub fn mouse_move(&mut self, x: f32, y: f32) {
         self.pointer = (x, y);
+        self.pointer_seen = true;
     }
 
     fn descriptor(&self, id: &str) -> Option<ToolDescriptor> {
@@ -280,6 +323,13 @@ impl ToolsPanel {
         matches!(&self.status, RunStatus::Done { tool_id, .. } if *tool_id == id)
     }
 
+    fn is_running_view(&self) -> bool {
+        let Some(id) = self.selected_id else {
+            return false;
+        };
+        matches!(&self.status, RunStatus::Running { tool_id, .. } if *tool_id == id)
+    }
+
     fn result_text(&self) -> Option<String> {
         match &self.status {
             RunStatus::Done {
@@ -289,81 +339,70 @@ impl ToolsPanel {
         }
     }
 
+    fn is_favorite(&self, id: &str) -> bool {
+        self.favorites.iter().any(|item| item == id)
+    }
+
+    fn is_hovered(&self, rect: Rect) -> bool {
+        self.pointer_seen && rect.contains(self.pointer.0, self.pointer.1)
+    }
+
     fn refresh_filtered(&mut self) {
         let query = self.search.edit.text().trim().to_lowercase();
-        let category = self.category_filter;
-        let mut order: Vec<&'static str> = Vec::new();
-        for favorite in &self.favorites {
-            if let Some(descriptor) = self
-                .descriptors
-                .iter()
-                .find(|descriptor| descriptor.id == favorite.as_str())
-                && !order.contains(&descriptor.id)
-            {
-                order.push(descriptor.id);
-            }
+        self.filtered = filter_catalog(
+            &self.descriptors,
+            &self.favorites,
+            &self.recent,
+            &query,
+            self.category_filter,
+            &|key| i18n::t(key),
+        );
+        if self.grid_rect.w > 0.0 {
+            let cols = grid_columns(
+                (self.grid_rect.w - SCROLLBAR_W).max(0.0),
+                CARD_MIN_W,
+                CARD_GAP,
+            );
+            let (_, max_scroll) = grid_metrics(
+                self.filtered.len(),
+                cols,
+                CARD_H,
+                CARD_GAP,
+                self.grid_rect.h,
+            );
+            self.grid_max_scroll = max_scroll;
+            self.grid_scroll = self.grid_scroll.clamp(0.0, max_scroll);
         }
-        for recent in &self.recent {
-            if let Some(descriptor) = self
-                .descriptors
-                .iter()
-                .find(|descriptor| descriptor.id == recent.as_str())
-                && !order.contains(&descriptor.id)
-            {
-                order.push(descriptor.id);
-            }
-        }
-        for descriptor in &self.descriptors {
-            if !order.contains(&descriptor.id) {
-                order.push(descriptor.id);
-            }
-        }
-        let matches = |descriptor: &ToolDescriptor| -> bool {
-            if let Some(wanted) = category
-                && !descriptor.categories.contains(&wanted)
-            {
-                return false;
-            }
-            if query.is_empty() {
-                return true;
-            }
-            i18n::t(descriptor.name_key).to_lowercase().contains(&query)
-                || i18n::t(descriptor.description_key)
-                    .to_lowercase()
-                    .contains(&query)
-                || descriptor.id.to_lowercase().contains(&query)
+    }
+
+    fn open_tool(&mut self, id: &'static str) {
+        let Some(descriptor) = self.descriptor(id) else {
+            return;
         };
-        let filtered: Vec<&'static str> = order
-            .into_iter()
-            .filter(|id| {
-                self.descriptors
-                    .iter()
-                    .find(|descriptor| descriptor.id == *id)
-                    .is_some_and(matches)
-            })
-            .collect();
-        self.filtered = filtered;
-        let selected_ok = self
-            .selected_id
-            .is_some_and(|id| self.filtered.contains(&id));
-        if !selected_ok {
-            self.selected_id = self.filtered.first().copied();
-            self.form = self
-                .selected_id
-                .and_then(|id| self.descriptor(id))
-                .map(|descriptor| FormState::new(&descriptor));
-            self.result_scroll = 0.0;
-        }
-        if let Some(id) = self.selected_id
-            && let Some(index) = self.filtered.iter().position(|item| *item == id)
+        // Un resultado ya visto de otra herramienta no se conserva al cambiar.
+        if let RunStatus::Done { tool_id, .. } = &self.status
+            && *tool_id != id
         {
-            self.list.selected = Some(index);
-            if self.list_rect.h > 0.0 {
-                self.list
-                    .scroll_to(index, self.row_h, self.filtered.len(), self.list_rect.h);
-            }
-        } else {
-            self.list.selected = None;
+            self.status = RunStatus::Idle;
+        }
+        self.selected_id = Some(id);
+        self.form = Some(FormState::new(&descriptor));
+        self.search_focused = false;
+        self.result_scroll = 0.0;
+        self.result_max_scroll = 0.0;
+    }
+
+    /// Cierra la herramienta y vuelve al catalogo conservando busqueda y categoria.
+    fn back_to_catalog(&mut self) {
+        self.selected_id = None;
+        self.form = None;
+        self.search_focused = false;
+        self.result_scroll = 0.0;
+        self.result_max_scroll = 0.0;
+        // Si seguia ejecutandose se conserva el estado para recibir el resultado;
+        // un resultado ya mostrado se descarta.
+        if matches!(self.status, RunStatus::Done { .. }) {
+            self.status = RunStatus::Idle;
         }
     }
 
@@ -388,11 +427,40 @@ impl ToolsPanel {
         }
     }
 
+    fn execute_selected(&mut self) {
+        if self.is_running_view() || self.is_result_view() {
+            return;
+        }
+        let Some(descriptor) = self.selected_descriptor() else {
+            return;
+        };
+        let Some(form) = &self.form else {
+            return;
+        };
+        let input = form.to_input(&descriptor);
+        let title = i18n::t(descriptor.name_key);
+        self.run_request = Some(ToolRunRequest {
+            id: descriptor.id,
+            title,
+            input,
+        });
+        self.status = RunStatus::Running {
+            tool_id: descriptor.id,
+            fraction: None,
+            message: None,
+        };
+        self.phase = 0.0;
+        self.record_recent(descriptor.id);
+        // Los recientes cambian el orden del catalogo; la herramienta abierta no se toca.
+        self.refresh_filtered();
+        self.search_focused = false;
+    }
+
     fn register(&mut self, id: &'static str, rect: Rect, extra: u64) {
         self.regions.push(Region { id, rect, extra });
     }
 
-    fn draw_button(
+    fn draw_footer_button(
         &mut self,
         painter: &mut Painter<'_>,
         theme: &Theme,
@@ -401,22 +469,13 @@ impl ToolsPanel {
         label: &str,
         primary: bool,
     ) -> Result<()> {
-        widgets::button(painter, theme, id, rect, label, primary)?;
+        draw_pill(painter, theme, rect, label, primary, self.is_hovered(rect))?;
         self.register(id, rect, 0);
         Ok(())
     }
 
-    /// Dibuja el panel embebido en la isla con el diseno compacto de dos columnas.
+    /// Dibuja el panel embebido en la isla: catalogo o herramienta abierta.
     pub fn draw_embedded(
-        &mut self,
-        painter: &mut Painter<'_>,
-        theme: &Theme,
-        size: (f32, f32),
-    ) -> Result<()> {
-        self.draw_view(painter, theme, size)
-    }
-
-    fn draw_view(
         &mut self,
         painter: &mut Painter<'_>,
         theme: &Theme,
@@ -425,385 +484,609 @@ impl ToolsPanel {
         let (width, height) = (size.0.max(0.0), size.1.max(0.0));
         self.regions.clear();
         self.link_targets.clear();
-        self.list_rect = Rect::default();
+        self.grid_rect = Rect::default();
+        self.sidebar_rect = Rect::default();
         self.form_area = Rect::default();
-        self.row_h = ROW_H;
         if width <= 0.0 || height <= 0.0 {
             return Ok(());
         }
-        // Campos y busqueda con relleno opaco para tapar el borde de foco pintado debajo.
-        let field_theme = glass_field_theme(theme);
-        let left_x = PAD;
-        let left_w = SIDEBAR_W.min((width - PAD * 2.0).max(0.0));
-        let right_x = left_x + left_w + COL_GAP;
-        let right_w = (width - right_x - PAD).max(0.0);
-        if right_w <= 40.0 {
-            return Ok(());
+        if self.selected_id.is_some() {
+            self.draw_tool(painter, theme, width, height)
+        } else {
+            self.draw_catalog(painter, theme, width, height)
         }
+    }
 
-        // Columna izquierda: cabecera, buscador, categorias y catalogo.
-        let header_y = PAD - 2.0;
-        let badge = Rect::new(left_x, header_y, 26.0, 26.0);
-        widgets::icon_badge(painter, badge, ICON_TOOLS, theme.accent, 13.0)?;
+    /// Catalogo: cabecera con contador y busqueda, categorias a la izquierda y
+    /// cuadricula de tarjetas con favoritos y recientes primero.
+    fn draw_catalog(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        width: f32,
+        height: f32,
+    ) -> Result<()> {
+        let field_theme = glass_field_theme(theme);
+        let bare = bare_field_theme(&field_theme);
+
+        let badge = Rect::new(PAD, HEADER_Y + 3.0, 28.0, 28.0);
+        widgets::icon_badge(painter, badge, ICON_TOOLS, theme.accent, 14.0)?;
+
+        let search_w = SEARCH_W.min((width * 0.42).clamp(170.0, SEARCH_W));
+        let search = Rect::new(
+            (width - PAD - search_w).max(0.0),
+            HEADER_Y,
+            search_w,
+            HEADER_H,
+        );
+        let title_x = PAD + 38.0;
+        let title_right = (search.x - 12.0).max(title_x);
+
+        // Titulo y contador (filtradas/total) en una ficha tenue.
         let count_text = if self.filtered.len() == self.descriptors.len() {
             self.descriptors.len().to_string()
         } else {
             format!("{}/{}", self.filtered.len(), self.descriptors.len())
         };
-        let count_w = (painter.measure_text(&count_text, 10.5, 500) + 2.0).min(52.0);
-        let title = i18n::t("tools.panel.title");
-        let title_x = left_x + 34.0;
-        let title_w = (left_w - 34.0 - count_w - 8.0).max(0.0);
-        let title = fit_text(painter, &title, 16.0, 700, title_w);
+        let count_w = (painter.measure_text(&count_text, 10.5, 600) + 14.0).max(26.0);
+        let title_full = i18n::t("tools.panel.title");
+        let title_avail = (title_right - title_x).max(0.0);
+        let full_w = painter.measure_text(&title_full, 16.0, 700);
+        let (title_text, title_w) = if full_w + 8.0 + count_w <= title_avail {
+            (title_full, full_w)
+        } else {
+            let fitted = fit_text(
+                painter,
+                &title_full,
+                16.0,
+                700,
+                (title_avail - count_w - 8.0).max(0.0),
+            );
+            let fitted_w = painter.measure_text(&fitted, 16.0, 700);
+            (fitted, fitted_w)
+        };
         painter.text(
-            &title,
-            Rect::new(title_x, header_y - 2.0, title_w, 28.0),
+            &title_text,
+            Rect::new(title_x, HEADER_Y, title_avail, HEADER_H),
             TextStyle::new(16.0, 700, theme.text, Align::Left),
         )?;
-        painter.text(
-            &count_text,
-            Rect::new(left_x + left_w - count_w, header_y, count_w, 26.0),
-            TextStyle::new(10.5, 500, theme.muted, Align::Right),
-        )?;
-
-        let search_y = header_y + 30.0;
-        let search_rect = Rect::new(left_x, search_y, left_w, SEARCH_H);
-        let placeholder = i18n::t("tools.panel.search_placeholder");
-        self.search.draw(
-            painter,
-            &field_theme,
-            SEARCH_ID,
-            search_rect,
-            self.search_focused,
-            Some(&placeholder),
-        )?;
-        self.register(SEARCH_ID, search_rect, 0);
-
-        let mut chip_labels: Vec<(Option<Category>, String)> = Vec::new();
-        chip_labels.push((None, i18n::t("tools.panel.all")));
-        for category in &self.categories_present {
-            chip_labels.push((Some(*category), i18n::t(category.key())));
-        }
-        let chip_font = 10.5;
-        let chip_pad = 11.0;
-        let mut chip_x = left_x;
-        let mut chip_y = search_y + SEARCH_H + 8.0;
-        for (index, (category, label)) in chip_labels.iter().enumerate() {
-            let chip_w = (painter.measure_text(label, chip_font, 600) + chip_pad).ceil();
-            if chip_x > left_x && chip_x + chip_w > left_x + left_w {
-                chip_x = left_x;
-                chip_y += CHIP_H + CHIP_GAP;
-            }
-            let chip = Rect::new(chip_x, chip_y, chip_w, CHIP_H);
-            let active = *category == self.category_filter;
-            if active {
-                painter.rounded_rect(chip, CHIP_H / 2.0, theme.accent)?;
-            } else {
-                painter.rounded_rect(chip, CHIP_H / 2.0, theme.glass)?;
-                painter.round_rect_stroke(chip, CHIP_H / 2.0, 1.0, theme.border)?;
-            }
+        let chip_x = title_x + title_w + 8.0;
+        if chip_x + count_w <= title_right + 0.5 {
+            let chip = Rect::new(chip_x, HEADER_Y + 8.0, count_w, 18.0);
+            painter.rounded_rect(chip, 9.0, theme.glass)?;
+            painter.round_rect_stroke(chip, 9.0, 1.0, theme.border)?;
             painter.text(
-                label,
+                &count_text,
                 chip,
-                TextStyle::new(
-                    chip_font,
-                    600,
-                    if active { theme.on_accent } else { theme.muted },
-                    Align::Center,
-                ),
+                TextStyle::new(10.5, 600, theme.muted, Align::Center),
             )?;
-            self.register(CHIP_ID, chip, index as u64);
-            chip_x += chip_w + CHIP_GAP;
         }
 
-        let list_y = chip_y + CHIP_H + 8.0;
-        let list_card = Rect::new(left_x, list_y, left_w, (height - PAD - list_y).max(0.0));
-        if list_card.h > 24.0 {
-            widgets::glass_card(painter, theme, list_card, 14.0, None)?;
-            let inset = 5.0;
-            let list_rect = Rect::new(
-                list_card.x + inset,
-                list_card.y + inset,
-                (list_card.w - inset * 2.0).max(0.0),
-                (list_card.h - inset * 2.0).max(0.0),
-            );
-            self.list_rect = list_rect;
-            if self.filtered.is_empty() {
-                let empty = i18n::t("tools.panel.empty");
-                let hint = i18n::t("tools.panel.empty_hint");
-                let center_y = list_rect.y + (list_rect.h / 2.0 - 20.0).max(0.0);
-                painter.text(
-                    &empty,
-                    Rect::new(list_rect.x, center_y, list_rect.w, 20.0),
-                    TextStyle::new(12.5, 600, theme.text, Align::Center),
-                )?;
-                let hint = fit_text(painter, &hint, 10.5, 400, (list_rect.w - 16.0).max(0.0));
-                painter.text(
-                    &hint,
-                    Rect::new(list_rect.x, center_y + 22.0, list_rect.w, 16.0),
-                    TextStyle::new(10.5, 400, theme.muted, Align::Center),
-                )?;
+        // Caja de busqueda prominente con lupa y boton de limpiar.
+        if search.w > 80.0 {
+            painter.rounded_rect(search, 10.0, field_theme.card)?;
+            if self.search_focused {
+                painter.round_rect_stroke(search, 10.0, 1.5, theme.accent)?;
             } else {
-                let descriptors = &self.descriptors;
-                let filtered = &self.filtered;
-                let favorites = &self.favorites;
-                let list = &mut self.list;
-                draw_list(
-                    painter,
-                    theme,
-                    list,
-                    ITEM_ID,
-                    list_rect,
-                    filtered.len(),
-                    ROW_H,
-                    |painter, row, index, selected| {
-                        let Some(id) = filtered.get(index).copied() else {
-                            return Ok(());
-                        };
-                        let Some(descriptor) =
-                            descriptors.iter().find(|descriptor| descriptor.id == id)
-                        else {
-                            return Ok(());
-                        };
-                        let background =
-                            Rect::new(row.x, row.y + 2.0, row.w, (ROW_H - 4.0).max(0.0));
-                        let fill = if selected {
-                            theme.accent_soft
-                        } else {
-                            theme.glass
-                        };
-                        painter.rounded_rect(background, 9.0, fill)?;
-                        if selected {
-                            painter.rounded_rect(
-                                Rect::new(row.x + 5.0, row.y + 12.0, 3.0, ROW_H - 24.0),
-                                1.5,
-                                theme.accent,
-                            )?;
-                        }
-                        let text_w = (row.w - 40.0).max(0.0);
-                        let name = i18n::t(descriptor.name_key);
-                        let name = fit_text(painter, &name, 12.0, 600, text_w);
-                        painter.text(
-                            &name,
-                            Rect::new(row.x + 13.0, row.y + 6.0, text_w, 16.0),
-                            TextStyle::new(12.0, 600, theme.text, Align::Left),
-                        )?;
-                        let description = i18n::t(descriptor.description_key);
-                        let description = fit_text(painter, &description, 9.5, 400, text_w);
-                        painter.text(
-                            &description,
-                            Rect::new(row.x + 13.0, row.y + 22.0, text_w, 13.0),
-                            TextStyle::new(9.5, 400, theme.muted, Align::Left),
-                        )?;
-                        let is_favorite = favorites.iter().any(|item| item == id);
-                        painter.icon(
-                            if is_favorite {
-                                ICON_STAR_FILLED
-                            } else {
-                                ICON_STAR
-                            },
-                            Rect::new(row.x + row.w - 28.0, row.y, 24.0, ROW_H),
-                            12.5,
-                            if is_favorite {
-                                theme.accent
-                            } else {
-                                theme.muted
-                            },
-                            Align::Center,
-                        )?;
-                        Ok(())
-                    },
+                painter.round_rect_stroke(search, 10.0, 1.0, theme.border)?;
+            }
+            painter.icon(
+                ICON_SEARCH,
+                Rect::new(search.x + 10.0, search.y, 14.0, search.h),
+                13.0,
+                if self.search_focused {
+                    theme.text
+                } else {
+                    theme.muted
+                },
+                Align::Left,
+            )?;
+            let has_clear = !self.search.edit.is_empty();
+            let right_inset = if has_clear { 28.0 } else { 10.0 };
+            let field_rect = Rect::new(
+                search.x + 30.0,
+                search.y + 2.0,
+                (search.w - 30.0 - right_inset).max(0.0),
+                (search.h - 4.0).max(0.0),
+            );
+            let placeholder = i18n::t("tools.panel.search_placeholder");
+            self.search.draw(
+                painter,
+                &bare,
+                SEARCH_ID,
+                field_rect,
+                self.search_focused,
+                Some(&placeholder),
+            )?;
+            self.register(SEARCH_ID, search, 0);
+            if has_clear {
+                let clear = Rect::new(
+                    search.x + search.w - 27.0,
+                    search.y + (search.h - 22.0) / 2.0,
+                    22.0,
+                    22.0,
+                );
+                let hover = self.is_hovered(clear);
+                if hover {
+                    painter.rounded_rect(clear, 11.0, theme.glass_hover)?;
+                }
+                painter.icon(
+                    ICON_CLOSE,
+                    clear,
+                    9.5,
+                    if hover { theme.text } else { theme.muted },
+                    Align::Center,
                 )?;
+                self.register(SEARCH_CLEAR_ID, clear, 0);
             }
         }
 
-        // Separador vertical tenue entre catalogo y detalle.
-        painter.rounded_rect(
-            Rect::new(
-                right_x - COL_GAP / 2.0,
-                PAD + 2.0,
-                1.0,
-                (height - PAD * 2.0 - 4.0).max(0.0),
-            ),
-            0.5,
-            theme.line,
-        )?;
+        let content_h = (height - CONTENT_TOP - PAD).max(0.0);
+        if content_h <= 20.0 {
+            return Ok(());
+        }
 
-        let buttons_y = (height - PAD - FOOTER_H).max(0.0);
-        let content_top = TOOL_HEADER_H + 2.0;
-        let content_rect = Rect::new(
-            right_x,
-            content_top,
-            right_w,
-            (buttons_y - 8.0 - content_top).max(0.0),
+        // Categorias como filtros laterales con icono, nombre y conteo.
+        let sidebar_w = SIDEBAR_W.min((width - PAD * 2.0 - 160.0).max(0.0));
+        let sidebar = Rect::new(PAD, CONTENT_TOP, sidebar_w, content_h);
+        self.sidebar_rect = sidebar;
+        if sidebar.w > 60.0 {
+            let mut items: Vec<(Option<Category>, String, usize)> =
+                Vec::with_capacity(self.categories_present.len() + 1);
+            items.push((None, i18n::t("tools.panel.all"), self.descriptors.len()));
+            for category in &self.categories_present {
+                let count = self
+                    .descriptors
+                    .iter()
+                    .filter(|descriptor| descriptor.categories.contains(category))
+                    .count();
+                items.push((Some(*category), i18n::t(category.key()), count));
+            }
+            for (index, (category, label, count)) in items.iter().enumerate() {
+                let y = sidebar.y + index as f32 * SIDEBAR_ITEM_H;
+                if y + SIDEBAR_ITEM_H > sidebar.y + sidebar.h + 0.5 {
+                    break;
+                }
+                let rect = Rect::new(sidebar.x, y, sidebar.w, SIDEBAR_ITEM_H);
+                let active = *category == self.category_filter;
+                let hover = self.is_hovered(rect);
+                if active {
+                    painter.rounded_rect(rect, 8.0, theme.accent_soft)?;
+                } else if hover {
+                    painter.rounded_rect(rect, 8.0, theme.glass)?;
+                }
+                let weight = if active { 600 } else { 500 };
+                painter.icon(
+                    category.map_or(ICON_ALL, category_icon),
+                    Rect::new(rect.x + 8.0, rect.y, 14.0, rect.h),
+                    12.5,
+                    if active {
+                        theme.accent
+                    } else {
+                        theme.muted_faint
+                    },
+                    Align::Left,
+                )?;
+                let label_w = (rect.w - 54.0).max(0.0);
+                let fitted = fit_text(painter, label, 11.5, weight, label_w);
+                let color = if active || hover {
+                    theme.text
+                } else {
+                    theme.muted
+                };
+                painter.text(
+                    &fitted,
+                    Rect::new(rect.x + 28.0, rect.y, label_w, rect.h),
+                    TextStyle::new(11.5, weight, color, Align::Left),
+                )?;
+                painter.text(
+                    &count.to_string(),
+                    Rect::new(rect.x + rect.w - 26.0, rect.y, 18.0, rect.h),
+                    TextStyle::new(10.0, 500, theme.muted_faint, Align::Right),
+                )?;
+                self.register(CHIP_ID, rect, index as u64);
+            }
+        }
+
+        // Cuadricula de tarjetas.
+        let grid_x = sidebar.x + sidebar.w + SIDEBAR_GAP;
+        let grid = Rect::new(
+            grid_x,
+            CONTENT_TOP,
+            (width - grid_x - PAD).max(0.0),
+            content_h,
         );
+        self.grid_rect = grid;
+        if grid.w <= 40.0 {
+            return Ok(());
+        }
+        let cards_w = (grid.w - SCROLLBAR_W).max(0.0);
+        let cols = grid_columns(cards_w, CARD_MIN_W, CARD_GAP);
+        let card_w = ((cards_w - CARD_GAP * (cols as f32 - 1.0)) / cols as f32).max(0.0);
+        let (rows, max_scroll) = grid_metrics(self.filtered.len(), cols, CARD_H, CARD_GAP, grid.h);
+        self.grid_max_scroll = max_scroll;
+        self.grid_scroll = self.grid_scroll.clamp(0.0, max_scroll);
 
-        let Some(descriptor) = self.selected_descriptor() else {
-            widgets::glass_card(painter, theme, content_rect, 14.0, None)?;
-            let center_x = content_rect.x + content_rect.w / 2.0;
-            let center_y = content_rect.y + content_rect.h / 2.0;
-            let icon = Rect::new(center_x - 21.0, center_y - 38.0, 42.0, 42.0);
-            widgets::icon_badge(painter, icon, ICON_TOOLS, theme.muted, 18.0)?;
-            let hint = fit_text(
-                painter,
-                &i18n::t("tools.panel.no_selection"),
-                12.5,
-                500,
-                (content_rect.w - 24.0).max(0.0),
-            );
-            painter.text(
-                &hint,
-                Rect::new(
-                    content_rect.x + 12.0,
-                    center_y + 12.0,
-                    (content_rect.w - 24.0).max(0.0),
-                    20.0,
-                ),
-                TextStyle::new(12.5, 500, theme.muted, Align::Center),
+        if self.filtered.is_empty() {
+            return self.draw_empty_catalog(painter, theme, grid);
+        }
+
+        painter.push_clip(grid);
+        let step = CARD_H + CARD_GAP;
+        let first_row = (self.grid_scroll / step).floor() as usize;
+        let last_row = (((self.grid_scroll + grid.h) / step).ceil() as usize).min(rows);
+        for row in first_row..last_row {
+            let y = grid.y + row as f32 * step - self.grid_scroll;
+            if y + CARD_H < grid.y - 0.5 || y > grid.y + grid.h + 0.5 {
+                continue;
+            }
+            for col in 0..cols {
+                let Some(id) = self.filtered.get(row * cols + col).copied() else {
+                    break;
+                };
+                let x = grid.x + col as f32 * (card_w + CARD_GAP);
+                let card = Rect::new(x, y, card_w, CARD_H);
+                self.draw_card(painter, theme, card, row * cols + col, id)?;
+            }
+        }
+        painter.pop_clip();
+
+        if max_scroll > 0.0 {
+            let content_h = rows as f32 * CARD_H + rows.saturating_sub(1) as f32 * CARD_GAP;
+            let track = Rect::new(grid.x + grid.w - 4.0, grid.y, 4.0, grid.h);
+            painter.rounded_rect(track, 2.0, theme.glass)?;
+            let thumb_h = (grid.h * grid.h / content_h).clamp(24.0_f32.min(grid.h), grid.h);
+            let thumb_y = grid.y + (grid.h - thumb_h) * (self.grid_scroll / max_scroll);
+            painter.rounded_rect(
+                Rect::new(track.x, thumb_y, 4.0, thumb_h),
+                2.0,
+                theme.muted.with_alpha(110),
             )?;
+        }
+        Ok(())
+    }
+
+    fn draw_empty_catalog(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        grid: Rect,
+    ) -> Result<()> {
+        let cx = grid.x + grid.w / 2.0;
+        let cy = grid.y + grid.h / 2.0;
+        let badge = Rect::new(cx - 22.0, (cy - 64.0).max(grid.y + 2.0), 44.0, 44.0);
+        widgets::icon_badge(painter, badge, ICON_SEARCH, theme.muted, 18.0)?;
+        let title = i18n::t("tools.panel.empty");
+        painter.text(
+            &title,
+            Rect::new(grid.x, cy - 10.0, grid.w, 20.0),
+            TextStyle::new(13.0, 600, theme.text, Align::Center),
+        )?;
+        let hint = fit_text(
+            painter,
+            &i18n::t("tools.panel.empty_hint"),
+            11.0,
+            400,
+            (grid.w - 24.0).max(0.0),
+        );
+        painter.text(
+            &hint,
+            Rect::new(grid.x, cy + 12.0, grid.w, 16.0),
+            TextStyle::new(11.0, 400, theme.muted, Align::Center),
+        )?;
+        let label = i18n::t("tools.panel.clear_filters");
+        let w = (painter.measure_text(&label, 12.0, 600) + 32.0).max(104.0);
+        let rect = Rect::new(cx - w / 2.0, cy + 38.0, w, 30.0);
+        draw_pill(painter, theme, rect, &label, false, self.is_hovered(rect))?;
+        self.register(FILTERS_CLEAR_ID, rect, 0);
+        Ok(())
+    }
+
+    fn draw_card(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        card: Rect,
+        index: usize,
+        id: &'static str,
+    ) -> Result<()> {
+        let Some(descriptor) = self.descriptor(id) else {
             return Ok(());
         };
-
-        // Cabecera de la herramienta: ficha de icono, nombre, descripcion y estrella.
-        let name = i18n::t(descriptor.name_key);
-        let description = i18n::t(descriptor.description_key);
-        let is_favorite = self.favorites.iter().any(|item| item == descriptor.id);
-        let tool_badge = Rect::new(right_x, 8.0, 34.0, 34.0);
-        painter.rounded_rect(tool_badge, 10.0, theme.glass_strong)?;
-        painter.round_rect_stroke(tool_badge, 10.0, 1.0, theme.border)?;
-        painter.icon(ICON_TOOLS, tool_badge, 16.0, theme.accent, Align::Center)?;
-        let star_rect = Rect::new(right_x + right_w - 28.0, 11.0, 28.0, 28.0);
-        let text_x = right_x + 44.0;
-        let header_text_w = (star_rect.x - 8.0 - text_x).max(0.0);
-        let name_fit = fit_text(painter, &name, 17.5, 700, header_text_w);
-        painter.text(
-            &name_fit,
-            Rect::new(text_x, 8.0, header_text_w, 22.0),
-            TextStyle::new(17.5, 700, theme.text, Align::Left),
+        let hover = self.is_hovered(card);
+        painter.rounded_rect(
+            card,
+            12.0,
+            if hover {
+                theme.glass_hover
+            } else {
+                theme.glass
+            },
         )?;
-        let desc_fit = fit_text(painter, &description, 12.0, 400, header_text_w);
-        painter.text(
-            &desc_fit,
-            Rect::new(text_x, 30.0, header_text_w, 16.0),
-            TextStyle::new(12.0, 400, theme.muted, Align::Left),
+        painter.round_rect_stroke(
+            card,
+            12.0,
+            1.0,
+            if hover {
+                theme.text.with_alpha(52)
+            } else {
+                theme.border
+            },
         )?;
-        painter.rounded_rect(star_rect, 9.0, theme.glass_strong)?;
-        painter.round_rect_stroke(star_rect, 9.0, 1.0, theme.border)?;
+        let badge = Rect::new(card.x + 10.0, card.y + (CARD_H - 30.0) / 2.0, 30.0, 30.0);
+        widgets::icon_badge(
+            painter,
+            badge,
+            descriptor_icon(&descriptor),
+            theme.accent,
+            14.0,
+        )?;
+        let text_x = card.x + 48.0;
+        let name_w = (card.w - 48.0 - 32.0).max(0.0);
+        let name = fit_text(painter, &i18n::t(descriptor.name_key), 12.5, 600, name_w);
+        painter.text(
+            &name,
+            Rect::new(text_x, card.y + 8.0, name_w, 18.0),
+            TextStyle::new(12.5, 600, theme.text, Align::Left),
+        )?;
+        let desc_w = (card.w - 48.0 - 10.0).max(0.0);
+        let description = fit_text(
+            painter,
+            &i18n::t(descriptor.description_key),
+            10.5,
+            400,
+            desc_w,
+        );
+        painter.text(
+            &description,
+            Rect::new(text_x, card.y + 27.0, desc_w, 14.0),
+            TextStyle::new(10.5, 400, theme.muted, Align::Left),
+        )?;
+        // Estrella de favorito en la esquina; se registra despues de la tarjeta para ganar el clic.
+        let star = Rect::new(card.x + card.w - 30.0, card.y + 7.0, 24.0, 24.0);
+        let favorite = self.is_favorite(id);
+        let star_hover = self.is_hovered(star);
+        if star_hover {
+            painter.rounded_rect(star, 7.0, theme.glass_hover)?;
+        }
         painter.icon(
-            if is_favorite {
+            if favorite {
                 ICON_STAR_FILLED
             } else {
                 ICON_STAR
             },
-            star_rect,
-            14.0,
-            if is_favorite {
+            star,
+            12.5,
+            if favorite {
                 theme.accent
+            } else if star_hover {
+                theme.text
+            } else {
+                theme.muted_faint
+            },
+            Align::Center,
+        )?;
+        self.register(ITEM_ID, card, index as u64);
+        self.register(FAV_ID, star, index as u64);
+        Ok(())
+    }
+
+    /// Herramienta abierta: cabecera con volver, ficha, nombre, descripcion y estrella;
+    /// cuerpo con formulario, ejecucion o resultado; pie con acciones fijas.
+    fn draw_tool(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        width: f32,
+        height: f32,
+    ) -> Result<()> {
+        let Some(descriptor) = self.selected_descriptor() else {
+            self.back_to_catalog();
+            return Ok(());
+        };
+        let field_theme = glass_field_theme(theme);
+        if self.form.is_none() {
+            self.form = Some(FormState::new(&descriptor));
+        }
+        let favorite = self.is_favorite(descriptor.id);
+
+        // Boton "Volver" al catalogo.
+        let back_label = i18n::t("tools.panel.back");
+        let back_w = (painter.measure_text(&back_label, 12.0, 600) + 38.0).max(74.0);
+        let back = Rect::new(PAD, HEADER_Y, back_w, 32.0);
+        let back_hover = self.is_hovered(back);
+        painter.rounded_rect(
+            back,
+            16.0,
+            if back_hover {
+                theme.glass_hover
+            } else {
+                theme.glass_strong
+            },
+        )?;
+        painter.round_rect_stroke(back, 16.0, 1.0, theme.border)?;
+        painter.icon(
+            ICON_BACK,
+            Rect::new(back.x + 9.0, back.y, 12.0, back.h),
+            11.0,
+            if back_hover { theme.text } else { theme.muted },
+            Align::Left,
+        )?;
+        painter.text(
+            &back_label,
+            Rect::new(back.x + 24.0, back.y, (back.w - 32.0).max(0.0), back.h),
+            TextStyle::new(12.0, 600, theme.text, Align::Left),
+        )?;
+        self.register(BACK_ID, back, 0);
+
+        // Ficha, nombre, descripcion y estrella de favorito.
+        let star = Rect::new((width - PAD - 32.0).max(0.0), HEADER_Y + 1.0, 32.0, 32.0);
+        let badge = Rect::new(back.x + back.w + 10.0, HEADER_Y, 34.0, 34.0);
+        let text_x = badge.x + badge.w + 10.0;
+        let text_w = (star.x - 10.0 - text_x).max(0.0);
+        widgets::icon_badge(
+            painter,
+            badge,
+            descriptor_icon(&descriptor),
+            theme.accent,
+            15.0,
+        )?;
+        let name = fit_text(painter, &i18n::t(descriptor.name_key), 17.0, 700, text_w);
+        painter.text(
+            &name,
+            Rect::new(text_x, HEADER_Y - 1.0, text_w, 22.0),
+            TextStyle::new(17.0, 700, theme.text, Align::Left),
+        )?;
+        let description = fit_text(
+            painter,
+            &i18n::t(descriptor.description_key),
+            11.5,
+            400,
+            text_w,
+        );
+        painter.text(
+            &description,
+            Rect::new(text_x, HEADER_Y + 19.0, text_w, 15.0),
+            TextStyle::new(11.5, 400, theme.muted, Align::Left),
+        )?;
+        let star_hover = self.is_hovered(star);
+        if favorite {
+            painter.rounded_rect(star, 10.0, theme.accent_soft)?;
+            painter.round_rect_stroke(star, 10.0, 1.0, theme.accent)?;
+        } else {
+            painter.rounded_rect(
+                star,
+                10.0,
+                if star_hover {
+                    theme.glass_hover
+                } else {
+                    theme.glass_strong
+                },
+            )?;
+            painter.round_rect_stroke(star, 10.0, 1.0, theme.border)?;
+        }
+        painter.icon(
+            if favorite {
+                ICON_STAR_FILLED
+            } else {
+                ICON_STAR
+            },
+            star,
+            14.0,
+            if favorite {
+                theme.accent
+            } else if star_hover {
+                theme.text
             } else {
                 theme.muted
             },
             Align::Center,
         )?;
-        self.register(FAV_ID, star_rect, 0);
+        self.register(FAV_ID, star, 0);
 
-        let view = match &self.status {
-            RunStatus::Running {
-                tool_id,
-                fraction,
-                message,
-            } if *tool_id == descriptor.id => RightView::Running {
-                fraction: *fraction,
-                message: message.clone(),
-            },
+        painter.hline(
+            PAD,
+            CONTENT_TOP - 8.0,
+            (width - PAD * 2.0).max(0.0),
+            1.0,
+            theme.line,
+        )?;
+
+        let footer_y = (height - PAD - FOOTER_H).max(0.0);
+        let card = Rect::new(
+            PAD,
+            CONTENT_TOP,
+            (width - PAD * 2.0).max(0.0),
+            (footer_y - 8.0 - CONTENT_TOP).max(0.0),
+        );
+        if card.w <= 40.0 || card.h <= 24.0 {
+            return Ok(());
+        }
+
+        let running =
+            matches!(&self.status, RunStatus::Running { tool_id, .. } if *tool_id == descriptor.id);
+        let result = match &self.status {
             RunStatus::Done { tool_id, result } if *tool_id == descriptor.id => {
-                RightView::Done(result.clone())
+                Some(result.clone())
             }
-            _ => RightView::Form,
+            _ => None,
         };
 
-        match view {
-            RightView::Running { fraction, message } => {
-                self.draw_running(painter, theme, content_rect, fraction, message.as_deref())?;
+        if running {
+            let (fraction, message) = match &self.status {
+                RunStatus::Running {
+                    fraction, message, ..
+                } => (*fraction, message.clone()),
+                _ => (None, None),
+            };
+            self.draw_running(painter, theme, card, fraction, message.as_deref())?;
+            if self.cancel_supported {
+                let label = i18n::t("common.cancel");
+                let w = (painter.measure_text(&label, 12.5, 600) + 36.0).max(96.0);
+                let rect = Rect::new((width - PAD - w).max(PAD), footer_y, w, FOOTER_H);
+                self.draw_footer_button(painter, theme, CANCEL_ID, rect, &label, false)?;
             }
-            RightView::Done(result) => {
-                self.draw_result(painter, theme, content_rect, &result)?;
-                let button_font = 12.0;
-                let button_pad = 24.0;
-                let back_label = i18n::t("tools.panel.back");
-                let clear_label = i18n::t("tools.panel.clear");
-                let back_w =
-                    (painter.measure_text(&back_label, button_font, 600) + button_pad).max(80.0);
-                let back_rect = Rect::new(right_x + right_w - back_w, buttons_y, back_w, FOOTER_H);
-                self.draw_button(painter, theme, BACK_ID, back_rect, &back_label, true)?;
-                let clear_w =
-                    (painter.measure_text(&clear_label, button_font, 600) + button_pad).max(80.0);
-                let clear_rect =
-                    Rect::new(back_rect.x - 8.0 - clear_w, buttons_y, clear_w, FOOTER_H);
-                self.draw_button(painter, theme, CLEAR_ID, clear_rect, &clear_label, false)?;
-            }
-            RightView::Form => {
-                widgets::glass_card(painter, theme, content_rect, 14.0, None)?;
-                let inner = Rect::new(
-                    content_rect.x + 12.0,
-                    content_rect.y + 10.0,
-                    (content_rect.w - 24.0).max(0.0),
-                    (content_rect.h - 20.0).max(0.0),
+        } else if let Some(result) = result {
+            self.draw_result(painter, theme, card, &result)?;
+            let clear_label = i18n::t("tools.panel.clear");
+            let edit_label = i18n::t("tools.panel.edit");
+            let clear_w = (painter.measure_text(&clear_label, 12.5, 600) + 34.0).max(88.0);
+            let edit_w = (painter.measure_text(&edit_label, 12.5, 600) + 34.0).max(88.0);
+            let clear_rect = Rect::new(PAD, footer_y, clear_w, FOOTER_H);
+            let edit_rect = Rect::new((width - PAD - edit_w).max(PAD), footer_y, edit_w, FOOTER_H);
+            self.draw_footer_button(painter, theme, CLEAR_ID, clear_rect, &clear_label, false)?;
+            self.draw_footer_button(painter, theme, EDIT_ID, edit_rect, &edit_label, false)?;
+        } else {
+            widgets::glass_card(painter, theme, card, 16.0, None)?;
+            let inner = Rect::new(
+                card.x + 12.0,
+                card.y + 8.0,
+                (card.w - 24.0).max(0.0),
+                (card.h - 16.0).max(0.0),
+            );
+            self.form_area = inner;
+            if descriptor.fields.is_empty() {
+                let cx = inner.x + inner.w / 2.0;
+                let cy = inner.y + inner.h / 2.0;
+                let badge = Rect::new(cx - 18.0, (cy - 36.0).max(inner.y), 36.0, 36.0);
+                widgets::icon_badge(painter, badge, ICON_TOOLS, theme.muted, 16.0)?;
+                let hint = fit_text(
+                    painter,
+                    &i18n::t("tools.panel.no_fields"),
+                    12.5,
+                    500,
+                    (inner.w - 24.0).max(0.0),
                 );
-                self.form_area = inner;
-                if descriptor.fields.is_empty() {
-                    let hint = fit_text(
-                        painter,
-                        &i18n::t("tools.panel.no_fields"),
-                        12.5,
-                        500,
-                        (inner.w - 8.0).max(0.0),
-                    );
-                    painter.text(
-                        &hint,
-                        inner,
-                        TextStyle::new(12.5, 500, theme.muted, Align::Center),
-                    )?;
-                } else if let Some(form) = &mut self.form {
-                    form.draw(painter, &field_theme, &descriptor, inner, &|key| {
-                        i18n::t(key)
-                    })?;
-                }
-                let execute_label = i18n::t("tools.panel.execute");
-                let clear_label = i18n::t("tools.panel.clear");
-                let running = matches!(self.status, RunStatus::Running { .. });
-                let button_font = 12.0;
-                let button_pad = 28.0;
-                let execute_w =
-                    (painter.measure_text(&execute_label, button_font, 600) + button_pad).max(92.0);
-                let clear_w =
-                    (painter.measure_text(&clear_label, button_font, 600) + button_pad).max(82.0);
-                let execute_rect = Rect::new(
-                    right_x + right_w - execute_w,
-                    buttons_y,
-                    execute_w,
-                    FOOTER_H,
-                );
-                let clear_rect =
-                    Rect::new(execute_rect.x - 8.0 - clear_w, buttons_y, clear_w, FOOTER_H);
-                if running {
-                    painter.rounded_rect(execute_rect, FOOTER_H / 2.0, theme.track)?;
-                    painter.text(
-                        &execute_label,
-                        execute_rect,
-                        TextStyle::new(12.0, 600, theme.muted, Align::Center),
-                    )?;
-                } else {
-                    self.draw_button(
-                        painter,
-                        theme,
-                        EXECUTE_ID,
-                        execute_rect,
-                        &execute_label,
-                        true,
-                    )?;
-                }
-                self.draw_button(painter, theme, CLEAR_ID, clear_rect, &clear_label, false)?;
+                painter.text(
+                    &hint,
+                    Rect::new(inner.x + 12.0, cy + 8.0, (inner.w - 24.0).max(0.0), 20.0),
+                    TextStyle::new(12.5, 500, theme.muted, Align::Center),
+                )?;
+            } else if let Some(form) = &mut self.form {
+                form.draw(painter, &field_theme, &descriptor, inner, &|key| {
+                    i18n::t(key)
+                })?;
             }
+            let clear_label = i18n::t("tools.panel.clear");
+            let execute_label = i18n::t("tools.panel.execute");
+            let clear_w = (painter.measure_text(&clear_label, 12.5, 600) + 34.0).max(88.0);
+            let execute_w = (painter.measure_text(&execute_label, 12.5, 600) + 38.0).max(104.0);
+            let clear_rect = Rect::new(PAD, footer_y, clear_w, FOOTER_H);
+            let execute_rect = Rect::new(
+                (width - PAD - execute_w).max(PAD),
+                footer_y,
+                execute_w,
+                FOOTER_H,
+            );
+            self.draw_footer_button(painter, theme, CLEAR_ID, clear_rect, &clear_label, false)?;
+            self.draw_footer_button(
+                painter,
+                theme,
+                EXECUTE_ID,
+                execute_rect,
+                &execute_label,
+                true,
+            )?;
         }
         Ok(())
     }
@@ -812,36 +1095,39 @@ impl ToolsPanel {
         &mut self,
         painter: &mut Painter<'_>,
         theme: &Theme,
-        rect: Rect,
+        card: Rect,
         fraction: Option<f32>,
         message: Option<&str>,
     ) -> Result<()> {
-        widgets::glass_card(painter, theme, rect, 14.0, None)?;
-        let pad = 18.0;
-        let inner_w = (rect.w - pad * 2.0).max(0.0);
+        widgets::glass_card(painter, theme, card, 16.0, None)?;
+        let pad = 22.0;
+        let inner_w = (card.w - pad * 2.0).max(0.0);
+        if inner_w <= 0.0 {
+            return Ok(());
+        }
+        let top = card.y + (card.h / 2.0 - 56.0).max(12.0);
         let label = i18n::t("tools.panel.running");
-        let top = rect.y + (rect.h / 2.0 - 54.0).max(14.0);
         painter.text(
             &label,
-            Rect::new(rect.x + pad, top, inner_w, 26.0),
+            Rect::new(card.x + pad, top, inner_w, 24.0),
             TextStyle::new(15.0, 600, theme.text, Align::Left),
         )?;
         if let Some(message) = message.filter(|text| !text.is_empty()) {
             let message = fit_text(painter, message, 12.0, 400, inner_w);
             painter.text(
                 &message,
-                Rect::new(rect.x + pad, top + 28.0, inner_w, 18.0),
+                Rect::new(card.x + pad, top + 26.0, inner_w, 18.0),
                 TextStyle::new(12.0, 400, theme.muted, Align::Left),
             )?;
         }
-        let bar = Rect::new(rect.x + pad, top + 60.0, inner_w, 8.0);
+        let bar = Rect::new(card.x + pad, top + 56.0, inner_w.min(440.0), 8.0);
         widgets::progress(painter, theme, bar, fraction, self.phase)?;
         if let Some(value) = fraction {
             let pct = format!("{}%", (value.clamp(0.0, 1.0) * 100.0).round() as i32);
             painter.text(
                 &pct,
-                Rect::new(rect.x + pad, top + 76.0, inner_w, 18.0),
-                TextStyle::new(12.0, 600, theme.accent, Align::Right),
+                Rect::new(card.x + pad, top + 70.0, inner_w, 16.0),
+                TextStyle::new(11.5, 600, theme.muted, Align::Right),
             )?;
         }
         Ok(())
@@ -851,10 +1137,10 @@ impl ToolsPanel {
         &mut self,
         painter: &mut Painter<'_>,
         theme: &Theme,
-        rect: Rect,
+        card: Rect,
         result: &std::result::Result<ToolOutput, String>,
     ) -> Result<()> {
-        widgets::glass_card(painter, theme, rect, 14.0, None)?;
+        widgets::glass_card(painter, theme, card, 16.0, None)?;
         let field_theme = glass_field_theme(theme);
         let is_error = result.is_err();
         let heading = i18n::t(if is_error {
@@ -862,20 +1148,6 @@ impl ToolsPanel {
         } else {
             "tools.panel.result"
         });
-        let accent = if is_error { theme.danger } else { theme.accent };
-        let badge = Rect::new(rect.x + 12.0, rect.y + 10.0, 24.0, 24.0);
-        widgets::icon_badge(painter, badge, ICON_CHECK, accent, 12.0)?;
-        painter.text(
-            &heading,
-            Rect::new(rect.x + 44.0, rect.y + 9.0, (rect.w - 200.0).max(0.0), 26.0),
-            TextStyle::new(
-                14.5,
-                600,
-                if is_error { theme.danger } else { theme.text },
-                Align::Left,
-            ),
-        )?;
-
         let (text, files, folder): (Option<String>, Vec<PathBuf>, Option<PathBuf>) = match result {
             Ok(output) => (
                 output.text.clone().filter(|text| !text.is_empty()),
@@ -888,42 +1160,75 @@ impl ToolsPanel {
                 None,
             ),
         };
+        let has_text = text.as_deref().is_some_and(|value| !value.is_empty());
 
-        let has_text = text.as_deref().is_some_and(|text| !text.is_empty());
-        if has_text {
+        let badge = Rect::new(card.x + 12.0, card.y + 11.0, 24.0, 24.0);
+        widgets::icon_badge(
+            painter,
+            badge,
+            if is_error { ICON_ERROR } else { ICON_CHECK },
+            if is_error { theme.danger } else { theme.accent },
+            12.0,
+        )?;
+
+        // Acciones del resultado: Copiar (primaria) y Guardar como (secundaria). Un error
+        // se muestra en la caja de texto, pero no se copia ni se guarda.
+        let mut buttons_left = card.x + card.w - 12.0;
+        if has_text && !is_error {
             let save_label = i18n::t("tools.panel.save");
             let copy_label = i18n::t("tools.panel.copy");
-            let save_w = (painter.measure_text(&save_label, 12.0, 600) + 24.0).max(100.0);
-            let copy_w = (painter.measure_text(&copy_label, 12.0, 600) + 24.0).max(72.0);
-            let save_rect = Rect::new(rect.x + rect.w - 12.0 - save_w, rect.y + 9.0, save_w, 26.0);
-            let copy_rect = Rect::new(save_rect.x - 6.0 - copy_w, rect.y + 9.0, copy_w, 26.0);
-            painter.rounded_rect(save_rect, 13.0, theme.glass_strong)?;
-            painter.round_rect_stroke(save_rect, 13.0, 1.0, theme.border)?;
-            painter.text(
+            let save_w = (painter.measure_text(&save_label, 11.5, 600) + 26.0).max(100.0);
+            let copy_w = (painter.measure_text(&copy_label, 11.5, 600) + 26.0).max(72.0);
+            let save = Rect::new(buttons_left - save_w, card.y + 10.0, save_w, 26.0);
+            let copy = Rect::new(save.x - 6.0 - copy_w, card.y + 10.0, copy_w, 26.0);
+            buttons_left = copy.x;
+            draw_pill(
+                painter,
+                theme,
+                save,
                 &save_label,
-                save_rect,
-                TextStyle::new(12.0, 600, theme.text, Align::Center),
+                false,
+                self.is_hovered(save),
             )?;
-            self.register(SAVE_ID, save_rect, 0);
-            painter.rounded_rect(copy_rect, 13.0, theme.glass_strong)?;
-            painter.round_rect_stroke(copy_rect, 13.0, 1.0, theme.border)?;
-            painter.text(
+            self.register(SAVE_ID, save, 0);
+            draw_pill(
+                painter,
+                theme,
+                copy,
                 &copy_label,
-                copy_rect,
-                TextStyle::new(12.0, 600, theme.text, Align::Center),
+                true,
+                self.is_hovered(copy),
             )?;
-            self.register(COPY_ID, copy_rect, 0);
+            self.register(COPY_ID, copy, 0);
         }
-
+        let heading_x = card.x + 44.0;
+        let heading_w = (buttons_left - 8.0 - heading_x).max(0.0);
+        let heading_fit = fit_text(painter, &heading, 14.0, 600, heading_w);
+        painter.text(
+            &heading_fit,
+            Rect::new(heading_x, card.y + 10.0, heading_w, 26.0),
+            TextStyle::new(
+                14.0,
+                600,
+                if is_error { theme.danger } else { theme.text },
+                Align::Left,
+            ),
+        )?;
         painter.hline(
-            rect.x + 12.0,
-            rect.y + 40.0,
-            (rect.w - 24.0).max(0.0),
+            card.x + 12.0,
+            card.y + 44.0,
+            (card.w - 24.0).max(0.0),
             1.0,
             theme.line,
         )?;
 
-        // Enlaces a archivos y carpeta.
+        let body_top = card.y + 50.0;
+        let body_bottom = card.y + card.h - 12.0;
+        if body_top >= body_bottom {
+            return Ok(());
+        }
+
+        // Enlaces a archivos y carpeta; con texto se limita a uno para dejar sitio legible.
         let mut links: Vec<(&'static str, &'static str, String)> = Vec::new();
         for file in &files {
             links.push((FILE_ID, ICON_FILE, file.to_string_lossy().into_owned()));
@@ -935,136 +1240,166 @@ impl ToolsPanel {
                 folder.to_string_lossy().into_owned(),
             ));
         }
-        let shown_links = links.len().min(MAX_LINKS);
-        let hidden_links = links.len().saturating_sub(shown_links);
+        let max_shown = if has_text { 1 } else { MAX_LINKS };
+        let shown = links.len().min(max_shown);
+        let hidden = links.len().saturating_sub(shown);
         let links_h = if links.is_empty() {
             0.0
         } else {
-            18.0 + shown_links as f32 * 22.0 + if hidden_links > 0 { 16.0 } else { 0.0 }
+            16.0 + shown as f32 * LINK_H
+                + shown.saturating_sub(1) as f32 * LINK_GAP
+                + if hidden > 0 { LINK_GAP + 14.0 } else { 0.0 }
         };
-        let body_top = rect.y + 48.0;
-        let card_bottom = rect.y + rect.h - 10.0;
-        let links_y = card_bottom - links_h;
-        let body_bottom = if links.is_empty() {
-            card_bottom
+        let links_y = if has_text {
+            (body_bottom - links_h).max(body_top)
         } else {
-            (links_y - 6.0).max(body_top)
+            body_top
         };
-        let body_rect = Rect::new(
-            rect.x + 12.0,
-            body_top,
-            (rect.w - 24.0).max(0.0),
-            (body_bottom - body_top).max(0.0),
-        );
-        if body_rect.w > 8.0 && body_rect.h > 8.0 {
-            painter.rounded_rect(body_rect, 10.0, field_theme.card)?;
-            painter.round_rect_stroke(body_rect, 10.0, 1.0, theme.line)?;
-        }
-        let text_rect = Rect::new(
-            body_rect.x + 10.0,
-            body_rect.y + 6.0,
-            (body_rect.w - 20.0).max(0.0),
-            (body_rect.h - 12.0).max(0.0),
-        );
 
-        let lines: Vec<String> = match &text {
-            Some(text) => text.split('\n').map(|line| line.to_string()).collect(),
-            None => Vec::new(),
-        };
-        if lines.is_empty() {
-            let hint = i18n::t(if is_error {
-                "tools.panel.error"
+        // Caja de texto enmarcada con ajuste de linea, scroll y barra fina.
+        self.result_max_scroll = 0.0;
+        if has_text || links.is_empty() {
+            let box_bottom = if links.is_empty() {
+                body_bottom
             } else {
-                "tools.panel.no_result"
-            });
-            let hint = fit_text(painter, &hint, 12.0, 500, text_rect.w);
-            painter.text(
-                &hint,
-                Rect::new(
-                    text_rect.x,
-                    text_rect.y + 4.0,
-                    text_rect.w,
-                    text_rect.h.min(24.0),
-                ),
-                TextStyle::new(12.0, 500, theme.muted, Align::Left),
-            )?;
-            self.result_max_scroll = 0.0;
-        } else if text_rect.h >= LINE_H && text_rect.w > 0.0 {
-            let fits = ((text_rect.h / LINE_H).floor() as usize).max(1);
-            let visible_lines = fits.min(MAX_RESULT_LINES);
-            let max_scroll = lines.len().saturating_sub(visible_lines) as f32 * LINE_H;
-            self.result_max_scroll = max_scroll;
-            self.result_scroll = self.result_scroll.clamp(0.0, max_scroll);
-            let first = (self.result_scroll / LINE_H).floor() as usize;
-            painter.push_clip(text_rect);
-            for (offset, line) in lines.iter().skip(first).take(visible_lines).enumerate() {
-                let fitted = fit_text(painter, line, 12.5, 400, text_rect.w);
-                painter.text(
-                    &fitted,
-                    Rect::new(
-                        text_rect.x,
-                        text_rect.y + offset as f32 * LINE_H,
-                        text_rect.w,
-                        LINE_H,
-                    ),
-                    TextStyle::new(
-                        12.5,
-                        400,
-                        if is_error { theme.danger } else { theme.text },
-                        Align::Left,
-                    ),
+                (links_y - 6.0).max(body_top)
+            };
+            let box_rect = Rect::new(
+                card.x + 12.0,
+                body_top,
+                (card.w - 24.0).max(0.0),
+                (box_bottom - body_top).max(0.0),
+            );
+            if box_rect.h > 16.0 {
+                painter.rounded_rect(box_rect, 10.0, field_theme.card)?;
+                painter.round_rect_stroke(
+                    box_rect,
+                    10.0,
+                    1.0,
+                    if is_error {
+                        theme.danger.with_alpha(110)
+                    } else {
+                        theme.line
+                    },
                 )?;
-            }
-            painter.pop_clip();
-            if max_scroll > 0.0 && text_rect.h > 0.0 {
-                let track = text_rect.h.min(visible_lines as f32 * LINE_H);
-                let content_h = lines.len() as f32 * LINE_H;
-                let thumb = (track * track / content_h).clamp(16.0_f32.min(track), track);
-                let y = text_rect.y + (track - thumb) * (self.result_scroll / max_scroll);
-                painter.rounded_rect(
-                    Rect::new(text_rect.x + text_rect.w + 3.0, y, 3.0, thumb),
-                    1.5,
-                    theme.muted.with_alpha(110),
-                )?;
+                let inner = Rect::new(
+                    box_rect.x + 10.0,
+                    box_rect.y + 7.0,
+                    (box_rect.w - 20.0).max(0.0),
+                    (box_rect.h - 14.0).max(0.0),
+                );
+                let text_rect = Rect::new(inner.x, inner.y, (inner.w - 10.0).max(0.0), inner.h);
+                if let Some(text) = text.as_deref().filter(|value| !value.is_empty())
+                    && text_rect.w > 8.0
+                    && text_rect.h >= LINE_H
+                {
+                    let (lines, _truncated) =
+                        wrap_lines(text, text_rect.w, MAX_WRAP_LINES, &|candidate| {
+                            painter.measure_text(candidate, RESULT_FONT, 400)
+                        });
+                    let fits = ((text_rect.h / LINE_H).floor() as usize).clamp(1, MAX_RESULT_LINES);
+                    let max_scroll = lines.len().saturating_sub(fits) as f32 * LINE_H;
+                    self.result_max_scroll = max_scroll;
+                    self.result_scroll = self.result_scroll.clamp(0.0, max_scroll);
+                    let first = (self.result_scroll / LINE_H).floor() as usize;
+                    let color = if is_error { theme.danger } else { theme.text };
+                    painter.push_clip(text_rect);
+                    for (offset, line) in lines.iter().skip(first).take(fits).enumerate() {
+                        painter.text(
+                            line,
+                            Rect::new(
+                                text_rect.x,
+                                text_rect.y + offset as f32 * LINE_H,
+                                text_rect.w,
+                                LINE_H,
+                            ),
+                            TextStyle::new(RESULT_FONT, 400, color, Align::Left),
+                        )?;
+                    }
+                    painter.pop_clip();
+                    if max_scroll > 0.0 {
+                        let track_h = fits as f32 * LINE_H;
+                        let content_h = lines.len() as f32 * LINE_H;
+                        let thumb =
+                            (track_h * track_h / content_h).clamp(24.0_f32.min(track_h), track_h);
+                        let y = text_rect.y + (track_h - thumb) * (self.result_scroll / max_scroll);
+                        let scroll_x = (text_rect.x + text_rect.w + 4.0).min(card.x + card.w - 8.0);
+                        painter.rounded_rect(
+                            Rect::new(scroll_x, y, 3.5, thumb),
+                            1.75,
+                            theme.muted.with_alpha(110),
+                        )?;
+                    }
+                } else if !has_text && links.is_empty() {
+                    let hint = i18n::t("tools.panel.no_result");
+                    let hint = fit_text(painter, &hint, 12.0, 500, (inner.w - 12.0).max(0.0));
+                    painter.text(
+                        &hint,
+                        Rect::new(inner.x, inner.y, (inner.w - 12.0).max(0.0), 20.0),
+                        TextStyle::new(12.0, 500, theme.muted, Align::Left),
+                    )?;
+                }
             }
         }
 
-        if !links.is_empty() && links_y > body_top - 20.0 {
-            let files_label = i18n::t("tools.panel.files");
+        if !links.is_empty() && links_h > 0.0 {
+            let label = if files.is_empty() && folder.is_some() {
+                i18n::t("tools.panel.folder")
+            } else {
+                i18n::t("tools.panel.files")
+            };
             painter.text(
-                &files_label,
-                Rect::new(rect.x + 14.0, links_y, (rect.w - 28.0).max(0.0), 16.0),
-                TextStyle::new(11.0, 600, theme.muted, Align::Left),
+                &label,
+                Rect::new(card.x + 14.0, links_y, (card.w - 28.0).max(0.0), 14.0),
+                TextStyle::new(10.5, 600, theme.muted, Align::Left),
             )?;
-            let mut y = links_y + 18.0;
-            for (id, glyph, target) in links.into_iter().take(shown_links) {
-                let row = Rect::new(rect.x + 10.0, y, (rect.w - 20.0).max(0.0), 22.0);
-                widgets::glass_card(painter, theme, row, 7.0, None)?;
+            let mut y = links_y + 16.0;
+            for (id, glyph, target) in links.into_iter().take(shown) {
+                let row = Rect::new(card.x + 12.0, y, (card.w - 24.0).max(0.0), LINK_H);
+                let hover = self.is_hovered(row);
+                painter.rounded_rect(
+                    row,
+                    7.0,
+                    if hover {
+                        theme.glass_hover
+                    } else {
+                        theme.glass
+                    },
+                )?;
+                painter.round_rect_stroke(
+                    row,
+                    7.0,
+                    1.0,
+                    if hover {
+                        theme.text.with_alpha(52)
+                    } else {
+                        theme.border
+                    },
+                )?;
                 painter.icon(
                     glyph,
-                    Rect::new(row.x + 6.0, row.y, 14.0, row.h),
-                    11.5,
-                    accent,
+                    Rect::new(row.x + 8.0, row.y, 14.0, row.h),
+                    12.0,
+                    if is_error { theme.danger } else { theme.accent },
                     Align::Left,
                 )?;
-                let text_w = (row.w - 30.0).max(0.0);
-                let fitted = fit_text(painter, &target, 11.5, 500, text_w);
+                let path_w = (row.w - 32.0).max(0.0);
+                let fitted = fit_text(painter, &target, 11.5, 500, path_w);
                 painter.text(
                     &fitted,
-                    Rect::new(row.x + 24.0, row.y, text_w, row.h),
-                    TextStyle::new(11.5, 500, accent, Align::Left),
+                    Rect::new(row.x + 26.0, row.y, path_w, row.h),
+                    TextStyle::new(11.5, 500, theme.text, Align::Left),
                 )?;
                 let extra = self.link_targets.len() as u64;
                 self.link_targets.push(target);
                 self.register(id, row, extra);
-                y += 22.0;
+                y += LINK_H + LINK_GAP;
             }
-            if hidden_links > 0 {
-                let more = format!("+{hidden_links}");
+            if hidden > 0 {
                 painter.text(
-                    &more,
-                    Rect::new(rect.x + 14.0, y, (rect.w - 28.0).max(0.0), 16.0),
-                    TextStyle::new(10.5, 500, theme.muted, Align::Left),
+                    &format!("+{hidden}"),
+                    Rect::new(card.x + 14.0, y, (card.w - 28.0).max(0.0), 14.0),
+                    TextStyle::new(10.5, 500, theme.muted_faint, Align::Left),
                 )?;
             }
         }
@@ -1142,6 +1477,7 @@ impl ToolsPanel {
 
     pub fn click(&mut self, x: f32, y: f32) -> Option<ToolsAction> {
         self.pointer = (x, y);
+        self.pointer_seen = true;
         let hit = self
             .regions
             .iter()
@@ -1150,6 +1486,18 @@ impl ToolsPanel {
             .copied();
         if let Some(region) = hit {
             match region.id {
+                SEARCH_ID => {
+                    self.search_focused = true;
+                    if let Some(form) = &mut self.form {
+                        form.click(-1000.0, -1000.0);
+                    }
+                }
+                SEARCH_CLEAR_ID => {
+                    self.search.edit.set_text("");
+                    self.search_focused = true;
+                    self.grid_scroll = 0.0;
+                    self.refresh_filtered();
+                }
                 CHIP_ID => {
                     let index = region.extra as usize;
                     self.category_filter = if index == 0 {
@@ -1157,47 +1505,37 @@ impl ToolsPanel {
                     } else {
                         self.categories_present.get(index - 1).copied()
                     };
+                    self.grid_scroll = 0.0;
                     self.refresh_filtered();
                 }
+                ITEM_ID => {
+                    if let Some(id) = self.filtered.get(region.extra as usize).copied() {
+                        self.open_tool(id);
+                    }
+                }
                 FAV_ID => {
-                    if let Some(id) = self.selected_id {
+                    let id = match self.selected_id {
+                        Some(id) => Some(id),
+                        None => self.filtered.get(region.extra as usize).copied(),
+                    };
+                    if let Some(id) = id {
                         self.toggle_favorite(id);
                     }
                 }
-                SEARCH_ID => {
-                    self.search_focused = true;
-                    if let Some(form) = &mut self.form {
-                        form.click(-1000.0, -1000.0);
-                    }
-                }
-                EXECUTE_ID => {
-                    if matches!(self.status, RunStatus::Running { .. }) {
-                        return None;
-                    }
-                    let descriptor = self.selected_descriptor()?;
-                    let Some(form) = &self.form else {
-                        return None;
-                    };
-                    let input = form.to_input(&descriptor);
-                    let title = i18n::t(descriptor.name_key);
-                    self.run_request = Some(ToolRunRequest {
-                        id: descriptor.id,
-                        title,
-                        input,
-                    });
-                    self.status = RunStatus::Running {
-                        tool_id: descriptor.id,
-                        fraction: None,
-                        message: None,
-                    };
-                    self.phase = 0.0;
-                    self.record_recent(descriptor.id);
+                FILTERS_CLEAR_ID => {
+                    self.search.edit.set_text("");
+                    self.category_filter = None;
+                    self.grid_scroll = 0.0;
                     self.refresh_filtered();
                 }
-                CLEAR_ID => {
-                    if matches!(self.status, RunStatus::Running { .. }) {
-                        return None;
+                BACK_ID => self.back_to_catalog(),
+                EXECUTE_ID => self.execute_selected(),
+                CANCEL_ID => {
+                    if self.cancel_supported && self.is_running_view() {
+                        self.cancel_requested = true;
                     }
+                }
+                CLEAR_ID => {
                     if let Some(descriptor) = self.selected_descriptor()
                         && let Some(form) = &mut self.form
                     {
@@ -1207,17 +1545,25 @@ impl ToolsPanel {
                     self.result_scroll = 0.0;
                     self.result_max_scroll = 0.0;
                 }
-                BACK_ID => {
-                    self.status = RunStatus::Idle;
-                    self.result_scroll = 0.0;
-                    self.result_max_scroll = 0.0;
+                EDIT_ID => {
+                    if self.is_result_view() {
+                        self.status = RunStatus::Idle;
+                        self.result_scroll = 0.0;
+                        self.result_max_scroll = 0.0;
+                    }
                 }
                 COPY_ID => {
-                    if let Some(text) = self.result_text() {
+                    if self.is_result_view()
+                        && let Some(text) = self.result_text()
+                    {
                         return Some(ToolsAction::Copy(text));
                     }
                 }
-                SAVE_ID => self.save_result(),
+                SAVE_ID => {
+                    if self.is_result_view() {
+                        self.save_result();
+                    }
+                }
                 FILE_ID | FOLDER_ID => {
                     if let Some(target) = self.link_targets.get(region.extra as usize) {
                         return Some(ToolsAction::Open(target.clone()));
@@ -1228,44 +1574,16 @@ impl ToolsPanel {
             return None;
         }
 
-        // Zona del catalogo: seleccionar herramienta o alternar estrella.
-        let list_rect = self.list_rect;
-        if list_rect.contains(x, y) && !self.filtered.is_empty() {
-            let offset = y - list_rect.y + self.list.scroll;
-            if offset >= 0.0 {
-                let index = (offset / self.row_h).floor() as usize;
-                if index < self.filtered.len() {
-                    let id = self.filtered[index];
-                    if x >= list_rect.x + list_rect.w - 30.0 {
-                        self.toggle_favorite(id);
-                    } else if self.selected_id != Some(id) {
-                        self.selected_id = Some(id);
-                        self.form = self
-                            .descriptor(id)
-                            .map(|descriptor| FormState::new(&descriptor));
-                        self.result_scroll = 0.0;
-                        self.result_max_scroll = 0.0;
-                        self.list.selected = Some(index);
-                    } else {
-                        self.list.selected = Some(index);
-                    }
-                    self.search_focused = false;
-                    if let Some(form) = &mut self.form {
-                        form.click(-1000.0, -1000.0);
-                    }
-                }
-            }
-            return None;
-        }
-
         // Formulario.
-        if self.form_area.contains(x, y) && !self.is_result_view() {
+        if self.selected_id.is_some()
+            && !self.is_result_view()
+            && !self.is_running_view()
+            && self.form_area.contains(x, y)
+        {
             self.search_focused = false;
             let action = self.form.as_mut().and_then(|form| form.click(x, y));
             if let Some(FormAction::PickPath { field, kind }) = action {
                 self.pick_path(field, kind);
-            } else if let Some(FormAction::Submit) = action {
-                // Reservado: el formulario no emite Submit todavia.
             }
             return None;
         }
@@ -1278,7 +1596,28 @@ impl ToolsPanel {
         None
     }
 
-    fn search_key(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
+    fn catalog_key(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
+        if !self.search_focused {
+            return false;
+        }
+        if vk == 0x1B {
+            // Escape limpia la busqueda o suelta el foco sin cerrar la isla.
+            if self.search.edit.is_empty() {
+                self.search_focused = false;
+            } else {
+                self.search.edit.set_text("");
+                self.grid_scroll = 0.0;
+                self.refresh_filtered();
+            }
+            return true;
+        }
+        if vk == 0x0D && !ctrl {
+            // Enter abre la primera coincidencia.
+            if let Some(id) = self.filtered.first().copied() {
+                self.open_tool(id);
+            }
+            return true;
+        }
         let changed = if ctrl {
             match vk {
                 0x41 => {
@@ -1299,14 +1638,15 @@ impl ToolsPanel {
             map_edit_key(vk).is_some_and(|key| self.search.edit.key(key, ctrl, shift))
         };
         if changed {
+            self.grid_scroll = 0.0;
             self.refresh_filtered();
         }
         changed
     }
 
     pub fn key(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
-        if self.search_focused {
-            return self.search_key(vk, ctrl, shift);
+        if self.selected_id.is_none() {
+            return self.catalog_key(vk, ctrl, shift);
         }
         if self.is_result_view() {
             let step = match vk {
@@ -1314,6 +1654,12 @@ impl ToolsPanel {
                 0x28 => LINE_H,
                 0x21 => -LINE_H * 4.0,
                 0x22 => LINE_H * 4.0,
+                0x1B => {
+                    self.status = RunStatus::Idle;
+                    self.result_scroll = 0.0;
+                    self.result_max_scroll = 0.0;
+                    return true;
+                }
                 _ => return false,
             };
             let next = (self.result_scroll + step).clamp(0.0, self.result_max_scroll);
@@ -1321,27 +1667,53 @@ impl ToolsPanel {
             self.result_scroll = next;
             return changed;
         }
+        if self.is_running_view() {
+            return false;
+        }
+        let Some(descriptor) = self.selected_descriptor() else {
+            return false;
+        };
         let Some(form) = &mut self.form else {
             return false;
         };
-        form.key(vk, ctrl, shift)
+        if form.key(vk, ctrl, shift) {
+            return true;
+        }
+        let focused = form.focused();
+        if vk == 0x1B && focused.is_none() {
+            self.back_to_catalog();
+            return true;
+        }
+        if vk == 0x0D && !ctrl && form_focused_can_submit(&descriptor, focused) {
+            self.execute_selected();
+            return true;
+        }
+        false
     }
 
     pub fn char_input(&mut self, ch: char) -> bool {
-        if self.search_focused {
+        if self.search_focused && self.selected_id.is_none() {
             let changed = self.search.edit.insert_char(ch);
             if changed {
+                self.grid_scroll = 0.0;
                 self.refresh_filtered();
             }
             return changed;
         }
-        if self.is_result_view() {
+        if self.is_result_view() || self.is_running_view() {
             return false;
         }
         self.form.as_mut().is_some_and(|form| form.char_input(ch))
     }
 
     pub fn wheel(&mut self, delta: i32) -> bool {
+        let (px, py) = self.pointer;
+        if self.selected_id.is_none() {
+            if self.sidebar_rect.contains(px, py) {
+                return false;
+            }
+            return self.scroll_catalog(delta);
+        }
         if self.is_result_view() {
             let step = delta as f32 / 120.0 * LINE_H * 3.0;
             let next = (self.result_scroll - step).clamp(0.0, self.result_max_scroll);
@@ -1349,14 +1721,10 @@ impl ToolsPanel {
             self.result_scroll = next;
             return changed;
         }
-        let (px, py) = self.pointer;
-        if self.list_rect.contains(px, py) {
-            let before = self.list.scroll;
-            self.list
-                .wheel(delta, self.row_h, self.filtered.len(), self.list_rect.h);
-            return (self.list.scroll - before).abs() > f32::EPSILON;
+        if self.is_running_view() {
+            return false;
         }
-        if self.form_area.contains(px, py)
+        if self.form_area.h > 0.0
             && let Some(form) = &mut self.form
         {
             return form.wheel(delta, self.form_area.h);
@@ -1364,15 +1732,24 @@ impl ToolsPanel {
         false
     }
 
+    fn scroll_catalog(&mut self, delta: i32) -> bool {
+        let step = delta as f32 / 120.0 * (CARD_H + CARD_GAP);
+        let next = (self.grid_scroll - step).clamp(0.0, self.grid_max_scroll);
+        let changed = (next - self.grid_scroll).abs() > f32::EPSILON;
+        self.grid_scroll = next;
+        changed
+    }
+
     pub fn paste(&mut self, text: &str) -> bool {
-        if self.search_focused {
+        if self.search_focused && self.selected_id.is_none() {
             let changed = self.search.edit.paste(text);
             if changed {
+                self.grid_scroll = 0.0;
                 self.refresh_filtered();
             }
             return changed;
         }
-        if self.is_result_view() {
+        if self.is_result_view() || self.is_running_view() {
             return false;
         }
         self.form.as_mut().is_some_and(|form| form.paste(text))
@@ -1382,11 +1759,223 @@ impl ToolsPanel {
         if self.is_result_view() {
             return self.result_text();
         }
-        if self.search_focused {
+        if self.search_focused && self.selected_id.is_none() {
             return self.search.edit.copy();
         }
         self.form.as_ref().and_then(|form| form.copy())
     }
+}
+
+/// Orden y filtro del catalogo: favoritos, recientes y el resto; filtra por categoria y
+/// por texto en nombre traducido, descripcion o id.
+fn filter_catalog(
+    descriptors: &[ToolDescriptor],
+    favorites: &[String],
+    recent: &[String],
+    query: &str,
+    category: Option<Category>,
+    translate: &dyn Fn(&str) -> String,
+) -> Vec<&'static str> {
+    let mut order: Vec<&'static str> = Vec::new();
+    for id in favorites.iter().chain(recent.iter()) {
+        if let Some(descriptor) = descriptors.iter().find(|item| item.id == id.as_str())
+            && !order.contains(&descriptor.id)
+        {
+            order.push(descriptor.id);
+        }
+    }
+    for descriptor in descriptors {
+        if !order.contains(&descriptor.id) {
+            order.push(descriptor.id);
+        }
+    }
+    let query = query.trim().to_lowercase();
+    order
+        .into_iter()
+        .filter(|id| {
+            let Some(descriptor) = descriptors.iter().find(|item| item.id == *id) else {
+                return false;
+            };
+            if let Some(wanted) = category
+                && !descriptor.categories.contains(&wanted)
+            {
+                return false;
+            }
+            if query.is_empty() {
+                return true;
+            }
+            translate(descriptor.name_key)
+                .to_lowercase()
+                .contains(&query)
+                || translate(descriptor.description_key)
+                    .to_lowercase()
+                    .contains(&query)
+                || descriptor.id.to_lowercase().contains(&query)
+        })
+        .collect()
+}
+
+/// Columnas de la cuadricula segun el ancho disponible (1 a 4).
+fn grid_columns(width: f32, min_card: f32, gap: f32) -> usize {
+    if width <= 0.0 || min_card <= 0.0 || gap < 0.0 {
+        return 1;
+    }
+    (((width + gap) / (min_card + gap)).floor() as usize).clamp(1, 4)
+}
+
+/// Filas y desplazamiento maximo de la cuadricula.
+fn grid_metrics(count: usize, cols: usize, card_h: f32, gap: f32, view_h: f32) -> (usize, f32) {
+    let cols = cols.max(1);
+    let rows = count.div_ceil(cols);
+    if rows == 0 {
+        return (0, 0.0);
+    }
+    let content = rows as f32 * card_h + rows.saturating_sub(1) as f32 * gap;
+    let max_scroll = (content - view_h.max(0.0)).max(0.0);
+    (rows, max_scroll)
+}
+
+/// Prefijo mas largo de `word` que cabe en `width` (al menos un caracter).
+fn split_to_width<'a>(
+    word: &'a str,
+    width: f32,
+    measure: &dyn Fn(&str) -> f32,
+) -> (&'a str, &'a str) {
+    let mut cut = 0usize;
+    for (index, ch) in word.char_indices() {
+        let end = index + ch.len_utf8();
+        if measure(&word[..end]) <= width {
+            cut = end;
+        } else {
+            break;
+        }
+    }
+    if cut == 0 {
+        cut = word.chars().next().map_or(0, char::len_utf8);
+    }
+    word.split_at(cut)
+}
+
+/// Ajusta `text` a `width` en lineas visuales; corta palabras largas y respeta lineas
+/// vacias. Devuelve las lineas y si se omitio el resto por superar `max_lines`.
+fn wrap_lines(
+    text: &str,
+    width: f32,
+    max_lines: usize,
+    measure: &dyn Fn(&str) -> f32,
+) -> (Vec<String>, bool) {
+    let mut out: Vec<String> = Vec::new();
+    if width <= 0.0 || max_lines == 0 {
+        return (out, !text.is_empty());
+    }
+    for raw in text.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let mut current = String::new();
+        for word in line.split(' ') {
+            let mut rest = word;
+            loop {
+                let candidate = if current.is_empty() {
+                    rest.to_string()
+                } else {
+                    format!("{current} {rest}")
+                };
+                if measure(&candidate) <= width {
+                    current = candidate;
+                    break;
+                }
+                if !current.is_empty() {
+                    if out.len() >= max_lines {
+                        return (out, true);
+                    }
+                    out.push(std::mem::take(&mut current));
+                    continue;
+                }
+                let (head, tail) = split_to_width(rest, width, measure);
+                if out.len() >= max_lines {
+                    return (out, true);
+                }
+                out.push(head.to_string());
+                if tail.is_empty() {
+                    break;
+                }
+                rest = tail;
+            }
+        }
+        if !current.is_empty() {
+            if out.len() >= max_lines {
+                return (out, true);
+            }
+            out.push(current);
+        } else if line.is_empty() {
+            if out.len() >= max_lines {
+                return (out, true);
+            }
+            out.push(String::new());
+        }
+    }
+    (out, false)
+}
+
+fn category_icon(category: Category) -> &'static str {
+    match category {
+        Category::Text => ICON_TEXT,
+        Category::Dev => ICON_CODE,
+        Category::Calc => ICON_CALC,
+        Category::Files => ICON_FOLDER,
+        Category::Image => ICON_IMAGE,
+        Category::Audio => ICON_AUDIO,
+        Category::Video => ICON_VIDEO,
+        Category::Pdf => ICON_FILE,
+        Category::Network => ICON_GLOBE,
+        Category::Misc => ICON_MORE,
+    }
+}
+
+/// Icono de la primera categoria de la herramienta (o la ficha generica).
+fn descriptor_icon(descriptor: &ToolDescriptor) -> &'static str {
+    descriptor
+        .categories
+        .first()
+        .map_or(ICON_TOOLS, |category| category_icon(*category))
+}
+
+/// Enter ejecuta salvo en campos multilinea (donde inserta salto de linea).
+fn form_focused_can_submit(descriptor: &ToolDescriptor, focused: Option<&str>) -> bool {
+    let Some(key) = focused else {
+        return false;
+    };
+    descriptor
+        .fields
+        .iter()
+        .any(|field| field.key == key && !matches!(field.kind, FieldKind::Multiline))
+}
+
+/// Boton en forma de pill: primario con el acento y secundario con vidrio y borde.
+fn draw_pill(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    label: &str,
+    primary: bool,
+    hovered: bool,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Ok(());
+    }
+    let radius = rect.h / 2.0;
+    let (fill, color) = if primary {
+        (theme.accent, theme.on_accent)
+    } else if hovered {
+        (theme.glass_hover, theme.text)
+    } else {
+        (theme.glass_strong, theme.text)
+    };
+    painter.rounded_rect(rect, radius, fill)?;
+    if !primary {
+        painter.round_rect_stroke(rect, radius, 1.0, theme.border)?;
+    }
+    let font = if rect.h < 30.0 { 11.5 } else { 12.5 };
+    painter.text(label, rect, TextStyle::new(font, 600, color, Align::Center))
 }
 
 /// Tema para campos de texto dentro de tarjetas de vidrio: relleno opaco derivado del
@@ -1396,7 +1985,7 @@ fn glass_field_theme(theme: &Theme) -> Theme {
     let top = theme.glass_strong;
     let a = u32::from(top.3);
     let inv = 255 - a;
-    let opaque = dux_ui::Rgba(
+    let opaque = Rgba(
         ((u32::from(top.0) * a + u32::from(base.0) * inv) / 255) as u8,
         ((u32::from(top.1) * a + u32::from(base.1) * inv) / 255) as u8,
         ((u32::from(top.2) * a + u32::from(base.2) * inv) / 255) as u8,
@@ -1405,6 +1994,16 @@ fn glass_field_theme(theme: &Theme) -> Theme {
     let mut derived = *theme;
     derived.card = opaque;
     derived.track = theme.glass;
+    derived
+}
+
+/// Tema sin caja para el campo de busqueda: la pinta el panel dentro de su propia pill,
+/// asi que solo se conservan texto, placeholder y cursor.
+fn bare_field_theme(theme: &Theme) -> Theme {
+    let mut derived = *theme;
+    derived.card = Rgba::TRANSPARENT;
+    derived.line = Rgba::TRANSPARENT;
+    derived.accent = Rgba::TRANSPARENT;
     derived
 }
 
@@ -1460,4 +2059,270 @@ fn fit_text(painter: &Painter<'_>, text: &str, size: f32, weight: u16, max_width
     let mut fitted: String = chars[..low].iter().collect();
     fitted.push('…');
     fitted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dux_core::i18n::translate;
+
+    fn translate_es(key: &str) -> String {
+        translate("es", key)
+    }
+
+    fn temp_recent(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "dux-tools-panel-{name}-{}.json",
+            std::process::id()
+        ))
+    }
+
+    fn panel(name: &str) -> ToolsPanel {
+        let registry = ToolRegistry::with_builtin();
+        ToolsPanel::new(&registry, Vec::new(), temp_recent(name), None)
+    }
+
+    #[test]
+    fn catalogo_filtra_por_nombre_descripcion_id_y_categoria() {
+        let registry = ToolRegistry::with_builtin();
+        let descriptors = registry.descriptors();
+        let total = descriptors.len();
+        let all = filter_catalog(&descriptors, &[], &[], "", None, &translate_es);
+        assert_eq!(all.len(), total);
+
+        // Nombre traducido ("Contador de palabras"); otras categorias pueden mencionarla.
+        let by_name = filter_catalog(&descriptors, &[], &[], "palabras", None, &translate_es);
+        assert!(by_name.contains(&"text.word_count"));
+        assert!(by_name.iter().all(|id| {
+            let Some(descriptor) = descriptors.iter().find(|d| d.id == *id) else {
+                return false;
+            };
+            translate_es(descriptor.name_key)
+                .to_lowercase()
+                .contains("palabras")
+                || translate_es(descriptor.description_key)
+                    .to_lowercase()
+                    .contains("palabras")
+                || descriptor.id.to_lowercase().contains("palabras")
+        }));
+
+        // Id ("dev.json.format" contiene "json.format").
+        let by_id = filter_catalog(&descriptors, &[], &[], "json.format", None, &translate_es);
+        assert_eq!(by_id, vec!["dev.json.format"]);
+
+        // Categoria: solo herramientas de Texto, y sin resultados de Desarrollo.
+        let text = filter_catalog(
+            &descriptors,
+            &[],
+            &[],
+            "",
+            Some(Category::Text),
+            &translate_es,
+        );
+        assert!(!text.is_empty());
+        assert!(text.contains(&"text.uppercase"));
+        assert!(!text.contains(&"dev.json.format"));
+
+        // Sin coincidencias.
+        let none = filter_catalog(&descriptors, &[], &[], "zzz-no-existe", None, &translate_es);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn favoritos_y_recientes_van_primero_sin_duplicados() {
+        let registry = ToolRegistry::with_builtin();
+        let descriptors = registry.descriptors();
+        let favorites = vec!["text.diff".to_string(), "text.word_count".to_string()];
+        let recent = vec!["text.word_count".to_string(), "text.uppercase".to_string()];
+        let ordered = filter_catalog(&descriptors, &favorites, &recent, "", None, &translate_es);
+        assert_eq!(ordered.len(), descriptors.len());
+        assert_eq!(
+            &ordered[..3],
+            &["text.diff", "text.word_count", "text.uppercase"]
+        );
+        let mut unique = ordered.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ordered.len());
+        // Filtrado por categoria: los favoritos de otra categoria no aparecen.
+        let text = filter_catalog(
+            &descriptors,
+            &favorites,
+            &recent,
+            "",
+            Some(Category::Calc),
+            &translate_es,
+        );
+        assert!(!text.is_empty());
+        assert!(!text.contains(&"text.diff"));
+    }
+
+    #[test]
+    fn columnas_y_scroll_de_la_cuadricula() {
+        assert_eq!(grid_columns(0.0, 196.0, 8.0), 1);
+        assert_eq!(grid_columns(190.0, 196.0, 8.0), 1);
+        assert_eq!(grid_columns(196.0, 196.0, 8.0), 1);
+        assert_eq!(grid_columns(400.0, 196.0, 8.0), 2);
+        // Ancho de la isla (648): cuadricula de ~470 -> dos columnas.
+        assert_eq!(
+            grid_columns(
+                648.0 - PAD - SIDEBAR_W - SIDEBAR_GAP - PAD - SCROLLBAR_W,
+                196.0,
+                8.0
+            ),
+            2
+        );
+        assert_eq!(grid_columns(610.0, 196.0, 8.0), 3);
+
+        let (rows, scroll) = grid_metrics(0, 2, 56.0, 8.0, 260.0);
+        assert_eq!((rows, scroll), (0, 0.0));
+        let (rows, scroll) = grid_metrics(8, 2, 56.0, 8.0, 260.0);
+        assert_eq!(rows, 4);
+        assert_eq!(scroll, 0.0);
+        let (rows, scroll) = grid_metrics(112, 2, 56.0, 8.0, 260.0);
+        assert_eq!(rows, 56);
+        let content = 56.0 * 56.0 + 55.0 * 8.0;
+        assert!((scroll - (content - 260.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn ajuste_de_lineas_del_resultado() {
+        let measure = |s: &str| s.chars().count() as f32 * 10.0;
+        let (lines, truncated) = wrap_lines("hola mundo pruebita", 50.0, 10, &measure);
+        assert_eq!(lines, vec!["hola", "mundo", "prueb", "ita"]);
+        assert!(!truncated);
+
+        let (lines, truncated) = wrap_lines("una\ndos\ntres", 100.0, 2, &measure);
+        assert_eq!(lines, vec!["una", "dos"]);
+        assert!(truncated);
+
+        let (lines, truncated) = wrap_lines("", 100.0, 5, &measure);
+        assert!(lines.is_empty());
+        assert!(!truncated);
+
+        let (lines, truncated) = wrap_lines("a\n\nb", 100.0, 5, &measure);
+        assert_eq!(lines, vec!["a", "", "b"]);
+        assert!(!truncated);
+
+        // Cabe justo en una linea.
+        let (lines, _) = wrap_lines("abcde", 50.0, 5, &measure);
+        assert_eq!(lines, vec!["abcde"]);
+    }
+
+    #[test]
+    fn abrir_volver_conserva_el_filtro() {
+        let mut panel = panel("nav");
+        assert!(panel.selected_id.is_none(), "arranca en el catalogo");
+        assert_eq!(panel.filtered.len(), panel.descriptors.len());
+
+        panel.category_filter = Some(Category::Text);
+        panel.search.edit.set_text("json");
+        panel.refresh_filtered();
+        let _ = panel.filtered.len();
+        panel.search.edit.set_text("");
+        panel.refresh_filtered();
+        assert!(!panel.filtered.is_empty());
+        let id = panel.filtered[0];
+        panel.open_tool(id);
+        assert_eq!(panel.selected_id, Some(id));
+        assert!(panel.form.is_some());
+        assert!(!panel.is_typing());
+        panel.back_to_catalog();
+        assert!(panel.selected_id.is_none());
+        assert!(panel.form.is_none());
+        assert_eq!(panel.category_filter, Some(Category::Text));
+        assert!(panel.filtered.contains(&id));
+        // El catalogo sigue filtrado por la categoria elegida.
+        let text_count = panel
+            .descriptors
+            .iter()
+            .filter(|descriptor| descriptor.categories.contains(&Category::Text))
+            .count();
+        assert_eq!(panel.filtered.len(), text_count);
+    }
+
+    #[test]
+    fn select_tool_abre_y_limpia_filtros_si_hace_falta() {
+        let mut panel = panel("select");
+        panel.search.edit.set_text("zzz-no-existe");
+        panel.refresh_filtered();
+        assert!(panel.filtered.is_empty());
+        assert!(panel.select_tool("text.word_count"));
+        assert_eq!(panel.selected_id, Some("text.word_count"));
+        assert_eq!(panel.search.edit.text(), "");
+        assert!(panel.category_filter.is_none());
+        assert!(panel.filtered.contains(&"text.word_count"));
+        assert!(!panel.select_tool("no.existe"));
+        assert_eq!(panel.selected_id, Some("text.word_count"));
+    }
+
+    #[test]
+    fn favoritos_se_reordenan_y_se_avisan() {
+        let registry = ToolRegistry::with_builtin();
+        let mut panel = ToolsPanel::new(
+            &registry,
+            vec!["text.diff".to_string()],
+            temp_recent("fav"),
+            None,
+        );
+        assert_eq!(panel.filtered[0], "text.diff");
+        panel.toggle_favorite("text.uppercase");
+        assert_eq!(panel.filtered[0], "text.uppercase");
+        assert_eq!(panel.filtered[1], "text.diff");
+        panel.toggle_favorite("text.uppercase");
+        assert_eq!(panel.filtered[0], "text.diff");
+        assert_eq!(
+            panel.take_favorites_change(),
+            Some(vec!["text.diff".to_string()])
+        );
+        assert!(panel.take_favorites_change().is_none());
+    }
+
+    #[test]
+    fn ejecutar_y_volver_al_catalogo() {
+        let mut panel = panel("run");
+        panel.open_tool("text.word_count");
+        panel
+            .form
+            .as_mut()
+            .expect("formulario")
+            .set_value("text", "hola mundo");
+        panel.execute_selected();
+        let request = panel.take_run_request().expect("peticion de ejecucion");
+        assert_eq!(request.id, "text.word_count");
+        assert_eq!(request.input.text("text"), "hola mundo");
+        assert!(panel.is_running_view());
+        assert!(panel.wants_ticks());
+        panel.set_progress(Some(0.5), Some("mitad".into()));
+        panel.set_result(Ok(ToolOutput::text("Palabras: 2")));
+        assert!(panel.is_result_view());
+        assert!(!panel.wants_ticks());
+        assert_eq!(panel.result_text().as_deref(), Some("Palabras: 2"));
+        assert_eq!(panel.copy(), Some("Palabras: 2".to_string()));
+        // Enter en resultado no ejecuta de nuevo.
+        panel.execute_selected();
+        assert!(panel.is_result_view());
+
+        panel.back_to_catalog();
+        assert!(panel.selected_id.is_none());
+        assert!(!panel.is_result_view());
+        assert!(panel.copy().is_none());
+
+        // Reabrir tras volver empieza limpio.
+        panel.open_tool("text.word_count");
+        assert!(!panel.is_result_view());
+        assert_eq!(panel.result_text(), None);
+    }
+
+    #[test]
+    fn cancelar_solo_se_pide_si_esta_soportado() {
+        let mut panel = panel("cancel");
+        panel.open_tool("text.word_count");
+        panel.execute_selected();
+        assert!(!panel.take_cancel_request());
+        panel.set_cancel_supported(true);
+        panel.cancel_requested = true;
+        assert!(panel.take_cancel_request());
+        assert!(!panel.take_cancel_request());
+    }
 }
