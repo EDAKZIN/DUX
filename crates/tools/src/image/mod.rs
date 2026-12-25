@@ -872,13 +872,7 @@ mod tests {
     use super::*;
 
     fn md_keys() -> BTreeSet<String> {
-        include_str!("../../I18N_NEW_IMAGE.md")
-            .lines()
-            .chain(include_str!("../../I18N_NEW_UX.md").lines())
-            .filter_map(|line| line.split_once('='))
-            .map(|(key, _)| key.trim().to_string())
-            .filter(|key| !key.is_empty() && !key.starts_with('#'))
-            .collect()
+        crate::locale_keys()
     }
 
     #[test]
@@ -989,26 +983,7 @@ mod tests {
         }
         required.extend(RUNTIME_KEYS.iter().map(|key| (*key).to_string()));
         let missing: Vec<&String> = required.difference(&documented).collect();
-        assert!(missing.is_empty(), "claves sin documentar: {missing:?}");
-        for line in include_str!("../../I18N_NEW_IMAGE.md")
-            .lines()
-            .chain(include_str!("../../I18N_NEW_UX.md").lines())
-        {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            if key.trim().starts_with('#') || key.trim().is_empty() {
-                continue;
-            }
-            let (spanish, english) = value
-                .split_once(" | ")
-                .unwrap_or_else(|| panic!("clave sin traducción en inglés: {}", key.trim()));
-            assert!(
-                !spanish.trim().is_empty() && !english.trim().is_empty(),
-                "traducción vacía en {}",
-                key.trim()
-            );
-        }
+        assert!(missing.is_empty(), "claves sin traducir: {missing:?}");
     }
 
     /// Claves que no cuelgan de un descriptor (salidas, progreso y errores visibles).

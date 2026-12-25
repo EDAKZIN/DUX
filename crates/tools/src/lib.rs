@@ -28,10 +28,29 @@ pub(crate) fn temp_dir(name: &str) -> tempfile::TempDir {
 }
 
 /// Nomenclatura aceptada para las claves de pista (`hint`) y placeholder de un campo: la
-/// clásica `tools.<id>.field.<campo>.<sufijo>` o la nueva de UX `tools.<id>.<sufijo>.<campo>`
-/// (documentada en `I18N_NEW_UX.md`).
+/// clásica `tools.<id>.field.<campo>.<sufijo>` o la de UX `tools.<id>.<sufijo>.<campo>`.
 #[cfg(test)]
 pub(crate) fn field_aux_key_matches(key: &str, id: &str, field: &str, suffix: &str) -> bool {
     key == format!("tools.{id}.field.{field}.{suffix}")
         || key == format!("tools.{id}.{suffix}.{field}")
+}
+
+/// Claves definidas en los catálogos de idioma (y comprobación de que es/en coinciden).
+#[cfg(test)]
+pub(crate) fn locale_keys() -> std::collections::BTreeSet<String> {
+    fn parse(source: &str) -> std::collections::BTreeSet<String> {
+        source
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, _)| key.trim().to_string())
+            .filter(|key| !key.is_empty() && !key.starts_with('#'))
+            .collect()
+    }
+    let es = parse(include_str!("../../core/locales/es.txt"));
+    let en = parse(include_str!("../../core/locales/en.txt"));
+    assert_eq!(
+        es, en,
+        "los catálogos es y en deben tener las mismas claves"
+    );
+    en
 }
