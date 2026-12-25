@@ -79,6 +79,7 @@ struct CachedPath {
 }
 
 /// Columnas de la cabecera y de las filas; las cifras van alineadas a la derecha.
+#[derive(Clone, Copy)]
 struct Columns {
     icon_x: f32,
     name_x: f32,
@@ -89,6 +90,8 @@ struct Columns {
     cpu_w: f32,
     mem_x: f32,
     mem_w: f32,
+    disk_x: f32,
+    disk_w: f32,
     kill_x: f32,
     kill_w: f32,
 }
@@ -98,9 +101,11 @@ impl Columns {
     fn new(card: Rect, compact: bool) -> Self {
         let kill_w = if compact { 74.0 } else { 88.0 };
         let kill_x = card.x + card.w - 16.0 - kill_w;
-        let mem_w = if compact { 70.0 } else { 84.0 };
-        let mem_x = kill_x - 10.0 - mem_w;
-        let cpu_w = if compact { 56.0 } else { 72.0 };
+        let disk_w = if compact { 68.0 } else { 76.0 };
+        let disk_x = kill_x - 10.0 - disk_w;
+        let mem_w = if compact { 64.0 } else { 80.0 };
+        let mem_x = disk_x - 8.0 - mem_w;
+        let cpu_w = if compact { 48.0 } else { 64.0 };
         let cpu_x = mem_x - 8.0 - cpu_w;
         let pid_w = if compact { 44.0 } else { 56.0 };
         let pid_x = cpu_x - 8.0 - pid_w;
@@ -118,6 +123,8 @@ impl Columns {
             cpu_w,
             mem_x,
             mem_w,
+            disk_x,
+            disk_w,
             kill_x,
             kill_w,
         }
@@ -276,6 +283,32 @@ pub fn format_cpu(percent: f32) -> String {
 /// Memoria de trabajo legible (`human_bytes`).
 pub fn format_memory(bytes: u64) -> String {
     human_bytes(bytes)
+}
+
+/// Uso de disco legible en bytes por segundo: `"512 KB/s"`, `"12.3 MB/s"`, `"1.0 GB/s"`.
+/// Sin dato o en cero devuelve `"0 MB/s"`; menos de 1 KB/s se muestra como `"<1 KB/s"`.
+pub fn format_disk(bytes_per_sec: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * KB;
+    const GB: f64 = 1024.0 * MB;
+    if bytes_per_sec == 0 {
+        return "0 MB/s".to_string();
+    }
+    let rate = bytes_per_sec as f64;
+    if rate >= 1000.0 * MB {
+        format!("{:.1} GB/s", rate / GB)
+    } else if rate >= MB {
+        format!("{:.1} MB/s", rate / MB)
+    } else {
+        let kb = (rate / KB).round();
+        if kb >= 1024.0 {
+            format!("{:.1} MB/s", rate / MB)
+        } else if kb >= 1.0 {
+            format!("{kb:.0} KB/s")
+        } else {
+            "<1 KB/s".to_string()
+        }
+    }
 }
 
 /// Panel del Administrador de tareas. La primera muestra se toma en `new` (dos seguidas para
@@ -692,6 +725,11 @@ impl TaskManagerPanel {
                 Rect::new(cols.mem_x, header_y, cols.mem_w, header_h),
                 header_style,
             )?;
+            painter.text(
+                &tr("taskmanager.col.disk", "Disco"),
+                Rect::new(cols.disk_x, header_y, cols.disk_w, header_h),
+                header_style,
+            )?;
             let rule_y = if embedded {
                 card.y + 23.0
             } else {
@@ -817,6 +855,11 @@ impl TaskManagerPanel {
                             Rect::new(cols.mem_x, row.y, cols.mem_w, row_h),
                             TextStyle::new(value_size, 500, theme.text, Align::Right),
                         )?;
+                        painter.text(
+                            &format_disk(process.disk_bytes_per_sec),
+                            Rect::new(cols.disk_x, row.y, cols.disk_w, row_h),
+                            TextStyle::new(value_size, 500, theme.text, Align::Right),
+                        )?;
 
                         let confirming = confirm == Some(process.pid);
                         let button = Rect::new(
@@ -912,16 +955,22 @@ mod tests {
             name: name.to_string(),
             memory_bytes,
             cpu_percent,
+            disk_bytes_per_sec: 0,
         }
+    }
+
+    fn with_disk(mut process: ProcessInfo, disk_bytes_per_sec: u64) -> ProcessInfo {
+        process.disk_bytes_per_sec = disk_bytes_per_sec;
+        process
     }
 
     fn sample_processes() -> Vec<ProcessInfo> {
         vec![
             fake(4, "System", 1_000, 0.0),
             fake(120, "chrome.exe", 500_000_000, 12.5),
-            fake(340, "Code.exe", 900_000_000, 4.0),
+            with_disk(fake(340, "Code.exe", 900_000_000, 4.0), 2_621_440),
             fake(1200, "explorer.exe", 120_000_000, 1.25),
-            fake(1205, "Spotify.exe", 250_000_000, 0.05),
+            with_disk(fake(1205, "Spotify.exe", 250_000_000, 0.05), 52_428_800),
         ]
     }
 
@@ -979,6 +1028,25 @@ mod tests {
         assert_eq!(format_memory(0), "0 B");
         assert_eq!(format_memory(1_572_864), "1.5 MB");
         assert_eq!(format_memory(1024 * 1024 * 1024), "1 GB");
+    }
+
+    #[test]
+    fn formateo_de_disco() {
+        const KB: u64 = 1024;
+        const MB: u64 = 1024 * KB;
+        const GB: u64 = 1024 * MB;
+        assert_eq!(format_disk(0), "0 MB/s");
+        assert_eq!(format_disk(300), "<1 KB/s");
+        assert_eq!(format_disk(KB), "1 KB/s");
+        assert_eq!(format_disk(KB + KB / 2), "2 KB/s");
+        assert_eq!(format_disk(512 * KB), "512 KB/s");
+        // Justo por debajo de 1 MB redondea a MB/s para no mostrar "1024 KB/s".
+        assert_eq!(format_disk(MB - 1), "1.0 MB/s");
+        assert_eq!(format_disk(1_572_864), "1.5 MB/s");
+        assert_eq!(format_disk(12_897_485), "12.3 MB/s");
+        assert_eq!(format_disk(999 * MB), "999.0 MB/s");
+        assert_eq!(format_disk(1000 * MB), "1.0 GB/s");
+        assert_eq!(format_disk(2 * GB), "2.0 GB/s");
     }
 
     #[test]
@@ -1175,5 +1243,104 @@ mod tests {
             assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         }
         assert!(panel.icons.len() <= ICON_CACHE_LIMIT);
+    }
+
+    #[test]
+    fn columnas_no_se_solapan_y_caben_los_textos() {
+        use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+        use dux_ui::paint_target;
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        // Area embebida 628x294: margen 14 y tarjeta de 600 de ancho.
+        let embedded = Columns::new(Rect::new(14.0, 66.0, 600.0, 180.0), true);
+        let windowed = Columns::new(Rect::new(24.0, 120.0, 772.0, 400.0), false);
+        for (cols, card_right, compact) in [(embedded, 614.0_f32, true), (windowed, 796.0, false)] {
+            assert!(cols.icon_x + ICON_DIP <= cols.name_x);
+            assert!(cols.name_x + cols.name_w <= cols.pid_x);
+            assert!(cols.pid_x + cols.pid_w <= cols.cpu_x);
+            assert!(cols.cpu_x + cols.cpu_w <= cols.mem_x);
+            assert!(cols.mem_x + cols.mem_w <= cols.disk_x);
+            assert!(cols.disk_x + cols.disk_w <= cols.kill_x);
+            assert!(cols.kill_x + cols.kill_w <= card_right);
+            if compact {
+                assert!(cols.name_w >= 200.0, "nombre util: {}", cols.name_w);
+            }
+        }
+
+        let Ok(target) = BitmapTarget::new(628, 294) else {
+            return;
+        };
+        let Ok(dwrite) = dwrite_factory() else {
+            return;
+        };
+        target
+            .draw(|rt| {
+                paint_target(rt, &dwrite, 1.0, |painter| {
+                    let header_size = 10.5;
+                    let value_size = 12.0;
+                    let checks: [(&str, f32, u16, f32); 10] = [
+                        ("Memoria", header_size, 600, embedded.mem_w),
+                        ("Disco", header_size, 600, embedded.disk_w),
+                        ("CPU %", header_size, 600, embedded.cpu_w),
+                        ("PID", header_size, 600, embedded.pid_w),
+                        ("100.0 %", value_size, 600, embedded.cpu_w),
+                        ("999 MB", value_size, 400, embedded.mem_w),
+                        ("999.9 MB/s", value_size, 500, embedded.disk_w),
+                        ("10.0 GB/s", value_size, 500, embedded.disk_w),
+                        ("0 MB/s", value_size, 500, embedded.disk_w),
+                        ("123456", value_size, 400, embedded.pid_w),
+                    ];
+                    for (text, size, weight, max_w) in checks {
+                        let measured = painter.measure_text(text, size, weight);
+                        assert!(
+                            measured <= max_w,
+                            "{text:?} mide {measured} y no cabe en {max_w}"
+                        );
+                    }
+                    Ok(())
+                })
+            })
+            .expect("medicion de columnas");
+    }
+
+    #[test]
+    fn dibujo_embebido_pinta_disco_y_mantiene_regiones_en_el_area() {
+        use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+        use dux_ui::paint_target;
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let Ok(target) = BitmapTarget::new(628, 294) else {
+            return;
+        };
+        let Ok(dwrite) = dwrite_factory() else {
+            return;
+        };
+        let mut panel = TaskManagerPanel::new();
+        panel.processes = vec![
+            with_disk(fake(120, "chrome.exe", 500_000_000, 12.5), 12_897_485),
+            fake(340, "Code.exe", 900_000_000, 4.0),
+            with_disk(
+                fake(1200, "explorer.exe", 120_000_000, 1.25),
+                1024 * 1024 * 1024,
+            ),
+        ];
+        let theme = Theme::dark();
+        let hits = target
+            .draw(|rt| {
+                paint_target(rt, &dwrite, 1.0, |painter| {
+                    panel.draw_embedded(painter, &theme, (628.0, 294.0))
+                })
+            })
+            .expect("dibujo embebido con disco");
+        let regions = hits.regions();
+        assert_eq!(regions.iter().filter(|region| region.id == ROW).count(), 3);
+        assert_eq!(regions.iter().filter(|region| region.id == KILL).count(), 3);
+        for region in regions {
+            assert!(region.rect.x >= 0.0 && region.rect.y >= 0.0);
+            assert!(region.rect.x + region.rect.w <= 628.0 + 0.01);
+            assert!(region.rect.y + region.rect.h <= 294.0 + 0.01);
+        }
     }
 }

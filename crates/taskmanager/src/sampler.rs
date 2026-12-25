@@ -11,8 +11,9 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, TerminateProcess,
+    GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+    TerminateProcess,
 };
 
 /// Datos de un proceso en una muestra.
@@ -26,6 +27,9 @@ pub struct ProcessInfo {
     pub memory_bytes: u64,
     /// Porcentaje de CPU desde la muestra anterior (0.0 en la primera muestra).
     pub cpu_percent: f32,
+    /// Uso de disco (lectura + escritura) en bytes por segundo desde la muestra
+    /// anterior; 0 si no se pudo medir o en la primera muestra del proceso.
+    pub disk_bytes_per_sec: u64,
 }
 
 /// Criterio de ordenación para la lista de procesos.
@@ -76,6 +80,21 @@ pub fn cpu_percent(prev_ticks: u64, curr_ticks: u64, elapsed_secs: f64, cpu_coun
     percent.clamp(0.0, 100.0) as f32
 }
 
+/// Tasa de disco (lectura + escritura) en bytes por segundo entre dos lecturas
+/// acumuladas de E/S. Un contador que no avanza o retrocede y un intervalo no positivo
+/// dan 0; el resultado se satura en `u64::MAX`.
+pub fn disk_rate(prev_bytes: u64, cur_bytes: u64, elapsed_secs: f64) -> u64 {
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 || cur_bytes <= prev_bytes {
+        return 0;
+    }
+    let rate = ((cur_bytes - prev_bytes) as f64 / elapsed_secs).round();
+    if !rate.is_finite() || rate >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        rate as u64
+    }
+}
+
 fn tr(key: &str, fallback: &str) -> String {
     let value = dux_core::i18n::t(key);
     if value == key {
@@ -105,13 +124,26 @@ fn processor_count() -> u32 {
     info.dwNumberOfProcessors.max(1)
 }
 
-/// Lee memoria de trabajo y ticks de CPU (kernel + usuario). Devuelve `(ticks, bytes)`;
-/// `ticks` es `None` si no se pudieron leer los tiempos.
-fn query_process(pid: u32) -> (Option<u64>, u64) {
+/// Lectura de un proceso con un solo handle abierto.
+struct ProcessReading {
+    /// Ticks de CPU (kernel + usuario), o `None` si no se pudieron leer los tiempos.
+    ticks: Option<u64>,
+    memory_bytes: u64,
+    /// Bytes acumulados de lectura + escritura, o `None` si no se pudo consultar.
+    io_bytes: Option<u64>,
+}
+
+/// Lee memoria de trabajo, ticks de CPU y E/S acumulada con un solo handle
+/// (`PROCESS_QUERY_LIMITED_INFORMATION` basta para las tres consultas).
+fn query_process(pid: u32) -> ProcessReading {
     // SAFETY: handle abierto y cerrado en la misma función; estructuras inicializadas.
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return (None, 0);
+            return ProcessReading {
+                ticks: None,
+                memory_bytes: 0,
+                io_bytes: None,
+            };
         };
         let mut counters = PROCESS_MEMORY_COUNTERS {
             cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
@@ -135,17 +167,29 @@ fn query_process(pid: u32) -> (Option<u64>, u64) {
             } else {
                 None
             };
+        let mut io = IO_COUNTERS::default();
+        let io_bytes = if GetProcessIoCounters(handle, &mut io).is_ok() {
+            Some(io.ReadTransferCount.saturating_add(io.WriteTransferCount))
+        } else {
+            None
+        };
         let _ = CloseHandle(handle);
-        (ticks, memory_bytes)
+        ProcessReading {
+            ticks,
+            memory_bytes,
+            io_bytes,
+        }
     }
 }
 
 /// Muestreador de procesos sin hilo permanente: se crea al abrir el panel y se libera al
-/// cerrarlo. La primera muestra devuelve CPU 0.0 para todos; hacen falta dos muestras para
-/// calcular el porcentaje de CPU por diferencia de tiempos.
+/// cerrarlo. La primera muestra devuelve CPU 0.0 y disco 0 para todos; hacen falta dos
+/// muestras para calcular el porcentaje de CPU y la tasa de disco por diferencia.
 pub struct ProcessSampler {
     cpu_count: u32,
     previous: HashMap<u32, PreviousCpu>,
+    /// Última lectura acumulada de E/S por PID: (bytes totales, instante de la muestra).
+    io: HashMap<u32, (u64, Instant)>,
 }
 
 impl Default for ProcessSampler {
@@ -159,6 +203,7 @@ impl ProcessSampler {
         Self {
             cpu_count: processor_count(),
             previous: HashMap::new(),
+            io: HashMap::new(),
         }
     }
 
@@ -181,6 +226,7 @@ impl ProcessSampler {
         };
         let mut processes = Vec::new();
         let mut previous = HashMap::new();
+        let mut io = HashMap::new();
         // SAFETY: recorrido estándar de la instantánea con un búfer local por entrada.
         unsafe {
             if Process32FirstW(snapshot, &mut entry).is_ok() {
@@ -188,23 +234,34 @@ impl ProcessSampler {
                     let pid = entry.th32ProcessID;
                     let parent_pid = entry.th32ParentProcessID;
                     let name = wide_to_string(&entry.szExeFile);
-                    let (ticks, memory_bytes) = query_process(pid);
-                    let cpu_percent = match (ticks, self.previous.get(&pid)) {
+                    let reading = query_process(pid);
+                    let cpu_percent = match (reading.ticks, self.previous.get(&pid)) {
                         (Some(ticks), Some(old)) => {
                             let elapsed = now.saturating_duration_since(old.at).as_secs_f64();
                             cpu_percent(old.ticks, ticks, elapsed, self.cpu_count)
                         }
                         _ => 0.0,
                     };
-                    if let Some(ticks) = ticks {
+                    let disk_bytes_per_sec = match (reading.io_bytes, self.io.get(&pid)) {
+                        (Some(total), Some(&(prev_total, prev_at))) => {
+                            let elapsed = now.saturating_duration_since(prev_at).as_secs_f64();
+                            disk_rate(prev_total, total, elapsed)
+                        }
+                        _ => 0,
+                    };
+                    if let Some(ticks) = reading.ticks {
                         previous.insert(pid, PreviousCpu { ticks, at: now });
+                    }
+                    if let Some(total) = reading.io_bytes {
+                        io.insert(pid, (total, now));
                     }
                     processes.push(ProcessInfo {
                         pid,
                         parent_pid,
                         name,
-                        memory_bytes,
+                        memory_bytes: reading.memory_bytes,
                         cpu_percent,
+                        disk_bytes_per_sec,
                     });
                     if Process32NextW(snapshot, &mut entry).is_err() {
                         break;
@@ -214,6 +271,7 @@ impl ProcessSampler {
             let _ = CloseHandle(snapshot);
         }
         self.previous = previous;
+        self.io = io;
         sort_processes(&mut processes, ProcessSort::Cpu);
         processes
     }
@@ -301,7 +359,26 @@ mod tests {
             name: name.to_string(),
             memory_bytes,
             cpu_percent,
+            disk_bytes_per_sec: 0,
         }
+    }
+
+    #[test]
+    fn calcula_tasa_de_disco_con_delta_tiempo_y_saturacion() {
+        // 1 MB de E/S en 1 s = 1 MB/s exacto en bytes.
+        assert_eq!(disk_rate(1_000, 1_048_576 + 1_000, 1.0), 1_048_576);
+        // El tiempo real medido se respeta: 1000 B en 0.5 s = 2000 B/s.
+        assert_eq!(disk_rate(0, 1_000, 0.5), 2_000);
+        // Sin avance, contador que retrocede o tiempo no positivo: 0.
+        assert_eq!(disk_rate(500, 500, 1.0), 0);
+        assert_eq!(disk_rate(500, 100, 1.0), 0);
+        assert_eq!(disk_rate(0, 1_000, 0.0), 0);
+        assert_eq!(disk_rate(0, 1_000, -1.0), 0);
+        assert_eq!(disk_rate(0, 1_000, f64::NAN), 0);
+        assert_eq!(disk_rate(0, 1_000, f64::INFINITY), 0);
+        // Delta enorme en un intervalo muy corto se satura en u64::MAX.
+        assert_eq!(disk_rate(0, u64::MAX, 1e-9), u64::MAX);
+        assert_eq!(disk_rate(0, u64::MAX, 1e-300), u64::MAX);
     }
 
     #[test]
@@ -369,6 +446,10 @@ mod tests {
         assert!(!current.name.contains('\\'));
         assert!(current.memory_bytes > 0);
         assert_eq!(current.cpu_percent, 0.0, "la primera muestra no tiene CPU");
+        assert!(
+            first.iter().all(|process| process.disk_bytes_per_sec == 0),
+            "la primera muestra no tiene tasa de disco"
+        );
         // Orden natural: CPU descendente.
         assert!(
             first
@@ -390,6 +471,31 @@ mod tests {
         // La ruta del propio ejecutable se puede consultar.
         let path = process_image_path(me).expect("ruta del proceso actual");
         assert!(path.to_lowercase().ends_with(".exe"));
+    }
+
+    #[test]
+    fn mide_la_tasa_de_disco_del_proceso_actual() {
+        let mut sampler = ProcessSampler::new();
+        let first = sampler.sample();
+        assert!(!first.is_empty());
+        // Escritura real para que el contador de E/S del proceso avance entre muestras.
+        let path = std::env::temp_dir().join(format!("dux-disk-rate-{}.bin", std::process::id()));
+        let block = vec![0x5Au8; 256 * 1024];
+        std::fs::write(&path, &block).expect("escritura temporal");
+        let _ = std::fs::remove_file(&path);
+        let second = sampler.sample();
+        let me = std::process::id();
+        let current = second
+            .iter()
+            .find(|process| process.pid == me)
+            .expect("el proceso actual sigue en la muestra");
+        assert!(
+            current.disk_bytes_per_sec > 0,
+            "el proceso que escribio debe mostrar E/S de disco"
+        );
+        // Los mapas de muestras conservan solo PIDs de la ultima pasada.
+        assert!(sampler.io.len() <= second.len());
+        assert!(sampler.previous.len() <= second.len());
     }
 
     #[test]
