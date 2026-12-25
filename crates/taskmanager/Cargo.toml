@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 dux-core = { path = "../core" }
+dux-ui = { path = "../ui" }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Diagnostics_ToolHelp",
