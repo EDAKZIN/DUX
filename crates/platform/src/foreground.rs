@@ -125,6 +125,19 @@ pub fn is_visible_window(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
 }
 
+/// `true` si la ventana en primer plano pertenece a DUX o no hay ninguna.
+pub fn foreground_is_ours() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return true;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid == GetCurrentProcessId()
+    }
+}
+
 fn class_name(hwnd: HWND) -> String {
     let mut buffer = [0u16; 128];
     let len = unsafe { GetClassNameW(hwnd, &mut buffer) };

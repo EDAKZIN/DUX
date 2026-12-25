@@ -26,6 +26,20 @@ pub const METRICS_BUTTON: &str = "performance.metrics";
 pub const OVERLAY_TOGGLE: &str = "performance.overlay";
 /// `extra` es el índice en [`METRIC_ORDER`].
 pub const METRIC_TOGGLE: &str = "performance.metric";
+/// Chips de posición de la superposición; `extra` es el índice en [`OVERLAY_ANCHORS`].
+pub const OVERLAY_ANCHOR: &str = "performance.overlay.anchor";
+/// Botón que despliega el selector de métricas de la superposición.
+pub const OVERLAY_METRICS_BUTTON: &str = "performance.overlay.metrics";
+/// Interruptor de una métrica en la superposición; `extra` es el índice en [`METRIC_ORDER`].
+pub const OVERLAY_METRIC: &str = "performance.overlay.metric";
+
+/// Posiciones de la superposición en el orden de los chips (extra de [`OVERLAY_ANCHOR`]).
+pub const OVERLAY_ANCHORS: [OverlayAnchor; 4] = [
+    OverlayAnchor::TopCenter,
+    OverlayAnchor::TopRight,
+    OverlayAnchor::BottomRight,
+    OverlayAnchor::BottomLeft,
+];
 
 // Geometría de las tarjetas y la rejilla.
 const CARD_GAP: f32 = 10.0;
@@ -93,6 +107,30 @@ fn metric_label(kind: MetricKind) -> String {
         MetricKind::VramUsage => "Uso de VRAM",
     };
     tr(metric_label_key(kind), fallback)
+}
+
+/// Etiqueta corta del chip de posición de la superposición.
+fn anchor_label(anchor: OverlayAnchor) -> String {
+    match anchor {
+        OverlayAnchor::TopCenter => tr("performance.overlay.anchor.top_center", "Arriba centro"),
+        OverlayAnchor::TopRight => tr("performance.overlay.anchor.top_right", "Arriba dcha."),
+        OverlayAnchor::BottomRight => tr("performance.overlay.anchor.bottom_right", "Abajo dcha."),
+        OverlayAnchor::BottomLeft => tr("performance.overlay.anchor.bottom_left", "Abajo izda."),
+    }
+}
+
+/// Métricas con dato finito en la última muestra, en orden canónico. Los selectores de
+/// métricas solo muestran estas: nada de interruptores para métricas sin sensor.
+pub fn metrics_with_data(samples: &[MetricSample]) -> Vec<MetricKind> {
+    METRIC_ORDER
+        .iter()
+        .copied()
+        .filter(|kind| {
+            samples
+                .iter()
+                .any(|sample| sample.kind == *kind && sample.value.is_some_and(f32::is_finite))
+        })
+        .collect()
 }
 
 fn ellipsize(painter: &Painter<'_>, text: &str, size: f32, weight: u16, max_w: f32) -> String {
@@ -392,6 +430,7 @@ pub struct PerformancePanel {
     samples: Vec<MetricSample>,
     history: History,
     show_metrics: bool,
+    show_overlay_metrics: bool,
     notice: Option<String>,
     scroll: f32,
     grid_view_h: f32,
@@ -409,6 +448,7 @@ impl PerformancePanel {
             samples: Vec::new(),
             history: History::default(),
             show_metrics: false,
+            show_overlay_metrics: false,
             notice: None,
             scroll: 0.0,
             grid_view_h: 0.0,
@@ -458,6 +498,16 @@ impl PerformancePanel {
     /// Verdadero si el selector de métricas está desplegado.
     pub fn show_metrics(&self) -> bool {
         self.show_metrics
+    }
+
+    /// Verdadero si el selector de métricas de la superposición está desplegado.
+    pub fn show_overlay_metrics(&self) -> bool {
+        self.show_overlay_metrics
+    }
+
+    /// Métricas activas en la superposición, en orden canónico.
+    pub fn overlay_visible(&self) -> &[MetricKind] {
+        &self.monitor.settings().overlay_visible
     }
 
     /// Sin campos de texto enfocados.
@@ -511,6 +561,9 @@ impl PerformancePanel {
         }
         let mut settings = self.monitor.settings().clone();
         settings.set_overlay(overlay);
+        if !overlay {
+            self.show_overlay_metrics = false;
+        }
         self.apply_settings(settings);
     }
 
@@ -521,6 +574,20 @@ impl PerformancePanel {
         }
         let mut settings = self.monitor.settings().clone();
         settings.set_overlay_anchor(anchor);
+        self.apply_settings(settings);
+    }
+
+    /// Muestra u oculta una métrica en la superposición, persiste y vuelve a muestrear.
+    pub fn toggle_overlay_metric(&mut self, kind: MetricKind) {
+        let mut settings = self.monitor.settings().clone();
+        settings.toggle_overlay_metric(kind);
+        self.apply_settings(settings);
+    }
+
+    /// Reemplaza las métricas de la superposición, persiste y vuelve a muestrear.
+    pub fn set_overlay_visible(&mut self, kinds: Vec<MetricKind>) {
+        let mut settings = self.monitor.settings().clone();
+        settings.set_overlay_visible(kinds);
         self.apply_settings(settings);
     }
 
@@ -539,18 +606,39 @@ impl PerformancePanel {
     pub fn click(&mut self, x: f32, y: f32) -> Option<PanelAction> {
         let Some(hit) = self.hits.hit(x, y) else {
             self.show_metrics = false;
+            self.show_overlay_metrics = false;
             return None;
         };
         match hit.id {
             VIEW_EXTENDED => {
                 self.show_metrics = false;
+                self.show_overlay_metrics = false;
                 self.set_compact(false);
             }
             VIEW_COMPACT => {
                 self.show_metrics = false;
+                self.show_overlay_metrics = false;
                 self.set_compact(true);
             }
-            METRICS_BUTTON => self.show_metrics = !self.show_metrics,
+            METRICS_BUTTON => {
+                self.show_metrics = !self.show_metrics;
+                self.show_overlay_metrics = false;
+            }
+            OVERLAY_METRICS_BUTTON => {
+                if self.monitor.settings().overlay {
+                    self.show_overlay_metrics = !self.show_overlay_metrics;
+                } else {
+                    self.show_overlay_metrics = false;
+                }
+                self.show_metrics = false;
+            }
+            OVERLAY_ANCHOR => {
+                self.show_metrics = false;
+                self.show_overlay_metrics = false;
+                if let Some(anchor) = OVERLAY_ANCHORS.get(hit.extra as usize) {
+                    self.set_overlay_anchor(*anchor);
+                }
+            }
             OVERLAY_TOGGLE => {
                 let overlay = self.monitor.settings().overlay;
                 self.set_overlay(!overlay);
@@ -560,7 +648,15 @@ impl PerformancePanel {
                     self.toggle_metric(*kind);
                 }
             }
-            _ => self.show_metrics = false,
+            OVERLAY_METRIC => {
+                if let Some(kind) = METRIC_ORDER.get(hit.extra as usize) {
+                    self.toggle_overlay_metric(*kind);
+                }
+            }
+            _ => {
+                self.show_metrics = false;
+                self.show_overlay_metrics = false;
+            }
         }
         None
     }
@@ -575,9 +671,9 @@ impl PerformancePanel {
         false
     }
 
-    /// Desplaza la rejilla de tarjetas (si el selector de métricas está abierto, no hace nada).
+    /// Desplaza la rejilla de tarjetas (si un selector está abierto, no hace nada).
     pub fn wheel(&mut self, delta: i32) -> bool {
-        if self.show_metrics {
+        if self.show_metrics || self.show_overlay_metrics {
             return false;
         }
         let max = (self.grid_content_h - self.grid_view_h).max(0.0);
@@ -621,7 +717,16 @@ impl PerformancePanel {
     }
 
     /// Dibuja la vista embebida en la isla: sin `clear` ni cabecera, desde (0, 0) y con
-    /// tarjetas de vidrio. Registra las mismas regiones que `draw`.
+    /// tarjetas de vidrio.
+    ///
+    /// Layout: barra superior de 32 DIP (Extendido/Compacto, aviso o título compacto,
+    /// Superposición y Métricas). Con la superposición activa se añade debajo una segunda
+    /// fila de 26 DIP con los 4 chips de posición (`OVERLAY_ANCHOR`, extra = índice en
+    /// [`OVERLAY_ANCHORS`]) y el botón de métricas de la superposición
+    /// (`OVERLAY_METRICS_BUTTON`); la rejilla empieza después y hace scroll.
+    /// Regiones: `VIEW_EXTENDED`, `VIEW_COMPACT`, `METRICS_BUTTON`, `OVERLAY_TOGGLE`,
+    /// `OVERLAY_ANCHOR`, `OVERLAY_METRICS_BUTTON`, `METRIC_TOGGLE` y `OVERLAY_METRIC`
+    /// (estas dos con extra = índice en [`METRIC_ORDER`]).
     pub fn draw_embedded(
         &mut self,
         painter: &mut Painter<'_>,
@@ -786,6 +891,86 @@ impl PerformancePanel {
             )?;
         }
 
+        // Fila de configuración de la superposición (solo si está activa): chips de posición
+        // a la izquierda y botón de métricas a la derecha. En embebido va como segunda línea
+        // de 26 DIP bajo la barra superior y empuja la rejilla.
+        let available = metrics_with_data(&self.samples);
+        let mut top_after_bar = bar_y + 32.0;
+        if overlay_on {
+            let row_y = top_after_bar + 6.0;
+            let row_h = if embedded { 26.0 } else { 28.0 };
+            let gap = if embedded { 4.0 } else { 6.0 };
+            let chip_font = if embedded { 10.5 } else { 11.5 };
+            let button_text = tr(
+                "performance.overlay.metrics",
+                "Métricas de la superposición",
+            );
+            let button_w = (painter.measure_text(&button_text, chip_font, 600)
+                + if embedded { 18.0 } else { 24.0 })
+            .min((inner_w * 0.45).max(72.0));
+            let button_rect = Rect::new(margin + inner_w - button_w, row_y, button_w, row_h);
+            let chips_w = (button_rect.x - gap - margin).max(0.0);
+            let chip_w = ((chips_w - gap * 3.0) / 4.0).max(0.0);
+            for (index, anchor) in OVERLAY_ANCHORS.iter().enumerate() {
+                if chip_w < 8.0 {
+                    continue;
+                }
+                let rect = Rect::new(margin + index as f32 * (chip_w + gap), row_y, chip_w, row_h);
+                let active = self.monitor.settings().overlay_anchor == *anchor;
+                let (fill, color) = if active {
+                    (theme.accent, theme.on_accent)
+                } else if embedded {
+                    (theme.glass_strong, theme.muted)
+                } else {
+                    (theme.card, theme.muted)
+                };
+                painter.rounded_rect(rect, row_h / 2.0, fill)?;
+                if !active {
+                    painter.round_rect_stroke(rect, row_h / 2.0, 1.0, theme.border)?;
+                }
+                let label = ellipsize(
+                    painter,
+                    &anchor_label(*anchor),
+                    chip_font,
+                    600,
+                    (rect.w - 8.0).max(0.0),
+                );
+                painter.text(
+                    &label,
+                    rect,
+                    TextStyle::new(chip_font, 600, color, Align::Center),
+                )?;
+                self.hits
+                    .add_painted(painter, OVERLAY_ANCHOR, rect, index as u64);
+            }
+            let (fill, color) = if self.show_overlay_metrics {
+                (theme.accent, theme.on_accent)
+            } else if embedded {
+                (theme.glass_strong, theme.text)
+            } else {
+                (theme.card, theme.text)
+            };
+            painter.rounded_rect(button_rect, row_h / 2.0, fill)?;
+            if !self.show_overlay_metrics {
+                painter.round_rect_stroke(button_rect, row_h / 2.0, 1.0, theme.border)?;
+            }
+            let label = ellipsize(
+                painter,
+                &button_text,
+                chip_font,
+                600,
+                (button_rect.w - 12.0).max(0.0),
+            );
+            painter.text(
+                &label,
+                button_rect,
+                TextStyle::new(chip_font, 600, color, Align::Center),
+            )?;
+            self.hits
+                .add_painted(painter, OVERLAY_METRICS_BUTTON, button_rect, 0);
+            top_after_bar = row_y + row_h;
+        }
+
         // Solo se dibujan las métricas con dato; las demás se listan en el pie.
         let mut shown: Vec<&MetricSample> = Vec::new();
         let mut hidden: Vec<MetricKind> = Vec::new();
@@ -798,7 +983,13 @@ impl PerformancePanel {
         }
         let count = shown.len();
         let show_footer = count > 0 && !hidden.is_empty();
-        let grid_top = if embedded { bar_y + 32.0 + 8.0 } else { 126.0 };
+        let grid_top = if overlay_on {
+            top_after_bar + if embedded { 6.0 } else { 10.0 }
+        } else if embedded {
+            top_after_bar + 8.0
+        } else {
+            126.0
+        };
         let bottom_margin = if embedded { 6.0 } else { 22.0 };
         let footer_h = if show_footer { 18.0 } else { 0.0 };
         let grid_rect = Rect::new(
@@ -906,16 +1097,32 @@ impl PerformancePanel {
             )?;
         }
 
-        // Selector flotante de métricas visibles (se dibuja encima de la rejilla).
-        if self.show_metrics {
+        // Selector flotante de métricas (visibles del panel o de la superposición), encima
+        // de la rejilla. Solo lista las métricas con dato de la última muestra.
+        let overlay_selector = overlay_on && self.show_overlay_metrics;
+        if self.show_metrics || overlay_selector {
+            let metrics_mode = self.show_metrics;
+            let title = if metrics_mode {
+                tr("performance.metrics_title", "Métricas visibles")
+            } else {
+                tr(
+                    "performance.overlay.metrics",
+                    "Métricas de la superposición",
+                )
+            };
             let panel_w = 420.0_f32.min(inner_w);
             let panel_x = margin + inner_w - panel_w;
-            let panel_y = bar_y + 38.0;
+            // Bajo la barra superior; si la fila de superposición está visible, debajo de ella.
+            let panel_y = if overlay_on {
+                top_after_bar + if embedded { 6.0 } else { 8.0 }
+            } else {
+                bar_y + 38.0
+            };
             let header_h = if embedded { 40.0 } else { 56.0 };
             let cell_h = if embedded { 27.0 } else { 36.0 };
             let bottom_pad = if embedded { 8.0 } else { 12.0 };
             let cols = 2usize;
-            let rows = METRIC_ORDER.len().div_ceil(cols);
+            let rows = available.len().div_ceil(cols).max(1);
             let panel_h = header_h + rows as f32 * cell_h + bottom_pad;
             let rect = Rect::new(panel_x, panel_y, panel_w, panel_h);
             if embedded {
@@ -936,7 +1143,7 @@ impl PerformancePanel {
                 painter.rounded_rect(rect, 16.0, theme.card)?;
             }
             painter.text(
-                &tr("performance.metrics_title", "Métricas visibles"),
+                &title,
                 Rect::new(
                     rect.x + 16.0,
                     rect.y + if embedded { 5.0 } else { 10.0 },
@@ -957,47 +1164,72 @@ impl PerformancePanel {
                     TextStyle::new(11.5, 400, theme.muted, Align::Left),
                 )?;
             }
-            let cell_w = (rect.w - 20.0) / cols as f32;
-            for (index, kind) in METRIC_ORDER.iter().enumerate() {
-                let row = index / cols;
-                let col = index % cols;
-                let cell = Rect::new(
-                    rect.x + 10.0 + col as f32 * cell_w,
-                    rect.y + header_h + row as f32 * cell_h,
-                    cell_w,
-                    cell_h,
+            if available.is_empty() {
+                let message = tr(
+                    "performance.no_data",
+                    "Sin datos disponibles en este equipo",
                 );
-                let on = self.monitor.settings().is_visible(*kind);
-                let sw_cell_w = if embedded { 34.0 } else { 40.0 };
-                let label_w = (cell.w - sw_cell_w - 24.0).max(0.0);
-                let label = ellipsize(
-                    painter,
-                    &metric_label(*kind),
-                    if embedded { 11.5 } else { 12.5 },
-                    500,
-                    label_w,
-                );
-                let label_color = if on { theme.text } else { theme.muted };
+                let text = ellipsize(painter, &message, 11.5, 400, (rect.w - 32.0).max(0.0));
                 painter.text(
-                    &label,
-                    Rect::new(cell.x + 4.0, cell.y, label_w, cell.h),
-                    TextStyle::new(
+                    &text,
+                    Rect::new(rect.x + 16.0, rect.y + header_h, rect.w - 32.0, cell_h),
+                    TextStyle::new(11.5, 400, theme.muted, Align::Left),
+                )?;
+            } else {
+                let region = if metrics_mode {
+                    METRIC_TOGGLE
+                } else {
+                    OVERLAY_METRIC
+                };
+                let cell_w = (rect.w - 20.0) / cols as f32;
+                for (slot, kind) in available.iter().enumerate() {
+                    let row = slot / cols;
+                    let col = slot % cols;
+                    let cell = Rect::new(
+                        rect.x + 10.0 + col as f32 * cell_w,
+                        rect.y + header_h + row as f32 * cell_h,
+                        cell_w,
+                        cell_h,
+                    );
+                    let on = if metrics_mode {
+                        self.monitor.settings().is_visible(*kind)
+                    } else {
+                        self.monitor.settings().is_overlay_visible(*kind)
+                    };
+                    let sw_cell_w = if embedded { 34.0 } else { 40.0 };
+                    let label_w = (cell.w - sw_cell_w - 24.0).max(0.0);
+                    let label = ellipsize(
+                        painter,
+                        &metric_label(*kind),
                         if embedded { 11.5 } else { 12.5 },
                         500,
-                        label_color,
-                        Align::Left,
-                    ),
-                )?;
-                let sw_h = if embedded { 18.0 } else { 22.0 };
-                let switch_rect = Rect::new(
-                    cell.x + cell.w - sw_cell_w - 8.0,
-                    cell.y + (cell.h - sw_h) / 2.0,
-                    sw_cell_w,
-                    sw_h,
-                );
-                widgets::switch(painter, theme, METRIC_TOGGLE, switch_rect, on)?;
-                self.hits
-                    .add_painted(painter, METRIC_TOGGLE, cell, index as u64);
+                        label_w,
+                    );
+                    let label_color = if on { theme.text } else { theme.muted };
+                    painter.text(
+                        &label,
+                        Rect::new(cell.x + 4.0, cell.y, label_w, cell.h),
+                        TextStyle::new(
+                            if embedded { 11.5 } else { 12.5 },
+                            500,
+                            label_color,
+                            Align::Left,
+                        ),
+                    )?;
+                    let sw_h = if embedded { 18.0 } else { 22.0 };
+                    let switch_rect = Rect::new(
+                        cell.x + cell.w - sw_cell_w - 8.0,
+                        cell.y + (cell.h - sw_h) / 2.0,
+                        sw_cell_w,
+                        sw_h,
+                    );
+                    widgets::switch(painter, theme, region, switch_rect, on)?;
+                    let index = METRIC_ORDER
+                        .iter()
+                        .position(|item| item == kind)
+                        .unwrap_or(0) as u64;
+                    self.hits.add_painted(painter, region, cell, index);
+                }
             }
         }
         Ok(())
@@ -1091,8 +1323,8 @@ mod tests {
         );
         let saved = PerformanceSettings::load(&path);
         assert_eq!(saved.visible, panel.settings().visible);
+        assert!(!saved.is_visible(MetricKind::GpuUsage));
         let text = fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("gpu_usage"));
         assert!(text.contains("ram_usage"));
 
         // Volver a mostrarla la devuelve en su posición canónica.
@@ -1151,6 +1383,134 @@ mod tests {
         panel.click(20.0, 20.0);
         assert!(!panel.overlay_enabled());
         assert!(!PerformanceSettings::load(&path).overlay);
+    }
+
+    #[test]
+    fn anclajes_de_la_superposicion_en_orden() {
+        assert_eq!(
+            OVERLAY_ANCHORS,
+            [
+                OverlayAnchor::TopCenter,
+                OverlayAnchor::TopRight,
+                OverlayAnchor::BottomRight,
+                OverlayAnchor::BottomLeft,
+            ]
+        );
+        let path = temp_file("anclajes");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
+        let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
+        for (index, anchor) in OVERLAY_ANCHORS.iter().enumerate() {
+            panel.hits.add(
+                OVERLAY_ANCHOR,
+                Rect::new(10.0, 10.0, 100.0, 26.0),
+                index as u64,
+            );
+            assert_eq!(panel.click(20.0, 20.0), None);
+            assert_eq!(panel.overlay_anchor(), *anchor, "indice {index}");
+            assert_eq!(PerformanceSettings::load(&path).overlay_anchor, *anchor);
+        }
+        // Indice fuera de rango: no toca el anclaje actual.
+        panel
+            .hits
+            .add(OVERLAY_ANCHOR, Rect::new(10.0, 10.0, 100.0, 26.0), 9);
+        panel.click(20.0, 20.0);
+        assert_eq!(panel.overlay_anchor(), OverlayAnchor::BottomLeft);
+    }
+
+    #[test]
+    fn metricas_de_superposicion_por_clic_y_persistencia() {
+        let path = temp_file("overlay-metricas");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
+        let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
+        assert_eq!(panel.overlay_visible(), METRIC_ORDER.as_slice());
+
+        // Sin superposición activa el botón no despliega el selector.
+        panel.hits.add(
+            OVERLAY_METRICS_BUTTON,
+            Rect::new(10.0, 10.0, 120.0, 26.0),
+            0,
+        );
+        panel.click(20.0, 20.0);
+        assert!(!panel.show_overlay_metrics());
+
+        // Con la superposición activa abre el selector y cierra el de métricas.
+        panel.set_overlay(true);
+        panel
+            .hits
+            .add(METRICS_BUTTON, Rect::new(10.0, 10.0, 100.0, 32.0), 0);
+        panel.click(20.0, 20.0);
+        assert!(panel.show_metrics());
+        panel.hits.add(
+            OVERLAY_METRICS_BUTTON,
+            Rect::new(10.0, 10.0, 120.0, 26.0),
+            0,
+        );
+        panel.click(20.0, 20.0);
+        assert!(panel.show_overlay_metrics());
+        assert!(!panel.show_metrics());
+        assert_eq!(panel.overlay_visible(), METRIC_ORDER.as_slice());
+
+        // El aspa de una métrica usa el índice de METRIC_ORDER y persiste.
+        let ram_index = METRIC_ORDER
+            .iter()
+            .position(|kind| *kind == MetricKind::RamUsage)
+            .unwrap() as u64;
+        panel.hits.add(
+            OVERLAY_METRIC,
+            Rect::new(10.0, 40.0, 200.0, 26.0),
+            ram_index,
+        );
+        panel.click(20.0, 50.0);
+        assert!(!panel.overlay_visible().contains(&MetricKind::RamUsage));
+        assert!(!panel.settings().is_overlay_visible(MetricKind::RamUsage));
+        assert!(!PerformanceSettings::load(&path).is_overlay_visible(MetricKind::RamUsage));
+        assert!(
+            panel.show_overlay_metrics(),
+            "el selector sigue abierto tras alternar"
+        );
+
+        // Un clic fuera cierra los selectores sin tocar los ajustes.
+        assert_eq!(panel.click(500.0, 500.0), None);
+        assert!(!panel.show_overlay_metrics());
+
+        // Volver a activarla la reinserta en orden canónico.
+        panel.toggle_overlay_metric(MetricKind::RamUsage);
+        assert_eq!(panel.overlay_visible(), METRIC_ORDER.as_slice());
+        assert!(PerformanceSettings::load(&path).is_overlay_visible(MetricKind::RamUsage));
+
+        // Apagar la superposición cierra su selector.
+        panel.hits.add(
+            OVERLAY_METRICS_BUTTON,
+            Rect::new(10.0, 10.0, 120.0, 26.0),
+            0,
+        );
+        panel.click(20.0, 20.0);
+        assert!(panel.show_overlay_metrics());
+        panel.set_overlay(false);
+        assert!(!panel.show_overlay_metrics());
+    }
+
+    #[test]
+    fn metricas_con_dato_para_los_selectores() {
+        let samples = vec![
+            MetricSample::new(MetricKind::CpuUsage, Some(42.0), "%"),
+            MetricSample::new(MetricKind::CpuTemperature, None, "°C"),
+            MetricSample::new(MetricKind::GpuUsage, Some(10.0), "%"),
+            MetricSample::new(MetricKind::GpuPower, Some(f32::NAN), "W"),
+            MetricSample::new(MetricKind::RamUsage, Some(50.0), "%"),
+            MetricSample::new(MetricKind::VramUsage, Some(f32::INFINITY), "%"),
+        ];
+        assert_eq!(
+            metrics_with_data(&samples),
+            vec![
+                MetricKind::CpuUsage,
+                MetricKind::GpuUsage,
+                MetricKind::RamUsage
+            ]
+        );
+        assert!(metrics_with_data(&[]).is_empty());
     }
 
     #[test]

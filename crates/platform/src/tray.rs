@@ -7,12 +7,13 @@ use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDI_APPLICATION, LoadIconW,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, RegisterWindowMessageW, SetForegroundWindow,
-    TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP,
-    WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
 };
 use windows::core::{HSTRING, w};
+
+use crate::icons;
 
 /// Mensaje que recibe la ventana dueña por eventos del icono (lparam = evento del ratón).
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
@@ -89,7 +90,7 @@ impl Tray {
             let mut data = self.data();
             data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
             data.uCallbackMessage = WM_APP_TRAY;
-            data.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+            data.hIcon = icons::app_icon().unwrap_or_default();
             let tooltip: Vec<u16> = "DUX".encode_utf16().collect();
             data.szTip[..tooltip.len()].copy_from_slice(&tooltip);
             let _ = Shell_NotifyIconW(NIM_ADD, &data);

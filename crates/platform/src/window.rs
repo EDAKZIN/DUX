@@ -37,6 +37,7 @@ use windows::core::{Interface, PCWSTR, Result, w};
 
 use crate::appearance;
 use crate::gfx::{Device, Surface};
+use crate::icons;
 use crate::overlay::WM_APP_PANEL;
 
 const CLASS_NAME: PCWSTR = w!("DUX.Panel");
@@ -125,11 +126,14 @@ impl Panel {
     ) -> Result<Self> {
         unsafe {
             let instance = GetModuleHandleW(None)?;
+            let icon = icons::app_icon().unwrap_or_default();
             let class = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wndproc),
                 hInstance: instance.into(),
+                hIcon: icon,
+                hIconSm: icon,
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
                 lpszClassName: CLASS_NAME,
                 ..Default::default()

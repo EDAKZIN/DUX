@@ -49,7 +49,7 @@ use dux_taskmanager::TaskManagerPanel;
 use dux_todo::{TodoPanel, TodoStore};
 use dux_tools::ToolRegistry;
 use dux_ui::pill::{self, Content, Shape, ShellView, TABS, Tab, TabId, TaskItem, Texts, View};
-use dux_ui::{HitMap, Theme};
+use dux_ui::{HitMap, Rect, Theme, widgets};
 use tools_panel::{ToolsAction, ToolsPanel};
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -60,8 +60,9 @@ const TIMER_CONFIG: usize = 4;
 const TIMER_FOREGROUND: usize = 5;
 const TIMER_PULSE: usize = 6;
 const TIMER_MODULE: usize = 7;
-const TIMER_TASKMANAGER: usize = 8;
 const TIMER_HUD: usize = 9;
+const TIMER_TITLE: usize = 10;
+const TIMER_BLINK: usize = 11;
 const SMOKE_MS: u32 = 1000;
 const CONFIG_POLL_MS: u32 = 1000;
 /// Espera entre lecturas de presencia para exigir dos iguales y evitar parpadeos.
@@ -72,12 +73,63 @@ const PULSE_PERIOD_MS: u64 = 1600;
 const TOAST_MS: u64 = 4000;
 const DEMO_STEPS: u32 = 24;
 const SETTINGS_SIZE: (f32, f32) = dux_settings::SIZE;
-/// Tamano de la ventana del Administrador de tareas (unica ventana de modulo).
-const TASKMANAGER_SIZE: (f32, f32) = (820.0, 560.0);
+/// Duracion y paso de la animacion del titulo del apartado activo.
+const TITLE_ANIM_MS: u64 = 170;
+const TITLE_TICK_MS: u32 = 16;
+/// Periodo del parpadeo del caret.
+const BLINK_MS: u32 = 530;
+/// Cadencia fluida de Musica y cadencia normal del resto de paneles.
+const MUSIC_TICK_MS: u32 = 100;
+const MODULE_TICK_MS: u32 = 1000;
+/// Conmutador Resumen/Procesos dentro de la pestana Rendimiento.
+const PERF_SUB_OVERVIEW: &str = "perf.sub.overview";
+const PERF_SUB_PROCESSES: &str = "perf.sub.processes";
+const PERF_SEG_H: f32 = 26.0;
+const PERF_SEG_W: f32 = 210.0;
+const PERF_CONTENT_Y: f32 = 30.0;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_C: u32 = 0x43;
 const VK_V: u32 = 0x56;
 const HUD_REFRESH_MS: u32 = 1000;
+
+/// Subvista activa de la pestana Rendimiento.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PerfSection {
+    #[default]
+    Overview,
+    Processes,
+}
+
+/// Decide si la isla abierta debe colapsarse al pasar el primer plano a otra app.
+fn should_auto_collapse(
+    expanded: bool,
+    typing: bool,
+    owns_focus: bool,
+    foreground_is_ours: bool,
+) -> bool {
+    expanded && !typing && !owns_focus && !foreground_is_ours
+}
+
+/// Progreso 0..=1 de la animacion del titulo con ease-out cubico.
+fn title_progress(elapsed_ms: u64) -> f32 {
+    let t = (elapsed_ms as f32 / TITLE_ANIM_MS as f32).clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// Subvista que corresponde a la region pulsada del conmutador de Rendimiento.
+fn perf_section_for(id: &str) -> Option<PerfSection> {
+    match id {
+        PERF_SUB_OVERVIEW => Some(PerfSection::Overview),
+        PERF_SUB_PROCESSES => Some(PerfSection::Processes),
+        _ => None,
+    }
+}
+
+/// Rect del conmutador Resumen/Procesos en coordenadas del area de contenido.
+fn perf_segmented_rect(width: f32) -> Rect {
+    let w = PERF_SEG_W.min((width - 28.0).max(0.0));
+    Rect::new(14.0, 0.0, w, PERF_SEG_H)
+}
 
 /// Comandos del menú contextual.
 const CMD_SETTINGS: u32 = 1;
@@ -95,12 +147,6 @@ struct SettingsWindow {
     panel: Panel,
     view: SettingsView,
     hits: HitMap,
-}
-
-/// Ventana del Administrador de tareas (unico modulo que sigue en ventana aparte).
-struct TaskManagerWindow {
-    panel: Panel,
-    view: TaskManagerPanel,
 }
 
 /// Resultado del analisis de un enlace de descarga.
@@ -307,6 +353,18 @@ impl Module {
         matches!(self, Module::Music(_))
     }
 
+    fn set_blink(&mut self, on: bool) {
+        match self {
+            Module::Tools(panel) => panel.set_blink(on),
+            Module::Notes(panel) => panel.set_blink(on),
+            Module::Todo(panel) => panel.set_blink(on),
+            Module::Calendar(panel) => panel.set_blink(on),
+            Module::Search(panel) => panel.set_blink(on),
+            Module::Downloads(panel) => panel.set_blink(on),
+            _ => {}
+        }
+    }
+
     fn mouse_move(&mut self, x: f32, y: f32) {
         if let Module::Tools(panel) = self {
             panel.mouse_move(x, y);
@@ -447,7 +505,13 @@ struct App {
     toast: Option<Toast>,
     pulse_on: bool,
     settings: Option<SettingsWindow>,
-    taskmanager: Option<TaskManagerWindow>,
+    taskmanager: Option<TaskManagerPanel>,
+    perf_section: PerfSection,
+    title_anim: f32,
+    title_anim_start: Option<Instant>,
+    blink_on: bool,
+    blink_armed: bool,
+    module_timer: Option<u32>,
     hud: Option<Hud>,
     tabs: Vec<Option<Module>>,
     probe_result: Arc<Mutex<Option<ProbeOutcome>>>,
@@ -496,6 +560,12 @@ impl App {
             pulse_on: false,
             settings: None,
             taskmanager: None,
+            perf_section: PerfSection::Overview,
+            title_anim: 1.0,
+            title_anim_start: None,
+            blink_on: true,
+            blink_armed: false,
+            module_timer: None,
             hud: None,
             tabs: (0..TABS.len()).map(|_| None).collect(),
             probe_result: Arc::new(Mutex::new(None)),
@@ -563,11 +633,13 @@ impl App {
             Event::ContextMenu | Event::TrayMenu => self.open_menu(overlay)?,
             Event::TaskbarCreated => self.tray.readd(),
             Event::ForegroundChanged => {
-                // No se aplica en caliente: se espera a que la secuencia se asiente.
+                // Si otra app toma el primer plano, se colapsa sin esperar al asentamiento.
+                self.auto_collapse_if_needed(overlay)?;
                 overlay.set_timer(TIMER_FOREGROUND, FOREGROUND_SETTLE_MS);
             }
             Event::Timer(TIMER_FOREGROUND) => {
                 overlay.clear_timer(TIMER_FOREGROUND);
+                self.auto_collapse_if_needed(overlay)?;
                 let scale = overlay.scale();
                 let blocked = self.expanded || overlay.owns_focus();
                 let reading = self.screen_presence(scale);
@@ -608,22 +680,43 @@ impl App {
                 overlay.clear_timer(TIMER_SMOKE);
                 overlay.close();
             }
-            Event::Timer(TIMER_MODULE) => {
-                overlay.clear_timer(TIMER_MODULE);
-                let mut keep = false;
-                if self.expanded
-                    && !matches!(self.active, TabId::Home | TabId::Running)
-                    && let Some(slot) = tab_index(self.active)
-                        .and_then(|index| self.tabs.get_mut(index))
-                        .and_then(|slot| slot.as_mut())
-                {
-                    keep = slot.wants_ticks() || slot.is_music();
-                    if keep {
-                        slot.tick();
+            Event::Timer(TIMER_TITLE) => {
+                overlay.clear_timer(TIMER_TITLE);
+                match self.title_anim_start {
+                    Some(start) => {
+                        self.title_anim = title_progress(start.elapsed().as_millis() as u64);
+                        if self.title_anim >= 1.0 {
+                            self.title_anim = 1.0;
+                            self.title_anim_start = None;
+                        } else {
+                            overlay.set_timer(TIMER_TITLE, TITLE_TICK_MS);
+                        }
+                    }
+                    None => self.title_anim = 1.0,
+                }
+                if self.presence != Presence::Hidden {
+                    self.render(overlay)?;
+                }
+            }
+            Event::Timer(TIMER_BLINK) => {
+                if !self.blink_armed {
+                    self.blink_on = true;
+                    self.set_active_blink(true);
+                    overlay.clear_timer(TIMER_BLINK);
+                } else {
+                    self.blink_on = !self.blink_on;
+                    self.set_active_blink(self.blink_on);
+                    if self.presence != Presence::Hidden {
+                        self.render(overlay)?;
                     }
                 }
-                if keep {
+            }
+            Event::Timer(TIMER_MODULE) => {
+                let ticked = self.tick_active_module();
+                if ticked && self.presence != Presence::Hidden {
                     self.render(overlay)?;
+                } else {
+                    self.arm_module_timer(overlay);
                 }
             }
             Event::Timer(TIMER_HUD) => {
@@ -634,16 +727,6 @@ impl App {
                     if self.expanded && self.active == TabId::Performance {
                         self.render(overlay)?;
                     }
-                }
-            }
-            Event::Timer(TIMER_TASKMANAGER) => {
-                overlay.clear_timer(TIMER_TASKMANAGER);
-                if self.taskmanager.is_some() {
-                    if let Some(win) = &mut self.taskmanager {
-                        win.view.tick();
-                    }
-                    self.paint_taskmanager()?;
-                    overlay.set_timer(TIMER_TASKMANAGER, 1000);
                 }
             }
             Event::Timer(_) => {}
@@ -769,12 +852,27 @@ impl App {
         true
     }
 
+    /// Indica si el modulo visible en la pestana activa tiene un campo de texto enfocado.
+    fn active_is_typing(&self) -> bool {
+        if self.active == TabId::Performance && self.perf_section == PerfSection::Processes {
+            return self
+                .taskmanager
+                .as_ref()
+                .is_some_and(|panel| panel.is_typing());
+        }
+        self.active_module()
+            .is_some_and(|module| module.is_typing())
+    }
+
+    fn ensure_processes(&mut self) {
+        if self.taskmanager.is_none() {
+            self.taskmanager = Some(TaskManagerPanel::new());
+        }
+    }
+
     /// Ajusta el foco de teclado del overlay al campo activo de la pestana.
     fn sync_island_focus(&self, overlay: &Overlay) {
-        let typing = self.expanded
-            && self
-                .active_module()
-                .is_some_and(|module| module.is_typing());
+        let typing = self.expanded && self.active_is_typing();
         if typing {
             if !overlay.owns_focus() {
                 overlay.take_focus();
@@ -782,6 +880,60 @@ impl App {
         } else if overlay.owns_focus() {
             overlay.give_back();
         }
+    }
+
+    /// Propaga el estado del caret al control visible de la pestana activa.
+    fn set_active_blink(&mut self, on: bool) {
+        if self.active == TabId::Performance && self.perf_section == PerfSection::Processes {
+            return;
+        }
+        if let Some(module) = self.module_mut(self.active) {
+            module.set_blink(on);
+        }
+    }
+
+    /// Arranca o detiene el parpadeo del caret segun haya un campo escribiendo.
+    fn sync_blink(&mut self, overlay: &Overlay) {
+        let typing = self.expanded && self.active_is_typing();
+        if typing {
+            if !self.blink_armed {
+                self.blink_armed = true;
+                self.blink_on = true;
+                self.set_active_blink(true);
+                overlay.set_timer(TIMER_BLINK, BLINK_MS);
+            }
+        } else if self.blink_armed {
+            self.blink_armed = false;
+            overlay.clear_timer(TIMER_BLINK);
+            if !self.blink_on {
+                self.blink_on = true;
+                self.set_active_blink(true);
+            }
+        }
+    }
+
+    /// Reinicia la animacion de entrada del titulo del apartado activo.
+    fn animate_title(&mut self, overlay: &Overlay) {
+        self.title_anim = 0.0;
+        self.title_anim_start = Some(Instant::now());
+        overlay.set_timer(TIMER_TITLE, TITLE_TICK_MS);
+    }
+
+    /// Colapsa la isla si el primer plano paso a otra app y no se esta escribiendo.
+    fn auto_collapse_if_needed(&mut self, overlay: &mut Overlay) -> AnyResult<bool> {
+        if !should_auto_collapse(
+            self.expanded,
+            self.active_is_typing(),
+            overlay.owns_focus(),
+            foreground::foreground_is_ours(),
+        ) {
+            return Ok(false);
+        }
+        self.expanded = false;
+        self.hover_tab = None;
+        self.shape = self.rest_shape();
+        self.render(overlay)?;
+        Ok(true)
     }
 
     fn expand(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
@@ -799,6 +951,9 @@ impl App {
     fn collapse(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
         self.expanded = false;
         self.hover_tab = None;
+        self.title_anim = 1.0;
+        self.title_anim_start = None;
+        overlay.clear_timer(TIMER_TITLE);
         self.shape = self.rest_shape();
         if overlay.owns_focus() {
             overlay.give_back();
@@ -815,6 +970,7 @@ impl App {
         }
         self.active = tab;
         self.hover_tab = None;
+        self.animate_title(overlay);
         if self.expanded {
             self.shape = Shape::for_tab(tab);
         }
@@ -839,6 +995,10 @@ impl App {
         let Some(region) = hit else {
             return self.route_module_click(overlay, x, y);
         };
+        if let Some(section) = perf_section_for(region.id) {
+            self.set_perf_section(overlay, section)?;
+            return Ok(());
+        }
         match region.id {
             pill::TAB => {
                 if let Some(tab) = TABS.get(region.extra as usize).copied() {
@@ -861,14 +1021,42 @@ impl App {
         Ok(())
     }
 
+    /// Cambia la subvista de Rendimiento y refresca el foco y los temporizadores.
+    fn set_perf_section(&mut self, overlay: &mut Overlay, section: PerfSection) -> AnyResult<()> {
+        if self.active != TabId::Performance || self.perf_section == section {
+            return Ok(());
+        }
+        self.perf_section = section;
+        if section == PerfSection::Processes {
+            self.ensure_processes();
+        }
+        self.render(overlay)?;
+        self.sync_island_focus(overlay);
+        Ok(())
+    }
+
     /// Enruta un clic al panel activo usando coordenadas locales del area de contenido.
     fn route_module_click(&mut self, overlay: &mut Overlay, x: f32, y: f32) -> AnyResult<()> {
         if matches!(self.active, TabId::Home | TabId::Running) {
             return Ok(());
         }
-        let action = self
-            .module_mut(self.active)
-            .and_then(|module| module.click(x - 16.0, y - 44.0));
+        let (rel_x, rel_y) = (x - pill::CONTENT_X, y - pill::CONTENT_Y);
+        let action = if self.active == TabId::Performance {
+            let sub_y = rel_y - PERF_CONTENT_Y;
+            match self.perf_section {
+                PerfSection::Overview => self
+                    .module_mut(TabId::Performance)
+                    .and_then(|module| module.click(rel_x, sub_y)),
+                PerfSection::Processes => self
+                    .taskmanager
+                    .as_mut()
+                    .and_then(|panel| panel.click(rel_x, sub_y))
+                    .map(taskmanager_action),
+            }
+        } else {
+            self.module_mut(self.active)
+                .and_then(|module| module.click(rel_x, rel_y))
+        };
         self.sync_island_focus(overlay);
         self.handle_action(overlay, action)?;
         self.after_module_interaction(overlay)?;
@@ -895,26 +1083,43 @@ impl App {
         if matches!(self.active, TabId::Home | TabId::Running) {
             return Ok(());
         }
+        let processes =
+            self.active == TabId::Performance && self.perf_section == PerfSection::Processes;
         if ctrl && vk == VK_C {
-            if let Some(text) = self.active_module().and_then(|module| module.copy()) {
+            let text = if processes {
+                self.taskmanager.as_ref().and_then(|panel| panel.copy())
+            } else {
+                self.active_module().and_then(|module| module.copy())
+            };
+            if let Some(text) = text {
                 clipboard::set_text(&text);
             }
             return Ok(());
         }
         if ctrl && vk == VK_V {
             if let Some(text) = clipboard::get_text() {
-                let changed = self
-                    .module_mut(self.active)
-                    .is_some_and(|module| module.paste(&text));
+                let changed = if processes {
+                    self.taskmanager
+                        .as_mut()
+                        .is_some_and(|panel| panel.paste(&text))
+                } else {
+                    self.module_mut(self.active)
+                        .is_some_and(|module| module.paste(&text))
+                };
                 if changed {
                     self.render(overlay)?;
                 }
             }
             return Ok(());
         }
-        let consumed = self
-            .module_mut(self.active)
-            .is_some_and(|module| module.key(vk, ctrl, shift));
+        let consumed = if processes {
+            self.taskmanager
+                .as_mut()
+                .is_some_and(|panel| panel.key(vk, ctrl, shift))
+        } else {
+            self.module_mut(self.active)
+                .is_some_and(|module| module.key(vk, ctrl, shift))
+        };
         if vk == VK_ESCAPE && !consumed {
             self.collapse(overlay)?;
             return Ok(());
@@ -939,15 +1144,21 @@ impl App {
         if matches!(self.active, TabId::Home | TabId::Running) {
             return Ok(());
         }
-        let changed = self
-            .module_mut(self.active)
-            .is_some_and(|module| module.char_input(ch));
+        if self.active == TabId::Performance && self.perf_section == PerfSection::Processes {
+            if let Some(panel) = self.taskmanager.as_mut() {
+                panel.char_input(ch);
+            }
+            self.render(overlay)?;
+            return Ok(());
+        }
+        if let Some(module) = self.module_mut(self.active) {
+            module.char_input(ch);
+        }
         let action = self
             .module_mut(self.active)
             .and_then(|module| module.take_action());
         self.handle_action(overlay, action)?;
         self.render(overlay)?;
-        let _ = changed;
         Ok(())
     }
 
@@ -955,7 +1166,7 @@ impl App {
         if !self.expanded {
             return Ok(());
         }
-        let over_header = self.pointer.is_some_and(|(_, y)| y < 44.0);
+        let over_header = self.pointer.is_some_and(|(_, y)| y < pill::CONTENT_Y);
         if over_header {
             let Some(index) = tab_index(self.active) else {
                 return Ok(());
@@ -970,9 +1181,15 @@ impl App {
             self.select_tab(overlay, next)?;
             return Ok(());
         }
-        let changed = self
-            .module_mut(self.active)
-            .is_some_and(|module| module.wheel(delta));
+        let changed =
+            if self.active == TabId::Performance && self.perf_section == PerfSection::Processes {
+                self.taskmanager
+                    .as_mut()
+                    .is_some_and(|panel| panel.wheel(delta))
+            } else {
+                self.module_mut(self.active)
+                    .is_some_and(|module| module.wheel(delta))
+            };
         if changed {
             self.render(overlay)?;
         }
@@ -993,10 +1210,17 @@ impl App {
             self.hover_tab = new_hover;
             self.render(overlay)?;
         }
-        if !matches!(self.active, TabId::Home | TabId::Running)
-            && let Some(module) = self.module_mut(self.active)
-        {
-            module.mouse_move(x - 16.0, y - 44.0);
+        if !matches!(self.active, TabId::Home | TabId::Running) {
+            let (rel_x, rel_y) = (x - pill::CONTENT_X, y - pill::CONTENT_Y);
+            if self.active == TabId::Performance {
+                if self.perf_section == PerfSection::Processes
+                    && let Some(panel) = self.taskmanager.as_mut()
+                {
+                    panel.mouse_move(rel_x, rel_y - PERF_CONTENT_Y);
+                }
+            } else if let Some(module) = self.module_mut(self.active) {
+                module.mouse_move(rel_x, rel_y);
+            }
         }
         Ok(())
     }
@@ -1028,6 +1252,8 @@ impl App {
             if overlay.is_visible() {
                 overlay.set_visible(false);
             }
+            self.arm_module_timer(overlay);
+            self.sync_blink(overlay);
             self.sync_hud(false)?;
             self.arm_hud_timer(overlay);
             return Ok(());
@@ -1035,6 +1261,12 @@ impl App {
         if self.expanded && !matches!(self.active, TabId::Home | TabId::Running) {
             let active = self.active;
             self.ensure_module(overlay, active);
+        }
+        if self.expanded
+            && self.active == TabId::Performance
+            && self.perf_section == PerfSection::Processes
+        {
+            self.ensure_processes();
         }
         overlay
             .set_size(self.shape.width, self.shape.height)
@@ -1096,13 +1328,23 @@ impl App {
         let theme = self.theme;
         let shape = self.shape;
         let hover = if expanded { self.hover_tab } else { None };
-        let tooltip_text = hover.map(tab_title);
+        let title_text = tab_title(active);
+        let title_anim = self.title_anim;
+        let perf_section = self.perf_section;
+        let overview_label = i18n::t("performance.section.overview");
+        let processes_label = i18n::t("performance.section.processes");
         let content_theme = theme.with_accent(active.accent(theme.is_light));
         let module = if expanded && !matches!(active, TabId::Home | TabId::Running) {
             tab_index(active).and_then(|index| self.tabs[index].as_mut())
         } else {
             None
         };
+        let taskmanager =
+            if expanded && active == TabId::Performance && perf_section == PerfSection::Processes {
+                self.taskmanager.as_mut()
+            } else {
+                None
+            };
         let hits = dux_ui::paint(
             overlay.surface(),
             overlay.dwrite(),
@@ -1119,7 +1361,8 @@ impl App {
                 let shell = ShellView {
                     active,
                     hover,
-                    tooltip: tooltip_text.as_deref(),
+                    title: &title_text,
+                    title_anim,
                 };
                 let area = pill::draw_shell(painter, &theme, shape, &shell)?;
                 if area.w <= 0.0 || area.h <= 0.0 {
@@ -1130,6 +1373,33 @@ impl App {
                     TabId::Home => pill::draw_home(painter, &theme, (area.w, area.h), &home_view),
                     TabId::Running => {
                         pill::draw_running(painter, &theme, (area.w, area.h), &running_view)
+                    }
+                    TabId::Performance => {
+                        let seg = perf_segmented_rect(area.w);
+                        widgets::segmented(
+                            painter,
+                            &theme,
+                            PERF_SUB_OVERVIEW,
+                            &[PERF_SUB_OVERVIEW, PERF_SUB_PROCESSES],
+                            seg,
+                            &[overview_label.as_str(), processes_label.as_str()],
+                            usize::from(perf_section == PerfSection::Processes),
+                        )?;
+                        let sub_size = (area.w, (area.h - PERF_CONTENT_Y).max(0.0));
+                        painter.with_translate(0.0, PERF_CONTENT_Y, |painter| match perf_section {
+                            PerfSection::Overview => match module {
+                                Some(Module::Performance(panel)) => {
+                                    panel.draw_embedded(painter, &content_theme, sub_size)
+                                }
+                                _ => Ok(()),
+                            },
+                            PerfSection::Processes => match taskmanager {
+                                Some(panel) => {
+                                    panel.draw_embedded(painter, &content_theme, sub_size)
+                                }
+                                None => Ok(()),
+                            },
+                        })
                     }
                     _ => match module {
                         Some(module) => {
@@ -1147,6 +1417,7 @@ impl App {
         self.arm_module_timer(overlay);
         self.sync_hud(false)?;
         self.arm_hud_timer(overlay);
+        self.sync_blink(overlay);
         Ok(())
     }
 
@@ -1275,14 +1546,8 @@ impl App {
             win.view.set_config(&config);
             win.panel.set_title(&i18n::t("settings.title"));
         }
-        if let Some(win) = self.taskmanager.as_mut() {
-            win.panel.set_title(&i18n::t("taskmanager.title"));
-        }
         if self.settings.is_some() {
             self.paint_settings()?;
-        }
-        if self.taskmanager.is_some() {
-            self.paint_taskmanager()?;
         }
         let next = self.screen_presence(overlay.scale());
         if self.expanded || overlay.owns_focus() {
@@ -1305,11 +1570,7 @@ impl App {
         if let Some(win) = &self.settings {
             win.panel.set_dark_title(!theme.is_light);
         }
-        if let Some(win) = &self.taskmanager {
-            win.panel.set_dark_title(!theme.is_light);
-        }
         self.paint_settings()?;
-        self.paint_taskmanager()?;
         self.sync_hud(false)?;
         if self.presence != Presence::Hidden {
             self.render(overlay)?;
@@ -1336,9 +1597,11 @@ impl App {
                 self.settings = None;
                 self.taskmanager = None;
                 self.tools_task = None;
+                self.module_timer = None;
                 overlay.clear_timer(TIMER_MODULE);
-                overlay.clear_timer(TIMER_TASKMANAGER);
                 overlay.clear_timer(TIMER_HUD);
+                overlay.clear_timer(TIMER_TITLE);
+                overlay.clear_timer(TIMER_BLINK);
                 self.tasks.cancel_all();
                 overlay.close();
             }
@@ -1405,62 +1668,8 @@ impl App {
         Ok(())
     }
 
-    fn open_taskmanager(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
-        if let Some(win) = &self.taskmanager {
-            win.panel.focus();
-            return Ok(());
-        }
-        if overlay.owns_focus() {
-            overlay.give_back();
-        }
-        let title = i18n::t("taskmanager.title");
-        match Panel::create(
-            Arc::clone(&self.device),
-            overlay.hwnd(),
-            &title,
-            TASKMANAGER_SIZE.0,
-            TASKMANAGER_SIZE.1,
-        ) {
-            Ok(panel) => {
-                panel.set_dark_title(!self.theme.is_light);
-                self.taskmanager = Some(TaskManagerWindow {
-                    panel,
-                    view: TaskManagerPanel::new(),
-                });
-                self.paint_taskmanager()?;
-                if let Some(win) = &self.taskmanager {
-                    win.panel.focus();
-                }
-                overlay.set_timer(TIMER_TASKMANAGER, 1000);
-            }
-            Err(error) => logging::warn(&format!("no se pudo abrir {title}: {error}")),
-        }
-        Ok(())
-    }
-
-    fn paint_taskmanager(&mut self) -> AnyResult<()> {
-        let device = Arc::clone(&self.device);
-        let theme = self.theme;
-        let Some(win) = self.taskmanager.as_mut() else {
-            return Ok(());
-        };
-        win.panel
-            .sync_size()
-            .map_err(|e| format!("tamaño del administrador de tareas: {e}"))?;
-        let size = win.panel.size_dip();
-        dux_ui::paint(
-            win.panel.surface(),
-            device.dwrite(),
-            win.panel.scale(),
-            |painter| win.view.draw(painter, &theme, size),
-        )
-        .map_err(|e| format!("dibujo del administrador de tareas: {e}"))?;
-        Ok(())
-    }
-
     fn handle_panel_events(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
         self.handle_settings_events(overlay)?;
-        self.handle_taskmanager_events(overlay)?;
         Ok(())
     }
 
@@ -1534,72 +1743,6 @@ impl App {
         Ok(())
     }
 
-    fn handle_taskmanager_events(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
-        let events = match &self.taskmanager {
-            Some(win) => win.panel.drain_events(),
-            None => return Ok(()),
-        };
-        if events.is_empty() {
-            return Ok(());
-        }
-        let mut repaint = false;
-        for event in events {
-            if self.taskmanager.is_none() {
-                break;
-            }
-            match event {
-                PanelEvent::Paint | PanelEvent::DpiChanged => repaint = true,
-                PanelEvent::ThemeChanged => self.retheme(overlay)?,
-                PanelEvent::CloseRequested | PanelEvent::Escape => {
-                    self.taskmanager = None;
-                    overlay.clear_timer(TIMER_TASKMANAGER);
-                    return Ok(());
-                }
-                PanelEvent::Click { x, y } => {
-                    if let Some(win) = &mut self.taskmanager {
-                        win.view.click(x, y);
-                    }
-                    repaint = true;
-                }
-                PanelEvent::MouseMove { .. } => {}
-                PanelEvent::Wheel { delta } => {
-                    if let Some(win) = &mut self.taskmanager {
-                        win.view.wheel(delta);
-                    }
-                    repaint = true;
-                }
-                PanelEvent::Key { vk, ctrl, shift } => {
-                    if ctrl && vk == VK_C {
-                        if let Some(text) =
-                            self.taskmanager.as_ref().and_then(|win| win.view.copy())
-                        {
-                            clipboard::set_text(&text);
-                        }
-                    } else if ctrl && vk == VK_V {
-                        if let Some(text) = clipboard::get_text()
-                            && let Some(win) = &mut self.taskmanager
-                        {
-                            win.view.paste(&text);
-                        }
-                    } else if let Some(win) = &mut self.taskmanager {
-                        win.view.key(vk, ctrl, shift);
-                    }
-                    repaint = true;
-                }
-                PanelEvent::Char(ch) => {
-                    if let Some(win) = &mut self.taskmanager {
-                        win.view.char_input(ch);
-                    }
-                    repaint = true;
-                }
-            }
-        }
-        if repaint {
-            self.paint_taskmanager()?;
-        }
-        Ok(())
-    }
-
     /// Abre Herramientas con una herramienta seleccionada (resultado `tool:<id>` de Buscar).
     fn open_tool(&mut self, overlay: &mut Overlay, id: &str) -> AnyResult<()> {
         if !self.ensure_module(overlay, TabId::Tools) {
@@ -1607,6 +1750,9 @@ impl App {
         }
         if let Some(module) = self.module_mut(TabId::Tools) {
             module.select_tool(id);
+        }
+        if self.active != TabId::Tools {
+            self.animate_title(overlay);
         }
         self.active = TabId::Tools;
         self.hover_tab = None;
@@ -1617,6 +1763,28 @@ impl App {
         if self.expanded {
             self.sync_island_focus(overlay);
         }
+        Ok(())
+    }
+
+    /// Abre la isla en Rendimiento con la subvista indicada, expandiendola si hace falta.
+    fn open_performance(&mut self, overlay: &mut Overlay, section: PerfSection) -> AnyResult<()> {
+        if self.presence == Presence::Hidden {
+            return Ok(());
+        }
+        self.perf_section = section;
+        if section == PerfSection::Processes {
+            self.ensure_processes();
+        }
+        let tab_changed = self.active != TabId::Performance;
+        self.active = TabId::Performance;
+        self.hover_tab = None;
+        self.expanded = true;
+        self.shape = Shape::for_tab(TabId::Performance);
+        if tab_changed {
+            self.animate_title(overlay);
+        }
+        self.render(overlay)?;
+        self.sync_island_focus(overlay);
         Ok(())
     }
 
@@ -1634,7 +1802,7 @@ impl App {
             }
             ModuleAction::Open(target) => {
                 if target == "taskmanager:" || target == "setting:taskmanager" {
-                    self.open_taskmanager(overlay)?;
+                    self.open_performance(overlay, PerfSection::Processes)?;
                 } else if let Some(rest) = target.strip_prefix("setting:") {
                     self.open_settings(overlay)?;
                     let nav = match rest {
@@ -1864,16 +2032,86 @@ impl App {
         events
     }
 
-    fn arm_module_timer(&self, overlay: &Overlay) {
-        let keep = self.expanded
-            && !matches!(self.active, TabId::Home | TabId::Running)
-            && self
-                .active_module()
-                .is_some_and(|module| module.wants_ticks() || module.is_music());
-        if keep {
-            overlay.set_timer(TIMER_MODULE, 1000);
-        } else {
-            overlay.clear_timer(TIMER_MODULE);
+    /// Periodo del temporizador del modulo visible, si necesita ticks.
+    fn module_timer_ms(&self) -> Option<u32> {
+        if !self.expanded {
+            return None;
+        }
+        match self.active {
+            TabId::Home | TabId::Running => None,
+            TabId::Performance => match self.perf_section {
+                PerfSection::Overview => self
+                    .active_module()
+                    .is_some_and(|module| module.wants_ticks())
+                    .then_some(MODULE_TICK_MS),
+                PerfSection::Processes => self
+                    .taskmanager
+                    .as_ref()
+                    .is_some_and(|panel| panel.wants_ticks())
+                    .then_some(MODULE_TICK_MS),
+            },
+            _ => self.active_module().and_then(|module| {
+                if module.is_music() {
+                    Some(MUSIC_TICK_MS)
+                } else if module.wants_ticks() {
+                    Some(MODULE_TICK_MS)
+                } else {
+                    None
+                }
+            }),
+        }
+    }
+
+    fn arm_module_timer(&mut self, overlay: &Overlay) {
+        let desired = self.module_timer_ms();
+        if desired == self.module_timer {
+            return;
+        }
+        self.module_timer = desired;
+        match desired {
+            Some(ms) => overlay.set_timer(TIMER_MODULE, ms),
+            None => overlay.clear_timer(TIMER_MODULE),
+        }
+    }
+
+    /// Avanza el panel visible si pide ticks; devuelve si hay que repintar.
+    fn tick_active_module(&mut self) -> bool {
+        if !self.expanded {
+            return false;
+        }
+        match self.active {
+            TabId::Home | TabId::Running => false,
+            TabId::Performance => match self.perf_section {
+                PerfSection::Overview => {
+                    self.module_mut(TabId::Performance).is_some_and(|module| {
+                        if module.wants_ticks() {
+                            module.tick();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                }
+                PerfSection::Processes => self.taskmanager.as_mut().is_some_and(|panel| {
+                    if panel.wants_ticks() {
+                        panel.tick();
+                        true
+                    } else {
+                        false
+                    }
+                }),
+            },
+            _ => self.module_mut(self.active).is_some_and(|module| {
+                if module.is_music() {
+                    return true;
+                }
+                if module.wants_ticks() {
+                    module.tick();
+                    true
+                } else {
+                    false
+                }
+            }),
         }
     }
 
@@ -1900,6 +2138,13 @@ impl App {
             }
             Ok(Some(i18n::t("island.tasks.finished")))
         });
+    }
+}
+
+fn taskmanager_action(action: dux_taskmanager::PanelAction) -> ModuleAction {
+    match action {
+        dux_taskmanager::PanelAction::Copy(text) => ModuleAction::Copy(text),
+        dux_taskmanager::PanelAction::Open(target) => ModuleAction::Open(target),
     }
 }
 
@@ -1969,7 +2214,7 @@ fn downloads_dir(paths: &Paths, config: &AppConfig) -> PathBuf {
     paths.data_dir().join("Descargas")
 }
 
-/// Clave i18n del titulo visible de una pestana (para tooltip y ventanas).
+/// Clave i18n del titulo visible de una pestana.
 fn tab_title_key(tab: TabId) -> &'static str {
     match tab {
         TabId::Home => "island.tabs.home",
@@ -2332,7 +2577,10 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
         target
             .draw(|render_target| {
                 dux_ui::paint_target(render_target, &dwrite, scale, |painter| {
-                    let shell = ShellView::new(TabId::Search);
+                    let title = tab_title(TabId::Search);
+                    let mut shell = ShellView::new(TabId::Search);
+                    shell.title = &title;
+                    shell.title_anim = 1.0;
                     let area = pill::draw_shell(painter, &theme, shape, &shell)?;
                     painter.push_clip(area);
                     let result = painter.with_translate(area.x, area.y, |painter| {
@@ -2439,6 +2687,53 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_colapso_solo_con_otra_app_y_sin_escritura() {
+        // isla abierta, sin escribir, sin foco y con otra app delante.
+        assert!(should_auto_collapse(true, false, false, false));
+        // colapsada no hace nada.
+        assert!(!should_auto_collapse(false, false, false, false));
+        // escribiendo no se colapsa.
+        assert!(!should_auto_collapse(true, true, false, false));
+        // el overlay conserva el foco (teclado).
+        assert!(!should_auto_collapse(true, false, true, false));
+        // el primer plano es una ventana nuestra (Ajustes u otra).
+        assert!(!should_auto_collapse(true, false, false, true));
+    }
+
+    #[test]
+    fn animacion_del_titulo_es_ease_out_y_termina_en_uno() {
+        assert_eq!(title_progress(0), 0.0);
+        assert!((title_progress(85) - 0.875).abs() < 0.001);
+        assert_eq!(title_progress(TITLE_ANIM_MS), 1.0);
+        assert_eq!(title_progress(500), 1.0);
+        let mut prev = 0.0;
+        for ms in 0..=TITLE_ANIM_MS {
+            let value = title_progress(ms);
+            assert!(value >= prev, "no monótona en {ms}");
+            assert!((0.0..=1.0).contains(&value));
+            prev = value;
+        }
+    }
+
+    #[test]
+    fn conmutador_de_rendimiento_resuelve_region_y_cabe() {
+        assert_eq!(
+            perf_section_for(PERF_SUB_OVERVIEW),
+            Some(PerfSection::Overview)
+        );
+        assert_eq!(
+            perf_section_for(PERF_SUB_PROCESSES),
+            Some(PerfSection::Processes)
+        );
+        assert_eq!(perf_section_for("otra"), None);
+        let rect = perf_segmented_rect(628.0);
+        assert_eq!(rect, Rect::new(14.0, 0.0, PERF_SEG_W, PERF_SEG_H));
+        assert!(rect.x + rect.w <= 628.0 - 14.0);
+        let narrow = perf_segmented_rect(160.0);
+        assert!(narrow.w > 0.0 && narrow.x + narrow.w <= 160.0 - 14.0);
+    }
 
     #[test]
     fn histeresis_exige_dos_lecturas_iguales() {

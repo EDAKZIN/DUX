@@ -1,0 +1,1910 @@
+//! Herramientas de vídeo (`video.*`): conversión, corte, unión, GIF, resolución, etc.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use dux_contracts::tool::{
+    Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
+    ToolRunContext,
+};
+use dux_core::i18n::t;
+
+use super::audio::resolve_audio_target;
+use super::codec::{
+    AudioCodec, AudioFormat, Container, DEFAULT_AUDIO_KBPS, DEFAULT_CRF, VideoCodec,
+    push_audio_encode, push_passthrough_audio, push_reencode, push_video_encode, push_video_output,
+    validate_copy,
+};
+use super::ffmpeg::{
+    MediaInfo, atempo_filter, compact_number, escape_concat_path, format_time, probe, run_ffmpeg,
+    setpts_filter, split_ranges, temp_path, write_temp_file,
+};
+use super::{
+    FILTER_AUDIO_OUT, FILTER_GIF, FILTER_VIDEO, VIDEO_CATEGORIES, bool_default, descriptor,
+    optional_integer, optional_number, parse_range, path_text, required_path, resolve_output,
+    resolve_output_folder, resolve_video_container, stem_of, validate_input_file,
+};
+
+pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
+    vec![
+        Box::new(Convert),
+        Box::new(Trim),
+        Box::new(Split),
+        Box::new(Concat),
+        Box::new(ExtractAudio),
+        Box::new(Resize),
+        Box::new(Rotate),
+        Box::new(Flip),
+        Box::new(GifToVideo),
+        Box::new(ToGif),
+        Box::new(MakeGif),
+        Box::new(Scale),
+        Box::new(RemoveAudio),
+        Box::new(AddAudio),
+        Box::new(Speed),
+        Box::new(Probe),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Opciones de los campos Choice
+// ---------------------------------------------------------------------------
+
+const CONVERT_FORMATS: &[Choice] = &[
+    Choice {
+        value: "mp4",
+        label_key: "tools.video.convert.opt.mp4",
+    },
+    Choice {
+        value: "mkv",
+        label_key: "tools.video.convert.opt.mkv",
+    },
+    Choice {
+        value: "webm",
+        label_key: "tools.video.convert.opt.webm",
+    },
+    Choice {
+        value: "mov",
+        label_key: "tools.video.convert.opt.mov",
+    },
+    Choice {
+        value: "avi",
+        label_key: "tools.video.convert.opt.avi",
+    },
+];
+
+const CONVERT_VIDEO_CODECS: &[Choice] = &[
+    Choice {
+        value: "auto",
+        label_key: "tools.video.convert.opt.auto",
+    },
+    Choice {
+        value: "h264",
+        label_key: "tools.video.convert.opt.h264",
+    },
+    Choice {
+        value: "hevc",
+        label_key: "tools.video.convert.opt.hevc",
+    },
+    Choice {
+        value: "vp9",
+        label_key: "tools.video.convert.opt.vp9",
+    },
+    Choice {
+        value: "vp8",
+        label_key: "tools.video.convert.opt.vp8",
+    },
+    Choice {
+        value: "av1",
+        label_key: "tools.video.convert.opt.av1",
+    },
+    Choice {
+        value: "mpeg4",
+        label_key: "tools.video.convert.opt.mpeg4",
+    },
+    Choice {
+        value: "copy",
+        label_key: "tools.video.convert.opt.copy",
+    },
+];
+
+const CONVERT_AUDIO_CODECS: &[Choice] = &[
+    Choice {
+        value: "auto",
+        label_key: "tools.video.convert.opt.auto",
+    },
+    Choice {
+        value: "aac",
+        label_key: "tools.video.convert.opt.aac",
+    },
+    Choice {
+        value: "mp3",
+        label_key: "tools.video.convert.opt.mp3",
+    },
+    Choice {
+        value: "opus",
+        label_key: "tools.video.convert.opt.opus",
+    },
+    Choice {
+        value: "vorbis",
+        label_key: "tools.video.convert.opt.vorbis",
+    },
+    Choice {
+        value: "copy",
+        label_key: "tools.video.convert.opt.copy",
+    },
+    Choice {
+        value: "none",
+        label_key: "tools.video.convert.opt.none",
+    },
+];
+
+const SPLIT_MODES: &[Choice] = &[
+    Choice {
+        value: "duration",
+        label_key: "tools.video.split.opt.duration",
+    },
+    Choice {
+        value: "cuts",
+        label_key: "tools.video.split.opt.cuts",
+    },
+];
+
+const EXTRACT_FORMATS: &[Choice] = &[
+    Choice {
+        value: "mp3",
+        label_key: "tools.video.extract_audio.opt.mp3",
+    },
+    Choice {
+        value: "m4a",
+        label_key: "tools.video.extract_audio.opt.m4a",
+    },
+    Choice {
+        value: "ogg",
+        label_key: "tools.video.extract_audio.opt.ogg",
+    },
+    Choice {
+        value: "wav",
+        label_key: "tools.video.extract_audio.opt.wav",
+    },
+    Choice {
+        value: "flac",
+        label_key: "tools.video.extract_audio.opt.flac",
+    },
+];
+
+const EXTRACT_QUALITIES: &[Choice] = &[
+    Choice {
+        value: "low",
+        label_key: "tools.video.extract_audio.opt.low",
+    },
+    Choice {
+        value: "normal",
+        label_key: "tools.video.extract_audio.opt.normal",
+    },
+    Choice {
+        value: "high",
+        label_key: "tools.video.extract_audio.opt.high",
+    },
+];
+
+const ROTATE_ANGLES: &[Choice] = &[
+    Choice {
+        value: "90",
+        label_key: "tools.video.rotate.opt.90",
+    },
+    Choice {
+        value: "180",
+        label_key: "tools.video.rotate.opt.180",
+    },
+    Choice {
+        value: "270",
+        label_key: "tools.video.rotate.opt.270",
+    },
+];
+
+const FLIP_DIRECTIONS: &[Choice] = &[
+    Choice {
+        value: "horizontal",
+        label_key: "tools.video.flip.opt.horizontal",
+    },
+    Choice {
+        value: "vertical",
+        label_key: "tools.video.flip.opt.vertical",
+    },
+];
+
+const GIF_VIDEO_FORMATS: &[Choice] = &[
+    Choice {
+        value: "mp4",
+        label_key: "tools.video.gif_to_video.opt.mp4",
+    },
+    Choice {
+        value: "webm",
+        label_key: "tools.video.gif_to_video.opt.webm",
+    },
+];
+
+const ADD_AUDIO_MODES: &[Choice] = &[
+    Choice {
+        value: "replace",
+        label_key: "tools.video.add_audio.opt.replace",
+    },
+    Choice {
+        value: "mix",
+        label_key: "tools.video.add_audio.opt.mix",
+    },
+];
+
+const ADD_AUDIO_CODECS: &[Choice] = &[
+    Choice {
+        value: "auto",
+        label_key: "tools.video.add_audio.opt.auto",
+    },
+    Choice {
+        value: "copy",
+        label_key: "tools.video.add_audio.opt.copy",
+    },
+];
+
+// ---------------------------------------------------------------------------
+// Helpers de vídeo
+// ---------------------------------------------------------------------------
+
+/// Carga un archivo con pista de vídeo.
+fn load_video(path: &Path) -> Result<MediaInfo, ToolError> {
+    validate_input_file(path)?;
+    let info = probe(path)?;
+    if !info.has_video() {
+        return Err(ToolError::invalid(format!(
+            "'{}' no tiene pista de vídeo",
+            path.display()
+        )));
+    }
+    Ok(info)
+}
+
+/// Carga un archivo con pista de audio (vídeo o audio).
+fn load_audio_track(path: &Path) -> Result<MediaInfo, ToolError> {
+    validate_input_file(path)?;
+    let info = probe(path)?;
+    if !info.has_audio() {
+        return Err(ToolError::invalid(format!(
+            "'{}' no tiene pista de audio",
+            path.display()
+        )));
+    }
+    Ok(info)
+}
+
+/// Resuelve contenedor y ruta de salida de vídeo; con `fixed` valida la extensión.
+fn resolve_video_target(
+    input: &Path,
+    raw_output: &str,
+    suffix: &str,
+    fixed: Option<Container>,
+) -> Result<(PathBuf, Container), ToolError> {
+    let container = match fixed {
+        Some(container) => container,
+        None => resolve_video_container(input, raw_output)?,
+    };
+    let output = resolve_output(input, raw_output, container.extension(), suffix)?;
+    if fixed.is_some()
+        && !raw_output.trim().is_empty()
+        && let Some(ext) = output.extension().and_then(|ext| ext.to_str())
+        && Container::parse(ext) != Some(container)
+    {
+        return Err(ToolError::invalid(format!(
+            "la extensión del archivo de salida no coincide con el formato elegido ({})",
+            container.extension()
+        )));
+    }
+    Ok((output, container))
+}
+
+/// Filtro que ajusta dimensiones a pares y formato yuv420p para los códecs de salida.
+const EVEN_FILTER: &str = "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p";
+
+// ---------------------------------------------------------------------------
+// Convertir
+// ---------------------------------------------------------------------------
+
+struct Convert;
+
+impl Tool for Convert {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.convert", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_VIDEO),
+                    "tools.video.convert.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "format",
+                    FieldKind::Choice(CONVERT_FORMATS),
+                    "tools.video.convert.field.format",
+                )
+                .default_value("mp4"),
+                ToolField::new(
+                    "video_codec",
+                    FieldKind::Choice(CONVERT_VIDEO_CODECS),
+                    "tools.video.convert.field.video_codec",
+                )
+                .default_value("auto")
+                .hint("tools.video.convert.field.video_codec.hint"),
+                ToolField::new(
+                    "audio_codec",
+                    FieldKind::Choice(CONVERT_AUDIO_CODECS),
+                    "tools.video.convert.field.audio_codec",
+                )
+                .default_value("auto")
+                .hint("tools.video.convert.field.audio_codec.hint"),
+                ToolField::new(
+                    "quality",
+                    FieldKind::Number,
+                    "tools.video.convert.field.quality",
+                )
+                .default_value("23")
+                .hint("tools.video.convert.field.quality.hint"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_VIDEO),
+                    "tools.video.convert.field.output",
+                )
+                .hint("tools.video.convert.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un vídeo")?;
+        let info = load_video(&source)?;
+        let container = Container::parse_choice(input.choice("format").unwrap_or("mp4"))?;
+        let video = VideoCodec::parse(input.choice("video_codec").unwrap_or("auto"))?;
+        let audio = AudioCodec::parse(input.choice("audio_codec").unwrap_or("auto"))?;
+        let crf = optional_integer(
+            input,
+            "quality",
+            i64::from(DEFAULT_CRF),
+            0,
+            51,
+            "la calidad (CRF) debe estar entre 0 y 51",
+        )? as u8;
+        let (output, _) = resolve_video_target(
+            &source,
+            input.text("output"),
+            "-convertido",
+            Some(container),
+        )?;
+        let mut args = vec!["-i".to_string(), path_text(&source)];
+        if video != VideoCodec::Copy {
+            args.extend(["-vf".to_string(), EVEN_FILTER.to_string()]);
+        }
+        push_video_output(
+            &mut args,
+            container,
+            video,
+            audio,
+            crf,
+            DEFAULT_AUDIO_KBPS,
+            &info,
+        )?;
+        args.push(path_text(&output));
+        run_ffmpeg(
+            &args,
+            info.duration,
+            &t("tools.video.convert.progress"),
+            ctx,
+        )?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recortar
+// ---------------------------------------------------------------------------
+
+struct Trim;
+
+impl Tool for Trim {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.trim", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_VIDEO),
+                    "tools.video.trim.field.file",
+                )
+                .required(),
+                ToolField::new("start", FieldKind::Text, "tools.video.trim.field.start")
+                    .placeholder("tools.video.trim.field.start.placeholder")
+                    .hint("tools.video.trim.field.start.hint"),
+                ToolField::new("end", FieldKind::Text, "tools.video.trim.field.end")
+                    .placeholder("tools.video.trim.field.end.placeholder")
+                    .hint("tools.video.trim.field.end.hint"),
+                ToolField::new("copy", FieldKind::Bool, "tools.video.trim.field.copy")
+                    .default_value("false")
+                    .hint("tools.video.trim.field.copy.hint"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_VIDEO),
+                    "tools.video.trim.field.output",
+                )
+                .hint("tools.video.trim.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un vídeo")?;
+        let info = load_video(&source)?;
+        let total = info
+            .duration
+            .ok_or_else(|| ToolError::invalid("no se pudo determinar la duración del vídeo"))?;
+        let (start, end) = parse_range(input, total, false)?;
+        let copy = bool_default(input, "copy", false);
+        let (output, container) =
+            resolve_video_target(&source, input.text("output"), "-recortado", None)?;
+        let mut args = vec![
+            "-ss".to_string(),
+            format_time(start),
+            "-t".to_string(),
+            format_time(end - start),
+            "-i".to_string(),
+            path_text(&source),
+        ];
+        if copy {
+            validate_copy(container, &info)?;
+            args.extend(["-c".to_string(), "copy".to_string()]);
+        } else {
+            args.extend(["-vf".to_string(), EVEN_FILTER.to_string()]);
+            push_reencode(&mut args, container, DEFAULT_CRF, DEFAULT_AUDIO_KBPS, &info)?;
+        }
+        args.push(path_text(&output));
+        run_ffmpeg(
+            &args,
+            Some(end - start),
+            &t("tools.video.trim.progress"),
+            ctx,
+        )?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dividir
+// ---------------------------------------------------------------------------
+
+struct Split;
+
+impl Tool for Split {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.split", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_VIDEO),
+                    "tools.video.split.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "mode",
+                    FieldKind::Choice(SPLIT_MODES),
+                    "tools.video.split.field.mode",
+                )
+                .default_value("duration"),
+                ToolField::new(
+                    "part_duration",
+                    FieldKind::Text,
+                    "tools.video.split.field.part_duration",
+                )
+                .placeholder("tools.video.split.field.part_duration.placeholder")
+                .hint("tools.video.split.field.part_duration.hint"),
+                ToolField::new("cuts", FieldKind::Multiline, "tools.video.split.field.cuts")
+                    .placeholder("tools.video.split.field.cuts.placeholder")
+                    .hint("tools.video.split.field.cuts.hint"),
+                ToolField::new("copy", FieldKind::Bool, "tools.video.split.field.copy")
+                    .default_value("false")
+                    .hint("tools.video.split.field.copy.hint"),
+                ToolField::new(
+                    "output_folder",
+                    FieldKind::Folder,
+                    "tools.video.split.field.output_folder",
+                )
+                .hint("tools.video.split.field.output_folder.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un vídeo")?;
+        let info = load_video(&source)?;
+        let total = info
+            .duration
+            .ok_or_else(|| ToolError::invalid("no se pudo determinar la duración del vídeo"))?;
+        let mode = input.choice("mode").unwrap_or("duration");
+        let ranges = split_ranges(total, mode, input.text("part_duration"), input.text("cuts"))?;
+        let copy = bool_default(input, "copy", false);
+        let container = Container::from_path(&source).unwrap_or(Container::Mp4);
+        if copy {
+            validate_copy(container, &info)?;
+        }
+        let folder = resolve_output_folder(&source, input.text("output_folder"), "-partes");
+        fs::create_dir_all(&folder).map_err(|error| {
+            ToolError::failed(format!(
+                "no se pudo crear la carpeta '{}': {error}",
+                folder.display()
+            ))
+        })?;
+        let stem = stem_of(&source)?;
+        let digits = ranges.len().to_string().len().max(2);
+        let mut files = Vec::new();
+        for (index, (start, end)) in ranges.iter().enumerate() {
+            if ctx.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            let part = folder.join(format!(
+                "{stem}-parte{:0digits$}.{}",
+                index + 1,
+                container.extension()
+            ));
+            let message = format!(
+                "{} {}/{}",
+                t("tools.video.split.progress"),
+                index + 1,
+                ranges.len()
+            );
+            let mut args = vec![
+                "-ss".to_string(),
+                format_time(*start),
+                "-t".to_string(),
+                format_time(end - start),
+                "-i".to_string(),
+                path_text(&source),
+            ];
+            if copy {
+                args.extend(["-c".to_string(), "copy".to_string()]);
+            } else {
+                args.extend(["-vf".to_string(), EVEN_FILTER.to_string()]);
+                push_reencode(&mut args, container, DEFAULT_CRF, DEFAULT_AUDIO_KBPS, &info)?;
+            }
+            args.push(path_text(&part));
+            run_ffmpeg(&args, Some(end - start), &message, ctx)?;
+            files.push(part);
+        }
+        let summary = format!("{}: {}", t("tools.video.split.out.parts"), files.len());
+        Ok(ToolOutput::mixed(Some(summary), files, Some(folder)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unir
+// ---------------------------------------------------------------------------
+
+struct Concat;
+
+impl Tool for Concat {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.concat", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "files",
+                    FieldKind::Multiline,
+                    "tools.video.concat.field.files",
+                )
+                .required()
+                .placeholder("tools.video.concat.field.files.placeholder")
+                .hint("tools.video.concat.field.files.hint"),
+                ToolField::new("copy", FieldKind::Bool, "tools.video.concat.field.copy")
+                    .default_value("true")
+                    .hint("tools.video.concat.field.copy.hint"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_VIDEO),
+                    "tools.video.concat.field.output",
+                )
+                .hint("tools.video.concat.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let files = super::collect_input_files(
+            input,
+            "files",
+            "indica al menos dos vídeos (uno por línea)",
+        )?;
+        if files.len() < 2 {
+            return Err(ToolError::invalid(
+                "indica al menos dos vídeos para unir (uno por línea)",
+            ));
+        }
+        let mut infos = Vec::new();
+        for file in &files {
+            infos.push(load_video(file)?);
+        }
+        let total: f64 = infos.iter().filter_map(|info| info.duration).sum();
+        let (output, container) =
+            resolve_video_target(&files[0], input.text("output"), "-unido", None)?;
+        let copy = bool_default(input, "copy", true);
+        let first = &infos[0];
+        let same_streams = infos.iter().all(|info| streams_compatible(first, info));
+        if copy && same_streams && validate_copy(container, first).is_ok() {
+            let mut content = String::new();
+            for file in &files {
+                content.push_str(&format!("file '{}'\n", escape_concat_path(file)));
+            }
+            let list = write_temp_file("concat-video", "txt", &content)?;
+            let args = vec![
+                "-f".to_string(),
+                "concat".to_string(),
+                "-safe".to_string(),
+                "0".to_string(),
+                "-i".to_string(),
+                path_text(&list),
+                "-c".to_string(),
+                "copy".to_string(),
+                path_text(&output),
+            ];
+            let result = run_ffmpeg(&args, Some(total), &t("tools.video.concat.progress"), ctx);
+            let _ = fs::remove_file(&list);
+            result?;
+            return Ok(ToolOutput::files(vec![output]));
+        }
+        let args = concat_filter_args(&files, &infos, container, &output)?;
+        run_ffmpeg(&args, Some(total), &t("tools.video.concat.progress"), ctx)?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+fn streams_compatible(first: &MediaInfo, other: &MediaInfo) -> bool {
+    let (Some(a), Some(b)) = (&first.video, &other.video) else {
+        return false;
+    };
+    if a.codec != b.codec || a.width != b.width || a.height != b.height {
+        return false;
+    }
+    match (&first.audio, &other.audio) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.codec == b.codec && a.channels == b.channels && a.sample_rate == b.sample_rate
+        }
+        _ => false,
+    }
+}
+
+/// Argumentos de unión con recodificación y `filter_complex` (escala, pad y audio común).
+fn concat_filter_args(
+    files: &[PathBuf],
+    infos: &[MediaInfo],
+    container: Container,
+    output: &Path,
+) -> Result<Vec<String>, ToolError> {
+    let count = files.len();
+    let first_video = infos[0]
+        .video
+        .as_ref()
+        .ok_or_else(|| ToolError::invalid("el primer archivo no tiene vídeo"))?;
+    let width = first_video.width.max(2) & !1;
+    let height = first_video.height.max(2) & !1;
+    let any_audio = infos.iter().any(|info| info.audio.is_some());
+    let mut args: Vec<String> = Vec::new();
+    for file in files {
+        args.extend(["-i".to_string(), path_text(file)]);
+    }
+    let mut silent_indices = Vec::new();
+    if any_audio {
+        for info in infos {
+            if info.audio.is_none() {
+                let duration = info.duration.unwrap_or(1.0);
+                args.extend([
+                    "-f".to_string(),
+                    "lavfi".to_string(),
+                    "-t".to_string(),
+                    format_time(duration),
+                    "-i".to_string(),
+                    "anullsrc=r=44100:cl=stereo".to_string(),
+                ]);
+                silent_indices.push(count + silent_indices.len());
+            }
+        }
+    }
+    let mut chains: Vec<String> = Vec::new();
+    for index in 0..count {
+        chains.push(format!(
+            "[{index}:v:0]scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{index}]"
+        ));
+    }
+    if any_audio {
+        let mut silent_iter = silent_indices.iter();
+        for (index, info) in infos.iter().enumerate() {
+            let source = if info.audio.is_some() {
+                index
+            } else {
+                *silent_iter.next().unwrap_or(&index)
+            };
+            chains.push(format!(
+                "[{source}:a:0]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a{index}]"
+            ));
+        }
+    }
+    let inputs: String = if any_audio {
+        (0..count).map(|i| format!("[v{i}][a{i}]")).collect()
+    } else {
+        (0..count).map(|i| format!("[v{i}]")).collect()
+    };
+    let outputs = if any_audio { "[vout][aout]" } else { "[vout]" };
+    let filter = format!(
+        "{};{inputs}concat=n={count}:v=1:a={}:{outputs}",
+        chains.join(";"),
+        u8::from(any_audio)
+    );
+    args.extend([
+        "-filter_complex".to_string(),
+        filter,
+        "-map".to_string(),
+        "[vout]".to_string(),
+    ]);
+    if any_audio {
+        args.extend(["-map".to_string(), "[aout]".to_string()]);
+    }
+    push_video_encode(
+        &mut args,
+        container,
+        VideoCodec::Auto,
+        DEFAULT_CRF,
+        Some(&infos[0]),
+    )?;
+    if any_audio {
+        push_audio_encode(&mut args, container, AudioCodec::Auto, DEFAULT_AUDIO_KBPS)?;
+    } else {
+        args.push("-an".to_string());
+    }
+    args.push(path_text(output));
+    Ok(args)
+}
+
+// ---------------------------------------------------------------------------
+// Extraer audio
+// ---------------------------------------------------------------------------
+
+struct ExtractAudio;
+
+impl Tool for ExtractAudio {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.extract_audio", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_VIDEO),
+                    "tools.video.extract_audio.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "format",
+                    FieldKind::Choice(EXTRACT_FORMATS),
+                    "tools.video.extract_audio.field.format",
+                )
+                .default_value("mp3"),
+                ToolField::new(
+                    "quality",
+                    FieldKind::Choice(EXTRACT_QUALITIES),
+                    "tools.video.extract_audio.field.quality",
+                )
+                .default_value("normal")
+                .hint("tools.video.extract_audio.field.quality.hint"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_AUDIO_OUT),
+                    "tools.video.extract_audio.field.output",
+                )
+                .hint("tools.video.extract_audio.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un vídeo")?;
+        let info = load_audio_track(&source)?;
+        let format = AudioFormat::parse(input.choice("format").unwrap_or("mp3"))?;
+        let bitrate = match input.choice("quality").unwrap_or("normal") {
+            "low" => 128,
+            "normal" => 192,
+            "high" => 256,
+            other => {
+                return Err(ToolError::invalid(format!(
+                    "calidad no válida: {other} (usa low, normal o high)"
+                )));
+            }
+        };
+        let (output, _) =
+            resolve_audio_target(&source, input.text("output"), "-audio", Some(format))?;
+        let mut args = vec![
+            "-i".to_string(),
+            path_text(&source),
+            "-vn".to_string(),
+            "-map".to_string(),
+            "0:a:0".to_string(),
+        ];
+        super::codec::push_audio_format(&mut args, format, bitrate);
+        args.push(path_text(&output));
+        run_ffmpeg(
+            &args,
+            info.duration,
+            &t("tools.video.extract_audio.progress"),
+            ctx,
+        )?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cambiar resolución (ancho/alto exactos)
+// ---------------------------------------------------------------------------
+
+struct Resize;
+
+impl Tool for Resize {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.resize", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_VIDEO),
+                    "tools.video.resize.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "width",
+                    FieldKind::Integer,
+                    "tools.video.resize.field.width",
+                )
+                .placeholder("tools.video.resize.field.width.placeholder")
+                .hint("tools.video.resize.field.width.hint"),
+                ToolField::new(
+                    "height",
+                    FieldKind::Integer,
+                    "tools.video.resize.field.height",
+                )
+                .placeholder("tools.video.resize.field.height.placeholder")
+                .hint("tools.video.resize.field.height.hint"),
+                ToolField::new(
+                    "keep_aspect",
+                    FieldKind::Bool,
+                    "tools.video.resize.field.keep_aspect",
+                )
+                .default_value("true")
+                .hint("tools.video.resize.field.keep_aspect.hint"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_VIDEO),
+                    "tools.video.resize.field.output",
+                )
+                .hint("tools.video.resize.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un vídeo")?;
+        let info = load_video(&source)?;
+        let width = optional_dimension(input, "width")?;
+        let height = optional_dimension(input, "height")?;
+        if width.is_none() && height.is_none() {
+            return Err(ToolError::invalid("indica el ancho, el alto o ambos"));
+        }
+        let keep_aspect = bool_default(input, "keep_aspect", true);
+        let filter = match (width, height, keep_aspect) {
+            (Some(w), Some(h), true) => format!(
+                "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,scale=trunc(iw/2)*2:trunc(ih/2)*2"
+            ),
+            (Some(w), Some(h), false) => {
+                format!("scale=trunc({w}/2)*2:trunc({h}/2)*2:flags=lanczos")
+            }
+            (Some(w), None, _) => {
+                format!("scale=trunc({w}/2)*2:-2:flags=lanczos")
+            }
+            (None, Some(h), _) => {
+                format!("scale=-2:trunc({h}/2)*2:flags=lanczos")
+            }
+            (None, None, _) => unreachable!(),
+        };
+        let (output, container) =
+            resolve_video_target(&source, input.text("output"), "-redimensionado", None)?;
+        let mut args = vec![
+            "-i".to_string(),
+            path_text(&source),
+            "-vf".to_string(),
+            filter,
+        ];
+        push_video_encode(
+            &mut args,
+            container,
+            container.default_video(),
+            DEFAULT_CRF,
+            Some(&info),
+        )?;
+        push_passthrough_audio(&mut args, container, DEFAULT_AUDIO_KBPS, &info)?;
+        args.push(path_text(&output));
+        run_ffmpeg(&args, info.duration, &t("tools.video.resize.progress"), ctx)?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+fn optional_dimension(input: &ToolInput, key: &str) -> Result<Option<u32>, ToolError> {
+    let raw = input.text(key).trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let value = input.integer(key)?;
+    if !(16..=16384).contains(&value) {
+        return Err(ToolError::invalid(
+            "las dimensiones deben estar entre 16 y 16384 píxeles",
+        ));
+    }
+    Ok(Some(value as u32))
+}
+
+// ---------------------------------------------------------------------------
+// Rotar
+// ---------------------------------------------------------------------------
+
+struct Rotate;
+
+impl Tool for Rotate {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.rotate", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_VIDEO),
+                    "tools.video.rotate.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "angle",
+                    FieldKind::Choice(ROTATE_ANGLES),
+                    "tools.video.rotate.field.angle",
+                )
+                .default_value("90"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_VIDEO),
+                    "tools.video.rotate.field.output",
+                )
+                .hint("tools.video.rotate.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un vídeo")?;
+        let info = load_video(&source)?;
+        let filter = match input.choice("angle").unwrap_or("90") {
+            "90" => "transpose=1,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+            "180" => "hflip,vflip,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+            "270" => "transpose=2,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+            other => {
+                return Err(ToolError::invalid(format!(
+                    "ángulo no válido: {other} (usa 90, 180 o 270)"
+                )));
+            }
+        };
+        let (output, container) =
+            resolve_video_target(&source, input.text("output"), "-rotado", None)?;
+        let mut args = vec![
+            "-i".to_string(),
+            path_text(&source),
+            "-vf".to_string(),
+            filter.to_string(),
+        ];
+        push_video_encode(
+            &mut args,
+            container,
+            container.default_video(),
+            DEFAULT_CRF,
+            Some(&info),
+        )?;
+        push_passthrough_audio(&mut args, container, DEFAULT_AUDIO_KBPS, &info)?;
+        args.push(path_text(&output));
+        run_ffmpeg(&args, info.duration, &t("tools.video.rotate.progress"), ctx)?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Voltear
+// ---------------------------------------------------------------------------
+
+struct Flip;
+
+impl Tool for Flip {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.flip", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_VIDEO),
+                    "tools.video.flip.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "direction",
+                    FieldKind::Choice(FLIP_DIRECTIONS),
+                    "tools.video.flip.field.direction",
+                )
+                .default_value("horizontal"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_VIDEO),
+                    "tools.video.flip.field.output",
+                )
+                .hint("tools.video.flip.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un vídeo")?;
+        let info = load_video(&source)?;
+        let filter = match input.choice("direction").unwrap_or("horizontal") {
+            "horizontal" => "hflip,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+            "vertical" => "vflip,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+            other => {
+                return Err(ToolError::invalid(format!(
+                    "dirección no válida: {other} (usa horizontal o vertical)"
+                )));
+            }
+        };
+        let (output, container) =
+            resolve_video_target(&source, input.text("output"), "-volteado", None)?;
+        let mut args = vec![
+            "-i".to_string(),
+            path_text(&source),
+            "-vf".to_string(),
+            filter.to_string(),
+        ];
+        push_video_encode(
+            &mut args,
+            container,
+            container.default_video(),
+            DEFAULT_CRF,
+            Some(&info),
+        )?;
+        push_passthrough_audio(&mut args, container, DEFAULT_AUDIO_KBPS, &info)?;
+        args.push(path_text(&output));
+        run_ffmpeg(&args, info.duration, &t("tools.video.flip.progress"), ctx)?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GIF a vídeo
+// ---------------------------------------------------------------------------
+
+struct GifToVideo;
+
+impl Tool for GifToVideo {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.gif_to_video", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_GIF),
+                    "tools.video.gif_to_video.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "format",
+                    FieldKind::Choice(GIF_VIDEO_FORMATS),
+                    "tools.video.gif_to_video.field.format",
+                )
+                .default_value("mp4"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_VIDEO),
+                    "tools.video.gif_to_video.field.output",
+                )
+                .hint("tools.video.gif_to_video.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un GIF")?;
+        validate_input_file(&source)?;
+        let info = probe(&source)?;
+        if !info.has_video() {
+            return Err(ToolError::invalid(format!(
+                "'{}' no es un GIF con imagen",
+                source.display()
+            )));
+        }
+        let container = match input.choice("format").unwrap_or("mp4") {
+            "mp4" => Container::Mp4,
+            "webm" => Container::Webm,
+            other => {
+                return Err(ToolError::invalid(format!(
+                    "formato de salida no válido: {other} (usa mp4 o webm)"
+                )));
+            }
+        };
+        let (output, _) =
+            resolve_video_target(&source, input.text("output"), "-gif", Some(container))?;
+        let mut args = vec![
+            "-i".to_string(),
+            path_text(&source),
+            "-an".to_string(),
+            "-vf".to_string(),
+            EVEN_FILTER.to_string(),
+        ];
+        push_video_encode(
+            &mut args,
+            container,
+            container.default_video(),
+            DEFAULT_CRF,
+            Some(&info),
+        )?;
+        args.push(path_text(&output));
+        run_ffmpeg(
+            &args,
+            info.duration,
+            &t("tools.video.gif_to_video.progress"),
+            ctx,
+        )?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vídeo a GIF
+// ---------------------------------------------------------------------------
+
+struct ToGif;
+
+impl Tool for ToGif {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.to_gif", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_VIDEO),
+                    "tools.video.to_gif.field.file",
+                )
+                .required(),
+                ToolField::new("fps", FieldKind::Number, "tools.video.to_gif.field.fps")
+                    .default_value("12")
+                    .hint("tools.video.to_gif.field.fps.hint"),
+                ToolField::new(
+                    "width",
+                    FieldKind::Integer,
+                    "tools.video.to_gif.field.width",
+                )
+                .default_value("480")
+                .hint("tools.video.to_gif.field.width.hint"),
+                ToolField::new("start", FieldKind::Text, "tools.video.to_gif.field.start")
+                    .placeholder("tools.video.to_gif.field.start.placeholder")
+                    .hint("tools.video.to_gif.field.start.hint"),
+                ToolField::new("end", FieldKind::Text, "tools.video.to_gif.field.end")
+                    .placeholder("tools.video.to_gif.field.end.placeholder")
+                    .hint("tools.video.to_gif.field.end.hint"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_GIF),
+                    "tools.video.to_gif.field.output",
+                )
+                .hint("tools.video.to_gif.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un vídeo")?;
+        let info = load_video(&source)?;
+        let total = info
+            .duration
+            .ok_or_else(|| ToolError::invalid("no se pudo determinar la duración del vídeo"))?;
+        let fps = optional_number(
+            input,
+            "fps",
+            12.0,
+            1.0,
+            50.0,
+            "los fotogramas por segundo deben estar entre 1 y 50",
+        )?;
+        let width = optional_integer(
+            input,
+            "width",
+            480,
+            16,
+            1920,
+            "el ancho debe estar entre 16 y 1920 píxeles",
+        )?;
+        let (start, end) = parse_range(input, total, false)?;
+        let span = end - start;
+        let output = resolve_output(&source, input.text("output"), "gif", "-gif")?;
+        if let Some(ext) = output.extension().and_then(|ext| ext.to_str())
+            && !ext.eq_ignore_ascii_case("gif")
+        {
+            return Err(ToolError::invalid(
+                "la extensión del archivo de salida debe ser .gif",
+            ));
+        }
+        let palette = temp_path("paleta", "png");
+        let base_filter = format!("fps={},scale={width}:-1:flags=lanczos", compact_number(fps));
+        let pass1 = vec![
+            "-ss".to_string(),
+            format_time(start),
+            "-t".to_string(),
+            format_time(span),
+            "-i".to_string(),
+            path_text(&source),
+            "-vf".to_string(),
+            format!("{base_filter},palettegen=stats_mode=diff"),
+            "-frames:v".to_string(),
+            "1".to_string(),
+            "-update".to_string(),
+            "1".to_string(),
+            path_text(&palette),
+        ];
+        if let Err(error) = run_ffmpeg(
+            &pass1,
+            Some(span),
+            &t("tools.video.to_gif.progress.palette"),
+            ctx,
+        ) {
+            let _ = fs::remove_file(&palette);
+            return Err(error);
+        }
+        let pass2 = vec![
+            "-ss".to_string(),
+            format_time(start),
+            "-t".to_string(),
+            format_time(span),
+            "-i".to_string(),
+            path_text(&source),
+            "-i".to_string(),
+            path_text(&palette),
+            "-lavfi".to_string(),
+            format!("{base_filter}[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=4"),
+            "-an".to_string(),
+            path_text(&output),
+        ];
+        let result = run_ffmpeg(&pass2, Some(span), &t("tools.video.to_gif.progress"), ctx);
+        let _ = fs::remove_file(&palette);
+        result?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generador de GIF
+// ---------------------------------------------------------------------------
+
+struct MakeGif;
+
+impl Tool for MakeGif {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.make_gif", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "files",
+                    FieldKind::Multiline,
+                    "tools.video.make_gif.field.files",
+                )
+                .required()
+                .placeholder("tools.video.make_gif.field.files.placeholder")
+                .hint("tools.video.make_gif.field.files.hint"),
+                ToolField::new(
+                    "frame_ms",
+                    FieldKind::Integer,
+                    "tools.video.make_gif.field.frame_ms",
+                )
+                .default_value("200")
+                .hint("tools.video.make_gif.field.frame_ms.hint"),
+                ToolField::new(
+                    "width",
+                    FieldKind::Integer,
+                    "tools.video.make_gif.field.width",
+                )
+                .default_value("480")
+                .hint("tools.video.make_gif.field.width.hint"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_GIF),
+                    "tools.video.make_gif.field.output",
+                )
+                .hint("tools.video.make_gif.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let files = super::collect_input_files(
+            input,
+            "files",
+            "indica imágenes o un vídeo (uno por línea)",
+        )?;
+        let frame_ms = optional_integer(
+            input,
+            "frame_ms",
+            200,
+            20,
+            10_000,
+            "la duración por fotograma debe estar entre 20 y 10000 ms",
+        )?;
+        let width = optional_integer(
+            input,
+            "width",
+            480,
+            16,
+            1920,
+            "el ancho debe estar entre 16 y 1920 píxeles",
+        )?;
+        let output = resolve_output(&files[0], input.text("output"), "gif", "-animado")?;
+        if let Some(ext) = output.extension().and_then(|ext| ext.to_str())
+            && !ext.eq_ignore_ascii_case("gif")
+        {
+            return Err(ToolError::invalid(
+                "la extensión del archivo de salida debe ser .gif",
+            ));
+        }
+        let fps = 1000.0 / frame_ms as f64;
+        let filter = format!(
+            "fps={},scale={width}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+            compact_number(fps)
+        );
+        let single_video = files.len() == 1 && is_video_extension(&files[0]);
+        if single_video {
+            let info = load_video(&files[0])?;
+            let args = vec![
+                "-i".to_string(),
+                path_text(&files[0]),
+                "-an".to_string(),
+                "-vf".to_string(),
+                filter,
+                path_text(&output),
+            ];
+            run_ffmpeg(
+                &args,
+                info.duration,
+                &t("tools.video.make_gif.progress"),
+                ctx,
+            )?;
+            return Ok(ToolOutput::files(vec![output]));
+        }
+        let mut content = String::new();
+        let seconds = frame_ms as f64 / 1000.0;
+        for file in &files {
+            content.push_str(&format!(
+                "file '{}'\nduration {}\n",
+                escape_concat_path(file),
+                compact_number(seconds)
+            ));
+        }
+        let list = write_temp_file("gif-lista", "txt", &content)?;
+        let args = vec![
+            "-f".to_string(),
+            "concat".to_string(),
+            "-safe".to_string(),
+            "0".to_string(),
+            "-i".to_string(),
+            path_text(&list),
+            "-an".to_string(),
+            "-vf".to_string(),
+            filter,
+            path_text(&output),
+        ];
+        let duration = Some(files.len() as f64 * seconds);
+        let result = run_ffmpeg(&args, duration, &t("tools.video.make_gif.progress"), ctx);
+        let _ = fs::remove_file(&list);
+        result?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+fn is_video_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "gif"
+            )
+        })
+}
+
+// ---------------------------------------------------------------------------
+// Escalar por porcentaje
+// ---------------------------------------------------------------------------
+
+struct Scale;
+
+impl Tool for Scale {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.scale", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_VIDEO),
+                    "tools.video.scale.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "percent",
+                    FieldKind::Number,
+                    "tools.video.scale.field.percent",
+                )
+                .required()
+                .placeholder("tools.video.scale.field.percent.placeholder")
+                .hint("tools.video.scale.field.percent.hint"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_VIDEO),
+                    "tools.video.scale.field.output",
+                )
+                .hint("tools.video.scale.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un vídeo")?;
+        let info = load_video(&source)?;
+        let percent = input.number("percent")?;
+        if !(1.0..=400.0).contains(&percent) {
+            return Err(ToolError::invalid(
+                "el porcentaje de escala debe estar entre 1 y 400",
+            ));
+        }
+        let factor = percent / 100.0;
+        let video = info
+            .video
+            .as_ref()
+            .ok_or_else(|| ToolError::invalid("el archivo no tiene pista de vídeo"))?;
+        let even = |value: u32| -> u32 {
+            (((f64::from(value.max(2)) * factor) / 2.0).floor() as u32).max(1) * 2
+        };
+        let width = even(video.width);
+        let height = even(video.height);
+        let filter = format!("scale={width}:{height}:flags=lanczos,format=yuv420p");
+        let (output, container) =
+            resolve_video_target(&source, input.text("output"), "-escalado", None)?;
+        let mut args = vec![
+            "-i".to_string(),
+            path_text(&source),
+            "-vf".to_string(),
+            filter,
+        ];
+        push_video_encode(
+            &mut args,
+            container,
+            container.default_video(),
+            DEFAULT_CRF,
+            Some(&info),
+        )?;
+        push_passthrough_audio(&mut args, container, DEFAULT_AUDIO_KBPS, &info)?;
+        args.push(path_text(&output));
+        run_ffmpeg(&args, info.duration, &t("tools.video.scale.progress"), ctx)?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quitar audio
+// ---------------------------------------------------------------------------
+
+struct RemoveAudio;
+
+impl Tool for RemoveAudio {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.remove_audio", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_VIDEO),
+                    "tools.video.remove_audio.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_VIDEO),
+                    "tools.video.remove_audio.field.output",
+                )
+                .hint("tools.video.remove_audio.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un vídeo")?;
+        let info = load_video(&source)?;
+        let (output, container) =
+            resolve_video_target(&source, input.text("output"), "-sin-audio", None)?;
+        let mut args = vec![
+            "-i".to_string(),
+            path_text(&source),
+            "-vf".to_string(),
+            EVEN_FILTER.to_string(),
+            "-an".to_string(),
+        ];
+        push_video_encode(
+            &mut args,
+            container,
+            container.default_video(),
+            DEFAULT_CRF,
+            Some(&info),
+        )?;
+        args.push(path_text(&output));
+        run_ffmpeg(
+            &args,
+            info.duration,
+            &t("tools.video.remove_audio.progress"),
+            ctx,
+        )?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Añadir o reemplazar audio
+// ---------------------------------------------------------------------------
+
+struct AddAudio;
+
+impl Tool for AddAudio {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.add_audio", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "video",
+                    FieldKind::File(FILTER_VIDEO),
+                    "tools.video.add_audio.field.video",
+                )
+                .required(),
+                ToolField::new(
+                    "audio",
+                    FieldKind::File(super::FILTER_AUDIO),
+                    "tools.video.add_audio.field.audio",
+                )
+                .required(),
+                ToolField::new(
+                    "mode",
+                    FieldKind::Choice(ADD_AUDIO_MODES),
+                    "tools.video.add_audio.field.mode",
+                )
+                .default_value("replace"),
+                ToolField::new(
+                    "audio_codec",
+                    FieldKind::Choice(ADD_AUDIO_CODECS),
+                    "tools.video.add_audio.field.audio_codec",
+                )
+                .default_value("auto")
+                .hint("tools.video.add_audio.field.audio_codec.hint"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_VIDEO),
+                    "tools.video.add_audio.field.output",
+                )
+                .hint("tools.video.add_audio.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let video_path = required_path(input, "video", "selecciona un vídeo")?;
+        let audio_path = required_path(input, "audio", "selecciona un archivo de audio")?;
+        let video_info = load_video(&video_path)?;
+        let audio_info = load_audio_track(&audio_path)?;
+        let audio_stream = audio_info
+            .audio
+            .as_ref()
+            .ok_or_else(|| ToolError::invalid("el archivo de audio no tiene pista utilizable"))?;
+        let mode = input.choice("mode").unwrap_or("replace");
+        if !matches!(mode, "replace" | "mix") {
+            return Err(ToolError::invalid(format!(
+                "modo no válido: {mode} (usa replace o mix)"
+            )));
+        }
+        let codec = match input.choice("audio_codec").unwrap_or("auto") {
+            "auto" => "auto",
+            "copy" => "copy",
+            other => {
+                return Err(ToolError::invalid(format!(
+                    "códec de audio no válido: {other} (usa auto o copy)"
+                )));
+            }
+        };
+        let (output, container) =
+            resolve_video_target(&video_path, input.text("output"), "-con-audio", None)?;
+        let video_stream = video_info
+            .video
+            .as_ref()
+            .ok_or_else(|| ToolError::invalid("el vídeo no tiene pista de vídeo"))?;
+        if !container.supports_video_copy(&video_stream.codec) {
+            return Err(ToolError::invalid(format!(
+                "el contenedor {} no admite copiar el vídeo {}; elige el mismo formato del vídeo",
+                container.label(),
+                video_stream.codec
+            )));
+        }
+        let mut args = vec![
+            "-i".to_string(),
+            path_text(&video_path),
+            "-i".to_string(),
+            path_text(&audio_path),
+            "-c:v".to_string(),
+            "copy".to_string(),
+        ];
+        if mode == "replace" {
+            args.extend([
+                "-map".to_string(),
+                "0:v:0".to_string(),
+                "-map".to_string(),
+                "1:a:0".to_string(),
+            ]);
+            if codec == "copy" {
+                if !container.supports_audio_copy(&audio_stream.codec) {
+                    return Err(ToolError::invalid(format!(
+                        "el contenedor {} no admite copiar audio {}; elige recodificar (auto)",
+                        container.label(),
+                        audio_stream.codec
+                    )));
+                }
+                args.extend(["-c:a".to_string(), "copy".to_string()]);
+            } else {
+                push_audio_encode(
+                    &mut args,
+                    container,
+                    container.default_audio(),
+                    DEFAULT_AUDIO_KBPS,
+                )?;
+            }
+        } else {
+            if !video_info.has_audio() {
+                return Err(ToolError::invalid(
+                    "el vídeo no tiene audio para mezclar; usa el modo replace",
+                ));
+            }
+            if codec == "copy" {
+                return Err(ToolError::invalid(
+                    "para mezclar audio hay que recodificar; usa auto en el códec",
+                ));
+            }
+            args.extend([
+                "-filter_complex".to_string(),
+                "[0:a:0][1:a:0]amix=inputs=2:duration=first:dropout_transition=2[aout]".to_string(),
+                "-map".to_string(),
+                "0:v:0".to_string(),
+                "-map".to_string(),
+                "[aout]".to_string(),
+            ]);
+            push_audio_encode(
+                &mut args,
+                container,
+                container.default_audio(),
+                DEFAULT_AUDIO_KBPS,
+            )?;
+        }
+        args.push(path_text(&output));
+        run_ffmpeg(
+            &args,
+            video_info.duration,
+            &t("tools.video.add_audio.progress"),
+            ctx,
+        )?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Velocidad
+// ---------------------------------------------------------------------------
+
+struct Speed;
+
+impl Tool for Speed {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.speed", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_VIDEO),
+                    "tools.video.speed.field.file",
+                )
+                .required(),
+                ToolField::new("speed", FieldKind::Number, "tools.video.speed.field.speed")
+                    .required()
+                    .placeholder("tools.video.speed.field.speed.placeholder")
+                    .hint("tools.video.speed.field.speed.hint"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_VIDEO),
+                    "tools.video.speed.field.output",
+                )
+                .hint("tools.video.speed.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un vídeo")?;
+        let info = load_video(&source)?;
+        let speed = input.number("speed")?;
+        if !(0.25..=4.0).contains(&speed) {
+            return Err(ToolError::invalid("la velocidad debe estar entre 0.25 y 4"));
+        }
+        let (output, container) =
+            resolve_video_target(&source, input.text("output"), "-velocidad", None)?;
+        let mut args = vec![
+            "-i".to_string(),
+            path_text(&source),
+            "-vf".to_string(),
+            setpts_filter(speed),
+        ];
+        if info.has_audio() {
+            args.extend(["-af".to_string(), atempo_filter(speed)]);
+        }
+        push_video_encode(
+            &mut args,
+            container,
+            container.default_video(),
+            DEFAULT_CRF,
+            Some(&info),
+        )?;
+        if info.has_audio() {
+            push_audio_encode(
+                &mut args,
+                container,
+                container.default_audio(),
+                DEFAULT_AUDIO_KBPS,
+            )?;
+        } else {
+            args.push("-an".to_string());
+        }
+        args.push(path_text(&output));
+        let duration = info.duration.map(|value| value / speed);
+        run_ffmpeg(&args, duration, &t("tools.video.speed.progress"), ctx)?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sondear (detector de duración, resolución y códec)
+// ---------------------------------------------------------------------------
+
+struct Probe;
+
+impl Tool for Probe {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.probe", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_VIDEO),
+                    "tools.video.probe.field.file",
+                )
+                .required(),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un archivo multimedia")?;
+        validate_input_file(&source)?;
+        let info = probe(&source)?;
+        Ok(ToolOutput::text(&format_probe(&info, &source)))
+    }
+}
+
+fn format_bitrate(bits_per_second: u64) -> String {
+    format!("{} kb/s", (bits_per_second + 500) / 1000)
+}
+
+fn format_fps(fps: f64) -> String {
+    compact_number((fps * 1000.0).round() / 1000.0)
+}
+
+/// Texto legible con la ficha técnica del archivo.
+fn format_probe(info: &MediaInfo, path: &Path) -> String {
+    let unknown = t("tools.video.probe.out.unknown");
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "{}: {}",
+        t("tools.video.probe.out.file"),
+        path_text(path)
+    ));
+    let container = match (&info.container_long, info.container.is_empty()) {
+        (Some(long), false) if !long.is_empty() => format!("{} ({long})", info.container),
+        (_, false) => info.container.clone(),
+        _ => unknown.clone(),
+    };
+    lines.push(format!(
+        "{}: {container}",
+        t("tools.video.probe.out.container")
+    ));
+    if let Some(duration) = info.duration {
+        let seconds = compact_number((duration * 1000.0).round() / 1000.0);
+        lines.push(format!(
+            "{}: {} ({seconds} s)",
+            t("tools.video.probe.out.duration"),
+            format_time(duration)
+        ));
+    }
+    match &info.video {
+        Some(video) => {
+            lines.push(format!(
+                "{}: {}x{}",
+                t("tools.video.probe.out.resolution"),
+                video.width,
+                video.height
+            ));
+            if let Some(fps) = video.fps {
+                lines.push(format!(
+                    "{}: {}",
+                    t("tools.video.probe.out.fps"),
+                    format_fps(fps)
+                ));
+            }
+            let mut codec = video.codec.clone();
+            if let Some(rate) = video.bit_rate {
+                codec.push_str(&format!(" ({})", format_bitrate(rate)));
+            }
+            lines.push(format!(
+                "{}: {codec}",
+                t("tools.video.probe.out.video_codec")
+            ));
+        }
+        None => lines.push(format!(
+            "{}: {}",
+            t("tools.video.probe.out.video_codec"),
+            t("tools.video.probe.out.no_video")
+        )),
+    }
+    match &info.audio {
+        Some(audio) => {
+            let mut details = Vec::new();
+            if audio.channels > 0 {
+                details.push(format!(
+                    "{}: {}",
+                    t("tools.video.probe.out.channels"),
+                    audio.channels
+                ));
+            }
+            if let Some(rate) = audio.sample_rate {
+                details.push(format!(
+                    "{}: {rate} Hz",
+                    t("tools.video.probe.out.sample_rate")
+                ));
+            }
+            if let Some(rate) = audio.bit_rate {
+                details.push(format_bitrate(rate));
+            }
+            let detail = if details.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", details.join(", "))
+            };
+            lines.push(format!(
+                "{}: {}{detail}",
+                t("tools.video.probe.out.audio_codec"),
+                audio.codec
+            ));
+        }
+        None => lines.push(format!(
+            "{}: {}",
+            t("tools.video.probe.out.audio_codec"),
+            t("tools.video.probe.out.no_audio")
+        )),
+    }
+    if let Some(rate) = info.bit_rate {
+        lines.push(format!(
+            "{}: {}",
+            t("tools.video.probe.out.bitrate"),
+            format_bitrate(rate)
+        ));
+    }
+    lines.join("\n")
+}

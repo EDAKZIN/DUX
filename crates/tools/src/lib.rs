@@ -3,8 +3,10 @@
 pub mod calc;
 pub mod context;
 pub mod dev;
+pub mod documents;
 pub mod files;
 pub mod image;
+pub mod media;
 pub mod misc;
 pub mod registry;
 pub mod text;

@@ -73,15 +73,15 @@ fn short_value(value: f32, unit: &'static str) -> (String, &'static str) {
     }
 }
 
-/// Campos visibles de la píldora en orden canónico: solo métricas visibles en los ajustes
-/// y con valor finito. Las ausentes se omiten. Es lógica pura (sin pintor).
+/// Campos visibles de la píldora en orden canónico: solo métricas visibles en el panel y
+/// activas en la superposición, con valor finito. Las ausentes se omiten. Lógica pura.
 pub fn overlay_fields(
     samples: &[MetricSample],
     settings: &PerformanceSettings,
 ) -> Vec<OverlayField> {
     let mut fields = Vec::new();
     for kind in METRIC_ORDER {
-        if !settings.is_visible(kind) {
+        if !settings.is_visible(kind) || !settings.is_overlay_visible(kind) {
             continue;
         }
         let Some(sample) = samples.iter().find(|sample| sample.kind == kind) else {
@@ -303,6 +303,29 @@ mod tests {
                 "VRAM 17%",
             ]
         );
+    }
+
+    #[test]
+    fn overlay_visible_filtra_los_campos() {
+        let mut settings = PerformanceSettings::default();
+        settings.set_overlay_visible(vec![MetricKind::RamUsage, MetricKind::VramUsage]);
+        let fields = overlay_fields(&base_samples(), &settings);
+        let labels: Vec<&str> = fields.iter().map(|field| field.0).collect();
+        assert_eq!(labels, vec!["RAM", "VRAM"]);
+
+        // Lista vacia en la superposicion: no hay campos aunque el panel tenga metricas.
+        settings.overlay_visible.clear();
+        assert!(overlay_fields(&base_samples(), &settings).is_empty());
+
+        // Tambien exige que la metrica siga visible en el panel.
+        let mut settings = PerformanceSettings {
+            visible: vec![MetricKind::CpuUsage, MetricKind::GpuUsage],
+            ..PerformanceSettings::default()
+        };
+        settings.set_overlay_visible(vec![MetricKind::GpuUsage, MetricKind::RamUsage]);
+        let fields = overlay_fields(&base_samples(), &settings);
+        let labels: Vec<&str> = fields.iter().map(|field| field.0).collect();
+        assert_eq!(labels, vec!["GPU"]);
     }
 
     #[test]

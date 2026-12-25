@@ -23,6 +23,8 @@ impl ToolRegistry {
             crate::files::tools(),
             crate::misc::tools(),
             crate::image::tools(),
+            crate::media::tools(),
+            crate::documents::tools(),
         ];
         for tool in builtin.into_iter().flatten() {
             let added = registry.register(tool);
@@ -178,8 +180,15 @@ mod tests {
     fn catalogo_integrado_tiene_las_herramientas_y_respeta_la_nomenclatura() {
         let registry = ToolRegistry::with_builtin();
         let image_count = crate::image::tools().len();
+        let media_count = crate::media::tools().len();
+        let documents_count = crate::documents::tools().len();
         assert_eq!(image_count, 20);
-        assert_eq!(registry.len(), 48 + image_count);
+        assert_eq!(media_count, 25);
+        assert_eq!(documents_count, 18);
+        assert_eq!(
+            registry.len(),
+            48 + image_count + media_count + documents_count
+        );
         assert!(!registry.is_empty());
         let expected = [
             (Category::Text, 9),
@@ -187,6 +196,9 @@ mod tests {
             (Category::Calc, 20),
             (Category::Files, 4),
             (Category::Image, image_count),
+            (Category::Video, 16),
+            (Category::Audio, 9),
+            (Category::Pdf, documents_count),
             (Category::Misc, 1),
         ];
         let mut total_by_category = 0;
@@ -220,6 +232,9 @@ mod tests {
                     Category::Calc,
                     Category::Files,
                     Category::Image,
+                    Category::Video,
+                    Category::Audio,
+                    Category::Pdf,
                     Category::Misc
                 ]
                 .contains(category)),
@@ -276,7 +291,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(ids.len(), 48 + image_count);
+        assert_eq!(ids.len(), 48 + image_count + media_count + documents_count);
     }
 
     #[test]

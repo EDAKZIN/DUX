@@ -122,6 +122,11 @@ impl SearchPanel {
         true
     }
 
+    /// Enciende o apaga el cursor de la caja de búsqueda (parpadeo de la app).
+    pub fn set_blink(&mut self, on: bool) {
+        self.field.blink_on = on;
+    }
+
     /// Texto actual de la caja de búsqueda.
     pub fn query(&self) -> &str {
         self.field.edit.text()
@@ -213,7 +218,6 @@ impl SearchPanel {
         if width <= 0.0 || height <= 0.0 {
             return Ok(());
         }
-        self.field.blink_on = true;
 
         if !embedded {
             let title = t_or("search.title", "Buscar");

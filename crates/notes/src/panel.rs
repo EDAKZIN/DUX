@@ -357,6 +357,13 @@ impl NotesPanel {
         self.focus.is_some()
     }
 
+    /// Enciende o apaga el cursor de los campos de texto (parpadeo de la app).
+    pub fn set_blink(&mut self, on: bool) {
+        self.search.blink_on = on;
+        self.title.blink_on = on;
+        self.body.blink_on = on;
+    }
+
     fn draw_body(
         &mut self,
         painter: &mut Painter<'_>,
@@ -843,12 +850,6 @@ impl NotesPanel {
                 error,
                 footer_rect,
                 TextStyle::new(status_size, 500, theme.danger, Align::Left),
-            )?;
-        } else {
-            painter.text(
-                &i18n::t("notes.autosave_hint"),
-                footer_rect,
-                TextStyle::new(status_size, 400, theme.muted, Align::Left),
             )?;
         }
         Ok(())

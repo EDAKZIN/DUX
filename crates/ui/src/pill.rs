@@ -1,9 +1,10 @@
 //! Shell de la isla y contenido de Inicio y Tareas en curso.
 //!
-//! [`draw_shell`] pinta el vidrio de la isla, la fila de pestañas de iconos y los botones
-//! de ajustes y colapsar, y devuelve el área de contenido donde la app dibuja el panel
-//! activo. [`draw_home`] y [`draw_running`] dibujan dentro de esa área en coordenadas
-//! locales (0, 0); la app las llama dentro de `Painter::with_translate`.
+//! [`draw_shell`] pinta el vidrio de la isla, el título del apartado activo, la fila de
+//! pestañas de iconos y los botones de ajustes y colapsar, y devuelve el área de contenido
+//! donde la app dibuja el panel activo. [`draw_home`] y [`draw_running`] dibujan dentro de
+//! esa área en coordenadas locales (0, 0); la app las llama dentro de
+//! `Painter::with_translate`.
 //!
 //! La isla no guarda estado: la app rellena las vistas con textos ya traducidos y llama
 //! a las funciones de dibujo; las regiones se consultan con el `HitMap`.
@@ -37,24 +38,37 @@ const ICON_CHECK: &str = "\u{E73E}";
 const ICON_INFO: &str = "\u{E946}";
 const ICON_RIGHT: &str = "\u{E76C}";
 
+/// Margen horizontal del área de contenido bajo la cabecera.
+pub const CONTENT_X: f32 = 16.0;
+/// Borde superior del área de contenido bajo la cabecera.
+pub const CONTENT_Y: f32 = 64.0;
+
+// Fila superior del título del apartado activo.
+const TITLE_Y: f32 = 4.0;
+const TITLE_H: f32 = 18.0;
+const TITLE_SIZE: f32 = 11.5;
+const TITLE_WEIGHT: u16 = 600;
+/// Deslizamiento vertical del título cuando la animación aún no termina.
+const TITLE_SLIDE: f32 = 3.0;
+
 // Fila de pestañas de la cabecera.
-const ROW_Y: f32 = 6.0;
-const ROW_H: f32 = 40.0;
+const ROW_Y: f32 = 24.0;
+const ROW_H: f32 = 34.0;
 const SIDE_LEFT: f32 = 44.0;
 const SIDE_RIGHT: f32 = 84.0;
 const TAB_STEP_MAX: f32 = 32.0;
 const TAB_BOX_W: f32 = 26.0;
 const TAB_BOX_H: f32 = 24.0;
-const TAB_BOX_Y: f32 = 7.0;
+const TAB_BOX_Y: f32 = 25.0;
 const TAB_BOX_R: f32 = 9.0;
-const TAB_ICON_Y: f32 = 6.0;
+const TAB_ICON_Y: f32 = 24.0;
 const TAB_ICON_H: f32 = 26.0;
 const TAB_ICON_SIZE: f32 = 15.0;
 const TAB_DOT: f32 = 4.0;
-const TAB_DOT_Y: f32 = 35.0;
+const TAB_DOT_Y: f32 = 53.0;
 const TAB_ACTIVE_ALPHA: u8 = 46;
 const BUTTON_SIZE: f32 = 32.0;
-const BUTTON_Y: f32 = 10.0;
+const BUTTON_Y: f32 = 24.0;
 const BUTTON_R: f32 = 10.0;
 const BUTTON_RIGHT: f32 = 14.0;
 const BUTTON_GAP: f32 = 8.0;
@@ -71,7 +85,7 @@ const FOOTER_GAP: f32 = 6.0;
 
 /// Tamaño mínimo de la isla por pestaña.
 const MIN_TAB_WIDTH: f32 = 460.0;
-const MIN_TAB_HEIGHT: f32 = 260.0;
+const MIN_TAB_HEIGHT: f32 = 278.0;
 /// Radio de la isla expandida.
 const TAB_RADIUS: f32 = 28.0;
 
@@ -149,17 +163,17 @@ impl TabId {
     /// Tamaño de la isla (ancho, alto) en DIPs cuando la pestaña está activa.
     pub const fn size(self) -> (f32, f32) {
         match self {
-            TabId::Home => (460.0, 270.0),
-            TabId::Running => (480.0, 280.0),
-            TabId::Tools => (680.0, 380.0),
-            TabId::Notes => (620.0, 320.0),
-            TabId::Todo => (600.0, 340.0),
-            TabId::Calendar => (700.0, 380.0),
-            TabId::Search => (560.0, 300.0),
-            TabId::Music => (600.0, 260.0),
-            TabId::Performance => (600.0, 300.0),
-            TabId::Downloads => (660.0, 360.0),
-            TabId::ScreenTime => (560.0, 300.0),
+            TabId::Home => (460.0, 288.0),
+            TabId::Running => (480.0, 298.0),
+            TabId::Tools => (680.0, 398.0),
+            TabId::Notes => (620.0, 338.0),
+            TabId::Todo => (600.0, 358.0),
+            TabId::Calendar => (700.0, 398.0),
+            TabId::Search => (560.0, 318.0),
+            TabId::Music => (600.0, 278.0),
+            TabId::Performance => (660.0, 398.0),
+            TabId::Downloads => (660.0, 378.0),
+            TabId::ScreenTime => (560.0, 318.0),
         }
     }
 }
@@ -200,7 +214,7 @@ impl Shape {
     };
 
     /// Tamaño de la isla para la pestaña: ancho y alto de la tabla, radio 28,
-    /// con mínimo 460×260.
+    /// con mínimo 460×278.
     pub fn for_tab(tab: TabId) -> Self {
         let (width, height) = tab.size();
         Self {
@@ -302,14 +316,16 @@ pub struct View<'a> {
 }
 
 /// Estado visual de la cabecera del shell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShellView<'a> {
     /// Pestaña activa.
     pub active: TabId,
     /// Pestaña bajo el puntero (hover), si la hay.
     pub hover: Option<TabId>,
-    /// Texto de tooltip de la pestaña bajo el puntero, ya traducido.
-    pub tooltip: Option<&'a str>,
+    /// Título del apartado activo, ya traducido.
+    pub title: &'a str,
+    /// Progreso 0..=1 de la animación de entrada del título.
+    pub title_anim: f32,
 }
 
 impl<'a> ShellView<'a> {
@@ -317,9 +333,32 @@ impl<'a> ShellView<'a> {
         Self {
             active,
             hover: None,
-            tooltip: None,
+            title: "",
+            title_anim: 1.0,
         }
     }
+}
+
+/// Opacidad 0..=255 del título para un progreso 0..=1; valores no finitos se tratan como 1.
+fn title_alpha(anim: f32) -> u8 {
+    let anim = if anim.is_finite() {
+        anim.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    (anim * 255.0).round() as u8
+}
+
+/// Rect del título centrado en la fila superior; al entrar baja hasta 3 DIP.
+fn title_rect(shape_width: f32, anim: f32) -> Rect {
+    let anim = if anim.is_finite() {
+        anim.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let x = CONTENT_X.min(shape_width / 2.0);
+    let w = (shape_width - x * 2.0).max(0.0);
+    Rect::new(x, TITLE_Y + (1.0 - anim) * TITLE_SLIDE, w, TITLE_H)
 }
 
 /// Devuelve `(x_inicial, paso)` de la fila de pestañas. La fila se centra en el
@@ -335,10 +374,10 @@ fn tab_row(shape_width: f32) -> (f32, f32) {
 /// Área de contenido de la isla debajo de la cabecera.
 fn content_area(shape: Shape) -> Rect {
     Rect::new(
-        16.0,
-        44.0,
-        (shape.width - 32.0).max(0.0),
-        (shape.height - 44.0 - 12.0).max(0.0),
+        CONTENT_X,
+        CONTENT_Y,
+        (shape.width - CONTENT_X * 2.0).max(0.0),
+        (shape.height - CONTENT_Y - 10.0).max(0.0),
     )
 }
 
@@ -389,8 +428,8 @@ fn draw_island_glass(
     Ok(())
 }
 
-/// Dibuja la cabecera completa de la isla (vidrio, pestañas, botones y tooltip) y
-/// devuelve el área de contenido del panel activo, en coordenadas de la isla.
+/// Dibuja la cabecera completa de la isla (vidrio, título del apartado, pestañas y
+/// botones) y devuelve el área de contenido del panel activo, en coordenadas de la isla.
 ///
 /// La app dibuja el panel con `push_clip(area)` y
 /// `with_translate(area.x, area.y, ...)`; las regiones registradas dentro quedan en
@@ -402,28 +441,40 @@ pub fn draw_shell(
     view: &ShellView<'_>,
 ) -> Result<Rect> {
     draw_island_glass(painter, theme, shape, is_slim(shape))?;
+    draw_title(painter, theme, shape, view)?;
     draw_tab_row(painter, theme, shape, view)?;
     draw_buttons(painter, theme, shape)?;
-    if let Some(text) = view.tooltip.filter(|text| !text.is_empty()) {
-        let (rect, fitted) = tooltip_layout(painter, shape, text);
-        paint_tooltip(painter, theme, rect, &fitted)?;
-    }
     Ok(content_area(shape))
 }
 
-/// Dibuja solo la píldora de tooltip de la cabecera. Útil para llamarla tras el panel
-/// cuando el tooltip cae debajo de la fila (a la derecha) y el contenido podría taparlo.
-pub fn draw_tooltip(
+/// Título del apartado activo en la fila superior; aparece con opacidad y un leve
+/// deslizamiento según `title_anim`. No registra región.
+fn draw_title(
     painter: &mut Painter<'_>,
     theme: &Theme,
     shape: Shape,
     view: &ShellView<'_>,
 ) -> Result<()> {
-    if let Some(text) = view.tooltip.filter(|text| !text.is_empty()) {
-        let (rect, fitted) = tooltip_layout(painter, shape, text);
-        paint_tooltip(painter, theme, rect, &fitted)?;
+    let text = view.title.trim();
+    let alpha = title_alpha(view.title_anim);
+    if text.is_empty() || alpha == 0 {
+        return Ok(());
     }
-    Ok(())
+    let rect = title_rect(shape.width, view.title_anim);
+    if rect.w <= 0.0 {
+        return Ok(());
+    }
+    let fitted = fit_text(painter, text, TITLE_SIZE, TITLE_WEIGHT, rect.w);
+    painter.text(
+        &fitted,
+        rect,
+        TextStyle::new(
+            TITLE_SIZE,
+            TITLE_WEIGHT,
+            theme.text.with_alpha(alpha),
+            Align::Center,
+        ),
+    )
 }
 
 fn draw_tab_row(
@@ -517,44 +568,6 @@ fn draw_icon_button(
     Ok(())
 }
 
-/// Posición del tooltip: en la cabecera, entre las pestañas y el botón de ajustes, si
-/// cabe; si no, debajo de la fila alineado a la derecha.
-fn tooltip_layout(painter: &Painter<'_>, shape: Shape, text: &str) -> (Rect, String) {
-    const PAD: f32 = 9.0;
-    const H: f32 = 24.0;
-    let width = shape.width;
-    let close_x = width - BUTTON_RIGHT - BUTTON_SIZE;
-    let settings_x = close_x - BUTTON_GAP - BUTTON_SIZE;
-    let (start_x, step) = tab_row(width);
-    let tabs_end = start_x + step * TABS.len() as f32;
-    let full = painter.measure_text(text, 11.5, 600) + PAD * 2.0;
-    let room = settings_x - 6.0 - (tabs_end + 6.0);
-    if full <= room {
-        (
-            Rect::new(settings_x - 6.0 - full, (ROW_Y + ROW_H - H) / 2.0, full, H),
-            text.to_string(),
-        )
-    } else {
-        let w = full.min((width - BUTTON_RIGHT * 2.0).max(0.0));
-        let fitted = fit_text(painter, text, 11.5, 600, (w - PAD * 2.0).max(0.0));
-        (Rect::new(width - BUTTON_RIGHT - w, 48.0, w, H), fitted)
-    }
-}
-
-fn paint_tooltip(painter: &mut Painter<'_>, theme: &Theme, rect: Rect, text: &str) -> Result<()> {
-    if rect.w <= 0.0 || rect.h <= 0.0 {
-        return Ok(());
-    }
-    let radius = rect.h / 2.0;
-    painter.rounded_rect(rect, radius, theme.glass_strong)?;
-    painter.round_rect_stroke(rect, radius, 1.0, theme.border)?;
-    painter.text(
-        text,
-        rect,
-        TextStyle::new(11.5, 600, theme.text, Align::Center),
-    )
-}
-
 /// Dibuja la isla en los modos de compatibilidad con `--snapshot`: pill cerrada,
 /// pill reducida o vista expandida con Inicio/Tareas dentro del shell.
 pub fn draw(
@@ -587,7 +600,16 @@ fn draw_expanded(
     shape: Shape,
     view: &View<'_>,
 ) -> Result<()> {
-    let shell = ShellView::new(view.tab.tab_id());
+    let title = match view.tab {
+        Tab::Home => view.texts.home,
+        Tab::Tasks => view.texts.tasks,
+    };
+    let shell = ShellView {
+        active: view.tab.tab_id(),
+        hover: None,
+        title,
+        title_anim: 1.0,
+    };
     let area = draw_shell(painter, theme, shape, &shell)?;
     if area.w <= 0.0 || area.h <= 0.0 {
         return Ok(());
@@ -1073,26 +1095,26 @@ mod tests {
     #[test]
     fn shape_for_tab_usa_la_tabla_y_minimos() {
         let esperados = [
-            (TabId::Home, 460.0, 270.0),
-            (TabId::Running, 480.0, 280.0),
-            (TabId::Tools, 680.0, 380.0),
-            (TabId::Notes, 620.0, 320.0),
-            (TabId::Todo, 600.0, 340.0),
-            (TabId::Calendar, 700.0, 380.0),
-            (TabId::Search, 560.0, 300.0),
-            (TabId::Music, 600.0, 260.0),
-            (TabId::Performance, 600.0, 300.0),
-            (TabId::Downloads, 660.0, 360.0),
-            (TabId::ScreenTime, 560.0, 300.0),
+            (TabId::Home, 460.0, 288.0),
+            (TabId::Running, 480.0, 298.0),
+            (TabId::Tools, 680.0, 398.0),
+            (TabId::Notes, 620.0, 338.0),
+            (TabId::Todo, 600.0, 358.0),
+            (TabId::Calendar, 700.0, 398.0),
+            (TabId::Search, 560.0, 318.0),
+            (TabId::Music, 600.0, 278.0),
+            (TabId::Performance, 660.0, 398.0),
+            (TabId::Downloads, 660.0, 378.0),
+            (TabId::ScreenTime, 560.0, 318.0),
         ];
         for (tab, width, height) in esperados {
             assert_eq!(tab.size(), (width, height), "{tab:?}");
             let shape = Shape::for_tab(tab);
             assert_eq!(shape.width, width.max(460.0), "{tab:?}");
-            assert_eq!(shape.height, height.max(260.0), "{tab:?}");
+            assert_eq!(shape.height, height.max(MIN_TAB_HEIGHT), "{tab:?}");
             assert_eq!(shape.radius, 28.0, "{tab:?}");
             assert_eq!(shape.corner_radius(), 28.0, "{tab:?}");
-            assert!(shape.width >= 460.0 && shape.height >= 260.0);
+            assert!(shape.width >= 460.0 && shape.height >= MIN_TAB_HEIGHT);
         }
     }
 
@@ -1146,8 +1168,10 @@ mod tests {
             );
             assert!(start >= 44.0 - 0.001);
         }
-        // Fila de 40 DIP desde y = 6 y punto dentro de la celda.
+        // Fila de 34 DIP desde y = 24, con la caja y el punto dentro de la celda.
         const {
+            assert!(TITLE_Y + TITLE_H <= ROW_Y);
+            assert!(ROW_Y + ROW_H < CONTENT_Y);
             assert!(TAB_DOT_Y + TAB_DOT <= ROW_Y + ROW_H);
             assert!(TAB_BOX_Y + TAB_BOX_H <= ROW_Y + ROW_H);
         }
@@ -1155,15 +1179,38 @@ mod tests {
 
     #[test]
     fn area_de_contenido() {
+        assert_eq!(CONTENT_X, 16.0);
+        assert_eq!(CONTENT_Y, 64.0);
         let home = content_area(Shape::for_tab(TabId::Home));
-        assert_eq!(home, Rect::new(16.0, 44.0, 428.0, 214.0));
+        assert_eq!(home, Rect::new(16.0, 64.0, 428.0, 214.0));
         let music = content_area(Shape::for_tab(TabId::Music));
-        assert_eq!(music, Rect::new(16.0, 44.0, 568.0, 204.0));
+        assert_eq!(music, Rect::new(16.0, 64.0, 568.0, 204.0));
         let cal = content_area(Shape::for_tab(TabId::Calendar));
-        assert_eq!(cal, Rect::new(16.0, 44.0, 668.0, 324.0));
+        assert_eq!(cal, Rect::new(16.0, 64.0, 668.0, 324.0));
         let tiny = content_area(Shape::new(20.0, 40.0, 10.0));
         assert_eq!(tiny.w, 0.0);
         assert_eq!(tiny.h, 0.0);
+    }
+
+    #[test]
+    fn titulo_animado_y_sin_region() {
+        assert_eq!(title_alpha(0.0), 0);
+        assert_eq!(title_alpha(0.5), 128);
+        assert_eq!(title_alpha(1.0), 255);
+        assert_eq!(title_alpha(-2.0), 0);
+        assert_eq!(title_alpha(3.0), 255);
+        assert_eq!(title_alpha(f32::NAN), 255);
+        let final_rect = title_rect(460.0, 1.0);
+        assert_eq!(final_rect, Rect::new(16.0, 4.0, 428.0, 18.0));
+        let inicio = title_rect(460.0, 0.0);
+        assert_eq!(inicio.y, 7.0);
+        assert!(inicio.y > final_rect.y);
+        assert_eq!(title_rect(460.0, 0.5).y, 5.5);
+        // El título queda por encima de las pestañas y del contenido.
+        assert!(final_rect.y + final_rect.h <= ROW_Y);
+        const {
+            assert!(ROW_Y + ROW_H <= CONTENT_Y);
+        }
     }
 
     #[test]
@@ -1176,11 +1223,11 @@ mod tests {
             let center = left + step / 2.0;
             assert!(center >= 44.0 && center <= shape.width - 84.0);
         }
-        let close = Rect::new(shape.width - 14.0 - 32.0, 10.0, 32.0, 32.0);
-        let settings = Rect::new(close.x - 8.0 - 32.0, 10.0, 32.0, 32.0);
+        let close = Rect::new(shape.width - 14.0 - 32.0, 24.0, 32.0, 32.0);
+        let settings = Rect::new(close.x - 8.0 - 32.0, 24.0, 32.0, 32.0);
         assert!(settings.x >= 0.0);
         assert!(close.x + close.w <= shape.width - 14.0 + 0.001);
-        assert!(!settings.contains(close.x, 20.0));
+        assert!(!settings.contains(close.x, 34.0));
     }
 
     #[test]
@@ -1188,7 +1235,8 @@ mod tests {
         let view = ShellView::new(TabId::Music);
         assert_eq!(view.active, TabId::Music);
         assert_eq!(view.hover, None);
-        assert_eq!(view.tooltip, None);
+        assert_eq!(view.title, "");
+        assert_eq!(view.title_anim, 1.0);
     }
 
     #[test]

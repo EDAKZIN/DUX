@@ -190,6 +190,10 @@ pub struct TaskManagerPanel {
     error: Option<String>,
     list: ListState,
     list_view_h: f32,
+    /// Alto de fila de la última vista dibujada (36 en ventana, 30 en embebido).
+    row_h: f32,
+    /// Región bajo el puntero para resaltar filas o el botón de actualizar.
+    hover: Option<(&'static str, u64)>,
     hits: Hits,
 }
 
@@ -217,6 +221,8 @@ impl TaskManagerPanel {
             error: None,
             list: ListState::new(),
             list_view_h: 0.0,
+            row_h: ROW_H,
+            hover: None,
             hits: Hits::default(),
         }
     }
@@ -265,6 +271,20 @@ impl TaskManagerPanel {
     /// Pide repintado periódico mientras el panel está abierto.
     pub fn wants_ticks(&self) -> bool {
         true
+    }
+
+    /// Verdadero si el buscador tiene el foco (siempre en este panel).
+    pub fn is_typing(&self) -> bool {
+        true
+    }
+
+    /// Guarda la región de fila o botón de actualizar bajo el puntero para resaltarla.
+    pub fn mouse_move(&mut self, x: f32, y: f32) {
+        self.hover = self
+            .hits
+            .hit(x, y)
+            .filter(|hit| hit.id == ROW || hit.id == KILL || hit.id == REFRESH)
+            .map(|hit| (hit.id, hit.extra));
     }
 
     /// Toma una muestra nueva si ha pasado [`REFRESH_INTERVAL`] desde la anterior.
@@ -390,7 +410,8 @@ impl TaskManagerPanel {
         }
         let count = self.visible_processes().len();
         let before = self.list.scroll;
-        self.list.wheel(delta, ROW_H, count, self.list_view_h);
+        let row_h = self.row_h;
+        self.list.wheel(delta, row_h, count, self.list_view_h);
         self.list.scroll != before
     }
 
@@ -415,32 +436,71 @@ impl TaskManagerPanel {
         theme: &Theme,
         size: (f32, f32),
     ) -> Result<()> {
-        let (width, height) = size;
         painter.clear(theme.window);
+        self.draw_view(painter, theme, size, false)
+    }
+
+    /// Dibuja la vista embebida en la isla: sin `clear` ni cabecera grande, con barra
+    /// superior compacta (búsqueda, orden y Actualizar), filas de 30 DIP y pie de contador.
+    /// Registra las mismas regiones que `draw`.
+    pub fn draw_embedded(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+    ) -> Result<()> {
+        self.draw_view(painter, theme, size, true)
+    }
+
+    fn draw_view(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+        embedded: bool,
+    ) -> Result<()> {
+        let (width, height) = size;
         self.hits.clear();
 
-        draw_header(
-            painter,
-            theme,
-            "\u{E7C4}",
-            &tr("taskmanager.title", "Administrador de tareas"),
-            &tr("taskmanager.subtitle", "Procesos en ejecución"),
-            width,
-        )?;
+        if !embedded {
+            draw_header(
+                painter,
+                theme,
+                "\u{E7C4}",
+                &tr("taskmanager.title", "Administrador de tareas"),
+                &tr("taskmanager.subtitle", "Procesos en ejecución"),
+                width,
+            )?;
+        }
 
-        let margin = 24.0;
+        let margin = if embedded { 14.0 } else { 24.0 };
         let inner_w = (width - margin * 2.0).max(0.0);
-        if inner_w < 240.0 || height < 280.0 {
+        let min_w = if embedded { 200.0 } else { 240.0 };
+        let min_h = if embedded { 150.0 } else { 280.0 };
+        if inner_w < min_w || height < min_h {
             return Ok(());
         }
 
-        // Barra superior: buscador y selector de orden.
-        let toolbar_y = 84.0;
-        let toolbar_h = 36.0;
-        let seg_w = 196.0_f32.min(inner_w * 0.4);
-        let gap = 12.0;
-        let search_w = (inner_w - seg_w - gap).max(80.0);
-        let search_rect = Rect::new(margin, toolbar_y, search_w, toolbar_h);
+        let bar_y = if embedded { 4.0 } else { 84.0 };
+        let bar_h = if embedded { 32.0 } else { 36.0 };
+        let row_h = if embedded { 30.0 } else { ROW_H };
+        self.row_h = row_h;
+
+        // Barra superior: buscador a la izquierda, orden (y Actualizar en embebido) a la derecha.
+        let gap = if embedded { 8.0 } else { 12.0 };
+        let refresh_w = if embedded {
+            86.0_f32.min(inner_w * 0.22)
+        } else {
+            118.0_f32.min(inner_w)
+        };
+        let seg_w = if embedded {
+            132.0_f32.min(inner_w * 0.3)
+        } else {
+            196.0_f32.min(inner_w * 0.4)
+        };
+        let reserved = seg_w + gap + if embedded { refresh_w + gap } else { 0.0 };
+        let search_w = (inner_w - reserved).max(80.0);
+        let search_rect = Rect::new(margin, bar_y, search_w, bar_h);
         let placeholder = tr("taskmanager.search_hint", "Buscar por nombre o PID");
         self.search.draw(
             painter,
@@ -452,12 +512,8 @@ impl TaskManagerPanel {
         )?;
         self.hits.add(SEARCH, search_rect, 0);
 
-        let seg_rect = Rect::new(
-            margin + inner_w - seg_w,
-            toolbar_y + 2.0,
-            seg_w,
-            toolbar_h - 4.0,
-        );
+        let seg_x = margin + search_w + gap;
+        let seg_rect = Rect::new(seg_x, bar_y + 2.0, seg_w, bar_h - 4.0);
         let cpu_label = tr("taskmanager.sort.cpu", "CPU");
         let memory_label = tr("taskmanager.sort.memory", "Memoria");
         let labels = [cpu_label.as_str(), memory_label.as_str()];
@@ -485,28 +541,63 @@ impl TaskManagerPanel {
             );
         }
 
-        // Aviso de error (terminar un proceso, etc.).
-        let message_y = toolbar_y + toolbar_h + 6.0;
-        let message_h = 20.0;
-        if let Some(error) = &self.error {
-            let text = ellipsize(painter, error, 12.5, 500, inner_w - 8.0);
+        if embedded {
+            let refresh_rect = Rect::new(margin + inner_w - refresh_w, bar_y, refresh_w, bar_h);
+            let (fill, color) = if self.hover == Some((REFRESH, 0)) {
+                (theme.glass_hover, theme.text)
+            } else {
+                (theme.glass_strong, theme.text)
+            };
+            painter.rounded_rect(refresh_rect, bar_h / 2.0, fill)?;
+            painter.round_rect_stroke(refresh_rect, bar_h / 2.0, 1.0, theme.border)?;
             painter.text(
-                &text,
-                Rect::new(margin + 4.0, message_y, inner_w - 8.0, message_h),
-                TextStyle::new(12.5, 500, theme.danger, Align::Left),
+                &tr("taskmanager.refresh", "Actualizar"),
+                refresh_rect,
+                TextStyle::new(12.0, 600, color, Align::Center),
             )?;
+            self.hits.add_painted(painter, REFRESH, refresh_rect, 0);
         }
+
+        // Aviso de error: reservado en ventana; en embebido solo ocupa alto si existe.
+        let card_top = if embedded {
+            if let Some(error) = &self.error {
+                let y = bar_y + bar_h + 4.0;
+                let text = ellipsize(painter, error, 11.5, 500, (inner_w - 8.0).max(0.0));
+                painter.text(
+                    &text,
+                    Rect::new(margin + 4.0, y, (inner_w - 8.0).max(0.0), 16.0),
+                    TextStyle::new(11.5, 500, theme.danger, Align::Left),
+                )?;
+                y + 16.0 + 4.0
+            } else {
+                bar_y + bar_h + 6.0
+            }
+        } else {
+            let y = bar_y + bar_h + 6.0;
+            if let Some(error) = &self.error {
+                let text = ellipsize(painter, error, 12.5, 500, (inner_w - 8.0).max(0.0));
+                painter.text(
+                    &text,
+                    Rect::new(margin + 4.0, y, (inner_w - 8.0).max(0.0), 20.0),
+                    TextStyle::new(12.5, 500, theme.danger, Align::Left),
+                )?;
+            }
+            y + 20.0 + 8.0
+        };
 
         // Tarjeta con cabecera de columnas y lista virtualizada.
         let filtered = self.visible_processes();
         let shown = filtered.len();
         let total = self.processes.len();
-        let card_top = message_y + message_h + 8.0;
-        let footer_h = 46.0;
+        let footer_h = if embedded { 32.0 } else { 46.0 };
         let card_h = height - card_top - footer_h;
         if card_h > 44.0 {
             let card = Rect::new(margin, card_top, inner_w, card_h);
-            painter.rounded_rect(card, 16.0, theme.card)?;
+            if embedded {
+                widgets::glass_card(painter, theme, card, 14.0, None)?;
+            } else {
+                painter.rounded_rect(card, 16.0, theme.card)?;
+            }
 
             let kill_w = 88.0;
             let kill_x = card.x + card.w - 16.0 - kill_w;
@@ -515,17 +606,18 @@ impl TaskManagerPanel {
             let pid_right = cpu_right - 88.0;
             let name_x = card.x + 42.0;
             let name_w = (pid_right - 62.0 - name_x).max(20.0);
-            let header_y = card.y + 4.0;
-            let header_h = 28.0;
+            let header_y = card.y + if embedded { 2.0 } else { 4.0 };
+            let header_h = if embedded { 22.0 } else { 28.0 };
+            let header_size = if embedded { 10.5 } else { 11.5 };
 
             let header_style = |active: bool| {
                 let color = if active { theme.accent } else { theme.muted };
-                TextStyle::new(11.5, 600, color, Align::Right)
+                TextStyle::new(header_size, 600, color, Align::Right)
             };
             painter.text(
                 &tr("taskmanager.col.name", "Proceso"),
                 Rect::new(card.x + 16.0, header_y, name_w + 20.0, header_h),
-                TextStyle::new(11.5, 600, theme.muted, Align::Left),
+                TextStyle::new(header_size, 600, theme.muted, Align::Left),
             )?;
             painter.text(
                 &tr("taskmanager.col.pid", "PID"),
@@ -546,26 +638,45 @@ impl TaskManagerPanel {
                 header_style(self.sort == ProcessSort::Memory),
             )?;
             self.hits.add(SORT_MEMORY, memory_header, 0);
-            painter.hline(card.x + 12.0, card.y + 34.0, card.w - 24.0, 1.0, theme.line)?;
+            let rule_y = if embedded {
+                card.y + 23.0
+            } else {
+                card.y + 34.0
+            };
+            painter.hline(card.x + 12.0, rule_y, card.w - 24.0, 1.0, theme.line)?;
 
+            let list_top = if embedded {
+                rule_y + 2.0
+            } else {
+                card.y + 35.0
+            };
             let list_rect = Rect::new(
                 card.x + 6.0,
-                card.y + 35.0,
+                list_top,
                 card.w - 12.0,
-                (card.h - 39.0).max(0.0),
+                (card.y + card.h - 4.0 - list_top).max(0.0),
             );
             self.list_view_h = list_rect.h;
             if filtered.is_empty() {
                 painter.text(
                     &tr("taskmanager.empty", "Sin procesos que coincidan"),
                     list_rect,
-                    TextStyle::new(13.0, 400, theme.muted, Align::Center),
+                    TextStyle::new(
+                        if embedded { 12.5 } else { 13.0 },
+                        400,
+                        theme.muted,
+                        Align::Center,
+                    ),
                 )?;
             } else {
                 let selected_pid = self.selected;
                 let confirm = self.confirm_kill;
+                let hover = self.hover;
                 let kill_label = tr("taskmanager.kill", "Terminar");
                 let confirm_label = tr("taskmanager.confirm_kill", "¿Terminar?");
+                let name_size = if embedded { 12.5 } else { 13.0 };
+                let value_size = if embedded { 12.0 } else { 12.5 };
+                let kill_h = if embedded { 24.0 } else { 26.0 };
                 let hits = &mut self.hits;
                 list::draw_list(
                     painter,
@@ -574,11 +685,11 @@ impl TaskManagerPanel {
                     ROW,
                     list_rect,
                     filtered.len(),
-                    ROW_H,
+                    row_h,
                     |painter, row, index, _selected| {
                         let process = &filtered[index];
                         let clipped_top = row.y.max(list_rect.y);
-                        let clipped_bottom = (row.y + ROW_H).min(list_rect.y + list_rect.h);
+                        let clipped_bottom = (row.y + row_h).min(list_rect.y + list_rect.h);
                         if clipped_bottom > clipped_top {
                             hits.add(
                                 ROW,
@@ -586,22 +697,35 @@ impl TaskManagerPanel {
                                 u64::from(process.pid),
                             );
                         }
+                        let hovered_row = hover == Some((ROW, u64::from(process.pid)));
                         if confirm == Some(process.pid) {
                             painter.rounded_rect(
-                                Rect::new(row.x + 4.0, row.y + 2.0, row.w - 8.0, ROW_H - 4.0),
+                                Rect::new(row.x + 4.0, row.y + 2.0, row.w - 8.0, row_h - 4.0),
                                 8.0,
                                 theme.danger.with_alpha(30),
                             )?;
                         } else if selected_pid == Some(process.pid) {
                             painter.rounded_rect(
-                                Rect::new(row.x + 4.0, row.y + 2.0, row.w - 8.0, ROW_H - 4.0),
+                                Rect::new(row.x + 4.0, row.y + 2.0, row.w - 8.0, row_h - 4.0),
                                 8.0,
                                 theme.accent_soft,
+                            )?;
+                        } else if hovered_row {
+                            painter.rounded_rect(
+                                Rect::new(row.x + 4.0, row.y + 2.0, row.w - 8.0, row_h - 4.0),
+                                8.0,
+                                theme.glass_strong,
                             )?;
                         }
 
                         // Icono con la inicial del ejecutable.
-                        let avatar = Rect::new(row.x + 8.0, row.y + 7.0, 22.0, 22.0);
+                        let avatar_side = 22.0_f32.min(row_h - 4.0);
+                        let avatar = Rect::new(
+                            row.x + 8.0,
+                            row.y + (row_h - avatar_side) / 2.0,
+                            avatar_side,
+                            avatar_side,
+                        );
                         painter.rounded_rect(avatar, 7.0, theme.accent_soft)?;
                         let initial: String = process
                             .name
@@ -615,36 +739,45 @@ impl TaskManagerPanel {
                             TextStyle::new(11.0, 700, theme.accent, Align::Center),
                         )?;
 
-                        let name = ellipsize(painter, &process.name, 13.0, 500, name_w);
+                        let name = ellipsize(painter, &process.name, name_size, 500, name_w);
                         painter.text(
                             &name,
-                            Rect::new(name_x, row.y, name_w, ROW_H),
-                            TextStyle::new(13.0, 500, theme.text, Align::Left),
+                            Rect::new(name_x, row.y, name_w, row_h),
+                            TextStyle::new(name_size, 500, theme.text, Align::Left),
                         )?;
                         painter.text(
                             &process.pid.to_string(),
-                            Rect::new(pid_right - 62.0, row.y, 62.0, ROW_H),
-                            TextStyle::new(12.5, 400, theme.muted, Align::Right),
+                            Rect::new(pid_right - 62.0, row.y, 62.0, row_h),
+                            TextStyle::new(value_size, 400, theme.muted, Align::Right),
                         )?;
                         painter.text(
                             &format_cpu(process.cpu_percent),
-                            Rect::new(cpu_right - 88.0, row.y, 88.0, ROW_H),
-                            TextStyle::new(12.5, 600, theme.text, Align::Right),
+                            Rect::new(cpu_right - 88.0, row.y, 88.0, row_h),
+                            TextStyle::new(value_size, 600, theme.text, Align::Right),
                         )?;
                         painter.text(
                             &format_memory(process.memory_bytes),
-                            Rect::new(mem_right - 96.0, row.y, 96.0, ROW_H),
-                            TextStyle::new(12.5, 500, theme.text, Align::Right),
+                            Rect::new(mem_right - 96.0, row.y, 96.0, row_h),
+                            TextStyle::new(value_size, 500, theme.text, Align::Right),
                         )?;
 
                         let confirming = confirm == Some(process.pid);
-                        let button = Rect::new(kill_x, row.y + (ROW_H - 26.0) / 2.0, kill_w, 26.0);
+                        let button =
+                            Rect::new(kill_x, row.y + (row_h - kill_h) / 2.0, kill_w, kill_h);
+                        let hovered_kill = hover == Some((KILL, u64::from(process.pid)));
                         let (fill, color) = if confirming {
                             (theme.danger, theme.on_accent)
+                        } else if hovered_kill {
+                            (theme.glass_hover, theme.text)
+                        } else if embedded {
+                            (theme.glass_strong, theme.text)
                         } else {
                             (theme.track, theme.text)
                         };
-                        painter.rounded_rect(button, 13.0, fill)?;
+                        painter.rounded_rect(button, kill_h / 2.0, fill)?;
+                        if !confirming && embedded {
+                            painter.round_rect_stroke(button, kill_h / 2.0, 1.0, theme.border)?;
+                        }
                         painter.text(
                             if confirming {
                                 &confirm_label
@@ -661,7 +794,7 @@ impl TaskManagerPanel {
             }
         }
 
-        // Pie: contador de procesos y botón de actualizar.
+        // Pie: contador de procesos y, en ventana, botón de actualizar.
         let footer_y = height - footer_h;
         let footer_text = format!(
             "{}: {} / {}",
@@ -669,29 +802,40 @@ impl TaskManagerPanel {
             shown,
             total
         );
-        let refresh_w = 118.0_f32.min(inner_w);
-        let refresh_rect = Rect::new(
-            margin + inner_w - refresh_w,
-            footer_y + 8.0,
-            refresh_w,
-            30.0,
-        );
-        let dot = Rect::new(margin + 2.0, footer_y + 20.0, 6.0, 6.0);
+        let dot_y = if embedded { 13.0 } else { 20.0 };
+        let dot = Rect::new(margin + 2.0, footer_y + dot_y, 6.0, 6.0);
         painter.rounded_rect(dot, 3.0, theme.accent)?;
-        let text_w = (refresh_rect.x - 14.0 - (margin + 16.0)).max(0.0);
-        let footer_label = ellipsize(painter, &footer_text, 12.0, 500, text_w);
-        painter.text(
-            &footer_label,
-            Rect::new(margin + 16.0, footer_y + 8.0, text_w, 30.0),
-            TextStyle::new(12.0, 500, theme.muted, Align::Left),
-        )?;
-        painter.rounded_rect(refresh_rect, 15.0, theme.accent)?;
-        painter.text(
-            &tr("taskmanager.refresh", "Actualizar"),
-            refresh_rect,
-            TextStyle::new(12.5, 600, theme.on_accent, Align::Center),
-        )?;
-        self.hits.add_painted(painter, REFRESH, refresh_rect, 0);
+        if embedded {
+            let text_w = (inner_w - 16.0).max(0.0);
+            let label = ellipsize(painter, &footer_text, 11.5, 500, text_w);
+            painter.text(
+                &label,
+                Rect::new(margin + 16.0, footer_y + 2.0, text_w, 28.0),
+                TextStyle::new(11.5, 500, theme.muted, Align::Left),
+            )?;
+        } else {
+            let footer_refresh_w = 118.0_f32.min(inner_w);
+            let refresh_rect = Rect::new(
+                margin + inner_w - footer_refresh_w,
+                footer_y + 8.0,
+                footer_refresh_w,
+                30.0,
+            );
+            let text_w = (refresh_rect.x - 14.0 - (margin + 16.0)).max(0.0);
+            let footer_label = ellipsize(painter, &footer_text, 12.0, 500, text_w);
+            painter.text(
+                &footer_label,
+                Rect::new(margin + 16.0, footer_y + 8.0, text_w, 30.0),
+                TextStyle::new(12.0, 500, theme.muted, Align::Left),
+            )?;
+            painter.rounded_rect(refresh_rect, 15.0, theme.accent)?;
+            painter.text(
+                &tr("taskmanager.refresh", "Actualizar"),
+                refresh_rect,
+                TextStyle::new(12.5, 600, theme.on_accent, Align::Center),
+            )?;
+            self.hits.add_painted(painter, REFRESH, refresh_rect, 0);
+        }
         Ok(())
     }
 }
@@ -811,5 +955,41 @@ mod tests {
         assert!(!panel.wheel(-120));
         assert!(!panel.key(0x0D, false, false));
         assert!(!panel.char_input('\n'));
+    }
+
+    #[test]
+    fn embebido_busca_hover_y_confirmacion() {
+        let mut panel = TaskManagerPanel::new();
+        assert!(panel.is_typing());
+        assert_eq!(panel.row_h, ROW_H);
+
+        // Hover: sin regiones no resalta nada; con regiones guarda fila/botón.
+        panel.mouse_move(10.0, 10.0);
+        assert_eq!(panel.hover, None);
+        panel.hits.add(ROW, Rect::new(10.0, 10.0, 100.0, 30.0), 42);
+        panel.mouse_move(20.0, 20.0);
+        assert_eq!(panel.hover, Some((ROW, 42)));
+        panel.mouse_move(500.0, 500.0);
+        assert_eq!(panel.hover, None);
+
+        // Clic en Terminar: primer clic pide confirmación; clic fuera la cancela.
+        panel.hits.add(KILL, Rect::new(10.0, 10.0, 80.0, 24.0), 42);
+        assert_eq!(panel.click(20.0, 20.0), None);
+        assert_eq!(panel.confirm_kill, Some(42));
+        assert_eq!(panel.selected, Some(42));
+        assert_eq!(panel.click(-5.0, -5.0), None);
+        assert_eq!(panel.confirm_kill, None);
+        // El clic en la fila selecciona el PID y limpia la confirmación pendiente.
+        panel.confirm_kill = Some(7);
+        panel.hits.add(ROW, Rect::new(10.0, 10.0, 100.0, 30.0), 42);
+        panel.click(20.0, 20.0);
+        assert_eq!(panel.selected, Some(42));
+        assert_eq!(panel.confirm_kill, None);
+
+        // Búsqueda en embebido se comporta igual que en ventana.
+        assert!(panel.char_input('x'));
+        assert_eq!(panel.search.edit.text(), "x");
+        assert!(panel.key(0x08, false, false));
+        assert_eq!(panel.search.edit.text(), "");
     }
 }

@@ -17,6 +17,8 @@ const LINE_HEIGHT: f32 = 20.0;
 const AREA_PAD_Y: f32 = 8.0;
 const SELECTION_ALPHA: u8 = 80;
 const UNDO_LIMIT: usize = 128;
+/// Grosor de la barra del cursor.
+const CARET_W: f32 = 1.5;
 
 /// Tecla lógica de edición, independiente de la plataforma.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -493,15 +495,17 @@ impl TextField {
                 text_rect,
                 TextStyle::new(TEXT_SIZE, TEXT_WEIGHT, theme.text, Align::Left),
             )?;
-            if focused && self.blink_on {
-                let x = content.x + painter.measure_text(&text[..cursor], TEXT_SIZE, TEXT_WEIGHT)
-                    - scroll;
-                painter.rounded_rect(
-                    Rect::new(x, rect.y + 9.0, 1.5, (rect.h - 18.0).max(1.0)),
-                    0.75,
-                    theme.accent,
-                )?;
-            }
+        }
+        // El cursor se dibuja también con el texto vacío, al inicio del contenido.
+        if caret_visible(focused, self.blink_on) {
+            let prefix = if text.is_empty() {
+                0.0
+            } else {
+                let cut = floor_boundary(text, cursor);
+                painter.measure_text(&text[..cut], TEXT_SIZE, TEXT_WEIGHT)
+            };
+            let caret = field_caret_rect(content, prefix, scroll);
+            painter.rounded_rect(caret, CARET_W / 2.0, theme.text)?;
         }
         painter.pop_clip();
         painter.region(id, rect);
@@ -654,14 +658,11 @@ impl TextArea {
                         TextStyle::new(TEXT_SIZE, TEXT_WEIGHT, theme.text, Align::Left),
                     )?;
                 }
-                if focused && blink_on && index == cursor_line {
+                if caret_visible(focused, blink_on) && index == cursor_line {
                     let cut = floor_boundary(line, cursor_offset.min(line.len()));
-                    let x = base_x + painter.measure_text(&line[..cut], TEXT_SIZE, TEXT_WEIGHT);
-                    painter.rounded_rect(
-                        Rect::new(x, line_top + 3.0, 1.5, LINE_HEIGHT - 6.0),
-                        0.75,
-                        theme.accent,
-                    )?;
+                    let prefix = painter.measure_text(&line[..cut], TEXT_SIZE, TEXT_WEIGHT);
+                    let caret = area_caret_rect(base_x, line_top, prefix);
+                    painter.rounded_rect(caret, CARET_W / 2.0, theme.text)?;
                 }
             }
             offset = line_end + 1;
@@ -687,6 +688,29 @@ impl Default for TextArea {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// El cursor solo se pinta con foco y en la fase visible del parpadeo.
+fn caret_visible(focused: bool, blink_on: bool) -> bool {
+    focused && blink_on
+}
+
+/// Rect del cursor de una línea: barra vertical centrada en `content` y desplazada
+/// horizontalmente por `scroll`.
+fn field_caret_rect(content: Rect, prefix_width: f32, scroll: f32) -> Rect {
+    let height = LINE_HEIGHT.min((content.h - 4.0).max(1.0));
+    let y = content.y + (content.h - height) / 2.0;
+    Rect::new(content.x + prefix_width - scroll, y, CARET_W, height)
+}
+
+/// Rect del cursor de una línea del área de texto situada en `line_top`.
+fn area_caret_rect(base_x: f32, line_top: f32, prefix_width: f32) -> Rect {
+    Rect::new(
+        base_x + prefix_width,
+        line_top + 2.0,
+        CARET_W,
+        (LINE_HEIGHT - 4.0).max(1.0),
+    )
 }
 
 /// Caja común de campo de texto: borde de 1 DIP (acento si enfocado) y fondo `card`.
@@ -1150,6 +1174,37 @@ mod tests {
         assert!(e.key(Key::Left, false, true));
         assert_eq!(e.selection(), None);
         assert_eq!(e.cursor(), 0);
+    }
+
+    #[test]
+    fn cursor_visible_en_campo_y_area() {
+        assert!(caret_visible(true, true));
+        assert!(!caret_visible(true, false));
+        assert!(!caret_visible(false, true));
+        assert!(!caret_visible(false, false));
+
+        let content = Rect::new(11.0, 11.0, 200.0, 36.0);
+        // Campo vacío: el cursor queda al inicio del contenido.
+        let vacio = field_caret_rect(content, 0.0, 0.0);
+        assert_eq!(vacio.x, content.x);
+        assert_eq!(vacio.w, CARET_W);
+        assert!((1.5..=2.0).contains(&vacio.w));
+        assert_eq!(vacio.h, LINE_HEIGHT);
+        assert!(vacio.y >= content.y && vacio.y + vacio.h <= content.y + content.h);
+        // Al final del texto, con scroll, el cursor sigue dentro del campo.
+        let fin = field_caret_rect(content, 120.0, 30.0);
+        assert_eq!(fin.x, content.x + 90.0);
+        assert_eq!(fin.y, vacio.y);
+        // Área de texto: primera línea vacía y fin de una línea con contenido.
+        let area_vacia = area_caret_rect(40.0, 100.0, 0.0);
+        assert_eq!(area_vacia.x, 40.0);
+        assert_eq!(area_vacia.w, CARET_W);
+        assert_eq!(area_vacia.y, 102.0);
+        assert_eq!(area_vacia.h, LINE_HEIGHT - 4.0);
+        let area_fin = area_caret_rect(40.0, 120.0, 55.0);
+        assert_eq!(area_fin.x, 95.0);
+        assert_eq!(area_fin.y, 122.0);
+        assert_eq!(area_fin.h, LINE_HEIGHT - 4.0);
     }
 
     #[test]

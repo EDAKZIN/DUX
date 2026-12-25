@@ -6,8 +6,9 @@
 //! instantánea y llama a `on_change` fuera de cualquier cerrojo. Los controles (`play_pause`,
 //! `next`, `previous`) tampoco bloquean al llamador: encolan la petición y el hilo la ejecuta.
 //!
-//! La posición se refresca cada 1000 ms mientras el estado es `Playing` releyendo el timeline
-//! de la sesión; no se extrapola entre refrescos.
+//! La posición se extrapola entre refrescos con el reloj local mientras el estado es
+//! `Playing`; cada cambio de timeline, de estado o de medios y el refresco periódico
+//! reanclan la posición base.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -92,8 +93,50 @@ impl Signal {
     }
 }
 
+/// Última posición base del timeline y el instante local en que se leyó.
+struct TimelineState {
+    base_position_ms: u64,
+    updated_at: Instant,
+}
+
+impl TimelineState {
+    fn new() -> Self {
+        Self {
+            base_position_ms: 0,
+            updated_at: Instant::now(),
+        }
+    }
+
+    /// Fija una nueva posición base leída de la sesión.
+    fn anchor(&mut self, position_ms: u64) {
+        self.base_position_ms = position_ms;
+        self.updated_at = Instant::now();
+    }
+
+    /// Posición actual extrapolada según el estado de reproducción.
+    fn position(&self, duration_ms: u64, playing: bool) -> u64 {
+        let elapsed_ms = self.updated_at.elapsed().as_millis() as u64;
+        extrapolate(self.base_position_ms, elapsed_ms, duration_ms, playing)
+    }
+}
+
+/// Posición extrapolada del timeline: avanza con el reloj solo mientras suena y se
+/// satura en la duración cuando se conoce.
+fn extrapolate(position_ms: u64, elapsed_ms: u64, duration_ms: u64, playing: bool) -> u64 {
+    if !playing {
+        return position_ms;
+    }
+    let advanced = position_ms.saturating_add(elapsed_ms);
+    if duration_ms > 0 {
+        advanced.min(duration_ms)
+    } else {
+        advanced
+    }
+}
+
 struct Shared {
     snapshot: RwLock<MediaSnapshot>,
+    timeline: Mutex<TimelineState>,
     cover: Mutex<Option<Vec<u8>>>,
     cover_key: Mutex<String>,
     signal: Signal,
@@ -105,11 +148,34 @@ struct Shared {
 }
 
 impl Shared {
-    fn snapshot(&self) -> MediaSnapshot {
+    /// Instantánea sin extrapolar (última leída de la sesión).
+    fn base_snapshot(&self) -> MediaSnapshot {
         self.snapshot
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Instantánea con la posición del timeline extrapolada al instante actual.
+    fn snapshot(&self) -> MediaSnapshot {
+        let snapshot = self.base_snapshot();
+        let timeline = self
+            .timeline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut snapshot = snapshot;
+        snapshot.position_ms = timeline.position(
+            snapshot.duration_ms,
+            snapshot.status == PlaybackStatus::Playing,
+        );
+        snapshot
+    }
+
+    fn anchor_timeline(&self, position_ms: u64) {
+        self.timeline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .anchor(position_ms);
     }
 
     fn notify(&self) {
@@ -186,6 +252,7 @@ fn reset_snapshot(shared: &Shared) -> bool {
     let changed = *snapshot != MediaSnapshot::default();
     *snapshot = MediaSnapshot::default();
     drop(snapshot);
+    shared.anchor_timeline(0);
     let cover_taken = shared
         .cover
         .lock()
@@ -335,11 +402,41 @@ fn refresh_cover(shared: &Shared, hooks: Option<&SessionHooks>) -> bool {
     update_cover(shared, &props, &metadata, true)
 }
 
+/// Lee `(posición, duración)` en ms del timeline de la sesión.
+fn session_timeline(hooks: &SessionHooks) -> Option<(u64, u64)> {
+    let timeline = hooks.session.GetTimelineProperties().ok()?;
+    let start = timeline.StartTime().map(|span| span.duration).unwrap_or(0);
+    let end = timeline.EndTime().map(|span| span.duration).unwrap_or(0);
+    let position = timeline.Position().map(|span| span.duration).unwrap_or(0);
+    Some(timeline_ms(start, end, position))
+}
+
+/// Relee el timeline y reancla el reloj de extrapolación (cambios de medios).
+fn refresh_timeline(shared: &Shared, hooks: Option<&SessionHooks>) -> bool {
+    let Some(hooks) = hooks else {
+        return false;
+    };
+    let Some((position_ms, duration_ms)) = session_timeline(hooks) else {
+        return false;
+    };
+    let mut snapshot = shared
+        .snapshot
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let changed = snapshot.position_ms != position_ms || snapshot.duration_ms != duration_ms;
+    if changed {
+        snapshot.position_ms = position_ms;
+        snapshot.duration_ms = duration_ms;
+    }
+    shared.anchor_timeline(position_ms);
+    changed
+}
+
 fn refresh_playback(shared: &Shared, hooks: Option<&SessionHooks>) -> bool {
     let Some(hooks) = hooks else {
         return false;
     };
-    let mut next = shared.snapshot();
+    let mut next = shared.base_snapshot();
     if let Ok(info) = hooks.session.GetPlaybackInfo() {
         if let Ok(status) = info.PlaybackStatus() {
             next.status = playback_status_from_raw(status.0);
@@ -351,24 +448,25 @@ fn refresh_playback(shared: &Shared, hooks: Option<&SessionHooks>) -> bool {
             next.can_previous = controls.IsPreviousEnabled().unwrap_or(false);
         }
     }
-    if let Ok(timeline) = hooks.session.GetTimelineProperties() {
-        let start = timeline.StartTime().map(|span| span.duration).unwrap_or(0);
-        let end = timeline.EndTime().map(|span| span.duration).unwrap_or(0);
-        let position = timeline.Position().map(|span| span.duration).unwrap_or(0);
-        let (position_ms, duration_ms) = timeline_ms(start, end, position);
+    let mut anchored = next.position_ms;
+    if let Some((position_ms, duration_ms)) = session_timeline(hooks) {
         next.position_ms = position_ms;
         next.duration_ms = duration_ms;
+        anchored = position_ms;
     }
     let mut snapshot = shared
         .snapshot
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if *snapshot == next {
+    let changed = if *snapshot == next {
         false
     } else {
         *snapshot = next;
         true
-    }
+    };
+    // Sin timeline legible se reancla con lo último conocido para no seguir sumando.
+    shared.anchor_timeline(anchored);
+    changed
 }
 
 /// Toma la sesión actual del gestor y vuelve a suscribirse a sus eventos.
@@ -491,6 +589,8 @@ fn worker(shared: Arc<Shared>, ready: Sender<Result<(), String>>) {
         }
         if flags & WAKE_MEDIA != 0 {
             changed |= refresh_media(&shared, hooks.as_ref());
+            changed |= refresh_timeline(&shared, hooks.as_ref());
+            last_position = Instant::now();
         }
         if flags & (WAKE_PLAYBACK | WAKE_COMMAND) != 0 {
             changed |= refresh_playback(&shared, hooks.as_ref());
@@ -531,6 +631,7 @@ impl SystemMedia {
     pub fn start(on_change: Box<dyn Fn() + Send + Sync>) -> Result<SystemMedia, String> {
         let shared = Arc::new(Shared {
             snapshot: RwLock::new(MediaSnapshot::default()),
+            timeline: Mutex::new(TimelineState::new()),
             cover: Mutex::new(None),
             cover_key: Mutex::new(String::new()),
             signal: Signal::new(),
@@ -635,6 +736,22 @@ impl MediaController for SystemMedia {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn extrapolacion_del_timeline() {
+        // Sonando avanza con el reloj local y se satura en la duración.
+        assert_eq!(extrapolate(30_000, 500, 120_000, true), 30_500);
+        assert_eq!(extrapolate(119_800, 500, 120_000, true), 120_000);
+        // Sin duración conocida no hay tope.
+        assert_eq!(extrapolate(30_000, 500, 0, true), 30_500);
+        // En pausa o detenido devuelve la base sin avanzar.
+        assert_eq!(extrapolate(30_000, 5_000, 120_000, false), 30_000);
+        assert_eq!(extrapolate(0, 1_000, 0, false), 0);
+        // El tiempo cero no cambia la posición y la suma no desborda.
+        assert_eq!(extrapolate(30_000, 0, 0, true), 30_000);
+        assert_eq!(extrapolate(u64::MAX, 10, 0, true), u64::MAX);
+        assert_eq!(extrapolate(u64::MAX, 10, 60_000, true), 60_000);
+    }
 
     #[test]
     fn arranca_sin_sesion_y_se_detiene_ordenadamente() {

@@ -27,3 +27,6 @@ dux-performance = { path = "../performance" }
 dux-downloads = { path = "../downloads" }
 dux-sensors = { path = "../sensors" }
 windows = { workspace = true, features = ["Win32_Foundation"] }
+
+[build-dependencies]
+embed-resource = "3"

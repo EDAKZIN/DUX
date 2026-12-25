@@ -959,6 +959,11 @@ impl DownloadsPanel {
         true
     }
 
+    /// Enciende o apaga el cursor de la caja de URL (parpadeo de la app).
+    pub fn set_blink(&mut self, on: bool) {
+        self.url.blink_on = on;
+    }
+
     /// Dibuja la vista completa en `size` DIPs.
     pub fn draw(
         &mut self,

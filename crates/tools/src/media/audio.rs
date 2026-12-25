@@ -1,0 +1,906 @@
+//! Herramientas de audio (`audio.*`): conversión, corte, unión, canales, volumen, etc.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use dux_contracts::tool::{
+    Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
+    ToolRunContext,
+};
+use dux_core::i18n::t;
+
+use super::codec::{AudioFormat, DEFAULT_AUDIO_KBPS, push_audio_format};
+use super::ffmpeg::{
+    MediaInfo, atempo_filter, compact_number, format_time, loudnorm_filter, parse_loudnorm_json,
+    parse_max_volume, parse_volume, peak_gain_db, probe, run_ffmpeg, run_ffmpeg_capture,
+    split_ranges, write_temp_file,
+};
+use super::{
+    AUDIO_CATEGORIES, FILTER_AUDIO, bool_default, collect_input_files, descriptor, parse_range,
+    path_text, required_path, resolve_output, resolve_output_folder, stem_of, validate_input_file,
+};
+
+pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
+    vec![
+        Box::new(Convert),
+        Box::new(Trim),
+        Box::new(Concat),
+        Box::new(Split),
+        Box::new(Channels),
+        Box::new(Volume),
+        Box::new(Normalize),
+        Box::new(Speed),
+        Box::new(ConvertChannels),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Opciones de los campos Choice
+// ---------------------------------------------------------------------------
+
+const CONVERT_FORMATS: &[Choice] = &[
+    Choice {
+        value: "mp3",
+        label_key: "tools.audio.convert.opt.mp3",
+    },
+    Choice {
+        value: "wav",
+        label_key: "tools.audio.convert.opt.wav",
+    },
+    Choice {
+        value: "flac",
+        label_key: "tools.audio.convert.opt.flac",
+    },
+    Choice {
+        value: "aac",
+        label_key: "tools.audio.convert.opt.aac",
+    },
+    Choice {
+        value: "m4a",
+        label_key: "tools.audio.convert.opt.m4a",
+    },
+    Choice {
+        value: "ogg",
+        label_key: "tools.audio.convert.opt.ogg",
+    },
+];
+
+const CONVERT_BITRATES: &[Choice] = &[
+    Choice {
+        value: "128",
+        label_key: "tools.audio.convert.opt.128",
+    },
+    Choice {
+        value: "192",
+        label_key: "tools.audio.convert.opt.192",
+    },
+    Choice {
+        value: "256",
+        label_key: "tools.audio.convert.opt.256",
+    },
+    Choice {
+        value: "320",
+        label_key: "tools.audio.convert.opt.320",
+    },
+];
+
+const SPLIT_MODES: &[Choice] = &[
+    Choice {
+        value: "duration",
+        label_key: "tools.audio.split.opt.duration",
+    },
+    Choice {
+        value: "cuts",
+        label_key: "tools.audio.split.opt.cuts",
+    },
+];
+
+const CHANNELS_MODES: &[Choice] = &[
+    Choice {
+        value: "mono",
+        label_key: "tools.audio.channels.opt.mono",
+    },
+    Choice {
+        value: "stereo",
+        label_key: "tools.audio.channels.opt.stereo",
+    },
+];
+
+const VOLUME_UNITS: &[Choice] = &[
+    Choice {
+        value: "percent",
+        label_key: "tools.audio.volume.opt.percent",
+    },
+    Choice {
+        value: "db",
+        label_key: "tools.audio.volume.opt.db",
+    },
+];
+
+const NORMALIZE_MODES: &[Choice] = &[
+    Choice {
+        value: "loudnorm",
+        label_key: "tools.audio.normalize.opt.loudnorm",
+    },
+    Choice {
+        value: "peak",
+        label_key: "tools.audio.normalize.opt.peak",
+    },
+];
+
+const CHANNEL_MODES: &[Choice] = &[
+    Choice {
+        value: "left",
+        label_key: "tools.audio.convert_channels.opt.left",
+    },
+    Choice {
+        value: "right",
+        label_key: "tools.audio.convert_channels.opt.right",
+    },
+    Choice {
+        value: "swap",
+        label_key: "tools.audio.convert_channels.opt.swap",
+    },
+];
+
+// ---------------------------------------------------------------------------
+// Helpers de audio
+// ---------------------------------------------------------------------------
+
+/// Carga un archivo comprobando que existe y tiene pista de audio.
+pub(crate) fn load_audio(path: &Path) -> Result<MediaInfo, ToolError> {
+    validate_input_file(path)?;
+    let info = probe(path)?;
+    if !info.has_audio() {
+        return Err(ToolError::invalid(format!(
+            "'{}' no tiene pista de audio",
+            path.display()
+        )));
+    }
+    Ok(info)
+}
+
+/// Resuelve ruta y formato de salida de audio; con `fixed` valida la extensión.
+pub(crate) fn resolve_audio_target(
+    input: &Path,
+    raw_output: &str,
+    suffix: &str,
+    fixed: Option<AudioFormat>,
+) -> Result<(PathBuf, AudioFormat), ToolError> {
+    let format = match fixed {
+        Some(format) => format,
+        None => {
+            let raw = raw_output.trim();
+            if !raw.is_empty()
+                && let Some(ext) = Path::new(raw).extension().and_then(|ext| ext.to_str())
+            {
+                AudioFormat::from_extension(ext).ok_or_else(|| {
+                    ToolError::invalid(format!(
+                        "extensión de salida no admitida: .{ext} (usa mp3, wav, flac, aac, m4a u ogg)"
+                    ))
+                })?
+            } else {
+                AudioFormat::from_path(input).unwrap_or(AudioFormat::Mp3)
+            }
+        }
+    };
+    let output = resolve_output(input, raw_output, format.extension(), suffix)?;
+    if fixed.is_some()
+        && !raw_output.trim().is_empty()
+        && output
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(AudioFormat::from_extension)
+            != Some(format)
+    {
+        return Err(ToolError::invalid(format!(
+            "la extensión del archivo de salida no coincide con el formato elegido ({})",
+            format.extension()
+        )));
+    }
+    Ok((output, format))
+}
+
+/// Argumentos comunes de entrada de audio: sin vídeo y con la primera pista.
+fn audio_input_args(source: &Path) -> Vec<String> {
+    vec![
+        "-i".to_string(),
+        path_text(source),
+        "-vn".to_string(),
+        "-map".to_string(),
+        "0:a:0".to_string(),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Convertir
+// ---------------------------------------------------------------------------
+
+struct Convert;
+
+impl Tool for Convert {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("audio.convert", AUDIO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_AUDIO),
+                    "tools.audio.convert.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "format",
+                    FieldKind::Choice(CONVERT_FORMATS),
+                    "tools.audio.convert.field.format",
+                )
+                .default_value("mp3"),
+                ToolField::new(
+                    "bitrate",
+                    FieldKind::Choice(CONVERT_BITRATES),
+                    "tools.audio.convert.field.bitrate",
+                )
+                .default_value("192")
+                .hint("tools.audio.convert.field.bitrate.hint"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_AUDIO),
+                    "tools.audio.convert.field.output",
+                )
+                .hint("tools.audio.convert.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un audio")?;
+        let info = load_audio(&source)?;
+        let format = AudioFormat::parse(input.choice("format").unwrap_or("mp3"))?;
+        let bitrate = match input.choice("bitrate").unwrap_or("192") {
+            "128" => 128,
+            "192" => 192,
+            "256" => 256,
+            "320" => 320,
+            other => {
+                return Err(ToolError::invalid(format!(
+                    "bitrate no válido: {other} (usa 128, 192, 256 o 320)"
+                )));
+            }
+        };
+        let (output, _) =
+            resolve_audio_target(&source, input.text("output"), "-convertido", Some(format))?;
+        let mut args = audio_input_args(&source);
+        push_audio_format(&mut args, format, bitrate);
+        args.push(path_text(&output));
+        run_ffmpeg(
+            &args,
+            info.duration,
+            &t("tools.audio.convert.progress"),
+            ctx,
+        )?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recortar
+// ---------------------------------------------------------------------------
+
+struct Trim;
+
+impl Tool for Trim {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("audio.trim", AUDIO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_AUDIO),
+                    "tools.audio.trim.field.file",
+                )
+                .required(),
+                ToolField::new("start", FieldKind::Text, "tools.audio.trim.field.start")
+                    .placeholder("tools.audio.trim.field.start.placeholder")
+                    .hint("tools.audio.trim.field.start.hint"),
+                ToolField::new("end", FieldKind::Text, "tools.audio.trim.field.end")
+                    .placeholder("tools.audio.trim.field.end.placeholder")
+                    .hint("tools.audio.trim.field.end.hint"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_AUDIO),
+                    "tools.audio.trim.field.output",
+                )
+                .hint("tools.audio.trim.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un audio")?;
+        let info = load_audio(&source)?;
+        let total = info
+            .duration
+            .ok_or_else(|| ToolError::invalid("no se pudo determinar la duración del audio"))?;
+        let (start, end) = parse_range(input, total, true)?;
+        let (output, format) =
+            resolve_audio_target(&source, input.text("output"), "-recortado", None)?;
+        let mut args = vec![
+            "-ss".to_string(),
+            format_time(start),
+            "-t".to_string(),
+            format_time(end - start),
+            "-i".to_string(),
+            path_text(&source),
+            "-vn".to_string(),
+            "-map".to_string(),
+            "0:a:0".to_string(),
+        ];
+        push_audio_format(&mut args, format, DEFAULT_AUDIO_KBPS);
+        args.push(path_text(&output));
+        run_ffmpeg(
+            &args,
+            Some(end - start),
+            &t("tools.audio.trim.progress"),
+            ctx,
+        )?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unir
+// ---------------------------------------------------------------------------
+
+struct Concat;
+
+impl Tool for Concat {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("audio.concat", AUDIO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "files",
+                    FieldKind::Multiline,
+                    "tools.audio.concat.field.files",
+                )
+                .required()
+                .placeholder("tools.audio.concat.field.files.placeholder")
+                .hint("tools.audio.concat.field.files.hint"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_AUDIO),
+                    "tools.audio.concat.field.output",
+                )
+                .hint("tools.audio.concat.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let files = collect_input_files(
+            input,
+            "files",
+            "indica al menos dos archivos de audio (uno por línea)",
+        )?;
+        if files.len() < 2 {
+            return Err(ToolError::invalid(
+                "indica al menos dos archivos de audio para unir (uno por línea)",
+            ));
+        }
+        let mut infos = Vec::new();
+        for file in &files {
+            infos.push(load_audio(file)?);
+        }
+        let total: f64 = infos.iter().filter_map(|info| info.duration).sum();
+        let (output, format) =
+            resolve_audio_target(&files[0], input.text("output"), "-unido", None)?;
+        let first = infos[0]
+            .audio
+            .as_ref()
+            .ok_or_else(|| ToolError::invalid("el primer archivo no tiene audio"))?;
+        let same_streams = infos.iter().all(|info| {
+            info.audio.as_ref().is_some_and(|audio| {
+                audio.codec == first.codec
+                    && audio.channels == first.channels
+                    && audio.sample_rate == first.sample_rate
+            })
+        });
+        let same_format = files
+            .iter()
+            .all(|file| AudioFormat::from_path(file) == Some(format));
+        let copy_allowed = same_streams
+            && same_format
+            && matches!(
+                format,
+                AudioFormat::Mp3 | AudioFormat::M4a | AudioFormat::Aac | AudioFormat::Ogg
+            );
+        if copy_allowed {
+            let mut content = String::new();
+            for file in &files {
+                content.push_str(&format!(
+                    "file '{}'\n",
+                    super::ffmpeg::escape_concat_path(file)
+                ));
+            }
+            let list = write_temp_file("concat-audio", "txt", &content)?;
+            let args = vec![
+                "-f".to_string(),
+                "concat".to_string(),
+                "-safe".to_string(),
+                "0".to_string(),
+                "-i".to_string(),
+                path_text(&list),
+                "-vn".to_string(),
+                "-c:a".to_string(),
+                "copy".to_string(),
+                path_text(&output),
+            ];
+            let result = run_ffmpeg(&args, Some(total), &t("tools.audio.concat.progress"), ctx);
+            let _ = fs::remove_file(&list);
+            result?;
+            return Ok(ToolOutput::files(vec![output]));
+        }
+        let mut args: Vec<String> = Vec::new();
+        for file in &files {
+            args.extend(["-i".to_string(), path_text(file)]);
+        }
+        let mut chains = String::new();
+        let mut labels = String::new();
+        for index in 0..files.len() {
+            chains.push_str(&format!(
+                "[{index}:a:0]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo[a{index}];"
+            ));
+            labels.push_str(&format!("[a{index}]"));
+        }
+        let filter = format!("{chains}{labels}concat=n={}:v=0:a=1[aout]", files.len());
+        args.extend([
+            "-filter_complex".to_string(),
+            filter,
+            "-map".to_string(),
+            "[aout]".to_string(),
+            "-vn".to_string(),
+        ]);
+        push_audio_format(&mut args, format, DEFAULT_AUDIO_KBPS);
+        args.push(path_text(&output));
+        run_ffmpeg(&args, Some(total), &t("tools.audio.concat.progress"), ctx)?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dividir
+// ---------------------------------------------------------------------------
+
+struct Split;
+
+impl Tool for Split {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("audio.split", AUDIO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_AUDIO),
+                    "tools.audio.split.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "mode",
+                    FieldKind::Choice(SPLIT_MODES),
+                    "tools.audio.split.field.mode",
+                )
+                .default_value("duration"),
+                ToolField::new(
+                    "part_duration",
+                    FieldKind::Text,
+                    "tools.audio.split.field.part_duration",
+                )
+                .placeholder("tools.audio.split.field.part_duration.placeholder")
+                .hint("tools.audio.split.field.part_duration.hint"),
+                ToolField::new("cuts", FieldKind::Multiline, "tools.audio.split.field.cuts")
+                    .placeholder("tools.audio.split.field.cuts.placeholder")
+                    .hint("tools.audio.split.field.cuts.hint"),
+                ToolField::new("copy", FieldKind::Bool, "tools.audio.split.field.copy")
+                    .default_value("false")
+                    .hint("tools.audio.split.field.copy.hint"),
+                ToolField::new(
+                    "output_folder",
+                    FieldKind::Folder,
+                    "tools.audio.split.field.output_folder",
+                )
+                .hint("tools.audio.split.field.output_folder.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un audio")?;
+        let info = load_audio(&source)?;
+        let total = info
+            .duration
+            .ok_or_else(|| ToolError::invalid("no se pudo determinar la duración del audio"))?;
+        let mode = input.choice("mode").unwrap_or("duration");
+        let ranges = split_ranges(total, mode, input.text("part_duration"), input.text("cuts"))?;
+        let copy = bool_default(input, "copy", false);
+        let (_, format) = resolve_audio_target(&source, "", "-partes", None)?;
+        if copy && AudioFormat::from_path(&source) != Some(format) {
+            return Err(ToolError::invalid(
+                "no se puede copiar audio a otro formato; desactiva copiar para recodificar",
+            ));
+        }
+        let folder = resolve_output_folder(&source, input.text("output_folder"), "-partes");
+        fs::create_dir_all(&folder).map_err(|error| {
+            ToolError::failed(format!(
+                "no se pudo crear la carpeta '{}': {error}",
+                folder.display()
+            ))
+        })?;
+        let stem = stem_of(&source)?;
+        let digits = ranges.len().to_string().len().max(2);
+        let mut files = Vec::new();
+        for (index, (start, end)) in ranges.iter().enumerate() {
+            if ctx.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            let part = folder.join(format!(
+                "{stem}-parte{:0digits$}.{}",
+                index + 1,
+                format.extension()
+            ));
+            let message = format!(
+                "{} {}/{}",
+                t("tools.audio.split.progress"),
+                index + 1,
+                ranges.len()
+            );
+            let mut args = vec![
+                "-ss".to_string(),
+                format_time(*start),
+                "-t".to_string(),
+                format_time(end - start),
+                "-i".to_string(),
+                path_text(&source),
+                "-vn".to_string(),
+            ];
+            if copy {
+                args.extend(["-c:a".to_string(), "copy".to_string()]);
+            } else {
+                args.extend(["-map".to_string(), "0:a:0".to_string()]);
+                push_audio_format(&mut args, format, DEFAULT_AUDIO_KBPS);
+            }
+            args.push(path_text(&part));
+            run_ffmpeg(&args, Some(end - start), &message, ctx)?;
+            files.push(part);
+        }
+        let summary = format!("{}: {}", t("tools.audio.split.out.parts"), files.len());
+        Ok(ToolOutput::mixed(Some(summary), files, Some(folder)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Convertir a mono/estéreo
+// ---------------------------------------------------------------------------
+
+struct Channels;
+
+impl Tool for Channels {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("audio.channels", AUDIO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_AUDIO),
+                    "tools.audio.channels.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "channels",
+                    FieldKind::Choice(CHANNELS_MODES),
+                    "tools.audio.channels.field.channels",
+                )
+                .default_value("stereo"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_AUDIO),
+                    "tools.audio.channels.field.output",
+                )
+                .hint("tools.audio.channels.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un audio")?;
+        let info = load_audio(&source)?;
+        let channels = match input.choice("channels").unwrap_or("stereo") {
+            "mono" => 1,
+            "stereo" => 2,
+            other => {
+                return Err(ToolError::invalid(format!(
+                    "número de canales no válido: {other} (usa mono o stereo)"
+                )));
+            }
+        };
+        let (output, format) =
+            resolve_audio_target(&source, input.text("output"), "-canales", None)?;
+        let mut args = audio_input_args(&source);
+        args.extend(["-ac".to_string(), channels.to_string()]);
+        push_audio_format(&mut args, format, DEFAULT_AUDIO_KBPS);
+        args.push(path_text(&output));
+        run_ffmpeg(
+            &args,
+            info.duration,
+            &t("tools.audio.channels.progress"),
+            ctx,
+        )?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Volumen
+// ---------------------------------------------------------------------------
+
+struct Volume;
+
+impl Tool for Volume {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("audio.volume", AUDIO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_AUDIO),
+                    "tools.audio.volume.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "amount",
+                    FieldKind::Number,
+                    "tools.audio.volume.field.amount",
+                )
+                .required()
+                .placeholder("tools.audio.volume.field.amount.placeholder")
+                .hint("tools.audio.volume.field.amount.hint"),
+                ToolField::new(
+                    "unit",
+                    FieldKind::Choice(VOLUME_UNITS),
+                    "tools.audio.volume.field.unit",
+                )
+                .default_value("percent"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_AUDIO),
+                    "tools.audio.volume.field.output",
+                )
+                .hint("tools.audio.volume.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un audio")?;
+        let info = load_audio(&source)?;
+        let amount = input.number("amount")?;
+        let unit = input.choice("unit").unwrap_or("percent");
+        let filter = parse_volume(amount, unit)?;
+        let (output, format) =
+            resolve_audio_target(&source, input.text("output"), "-volumen", None)?;
+        let mut args = audio_input_args(&source);
+        args.extend(["-af".to_string(), filter]);
+        push_audio_format(&mut args, format, DEFAULT_AUDIO_KBPS);
+        args.push(path_text(&output));
+        run_ffmpeg(&args, info.duration, &t("tools.audio.volume.progress"), ctx)?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Normalizar
+// ---------------------------------------------------------------------------
+
+struct Normalize;
+
+impl Tool for Normalize {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("audio.normalize", AUDIO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_AUDIO),
+                    "tools.audio.normalize.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "mode",
+                    FieldKind::Choice(NORMALIZE_MODES),
+                    "tools.audio.normalize.field.mode",
+                )
+                .default_value("loudnorm")
+                .hint("tools.audio.normalize.field.mode.hint"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_AUDIO),
+                    "tools.audio.normalize.field.output",
+                )
+                .hint("tools.audio.normalize.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un audio")?;
+        let info = load_audio(&source)?;
+        let mode = input.choice("mode").unwrap_or("loudnorm");
+        if !matches!(mode, "loudnorm" | "peak") {
+            return Err(ToolError::invalid(format!(
+                "modo de normalización no válido: {mode} (usa loudnorm o peak)"
+            )));
+        }
+        let (output, format) =
+            resolve_audio_target(&source, input.text("output"), "-normalizado", None)?;
+        let analyze = t("tools.audio.normalize.progress.analyze");
+        let filter = if mode == "loudnorm" {
+            let pass = vec![
+                "-i".to_string(),
+                path_text(&source),
+                "-vn".to_string(),
+                "-af".to_string(),
+                "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json".to_string(),
+                "-f".to_string(),
+                "null".to_string(),
+                "-".to_string(),
+            ];
+            let stderr = run_ffmpeg_capture(&pass, None, &analyze, ctx)?;
+            let stats = parse_loudnorm_json(&stderr);
+            loudnorm_filter(stats.as_ref())
+        } else {
+            let pass = vec![
+                "-i".to_string(),
+                path_text(&source),
+                "-vn".to_string(),
+                "-af".to_string(),
+                "volumedetect".to_string(),
+                "-f".to_string(),
+                "null".to_string(),
+                "-".to_string(),
+            ];
+            let stderr = run_ffmpeg_capture(&pass, None, &analyze, ctx)?;
+            let gain = parse_max_volume(&stderr).map(peak_gain_db).unwrap_or(0.0);
+            format!("volume={}dB", compact_number(gain))
+        };
+        let mut args = audio_input_args(&source);
+        args.extend(["-af".to_string(), filter]);
+        push_audio_format(&mut args, format, DEFAULT_AUDIO_KBPS);
+        args.push(path_text(&output));
+        run_ffmpeg(
+            &args,
+            info.duration,
+            &t("tools.audio.normalize.progress"),
+            ctx,
+        )?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Velocidad
+// ---------------------------------------------------------------------------
+
+struct Speed;
+
+impl Tool for Speed {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("audio.speed", AUDIO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_AUDIO),
+                    "tools.audio.speed.field.file",
+                )
+                .required(),
+                ToolField::new("speed", FieldKind::Number, "tools.audio.speed.field.speed")
+                    .required()
+                    .placeholder("tools.audio.speed.field.speed.placeholder")
+                    .hint("tools.audio.speed.field.speed.hint"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_AUDIO),
+                    "tools.audio.speed.field.output",
+                )
+                .hint("tools.audio.speed.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un audio")?;
+        let info = load_audio(&source)?;
+        let speed = input.number("speed")?;
+        if !(0.25..=4.0).contains(&speed) {
+            return Err(ToolError::invalid("la velocidad debe estar entre 0.25 y 4"));
+        }
+        let (output, format) =
+            resolve_audio_target(&source, input.text("output"), "-velocidad", None)?;
+        let mut args = audio_input_args(&source);
+        args.extend(["-af".to_string(), atempo_filter(speed)]);
+        push_audio_format(&mut args, format, DEFAULT_AUDIO_KBPS);
+        args.push(path_text(&output));
+        let duration = info.duration.map(|value| value / speed);
+        run_ffmpeg(&args, duration, &t("tools.audio.speed.progress"), ctx)?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conversor de canales (enrutado y extracción)
+// ---------------------------------------------------------------------------
+
+struct ConvertChannels;
+
+impl Tool for ConvertChannels {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("audio.convert_channels", AUDIO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_AUDIO),
+                    "tools.audio.convert_channels.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "mode",
+                    FieldKind::Choice(CHANNEL_MODES),
+                    "tools.audio.convert_channels.field.mode",
+                )
+                .default_value("left")
+                .hint("tools.audio.convert_channels.field.mode.hint"),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_AUDIO),
+                    "tools.audio.convert_channels.field.output",
+                )
+                .hint("tools.audio.convert_channels.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un audio")?;
+        let info = load_audio(&source)?;
+        let channels = info.audio.as_ref().map(|audio| audio.channels).unwrap_or(0);
+        let mode = input.choice("mode").unwrap_or("left");
+        let filter = match mode {
+            "left" => "pan=mono|c0=c0",
+            "right" => {
+                if channels < 2 {
+                    return Err(ToolError::invalid(
+                        "el archivo es mono: no tiene canal derecho (usa Izquierdo)",
+                    ));
+                }
+                "pan=mono|c0=c1"
+            }
+            "swap" => {
+                if channels != 2 {
+                    return Err(ToolError::invalid(
+                        "intercambiar canales solo está disponible para audio estéreo",
+                    ));
+                }
+                "pan=stereo|c0=c1|c1=c0"
+            }
+            other => {
+                return Err(ToolError::invalid(format!(
+                    "modo no válido: {other} (usa left, right o swap)"
+                )));
+            }
+        };
+        let (output, format) =
+            resolve_audio_target(&source, input.text("output"), "-canales", None)?;
+        let mut args = audio_input_args(&source);
+        args.extend(["-af".to_string(), filter.to_string()]);
+        push_audio_format(&mut args, format, DEFAULT_AUDIO_KBPS);
+        args.push(path_text(&output));
+        run_ffmpeg(
+            &args,
+            info.duration,
+            &t("tools.audio.convert_channels.progress"),
+            ctx,
+        )?;
+        Ok(ToolOutput::files(vec![output]))
+    }
+}

@@ -9,7 +9,8 @@ pub use overlay::{
     OVERLAY_HEIGHT, OverlayField, draw_overlay, overlay_fields, overlay_label, overlay_size,
 };
 pub use panel::{
-    METRIC_TOGGLE, METRICS_BUTTON, OVERLAY_TOGGLE, PanelAction, PerformancePanel, VIEW_COMPACT,
+    METRIC_TOGGLE, METRICS_BUTTON, OVERLAY_ANCHOR, OVERLAY_ANCHORS, OVERLAY_METRIC,
+    OVERLAY_METRICS_BUTTON, OVERLAY_TOGGLE, PanelAction, PerformancePanel, VIEW_COMPACT,
     VIEW_EXTENDED,
 };
 
@@ -174,6 +175,12 @@ pub struct PerformanceSettings {
     pub overlay: bool,
     /// Anclaje de la superposición en pantalla.
     pub overlay_anchor: OverlayAnchor,
+    /// Métricas visibles en la superposición; se guardan como nombres y en orden canónico.
+    #[serde(
+        serialize_with = "serialize_visible",
+        deserialize_with = "deserialize_visible"
+    )]
+    pub overlay_visible: Vec<MetricKind>,
 }
 
 impl Default for PerformanceSettings {
@@ -187,6 +194,7 @@ impl Default for PerformanceSettings {
             size: None,
             overlay: false,
             overlay_anchor: OverlayAnchor::TopCenter,
+            overlay_visible: METRIC_ORDER.to_vec(),
         }
     }
 }
@@ -216,6 +224,7 @@ impl PerformanceSettings {
     pub fn normalize(&mut self) {
         self.refresh_ms = self.refresh_ms.clamp(MIN_REFRESH_MS, MAX_REFRESH_MS);
         self.visible = normalize_visible(self.visible.iter().copied());
+        self.overlay_visible = normalize_visible(self.overlay_visible.iter().copied());
     }
 
     pub fn normalized(mut self) -> Self {
@@ -259,6 +268,25 @@ impl PerformanceSettings {
 
     pub fn set_overlay_anchor(&mut self, anchor: OverlayAnchor) {
         self.overlay_anchor = anchor;
+    }
+
+    pub fn is_overlay_visible(&self, kind: MetricKind) -> bool {
+        self.overlay_visible.contains(&kind)
+    }
+
+    /// Añade la métrica a la superposición en su posición canónica o la quita si ya estaba.
+    pub fn toggle_overlay_metric(&mut self, kind: MetricKind) {
+        if let Some(index) = self.overlay_visible.iter().position(|item| *item == kind) {
+            self.overlay_visible.remove(index);
+        } else {
+            self.overlay_visible.push(kind);
+        }
+        self.overlay_visible = normalize_visible(self.overlay_visible.iter().copied());
+    }
+
+    /// Reemplaza las métricas de la superposición, ordenadas, sin duplicados y sin desconocidas.
+    pub fn set_overlay_visible(&mut self, kinds: Vec<MetricKind>) {
+        self.overlay_visible = normalize_visible(kinds);
     }
 }
 
@@ -436,6 +464,87 @@ mod tests {
         assert_eq!(settings.size, None);
         assert!(!settings.overlay);
         assert_eq!(settings.overlay_anchor, OverlayAnchor::TopCenter);
+        assert_eq!(settings.overlay_visible, METRIC_ORDER.to_vec());
+    }
+
+    #[test]
+    fn overlay_visible_serde_tolerante() {
+        let path = temp_file("overlay-visible");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Ausente: por defecto todas las metricas.
+        fs::write(&path, r#"{"compact": true}"#).unwrap();
+        let loaded = PerformanceSettings::load(&path);
+        assert_eq!(loaded.overlay_visible, METRIC_ORDER.to_vec());
+
+        // Desconocidas se ignoran; duplicadas y desordenadas se normalizan.
+        fs::write(
+            &path,
+            r#"{"overlay_visible": ["vram_usage", "cpu_usage", "desconocida", "cpu_usage"]}"#,
+        )
+        .unwrap();
+        let loaded = PerformanceSettings::load(&path);
+        assert_eq!(
+            loaded.overlay_visible,
+            vec![MetricKind::CpuUsage, MetricKind::VramUsage]
+        );
+
+        // Lista vacia se respeta (no vuelve a las por defecto).
+        fs::write(&path, r#"{"overlay_visible": []}"#).unwrap();
+        assert!(PerformanceSettings::load(&path).overlay_visible.is_empty());
+
+        // Roundtrip con nombres estables, sin variantes Rust.
+        let mut settings = PerformanceSettings::default();
+        settings.toggle_overlay_metric(MetricKind::RamUsage);
+        settings.set_overlay(true);
+        settings.set_overlay_anchor(OverlayAnchor::BottomRight);
+        settings.save(&path).unwrap();
+        assert_eq!(PerformanceSettings::load(&path), settings);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"overlay_visible\""));
+        assert!(!text.contains("RamUsage"));
+    }
+
+    #[test]
+    fn toggle_y_set_de_metricas_de_superposicion() {
+        let mut settings = PerformanceSettings::default();
+        assert!(settings.is_overlay_visible(MetricKind::RamUsage));
+
+        settings.toggle_overlay_metric(MetricKind::RamUsage);
+        assert!(!settings.is_overlay_visible(MetricKind::RamUsage));
+        assert_eq!(settings.overlay_visible.len(), METRIC_ORDER.len() - 1);
+
+        settings.toggle_overlay_metric(MetricKind::RamUsage);
+        assert!(settings.is_overlay_visible(MetricKind::RamUsage));
+        assert_eq!(settings.overlay_visible, METRIC_ORDER.to_vec());
+
+        // Quitar una del medio y reactivarla la devuelve a su posicion canonica.
+        settings.toggle_overlay_metric(MetricKind::Fps);
+        assert!(!settings.is_overlay_visible(MetricKind::Fps));
+        settings.toggle_overlay_metric(MetricKind::CpuUsage);
+        assert!(!settings.is_overlay_visible(MetricKind::CpuUsage));
+        settings.toggle_overlay_metric(MetricKind::Fps);
+        settings.toggle_overlay_metric(MetricKind::CpuUsage);
+        assert_eq!(settings.overlay_visible, METRIC_ORDER.to_vec());
+
+        // set_overlay_visible ordena, deduplica e ignora nada (solo recibe MetricKind).
+        settings.set_overlay_visible(vec![
+            MetricKind::VramUsage,
+            MetricKind::CpuUsage,
+            MetricKind::VramUsage,
+        ]);
+        assert_eq!(
+            settings.overlay_visible,
+            vec![MetricKind::CpuUsage, MetricKind::VramUsage]
+        );
+
+        // normalize corrige una lista manipulada directamente.
+        settings.overlay_visible = vec![MetricKind::RamUsage, MetricKind::CpuUsage];
+        settings.normalize();
+        assert_eq!(
+            settings.overlay_visible,
+            vec![MetricKind::CpuUsage, MetricKind::RamUsage]
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
-//! Panel de música: portada genérica, metadatos, progreso y controles de la sesión
-//! activa del sistema (GSMTC). Lee `snapshot()` en cada dibujo y delega las acciones en
-//! el control de medios; no decodifica la portada (los bytes se ignoran en v1).
+//! Panel de música: portada, metadatos, progreso y controles de la sesión activa del
+//! sistema (GSMTC). Lee `snapshot()` en cada dibujo y delega las acciones en el control
+//! de medios; la portada se pide al cambiar de pista y se decodifica desde memoria.
 //!
 //! Las flechas izquierda/derecha y la barra espaciadora actúan de forma global en el
 //! panel cuando está enfocado, sin depender de qué botón tenga el foco.
@@ -9,7 +9,7 @@ use dux_contracts::media::{MediaController, MediaSnapshot, PlaybackStatus};
 use dux_ui::widgets;
 use dux_ui::{Align, Painter, Rect, Result, TextStyle, Theme};
 #[cfg(test)]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::system::SystemMedia;
 
@@ -70,6 +70,12 @@ trait MediaSource {
     fn play_pause(&self);
     fn next(&self);
     fn previous(&self);
+    /// Pide la portada de la pista actual sin bloquear.
+    fn request_cover_art(&self) {}
+    /// Recoge los bytes de portada listos, si los hay.
+    fn take_cover_art(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 impl MediaSource for SystemMedia {
@@ -87,6 +93,14 @@ impl MediaSource for SystemMedia {
 
     fn previous(&self) {
         MediaController::previous(self);
+    }
+
+    fn request_cover_art(&self) {
+        SystemMedia::request_cover_art(self);
+    }
+
+    fn take_cover_art(&self) -> Option<Vec<u8>> {
+        SystemMedia::take_cover_art(self)
     }
 }
 
@@ -167,6 +181,10 @@ pub struct MusicPanel {
     play_rect: Option<Rect>,
     next_rect: Option<Rect>,
     phase: f32,
+    /// Bytes de portada de la pista actual, si ya se recibieron.
+    cover: Option<Vec<u8>>,
+    /// Clave `título\0artista` para la que se pidió la portada.
+    cover_key: Option<String>,
 }
 
 impl MusicPanel {
@@ -182,6 +200,8 @@ impl MusicPanel {
             play_rect: None,
             next_rect: None,
             phase: 0.0,
+            cover: None,
+            cover_key: None,
         }
     }
 
@@ -232,6 +252,7 @@ impl MusicPanel {
             return Ok(());
         }
         let snapshot = self.source.snapshot();
+        self.refresh_cover(&snapshot);
         self.phase = (self.phase + 0.02) % 1.0;
 
         if !embedded {
@@ -244,6 +265,30 @@ impl MusicPanel {
             self.draw_session(painter, theme, width, height, &snapshot, embedded)
         } else {
             draw_empty(painter, theme, width, height, embedded)
+        }
+    }
+
+    /// Pide y recoge la portada cuando cambia la pista (título/artista) o aún no hay.
+    /// No bloquea: si los bytes no están listos se reintenta en el siguiente dibujo.
+    fn refresh_cover(&mut self, snapshot: &MediaSnapshot) {
+        if !has_session(snapshot) {
+            self.cover = None;
+            self.cover_key = None;
+            let _ = self.source.take_cover_art();
+            return;
+        }
+        let key = format!("{}\u{1f}{}", snapshot.title, snapshot.artist);
+        let changed = self.cover_key.as_deref() != Some(key.as_str());
+        if changed {
+            // La portada anterior pertenece a otra pista.
+            self.cover = None;
+            self.cover_key = Some(key);
+        }
+        if changed || self.cover.is_none() {
+            self.source.request_cover_art();
+            if let Some(bytes) = self.source.take_cover_art() {
+                self.cover = Some(bytes);
+            }
         }
     }
 
@@ -334,13 +379,13 @@ impl MusicPanel {
             .min((card.w - CARD_PAD * 2.0).max(0.0));
         let cover_rect = Rect::new(card.x + CARD_PAD, card.y + CARD_PAD, cover_side, cover_side);
         if cover_side > 1.0 {
-            painter.rounded_rect(cover_rect, 18.0, theme.accent_soft)?;
-            painter.icon(
-                GLYPH_MUSIC,
+            draw_cover(
+                painter,
+                theme,
                 cover_rect,
+                18.0,
+                self.cover.as_deref(),
                 (cover_side * 0.38).clamp(16.0, 44.0),
-                theme.accent,
-                Align::Center,
             )?;
         }
 
@@ -486,13 +531,13 @@ impl MusicPanel {
             cover_side,
         );
         if cover_side > 1.0 {
-            painter.rounded_rect(cover_rect, 16.0, theme.accent_soft)?;
-            painter.icon(
-                GLYPH_MUSIC,
+            draw_cover(
+                painter,
+                theme,
                 cover_rect,
+                16.0,
+                self.cover.as_deref(),
                 (cover_side * 0.36).clamp(16.0, 40.0),
-                theme.accent,
-                Align::Center,
             )?;
         }
         let source = snapshot.source_app.trim();
@@ -607,6 +652,25 @@ impl MusicPanel {
         self.next_rect = Some(next_rect);
         Ok(())
     }
+}
+
+/// Dibuja la portada real si hay bytes decodificables; si no o si falla, la carátula
+/// genérica con el icono de música.
+fn draw_cover(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    radius: f32,
+    cover: Option<&[u8]>,
+    glyph_size: f32,
+) -> Result<()> {
+    if let Some(bytes) = cover
+        && painter.image(rect, radius, bytes).is_ok()
+    {
+        return Ok(());
+    }
+    painter.rounded_rect(rect, radius, theme.accent_soft)?;
+    painter.icon(GLYPH_MUSIC, rect, glyph_size, theme.accent, Align::Center)
 }
 
 /// Metadatos visibles de la sesión con textos de respaldo traducidos.
@@ -810,6 +874,8 @@ struct FakeSource {
     plays: Arc<std::sync::atomic::AtomicUsize>,
     nexts: Arc<std::sync::atomic::AtomicUsize>,
     prevs: Arc<std::sync::atomic::AtomicUsize>,
+    cover: Arc<Mutex<Option<Vec<u8>>>>,
+    cover_requests: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(test)]
@@ -828,6 +894,15 @@ impl MediaSource for FakeSource {
 
     fn previous(&self) {
         self.prevs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn request_cover_art(&self) {
+        self.cover_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn take_cover_art(&self) -> Option<Vec<u8>> {
+        self.cover.lock().unwrap().take()
     }
 }
 
@@ -868,8 +943,53 @@ mod tests {
             plays: Arc::clone(&plays),
             nexts: Arc::clone(&nexts),
             prevs: Arc::clone(&prevs),
+            cover: Arc::new(Mutex::new(None)),
+            cover_requests: Arc::new(AtomicUsize::new(0)),
         }));
         (panel, plays, nexts, prevs)
+    }
+
+    #[test]
+    fn portada_se_pide_al_cambiar_pista_y_se_limpia_sin_sesion() {
+        let cover = Arc::new(Mutex::new(None));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mut panel = MusicPanel::from_source(Box::new(FakeSource {
+            snapshot: playing(),
+            plays: Arc::new(AtomicUsize::new(0)),
+            nexts: Arc::new(AtomicUsize::new(0)),
+            prevs: Arc::new(AtomicUsize::new(0)),
+            cover: Arc::clone(&cover),
+            cover_requests: Arc::clone(&requests),
+        }));
+        let snapshot = playing();
+        // Primera petición: aún no hay bytes y se reintenta en el siguiente dibujo.
+        panel.refresh_cover(&snapshot);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(panel.cover.is_none());
+        panel.refresh_cover(&snapshot);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        // Llegan los bytes: se guardan y no se vuelve a pedir mientras siga la pista.
+        *cover.lock().unwrap() = Some(vec![1, 2, 3]);
+        panel.refresh_cover(&snapshot);
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert_eq!(panel.cover.as_deref(), Some(&[1, 2, 3][..]));
+        panel.refresh_cover(&snapshot);
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert_eq!(panel.cover.as_deref(), Some(&[1, 2, 3][..]));
+        // Cambia la pista: se descarta la portada anterior y se vuelve a pedir.
+        let mut otra = playing();
+        otra.title = "Otra".into();
+        panel.refresh_cover(&otra);
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
+        assert!(panel.cover.is_none());
+        // Sin sesión se limpia la portada y se descartan bytes pendientes.
+        *cover.lock().unwrap() = Some(vec![9]);
+        let vacia = MediaSnapshot::default();
+        panel.refresh_cover(&vacia);
+        assert!(panel.cover.is_none());
+        assert!(panel.cover_key.is_none());
+        assert!(cover.lock().unwrap().is_none());
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
     }
 
     #[test]

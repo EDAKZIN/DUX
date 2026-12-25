@@ -715,6 +715,14 @@ impl TodoPanel {
         self.focus.is_some()
     }
 
+    /// Enciende o apaga el cursor de los campos de texto (parpadeo de la app).
+    pub fn set_blink(&mut self, on: bool) {
+        self.new_task.blink_on = on;
+        self.detail_title.blink_on = on;
+        self.detail_notes.blink_on = on;
+        self.detail_due.blink_on = on;
+    }
+
     fn draw_body(
         &mut self,
         painter: &mut Painter<'_>,

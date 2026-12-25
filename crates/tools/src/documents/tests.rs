@@ -1,0 +1,1530 @@
+//! Pruebas de la tanda 4 (PDF y documentos).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use dux_contracts::tool::{Category, FieldKind, ToolError, ToolInput, ToolOutput};
+use dux_core::i18n::t;
+use image::GenericImageView;
+use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+use zip::write::SimpleFileOptions;
+use zip::{ZipArchive, ZipWriter};
+
+use super::docxutil;
+use super::pdfutil::{
+    FontKind, PdfBuilder, decode_pdf_string, encode_winansi, escape_pdf_string, expand_ranges,
+    parse_hex_color, parse_page_order, parse_page_ranges, parse_page_selection, pdf_literal,
+    wrap_text,
+};
+use crate::SimpleContext;
+
+static NEXT_DIR: AtomicUsize = AtomicUsize::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("dux-documents-{}-{id}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn run(id: &str, input: ToolInput) -> Result<ToolOutput, ToolError> {
+    let tools = super::tools();
+    let tool = tools
+        .iter()
+        .find(|tool| tool.descriptor().id == id)
+        .unwrap_or_else(|| panic!("herramienta no encontrada: {id}"));
+    let ctx = SimpleContext::new(std::env::temp_dir());
+    tool.run(&input, &ctx)
+}
+
+/// Crea un PDF A4 con una línea de texto por página.
+fn fixture_pdf(path: &Path, pages: &[&str]) -> usize {
+    let mut builder = PdfBuilder::new();
+    for text in pages {
+        let page = builder.add_a4_page();
+        page.draw_text(FontKind::Regular, 12.0, 56.0, 80.0, (20, 20, 20), text);
+    }
+    let (count, _) = builder.save(path).unwrap();
+    assert_eq!(count, pages.len());
+    count
+}
+
+fn page_texts(path: &Path) -> Vec<String> {
+    let doc = Document::load(path).unwrap();
+    let mut texts = Vec::new();
+    for number in 1..=doc.get_pages().len() as u32 {
+        texts.push(doc.extract_text(&[number]).unwrap());
+    }
+    texts
+}
+
+fn page_content(path: &Path, page_number: u32) -> String {
+    let doc = Document::load(path).unwrap();
+    let pages = doc.get_pages();
+    let page_id = pages[&page_number];
+    String::from_utf8_lossy(&doc.get_page_content(page_id)).into_owned()
+}
+
+fn write_raw_docx(path: &Path, body_xml: &str) {
+    let document_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
+         <w:body>{body_xml}</w:body></w:document>"
+    );
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let entries: [(&str, &str); 4] = [
+        (
+            "[Content_Types].xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>",
+        ),
+        (
+            "_rels/.rels",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>",
+        ),
+        ("word/document.xml", &document_xml),
+        (
+            "word/_rels/document.xml.rels",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>",
+        ),
+    ];
+    for (name, content) in entries {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(content.as_bytes()).unwrap();
+    }
+    let cursor = writer.finish().unwrap();
+    fs::write(path, cursor.into_inner()).unwrap();
+}
+
+fn rich_docx_body() -> &'static str {
+    "<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Negrita</w:t></w:r><w:r><w:t xml:space=\"preserve\"> y texto normal</w:t></w:r></w:p>\
+     <w:p><w:r><w:rPr><w:i/><w:sz w:val=\"28\"/></w:rPr><w:t>Cursiva grande</w:t></w:r></w:p>\
+     <w:p><w:r><w:t>Con acentos: canción y ñandú</w:t></w:r></w:p>\
+     <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Celda A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Celda B</w:t></w:r></w:p></w:tc></w:tr></w:tbl>\
+     <w:p><w:r><w:t>Final</w:t></w:r></w:p>"
+}
+
+#[test]
+fn rangos_y_seleccion_de_paginas() {
+    let ranges = parse_page_ranges("1-3,5,7-", 8).unwrap();
+    assert_eq!(ranges.len(), 3);
+    assert_eq!(ranges[0].start, 1);
+    assert_eq!(ranges[0].end, 3);
+    assert_eq!(ranges[1].start, 5);
+    assert_eq!(ranges[1].end, 5);
+    assert_eq!(ranges[2].start, 7);
+    assert_eq!(ranges[2].end, 8);
+    assert_eq!(expand_ranges(&ranges), vec![1, 2, 3, 5, 7, 8]);
+
+    let all = expand_ranges(&parse_page_ranges("-", 4).unwrap());
+    assert_eq!(all, vec![1, 2, 3, 4]);
+    let head = expand_ranges(&parse_page_ranges("-2", 5).unwrap());
+    assert_eq!(head, vec![1, 2]);
+    let dedup = expand_ranges(&parse_page_ranges("2,2-3,3,1", 5).unwrap());
+    assert_eq!(dedup, vec![2, 3, 1]);
+
+    assert_eq!(parse_page_selection("", 4, true).unwrap(), vec![1, 2, 3, 4]);
+    assert!(matches!(
+        parse_page_selection("", 4, false),
+        Err(ToolError::Invalid(_))
+    ));
+    assert_eq!(parse_page_selection("4,2", 4, false).unwrap(), vec![4, 2]);
+    for bad in ["0", "5", "3-2", "1-6", "a", "1-2-3", "1,", ",1"] {
+        assert!(
+            parse_page_ranges(bad, 4).is_err(),
+            "debía fallar el especificador {bad}"
+        );
+    }
+    assert!(parse_page_ranges("1", 0).is_err());
+}
+
+#[test]
+fn orden_de_paginas_valida_permutacion() {
+    assert_eq!(parse_page_order("3,1,2", 3).unwrap(), vec![3, 1, 2]);
+    assert_eq!(parse_page_order(" 2 3 1 ", 3).unwrap(), vec![2, 3, 1]);
+    assert_eq!(parse_page_order("2-3,1", 3).unwrap(), vec![2, 3, 1]);
+    for bad in ["", "1,1,2", "1,2", "1,2,3,4", "0,1,2", "1,a,2", "4,1,2"] {
+        assert!(
+            parse_page_order(bad, 3).is_err(),
+            "debía fallar el orden {bad}"
+        );
+    }
+    assert!(parse_page_order("1", 0).is_err());
+}
+
+#[test]
+fn winansi_escape_y_ajuste_de_linea() {
+    assert_eq!(
+        encode_winansi("áéíóúñÑ€"),
+        vec![0xE1, 0xE9, 0xED, 0xF3, 0xFA, 0xF1, 0xD1, 0x80]
+    );
+    assert_eq!(encode_winansi("日"), vec![b'?']);
+    assert_eq!(encode_winansi("a\tb"), vec![b'a', b'?', b'b']);
+    assert_eq!(escape_pdf_string(b"a(b)\\c"), b"a\\(b\\)\\\\c".to_vec());
+    assert_eq!(pdf_literal("hola (mundo)"), b"(hola \\(mundo\\))".to_vec());
+    assert_eq!(parse_hex_color("#FF8000").unwrap(), (255, 128, 0));
+    assert_eq!(parse_hex_color("0f8").unwrap(), (0, 255, 136));
+    assert!(parse_hex_color("azul").is_err());
+
+    // Helvetica: cada carácter ASCII mide 556/1000 en dígitos.
+    assert!((FontKind::Regular.char_width('0', 10.0) - 5.56).abs() < 0.01);
+    assert!((FontKind::Bold.char_width(' ', 10.0) - 2.78).abs() < 0.01);
+    assert!((FontKind::Mono.char_width('a', 10.0) - 6.0).abs() < 0.01);
+    let text = "palabra ".repeat(30);
+    let lines = wrap_text(&text, FontKind::Regular, 11.0, 200.0);
+    assert!(lines.len() > 3);
+    for line in &lines {
+        assert!(FontKind::Regular.text_width(line, 11.0) <= 200.0 + 0.01);
+    }
+    let long = wrap_text("abcdefghijklmnopqrstuvwxyz", FontKind::Regular, 12.0, 30.0);
+    assert!(long.len() > 1);
+    assert_eq!(long.concat(), "abcdefghijklmnopqrstuvwxyz");
+}
+
+#[test]
+fn pdf_base_se_lee_y_extrae_texto() {
+    let dir = TempDir::new("base");
+    let pdf = dir.join("base.pdf");
+    fixture_pdf(
+        &pdf,
+        &["Contenido uno", "Canción y ñandú", "Tercera página"],
+    );
+    let doc = Document::load(&pdf).unwrap();
+    assert_eq!(doc.get_pages().len(), 3);
+    assert!(doc.extract_text(&[1]).unwrap().contains("Contenido uno"));
+    assert!(doc.extract_text(&[2]).unwrap().contains("Canción y ñandú"));
+    assert!(doc.extract_text(&[3]).unwrap().contains("Tercera"));
+    let bytes = fs::read(&pdf).unwrap();
+    assert!(bytes.starts_with(b"%PDF-"));
+}
+
+#[test]
+fn unir_pdf_conserva_orden_y_paginas() {
+    let dir = TempDir::new("merge");
+    let first = dir.join("a.pdf");
+    let second = dir.join("b.pdf");
+    fixture_pdf(&first, &["A uno", "A dos", "A tres"]);
+    fixture_pdf(&second, &["B uno", "B dos"]);
+    let output = dir.join("unido.pdf");
+    let input = ToolInput::new()
+        .with(
+            "files",
+            format!("{}\n{}", path_text(&first), path_text(&second)),
+        )
+        .with("output", path_text(&output));
+    let result = run("pdf.merge", input).unwrap();
+    assert_eq!(result.files, vec![output.clone()]);
+    let text = result.text.unwrap();
+    assert!(text.contains(&format!("{}: 5", t("tools.pdf.merge.out.pages"))));
+    let texts = page_texts(&output);
+    assert_eq!(texts.len(), 5);
+    assert!(texts[0].contains("A uno"));
+    assert!(texts[2].contains("A tres"));
+    assert!(texts[3].contains("B uno"));
+    assert!(texts[4].contains("B dos"));
+
+    // Errores de entrada.
+    assert!(matches!(
+        run(
+            "pdf.merge",
+            ToolInput::new().with("files", path_text(&first))
+        ),
+        Err(ToolError::Invalid(_))
+    ));
+    assert!(matches!(
+        run(
+            "pdf.merge",
+            ToolInput::new()
+                .with(
+                    "files",
+                    format!("{}\n{}", path_text(&first), path_text(&first))
+                )
+                .with("output", path_text(&first))
+        ),
+        Err(ToolError::Invalid(_))
+    ));
+    // Cancelación antes de empezar.
+    let tools = super::tools();
+    let tool = tools
+        .iter()
+        .find(|tool| tool.descriptor().id == "pdf.merge")
+        .unwrap();
+    let ctx = SimpleContext::new(dir.path.clone());
+    ctx.cancel_token().cancel();
+    let cancelled = tool.run(
+        &ToolInput::new().with(
+            "files",
+            format!("{}\n{}", path_text(&first), path_text(&second)),
+        ),
+        &ctx,
+    );
+    assert!(matches!(cancelled, Err(ToolError::Cancelled)));
+}
+
+#[test]
+fn dividir_pdf_por_rangos_y_cada_n() {
+    let dir = TempDir::new("split");
+    let source = dir.join("cinco.pdf");
+    fixture_pdf(
+        &source,
+        &[
+            "Página uno",
+            "Página dos",
+            "Página tres",
+            "Página cuatro",
+            "Página cinco",
+        ],
+    );
+    let folder = dir.join("partes");
+    let result = run(
+        "pdf.split",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("ranges", "1-2,4")
+            .with("output_folder", path_text(&folder)),
+    )
+    .unwrap();
+    assert_eq!(result.files.len(), 2);
+    assert_eq!(result.folder, Some(folder.clone()));
+    assert_eq!(result.files[0], folder.join("cinco-parte-01.pdf"));
+    assert_eq!(result.files[1], folder.join("cinco-parte-02.pdf"));
+    assert!(page_texts(&result.files[0])[0].contains("Página uno"));
+    assert_eq!(page_texts(&result.files[0]).len(), 2);
+    assert_eq!(page_texts(&result.files[1]).len(), 1);
+    assert!(page_texts(&result.files[1])[0].contains("Página cuatro"));
+    let text = result.text.unwrap();
+    assert!(text.contains(&format!("{}: 2", t("tools.pdf.split.out.parts"))));
+
+    let each_two = dir.join("cada-dos");
+    let result = run(
+        "pdf.split",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("every", "2")
+            .with("output_folder", path_text(&each_two)),
+    )
+    .unwrap();
+    let counts: Vec<usize> = result
+        .files
+        .iter()
+        .map(|path| Document::load(path).unwrap().get_pages().len())
+        .collect();
+    assert_eq!(counts, vec![2, 2, 1]);
+    assert_eq!(result.files.len(), 3);
+
+    // Por defecto crea la carpeta junto al PDF.
+    let default = run(
+        "pdf.split",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("ranges", "5"),
+    )
+    .unwrap();
+    assert_eq!(default.folder, Some(dir.join("cinco-partes")));
+
+    for input in [
+        ToolInput::new().with("file", path_text(&source)),
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("ranges", "1-2")
+            .with("every", "2"),
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("ranges", "1-9"),
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("every", "0"),
+    ] {
+        assert!(matches!(
+            run("pdf.split", input),
+            Err(ToolError::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn extraer_eliminar_y_reordenar_paginas() {
+    let dir = TempDir::new("paginas");
+    let source = dir.join("doc.pdf");
+    fixture_pdf(&source, &["Uno", "Dos", "Tres", "Cuatro", "Cinco"]);
+
+    // Extraer.
+    let extracted = dir.join("extraido.pdf");
+    let result = run(
+        "pdf.extract_pages",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("pages", "1,3-4")
+            .with("output", path_text(&extracted)),
+    )
+    .unwrap();
+    assert_eq!(result.files, vec![extracted.clone()]);
+    let texts = page_texts(&extracted);
+    assert_eq!(texts.len(), 3);
+    assert!(texts[0].contains("Uno"));
+    assert!(texts[1].contains("Tres"));
+    assert!(texts[2].contains("Cuatro"));
+
+    let ordered = run(
+        "pdf.extract_pages",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("pages", "4,2")
+            .with("output", path_text(&dir.join("ordenado.pdf"))),
+    )
+    .unwrap();
+    let texts = page_texts(&ordered.files[0]);
+    assert!(texts[0].contains("Cuatro"));
+    assert!(texts[1].contains("Dos"));
+
+    // Eliminar.
+    let removed = dir.join("restante.pdf");
+    let result = run(
+        "pdf.remove_pages",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("pages", "2,4-5")
+            .with("output", path_text(&removed)),
+    )
+    .unwrap();
+    assert!(
+        result
+            .text
+            .unwrap()
+            .contains(&format!("{}: 2", t("tools.pdf.remove_pages.out.pages")))
+    );
+    let texts = page_texts(&removed);
+    assert_eq!(texts.len(), 2);
+    assert!(texts[0].contains("Uno"));
+    assert!(texts[1].contains("Tres"));
+    assert!(matches!(
+        run(
+            "pdf.remove_pages",
+            ToolInput::new()
+                .with("file", path_text(&source))
+                .with("pages", "1-5")
+        ),
+        Err(ToolError::Invalid(_))
+    ));
+
+    // Reordenar.
+    let reordered = dir.join("reordenado.pdf");
+    let three = dir.join("tres.pdf");
+    fixture_pdf(&three, &["Alfa", "Beta", "Gamma"]);
+    let result = run(
+        "pdf.reorder_pages",
+        ToolInput::new()
+            .with("file", path_text(&three))
+            .with("order", "3,1,2")
+            .with("output", path_text(&reordered)),
+    )
+    .unwrap();
+    assert_eq!(result.files, vec![reordered.clone()]);
+    let texts = page_texts(&reordered);
+    assert!(texts[0].contains("Gamma"));
+    assert!(texts[1].contains("Alfa"));
+    assert!(texts[2].contains("Beta"));
+    for bad in ["1,1,2", "1,2", "4,1,2"] {
+        assert!(matches!(
+            run(
+                "pdf.reorder_pages",
+                ToolInput::new()
+                    .with("file", path_text(&three))
+                    .with("order", bad)
+            ),
+            Err(ToolError::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn rotar_paginas_y_persistencia() {
+    let dir = TempDir::new("rotar");
+    let source = dir.join("base.pdf");
+    fixture_pdf(&source, &["Uno", "Dos", "Tres"]);
+    let rotated = dir.join("rotado.pdf");
+    let result = run(
+        "pdf.rotate_pages",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("angle", "90")
+            .with("output", path_text(&rotated)),
+    )
+    .unwrap();
+    assert_eq!(result.files, vec![rotated.clone()]);
+    let doc = Document::load(&rotated).unwrap();
+    for id in doc.get_pages().values() {
+        let page = doc.get_dictionary(*id).unwrap();
+        assert_eq!(page.get(b"Rotate").unwrap().as_i64().unwrap(), 90);
+    }
+
+    let partial = dir.join("parcial.pdf");
+    run(
+        "pdf.rotate_pages",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("angle", "180")
+            .with("pages", "2")
+            .with("output", path_text(&partial)),
+    )
+    .unwrap();
+    let doc = Document::load(&partial).unwrap();
+    let pages = doc.get_pages();
+    assert!(!doc.get_dictionary(pages[&1]).unwrap().has(b"Rotate"));
+    assert_eq!(
+        doc.get_dictionary(pages[&2])
+            .unwrap()
+            .get(b"Rotate")
+            .unwrap()
+            .as_i64()
+            .unwrap(),
+        180
+    );
+
+    let again = dir.join("otra.pdf");
+    run(
+        "pdf.rotate_pages",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("angle", "270")
+            .with("pages", "1")
+            .with("output", path_text(&again)),
+    )
+    .unwrap();
+    let twice = dir.join("dos-veces.pdf");
+    run(
+        "pdf.rotate_pages",
+        ToolInput::new()
+            .with("file", path_text(&again))
+            .with("angle", "90")
+            .with("pages", "1")
+            .with("output", path_text(&twice)),
+    )
+    .unwrap();
+    let doc = Document::load(&twice).unwrap();
+    assert_eq!(
+        doc.get_dictionary(doc.get_pages()[&1])
+            .unwrap()
+            .get(b"Rotate")
+            .unwrap()
+            .as_i64()
+            .unwrap(),
+        0
+    );
+    assert!(matches!(
+        run(
+            "pdf.rotate_pages",
+            ToolInput::new()
+                .with("file", path_text(&source))
+                .with("angle", "45")
+        ),
+        Err(ToolError::Invalid(_))
+    ));
+}
+
+#[test]
+fn marca_de_agua_visible_y_recursos() {
+    let dir = TempDir::new("marca");
+    let source = dir.join("base.pdf");
+    fixture_pdf(&source, &["Uno", "Dos"]);
+    let output = dir.join("marca.pdf");
+    let result = run(
+        "pdf.watermark",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("text", "CONFIDENCIAL")
+            .with("position", "center")
+            .with("size", "40")
+            .with("opacity", "50")
+            .with("color", "#FF0000")
+            .with("pages", "1")
+            .with("output", path_text(&output)),
+    )
+    .unwrap();
+    assert_eq!(result.files, vec![output.clone()]);
+    let doc = Document::load(&output).unwrap();
+    assert_eq!(doc.get_pages().len(), 2);
+    let content = page_content(&output, 1);
+    assert!(content.contains("CONFIDENCIAL"));
+    assert!(content.contains("/DuxH"));
+    assert!(content.contains("/DuxGS"));
+    assert!(content.contains("0.71"));
+    assert!(!page_content(&output, 2).contains("CONFIDENCIAL"));
+    let page_id = doc.get_pages()[&1];
+    let resources = doc
+        .get_dictionary(page_id)
+        .unwrap()
+        .get(b"Resources")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let resources = doc.get_dictionary(resources).unwrap();
+    assert!(resources.has(b"Font"));
+    let ext = resources.get(b"ExtGState").unwrap().as_dict().unwrap();
+    let state = ext.get(b"DuxGS").unwrap();
+    let state = match state {
+        Object::Reference(id) => doc.get_dictionary(*id).unwrap(),
+        other => other.as_dict().unwrap(),
+    };
+    let alpha = state.get(b"ca").unwrap().as_float().unwrap();
+    assert!((alpha - 0.5).abs() < 0.01);
+    assert!(page_texts(&output)[0].contains("CONFIDENCIAL"));
+
+    // Esquina y errores de entrada.
+    let corner = dir.join("esquina.pdf");
+    run(
+        "pdf.watermark",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("text", "BORRADOR")
+            .with("position", "top_right")
+            .with("output", path_text(&corner)),
+    )
+    .unwrap();
+    assert!(
+        page_texts(&corner)
+            .iter()
+            .all(|text| text.contains("BORRADOR"))
+    );
+    for input in [
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("text", "  "),
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("text", "X")
+            .with("position", "inventada"),
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("text", "X")
+            .with("color", "verde"),
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("text", "X")
+            .with("opacity", "150"),
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("text", "X")
+            .with("size", "2"),
+    ] {
+        assert!(matches!(
+            run("pdf.watermark", input),
+            Err(ToolError::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn numeracion_de_paginas_formatos_y_rango() {
+    let dir = TempDir::new("numeros");
+    let source = dir.join("base.pdf");
+    fixture_pdf(&source, &["uno", "dos", "tres"]);
+
+    let with_total = dir.join("total.pdf");
+    run(
+        "pdf.page_numbers",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("format", "number_total")
+            .with("position", "bottom_center")
+            .with("pages", "2-")
+            .with("start", "1")
+            .with("output", path_text(&with_total)),
+    )
+    .unwrap();
+    let texts = page_texts(&with_total);
+    assert!(!texts[0].contains("1/2"));
+    assert!(texts[1].contains("1/2"));
+    assert!(texts[2].contains("2/2"));
+
+    let page_of = dir.join("page_of.pdf");
+    run(
+        "pdf.page_numbers",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("format", "page_of")
+            .with("position", "bottom_right")
+            .with("output", path_text(&page_of)),
+    )
+    .unwrap();
+    let texts = page_texts(&page_of);
+    let label = t("tools.pdf.page_numbers.label.page");
+    assert!(texts[0].contains(&format!("{label} 1")));
+    assert!(texts[2].contains(&format!("{label} 3")));
+    assert!(texts[2].contains(&t("tools.pdf.page_numbers.label.of")));
+
+    let plain = dir.join("plain.pdf");
+    run(
+        "pdf.page_numbers",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("format", "number")
+            .with("pages", "1")
+            .with("start", "5")
+            .with("output", path_text(&plain)),
+    )
+    .unwrap();
+    let texts = page_texts(&plain);
+    assert!(texts[0].contains('5'));
+    assert!(!texts[1].contains('5'));
+
+    for input in [
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("format", "romano"),
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("position", "arriba"),
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("size", "200"),
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("start", "0"),
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("pages", "9"),
+    ] {
+        assert!(matches!(
+            run("pdf.page_numbers", input),
+            Err(ToolError::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn comprimir_pdf_reduce_o_iguala_y_conserva_texto() {
+    let dir = TempDir::new("comprimir");
+    let source = dir.join("grande.pdf");
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let repeated = "Hola mundo ".repeat(150);
+    let content = format!("BT /F1 12 Tf 50 780 Td ({repeated}) Tj ET\n");
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), content.into_bytes()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+        "Contents" => content_id,
+    });
+    // Objeto no referenciado que debe eliminarse.
+    let _unused = doc.add_object(Stream::new(Dictionary::new(), vec![b'A'; 30_000]));
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+    doc.save(&source).unwrap();
+    let before = fs::metadata(&source).unwrap().len();
+
+    let output = dir.join("pequeno.pdf");
+    let result = run(
+        "pdf.compress",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("output", path_text(&output)),
+    )
+    .unwrap();
+    assert_eq!(result.files, vec![output.clone()]);
+    let after = fs::metadata(&output).unwrap().len();
+    assert!(after <= before, "antes {before}, después {after}");
+    assert!(after < before, "debía reducir el PDF de prueba");
+    let loaded = Document::load(&output).unwrap();
+    assert_eq!(loaded.get_pages().len(), 1);
+    assert!(loaded.extract_text(&[1]).unwrap().contains("Hola mundo"));
+    let text = result.text.unwrap();
+    assert!(text.contains(&format!("{}:", t("tools.pdf.compress.out.before"))));
+    assert!(text.contains(&format!("{}:", t("tools.pdf.compress.out.after"))));
+    assert!(text.contains(&format!("{}:", t("tools.pdf.compress.out.saved"))));
+    // Un PDF ya optimizado no crece.
+    let again = dir.join("otra-vez.pdf");
+    run(
+        "pdf.compress",
+        ToolInput::new()
+            .with("file", path_text(&output))
+            .with("output", path_text(&again)),
+    )
+    .unwrap();
+    assert!(fs::metadata(&again).unwrap().len() <= after);
+}
+
+#[test]
+fn extraer_texto_con_separador_y_paginas() {
+    let dir = TempDir::new("texto");
+    let source = dir.join("base.pdf");
+    fixture_pdf(&source, &["alfa", "beta", "gamma"]);
+    let result = run(
+        "pdf.extract_text",
+        ToolInput::new().with("file", path_text(&source)),
+    )
+    .unwrap();
+    let text = result.text.unwrap();
+    assert!(text.contains("alfa"));
+    assert!(text.contains("beta"));
+    assert!(text.contains("gamma"));
+    let page_label = t("tools.pdf.extract_text.out.page");
+    assert!(
+        text.contains(&format!("--- {page_label} 1 ---")),
+        "texto extraído: {text}"
+    );
+    assert!(text.contains(&format!("--- {page_label} 3 ---")));
+
+    let only = run(
+        "pdf.extract_text",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("pages", "2")
+            .with("page_breaks", "false"),
+    )
+    .unwrap();
+    let text = only.text.unwrap();
+    assert!(text.contains("beta"));
+    assert!(!text.contains("alfa"));
+    assert!(!text.contains(&format!("--- {page_label}")));
+
+    assert!(matches!(
+        run(
+            "pdf.extract_text",
+            ToolInput::new()
+                .with("file", path_text(&source))
+                .with("pages", "9")
+        ),
+        Err(ToolError::Invalid(_))
+    ));
+    // PDF sin texto extraíble.
+    let empty = dir.join("vacio.pdf");
+    let mut builder = PdfBuilder::new();
+    builder.add_a4_page();
+    builder.save(&empty).unwrap();
+    let result = run(
+        "pdf.extract_text",
+        ToolInput::new().with("file", path_text(&empty)),
+    )
+    .unwrap();
+    assert_eq!(
+        result.text.as_deref(),
+        Some(t("tools.pdf.extract_text.out.empty").as_str())
+    );
+}
+
+#[test]
+fn metadatos_lee_actualiza_y_guarda() {
+    let dir = TempDir::new("metadatos");
+    let source = dir.join("base.pdf");
+    fixture_pdf(&source, &["Contenido"]);
+    let output = dir.join("meta.pdf");
+    let result = run(
+        "pdf.metadata",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("title", "Título ñ")
+            .with("author", "Autor & <co>")
+            .with("subject", "Tema de prueba")
+            .with("keywords", "uno, dos")
+            .with("creator", "DUX")
+            .with("output", path_text(&output)),
+    )
+    .unwrap();
+    assert_eq!(result.files, vec![output.clone()]);
+    let text = result.text.unwrap();
+    assert!(text.contains("Título ñ"));
+    assert!(text.contains("Autor & <co>"));
+    assert!(text.contains("uno, dos"));
+    assert!(text.contains(&format!("{}: 5", t("tools.pdf.metadata.out.updated"))));
+
+    let doc = Document::load(&output).unwrap();
+    let info_id = doc.trailer.get(b"Info").unwrap().as_reference().unwrap();
+    let info = doc.get_dictionary(info_id).unwrap();
+    let value = |key: &[u8]| -> String {
+        match info.get(key).unwrap() {
+            Object::String(bytes, _) => decode_pdf_string(bytes),
+            other => panic!("tipo inesperado: {other:?}"),
+        }
+    };
+    assert_eq!(value(b"Title"), "Título ñ");
+    assert_eq!(value(b"Author"), "Autor & <co>");
+    assert_eq!(value(b"Subject"), "Tema de prueba");
+    assert_eq!(value(b"Keywords"), "uno, dos");
+    assert_eq!(value(b"Creator"), "DUX");
+
+    // Campos vacíos conservan los valores existentes.
+    let output2 = dir.join("meta2.pdf");
+    let result = run(
+        "pdf.metadata",
+        ToolInput::new()
+            .with("file", path_text(&output))
+            .with("author", "Otro autor")
+            .with("output", path_text(&output2)),
+    )
+    .unwrap();
+    let text = result.text.unwrap();
+    assert!(text.contains("Título ñ"));
+    assert!(text.contains("Otro autor"));
+    let doc = Document::load(&output2).unwrap();
+    let info_id = doc.trailer.get(b"Info").unwrap().as_reference().unwrap();
+    let info = doc.get_dictionary(info_id).unwrap();
+    let title = match info.get(b"Title").unwrap() {
+        Object::String(bytes, _) => decode_pdf_string(bytes),
+        other => panic!("tipo inesperado: {other:?}"),
+    };
+    assert_eq!(title, "Título ñ");
+}
+
+#[test]
+fn proteger_pdf_y_descifrar_con_contrasena() {
+    let dir = TempDir::new("proteger");
+    let source = dir.join("base.pdf");
+    fixture_pdf(&source, &["Secreto uno", "Secreto dos"]);
+    let output = dir.join("protegido.pdf");
+    let result = run(
+        "pdf.protect",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("password", "clave-segura")
+            .with("output", path_text(&output)),
+    )
+    .unwrap();
+    assert_eq!(result.files, vec![output.clone()]);
+    let bytes = fs::read(&output).unwrap();
+    assert!(
+        bytes.windows(8).any(|window| window == b"/Encrypt"),
+        "el PDF cifrado debe llevar /Encrypt"
+    );
+    let raw = Document::load(&output).unwrap();
+    assert!(raw.is_encrypted());
+    assert!(
+        Document::load_with_options(&output, lopdf::LoadOptions::with_password("incorrecta"))
+            .is_err()
+    );
+    let doc =
+        Document::load_with_options(&output, lopdf::LoadOptions::with_password("clave-segura"))
+            .unwrap();
+    assert!(!doc.is_encrypted());
+    assert_eq!(doc.get_pages().len(), 2);
+    assert!(doc.extract_text(&[1]).unwrap().contains("Secreto uno"));
+    assert!(doc.extract_text(&[2]).unwrap().contains("Secreto dos"));
+
+    // El PDF original no se modifica y sigue sin cifrar.
+    let original = Document::load(&source).unwrap();
+    assert!(!original.is_encrypted());
+
+    // Entradas inválidas.
+    assert!(matches!(
+        run(
+            "pdf.protect",
+            ToolInput::new()
+                .with("file", path_text(&source))
+                .with("password", "")
+        ),
+        Err(ToolError::Invalid(_))
+    ));
+    // Volver a proteger un PDF cifrado falla.
+    assert!(
+        run(
+            "pdf.protect",
+            ToolInput::new()
+                .with("file", path_text(&output))
+                .with("password", "otra")
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn pdf_a_word_genera_docx_valido() {
+    let dir = TempDir::new("pdf_word");
+    let source = dir.join("base.pdf");
+    fixture_pdf(&source, &["Hola mundo", "A & B < C"]);
+    let result = run(
+        "pdf.pdf_to_word",
+        ToolInput::new().with("file", path_text(&source)),
+    )
+    .unwrap();
+    let output = dir.join("base.docx");
+    assert_eq!(result.files, vec![output.clone()]);
+    let bytes = fs::read(&output).unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(bytes.clone())).unwrap();
+    for name in [
+        "[Content_Types].xml",
+        "_rels/.rels",
+        "word/document.xml",
+        "word/_rels/document.xml.rels",
+    ] {
+        assert!(archive.by_name(name).is_ok(), "falta {name}");
+    }
+    let mut document_xml = String::new();
+    archive
+        .by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut document_xml)
+        .unwrap();
+    assert!(document_xml.contains("Hola mundo"));
+    assert!(document_xml.contains("A &amp; B &lt; C"));
+    assert!(document_xml.contains("<w:p>"));
+    let paragraphs = docxutil::read_docx_paragraphs(&bytes).unwrap();
+    let texts: Vec<String> = paragraphs.iter().map(|p| p.plain_text()).collect();
+    assert!(
+        texts.iter().any(|line| line == "Hola mundo"),
+        "párrafos: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|line| line == "A & B < C"),
+        "párrafos: {texts:?}"
+    );
+    let result_text = result.text.unwrap();
+    assert!(result_text.contains(&format!("{}: 2", t("tools.pdf.pdf_to_word.out.pages"))));
+}
+
+#[test]
+fn word_a_pdf_respeta_parrafos_formato_y_tablas() {
+    let dir = TempDir::new("word_pdf");
+    let source = dir.join("doc.docx");
+    write_raw_docx(&source, rich_docx_body());
+    let result = run(
+        "doc.word_to_pdf",
+        ToolInput::new().with("file", path_text(&source)),
+    )
+    .unwrap();
+    let output = dir.join("doc.pdf");
+    assert_eq!(result.files, vec![output.clone()]);
+    let doc = Document::load(&output).unwrap();
+    assert!(!doc.get_pages().is_empty());
+    let all = doc
+        .extract_text(&(1..=doc.get_pages().len() as u32).collect::<Vec<_>>())
+        .unwrap();
+    for fragment in [
+        "Negrita",
+        "texto normal",
+        "Cursiva grande",
+        "canción",
+        "ñandú",
+        "Celda A",
+        "Celda B",
+        "Final",
+    ] {
+        assert!(all.contains(fragment), "falta '{fragment}' en: {all}");
+    }
+    let content = page_content(&output, 1);
+    assert!(content.contains("/F2"), "debe usar Helvetica-Bold");
+    assert!(content.contains("/F3"), "debe usar Helvetica-Oblique");
+    // El tamaño de 28 medios puntos (14 pt) debe aparecer en el content stream.
+    assert!(content.contains(" 14 Tf"));
+    assert!(
+        result
+            .text
+            .unwrap()
+            .contains(&format!("{}: 5", t("tools.doc.word_to_pdf.out.paragraphs")))
+    );
+
+    // Un DOCX inválido falla con error de entrada.
+    let bad = dir.join("malo.docx");
+    fs::write(&bad, b"no es un docx").unwrap();
+    assert!(matches!(
+        run(
+            "doc.word_to_pdf",
+            ToolInput::new().with("file", path_text(&bad))
+        ),
+        Err(ToolError::Invalid(_))
+    ));
+}
+
+#[test]
+fn docx_a_txt_con_tablas_y_parrafos() {
+    let dir = TempDir::new("docx_txt");
+    let source = dir.join("doc.docx");
+    write_raw_docx(&source, rich_docx_body());
+    let result = run(
+        "doc.docx_to_txt",
+        ToolInput::new().with("file", path_text(&source)),
+    )
+    .unwrap();
+    let output = dir.join("doc.txt");
+    assert_eq!(result.files, vec![output.clone()]);
+    let content = fs::read_to_string(&output).unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    assert!(lines.contains(&"Negrita y texto normal"));
+    assert!(lines.contains(&"Cursiva grande"));
+    assert!(lines.contains(&"Con acentos: canción y ñandú"));
+    assert!(lines.contains(&"Celda A\tCelda B"));
+    assert!(lines.contains(&"Final"));
+    assert!(
+        result
+            .text
+            .unwrap()
+            .contains(&format!("{}: 5", t("tools.doc.docx_to_txt.out.paragraphs")))
+    );
+}
+
+#[test]
+fn txt_a_pdf_detecta_utf8_latin1_y_ajusta_lineas() {
+    let dir = TempDir::new("txt_pdf");
+    let source = dir.join("texto.txt");
+    let mut content = String::from("Canción de prueba ñandú\r\n\r\n");
+    for index in 0..90 {
+        content.push_str(&format!(
+            "Línea {index} con bastante texto para forzar el ajuste automático de líneas dentro de la página de ancho A4 y seguir escribiendo palabras hasta completar varias líneas.\n"
+        ));
+    }
+    fs::write(&source, content.as_bytes()).unwrap();
+    let result = run(
+        "doc.txt_to_pdf",
+        ToolInput::new().with("file", path_text(&source)),
+    )
+    .unwrap();
+    let output = dir.join("texto.pdf");
+    assert_eq!(result.files, vec![output.clone()]);
+    let doc = Document::load(&output).unwrap();
+    let pages = doc.get_pages().len();
+    assert!(pages >= 3, "debía ocupar varias páginas, tiene {pages}");
+    let all = doc
+        .extract_text(&(1..=pages as u32).collect::<Vec<_>>())
+        .unwrap();
+    assert!(all.contains("Canción"));
+    assert!(all.contains("ñandú"));
+    assert!(all.contains("Línea 0"));
+    assert!(all.contains("Línea 89"));
+
+    // Latin-1 si no es UTF-8 válido.
+    let latin = dir.join("latin.txt");
+    fs::write(&latin, b"Ma\xf1ana\r\nl\xednea dos\r\n").unwrap();
+    let output_latin = dir.join("latin.pdf");
+    run(
+        "doc.txt_to_pdf",
+        ToolInput::new()
+            .with("file", path_text(&latin))
+            .with("output", path_text(&output_latin)),
+    )
+    .unwrap();
+    let doc = Document::load(&output_latin).unwrap();
+    let all = doc.extract_text(&[1]).unwrap();
+    assert!(all.contains("Mañana"));
+    assert!(all.contains("línea dos"));
+}
+
+#[test]
+fn markdown_a_pdf_soporta_subconjunto() {
+    let dir = TempDir::new("md_pdf");
+    let source = dir.join("doc.md");
+    let mut markdown = String::from(
+        "# Título principal\n\n\
+         ## Sección dos\n\n\
+         Un párrafo con **texto en negrita**, *texto en cursiva* y `código` en línea.\n\n\
+         ### Lista y cita\n\n\
+         - Elemento uno\n\
+         - Elemento dos\n\n\
+         1. Primer paso\n\
+         2. Segundo paso\n\n\
+         > Cita importante y breve\n\n\
+         ```\n\
+         fn main() {\n\
+             println!(\"hola\");\n\
+         }\n\
+         ```\n\n\
+         ---\n\n",
+    );
+    for index in 0..70 {
+        markdown.push_str(&format!(
+            "Relleno {index}: párrafo largo con varias palabras para que el documento ocupe más de una página al convertirse a PDF.\n\n"
+        ));
+    }
+    fs::write(&source, markdown.as_bytes()).unwrap();
+    let result = run(
+        "doc.markdown_to_pdf",
+        ToolInput::new().with("file", path_text(&source)),
+    )
+    .unwrap();
+    let output = dir.join("doc.pdf");
+    assert_eq!(result.files, vec![output.clone()]);
+    let doc = Document::load(&output).unwrap();
+    let pages = doc.get_pages().len();
+    assert!(pages >= 2, "debía ocupar varias páginas, tiene {pages}");
+    let all = doc
+        .extract_text(&(1..=pages as u32).collect::<Vec<_>>())
+        .unwrap();
+    for fragment in [
+        "Título principal",
+        "Sección dos",
+        "texto en negrita",
+        "texto en cursiva",
+        "código",
+        "Elemento uno",
+        "Primer paso",
+        "Cita importante",
+        "fn main()",
+        "println",
+        "Relleno 0",
+        "Relleno 69",
+    ] {
+        assert!(all.contains(fragment), "falta '{fragment}' en: {all}");
+    }
+    let content = page_content(&output, 1);
+    assert!(
+        content.contains("/F2"),
+        "negrita/títulos con Helvetica-Bold"
+    );
+    assert!(
+        content.contains("/F3"),
+        "cursiva/citas con Helvetica-Oblique"
+    );
+    assert!(content.contains("/F5"), "código con Courier");
+    assert!(result.text.unwrap().contains(&format!(
+        "{}: {pages}",
+        t("tools.doc.markdown_to_pdf.out.pages")
+    )));
+}
+
+#[test]
+fn pdf_a_imagenes_con_pdfium() {
+    let dir = TempDir::new("pdf_imagenes");
+    let source = dir.join("base.pdf");
+    fixture_pdf(&source, &["Página uno", "Página dos"]);
+    let folder = dir.join("imagenes");
+    let result = run(
+        "pdf.pdf_to_images",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("format", "png")
+            .with("dpi", "72")
+            .with("output_folder", path_text(&folder)),
+    );
+    if dux_core::sidecars::resolve("pdfium.dll").is_none() {
+        let error = result.unwrap_err();
+        assert!(matches!(error, ToolError::Failed(_)));
+        assert!(error.to_string().contains("PDFium"));
+        return;
+    }
+    let result = result.unwrap();
+    assert_eq!(result.folder, Some(folder.clone()));
+    assert_eq!(result.files.len(), 2);
+    assert_eq!(result.files[0], folder.join("pagina-001.png"));
+    assert_eq!(result.files[1], folder.join("pagina-002.png"));
+    for path in &result.files {
+        let bytes = fs::read(path).unwrap();
+        assert!(bytes.len() > 1000);
+        let image = image::open(path).unwrap();
+        let (width, height) = image.dimensions();
+        assert_eq!((width, height), (595, 842));
+    }
+    assert!(
+        result
+            .text
+            .unwrap()
+            .contains(&format!("{}: 2", t("tools.pdf.pdf_to_images.out.pages")))
+    );
+
+    // Solo una página en JPG y a 72 ppp.
+    let jpg_folder = dir.join("jpg");
+    let jpg = run(
+        "pdf.pdf_to_images",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("format", "jpg")
+            .with("dpi", "72")
+            .with("quality", "80")
+            .with("pages", "2")
+            .with("output_folder", path_text(&jpg_folder)),
+    )
+    .unwrap();
+    assert_eq!(jpg.files, vec![jpg_folder.join("pagina-002.jpg")]);
+    let image = image::open(&jpg.files[0]).unwrap();
+    assert_eq!(image.dimensions(), (595, 842));
+
+    // A 150 ppp crece el tamaño.
+    let high_folder = dir.join("alta");
+    let high = run(
+        "pdf.pdf_to_images",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("format", "png")
+            .with("dpi", "150")
+            .with("pages", "1")
+            .with("output_folder", path_text(&high_folder)),
+    )
+    .unwrap();
+    let image = image::open(&high.files[0]).unwrap();
+    assert_eq!(image.dimensions(), (1240, 1754));
+
+    for input in [
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("format", "gif"),
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("dpi", "100"),
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("quality", "0"),
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("pages", "9"),
+    ] {
+        assert!(matches!(
+            run("pdf.pdf_to_images", input),
+            Err(ToolError::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn catalogo_documentos_respeta_nomenclatura() {
+    let tools = super::tools();
+    assert_eq!(tools.len(), 18, "herramientas de PDF y documentos");
+    let mut ids = BTreeSet::new();
+    for tool in &tools {
+        let descriptor = tool.descriptor();
+        assert!(ids.insert(descriptor.id), "id duplicado: {}", descriptor.id);
+        assert!(
+            descriptor.id.starts_with("pdf.") || descriptor.id.starts_with("doc."),
+            "id fuera de la tanda: {}",
+            descriptor.id
+        );
+        assert!(!descriptor.id.starts_with("image."));
+        assert_eq!(descriptor.categories, &[Category::Pdf]);
+        assert!(!descriptor.custom_view);
+        assert_eq!(
+            descriptor.name_key,
+            format!("tools.{}.title", descriptor.id)
+        );
+        assert_eq!(
+            descriptor.description_key,
+            format!("tools.{}.description", descriptor.id)
+        );
+        let mut field_keys = BTreeSet::new();
+        for field in descriptor.fields {
+            assert!(
+                field_keys.insert(field.key),
+                "campo repetido en {}",
+                descriptor.id
+            );
+            assert_eq!(
+                field.label_key,
+                format!("tools.{}.field.{}", descriptor.id, field.key)
+            );
+            if let Some(hint) = field.hint_key {
+                assert_eq!(
+                    hint,
+                    format!("tools.{}.field.{}.hint", descriptor.id, field.key)
+                );
+            }
+            if let Some(placeholder) = field.placeholder_key {
+                assert_eq!(
+                    placeholder,
+                    format!("tools.{}.field.{}.placeholder", descriptor.id, field.key)
+                );
+            }
+            if let FieldKind::Choice(choices) = field.kind {
+                assert!(!choices.is_empty(), "choice vacío en {}", descriptor.id);
+                for choice in choices {
+                    assert_eq!(
+                        choice.label_key,
+                        format!("tools.{}.opt.{}", descriptor.id, choice.value),
+                        "opción de {}",
+                        descriptor.id
+                    );
+                }
+                if let Some(default) = field.default {
+                    assert!(
+                        choices.iter().any(|choice| choice.value == default),
+                        "valor por defecto inválido en {}.{}",
+                        descriptor.id,
+                        field.key
+                    );
+                }
+            }
+            if let FieldKind::Bool = field.kind
+                && let Some(default) = field.default
+            {
+                assert!(matches!(default, "true" | "false"));
+            }
+        }
+    }
+    assert_eq!(ids.len(), 18);
+    for expected in [
+        "pdf.merge",
+        "pdf.split",
+        "pdf.compress",
+        "pdf.pdf_to_word",
+        "doc.word_to_pdf",
+        "pdf.pdf_to_images",
+        "pdf.extract_pages",
+        "pdf.remove_pages",
+        "pdf.reorder_pages",
+        "pdf.rotate_pages",
+        "pdf.watermark",
+        "pdf.page_numbers",
+        "pdf.protect",
+        "pdf.extract_text",
+        "pdf.metadata",
+        "doc.docx_to_txt",
+        "doc.txt_to_pdf",
+        "doc.markdown_to_pdf",
+    ] {
+        assert!(ids.contains(expected), "falta {expected}");
+    }
+    assert!(!ids.contains("pdf.sign"));
+}
+
+#[test]
+fn claves_i18n_documentadas() {
+    let documented: BTreeSet<String> = include_str!("../../I18N_NEW_DOCUMENTS.md")
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| {
+            let key = key.trim();
+            let (spanish, english) = value
+                .split_once(" | ")
+                .unwrap_or_else(|| panic!("clave sin traducción al inglés: {key}"));
+            assert!(
+                !spanish.trim().is_empty() && !english.trim().is_empty(),
+                "traducción vacía en {key}"
+            );
+            key.to_string()
+        })
+        .filter(|key| !key.is_empty() && !key.starts_with('#'))
+        .collect();
+    let mut required: BTreeSet<String> = BTreeSet::new();
+    for key in [
+        "tools.pdf.filter.pdf",
+        "tools.pdf.filter.docx",
+        "tools.pdf.filter.txt",
+        "tools.pdf.filter.md",
+    ] {
+        required.insert(key.to_string());
+    }
+    for tool in super::tools() {
+        let descriptor = tool.descriptor();
+        required.insert(descriptor.name_key.to_string());
+        required.insert(descriptor.description_key.to_string());
+        for field in descriptor.fields {
+            required.insert(field.label_key.to_string());
+            if let Some(hint) = field.hint_key {
+                required.insert(hint.to_string());
+            }
+            if let Some(placeholder) = field.placeholder_key {
+                required.insert(placeholder.to_string());
+            }
+            if let FieldKind::Choice(choices) = field.kind {
+                for choice in choices {
+                    required.insert(choice.label_key.to_string());
+                }
+            }
+        }
+    }
+    for key in RUNTIME_KEYS {
+        required.insert((*key).to_string());
+    }
+    let missing: Vec<&String> = required.difference(&documented).collect();
+    assert!(missing.is_empty(), "claves sin documentar: {missing:#?}");
+    let extra: Vec<&String> = documented.difference(&required).collect();
+    assert!(
+        extra.is_empty(),
+        "claves sobrantes en I18N_NEW_DOCUMENTS.md: {extra:#?}"
+    );
+}
+
+const RUNTIME_KEYS: &[&str] = &[
+    "tools.pdf.merge.progress",
+    "tools.pdf.merge.out.files",
+    "tools.pdf.merge.out.pages",
+    "tools.pdf.merge.out.output",
+    "tools.pdf.split.progress",
+    "tools.pdf.split.out.parts",
+    "tools.pdf.split.out.folder",
+    "tools.pdf.extract_pages.progress",
+    "tools.pdf.extract_pages.out.pages",
+    "tools.pdf.extract_pages.out.output",
+    "tools.pdf.remove_pages.out.removed",
+    "tools.pdf.remove_pages.out.pages",
+    "tools.pdf.remove_pages.out.output",
+    "tools.pdf.reorder_pages.out.pages",
+    "tools.pdf.reorder_pages.out.output",
+    "tools.pdf.rotate_pages.progress",
+    "tools.pdf.rotate_pages.out.pages",
+    "tools.pdf.rotate_pages.out.angle",
+    "tools.pdf.rotate_pages.out.output",
+    "tools.pdf.watermark.progress",
+    "tools.pdf.watermark.out.pages",
+    "tools.pdf.watermark.out.output",
+    "tools.pdf.page_numbers.progress",
+    "tools.pdf.page_numbers.label.page",
+    "tools.pdf.page_numbers.label.of",
+    "tools.pdf.page_numbers.out.pages",
+    "tools.pdf.page_numbers.out.output",
+    "tools.pdf.protect.progress",
+    "tools.pdf.protect.out.encrypted",
+    "tools.pdf.protect.out.output",
+    "tools.pdf.compress.progress",
+    "tools.pdf.compress.out.before",
+    "tools.pdf.compress.out.after",
+    "tools.pdf.compress.out.saved",
+    "tools.pdf.compress.out.output",
+    "tools.pdf.pdf_to_word.progress",
+    "tools.pdf.pdf_to_word.out.pages",
+    "tools.pdf.pdf_to_word.out.paragraphs",
+    "tools.pdf.pdf_to_word.out.output",
+    "tools.pdf.pdf_to_images.progress",
+    "tools.pdf.pdf_to_images.out.pages",
+    "tools.pdf.pdf_to_images.out.dpi",
+    "tools.pdf.pdf_to_images.out.folder",
+    "tools.pdf.extract_text.progress",
+    "tools.pdf.extract_text.out.page",
+    "tools.pdf.extract_text.out.empty",
+    "tools.pdf.metadata.out.updated",
+    "tools.pdf.metadata.out.title",
+    "tools.pdf.metadata.out.author",
+    "tools.pdf.metadata.out.subject",
+    "tools.pdf.metadata.out.keywords",
+    "tools.pdf.metadata.out.creator",
+    "tools.pdf.metadata.out.empty",
+    "tools.pdf.metadata.out.output",
+    "tools.doc.word_to_pdf.progress",
+    "tools.doc.word_to_pdf.out.paragraphs",
+    "tools.doc.word_to_pdf.out.pages",
+    "tools.doc.word_to_pdf.out.output",
+    "tools.doc.docx_to_txt.progress",
+    "tools.doc.docx_to_txt.out.paragraphs",
+    "tools.doc.docx_to_txt.out.output",
+    "tools.doc.txt_to_pdf.progress",
+    "tools.doc.txt_to_pdf.out.pages",
+    "tools.doc.txt_to_pdf.out.output",
+    "tools.doc.markdown_to_pdf.progress",
+    "tools.doc.markdown_to_pdf.out.pages",
+    "tools.doc.markdown_to_pdf.out.output",
+];

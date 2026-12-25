@@ -16,6 +16,7 @@ performance.save_error = No se pudieron guardar los ajustes | Could not save set
 ## Rediseño y superposición tipo Afterburner
 
 performance.overlay = Superposición | Overlay
+performance.overlay.metrics = Métricas de la superposición | Overlay metrics
 performance.overlay.nodata = Sin datos | No data
 performance.overlay.anchor.top_center = Arriba centro | Top center
 performance.overlay.anchor.top_right = Arriba derecha | Top right
@@ -28,6 +29,12 @@ Notas:
 - `performance.save_error` se concatena con el error de `PerformanceSettings::save`.
 - El selector usa `performance.extended` / `performance.compact` como etiquetas del segmentado.
 - `performance.overlay` es la etiqueta del interruptor que alterna `PerformanceSettings.overlay`.
+- `performance.overlay.metrics` es el botón que abre el selector de métricas de la superposición
+  y el título de ese selector. Tanto el selector de Métricas como el de la superposición listan
+  solo métricas con dato en la última muestra (`sample.value` finito).
+- `performance.overlay.anchor.*` además de etiquetas son los chips de posición de la fila de
+  configuración de la superposición (región `performance.overlay.anchor`, extra 0..3 =
+  `[TopCenter, TopRight, BottomRight, BottomLeft]`).
 - `performance.overlay.nodata` se pinta centrado en la píldora cuando ninguna métrica visible tiene dato.
 - `performance.overlay.anchor.*` son etiquetas para que la app muestre el selector de `OverlayAnchor`
   (`top_center` por defecto; el valor JSON se guarda como `top_center`, `top_right`, `bottom_right`,

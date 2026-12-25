@@ -6,6 +6,7 @@ pub mod dialog;
 pub mod foreground;
 pub mod gfx;
 pub mod hud;
+pub mod icons;
 pub mod overlay;
 pub mod shell;
 pub mod startup;

@@ -548,6 +548,23 @@ impl CalendarPanel {
         self.focus.is_some()
     }
 
+    /// Enciende o apaga el cursor de los campos de texto (parpadeo de la app).
+    pub fn set_blink(&mut self, on: bool) {
+        self.quick.blink_on = on;
+        if let Some(edit) = &mut self.edit {
+            for field in [
+                EditField::Title,
+                EditField::Start,
+                EditField::End,
+                EditField::Reminder,
+                EditField::Location,
+                EditField::Description,
+            ] {
+                edit.field_mut(field).blink_on = on;
+            }
+        }
+    }
+
     fn draw_body(
         &mut self,
         painter: &mut Painter<'_>,

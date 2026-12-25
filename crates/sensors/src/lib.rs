@@ -1,13 +1,16 @@
 //! Sensores del sistema basados en Win32: CPU, RAM, GPU y VRAM.
 //!
-//! Windows no expone de forma fiable, sin drivers de kernel ni herramientas externas,
-//! la temperatura y el consumo de CPU/GPU ni los FPS: esas métricas se devuelven como
-//! `None` (N/D) para que la interfaz las muestre sin tratar el caso como un error.
+//! La GPU NVIDIA se lee por NVML cargado dinámicamente (temperatura, potencia, uso y
+//! VRAM); si no hay `nvml.dll` se cae a PDH/DXGI como antes. La temperatura y potencia
+//! de CPU requieren un driver de kernel (no se leen) y los FPS requieren ETW/PresentMon:
+//! esas métricas se devuelven como `None` (N/D) sin tratar el caso como un error.
 
 mod calc;
+mod nvml;
 
 pub use calc::{
-    CpuTimes, aggregate_gpu_usage, cpu_percent, memory_percent, parse_engine_type, ratio_percent,
+    CpuTimes, aggregate_gpu_usage, cpu_percent, memory_percent, milliwatts_to_watts,
+    parse_engine_type, ratio_percent,
 };
 
 use std::mem::size_of;
@@ -16,6 +19,7 @@ use std::sync::Mutex;
 use dux_contracts::metrics::{MetricKind, MetricSample, MetricsProvider};
 use dux_core::format::human_bytes;
 use dux_core::logging;
+use nvml::{Nvml, NvmlReading};
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
@@ -63,10 +67,12 @@ struct PdhReadings {
     vram: Option<Vec<(String, u64)>>,
 }
 
-/// Proveedor real de métricas con `GetSystemTimes`, `GlobalMemoryStatusEx`, PDH y DXGI.
+/// Proveedor real de métricas con `GetSystemTimes`, `GlobalMemoryStatusEx`, PDH, DXGI
+/// y NVML dinámico para la GPU NVIDIA.
 pub struct WindowsSensors {
     prev_cpu: Mutex<Option<CpuTimes>>,
     pdh: Mutex<Option<PdhSensors>>,
+    nvml: Mutex<Option<Nvml>>,
 }
 
 impl WindowsSensors {
@@ -75,12 +81,13 @@ impl WindowsSensors {
         let pdh = open_pdh();
         if pdh.is_none() {
             logging::warn(
-                "sensores: no se pudieron abrir los contadores PDH; GpuUsage y VramUsage quedaran en N/D",
+                "sensores: no se pudieron abrir los contadores PDH; se usara NVML o DXGI si esta disponible",
             );
         }
         Ok(WindowsSensors {
             prev_cpu: Mutex::new(None),
             pdh: Mutex::new(pdh),
+            nvml: Mutex::new(Nvml::open()),
         })
     }
 
@@ -128,14 +135,38 @@ impl WindowsSensors {
             });
         PdhReadings { gpu, vram }
     }
+
+    /// Lectura NVML de la GPU NVIDIA; todo `None` si el driver no ofrece NVML.
+    fn sample_nvml(&self) -> NvmlReading {
+        let guard = self
+            .nvml
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_ref() {
+            Some(nvml) => nvml.sample(),
+            None => NvmlReading::default(),
+        }
+    }
 }
 
 impl MetricsProvider for WindowsSensors {
     fn sample(&self) -> Vec<MetricSample> {
         let readings = self.sample_pdh();
+        let gpu = self.sample_nvml();
         let cpu = self.sample_cpu();
         let ram = read_ram();
-        let vram = read_vram(readings.vram.as_deref());
+        // NVML manda para la GPU NVIDIA; si no está, se mantiene PDH/DXGI.
+        let gpu_usage = gpu.gpu_usage.or(readings.gpu);
+        let vram = gpu
+            .vram
+            .as_ref()
+            .map(|vram| VramReading {
+                percent: vram.percent,
+                current: vram.used,
+                budget: vram.total,
+                adapter: gpu.name.clone().unwrap_or_else(|| "GPU".to_string()),
+            })
+            .or_else(|| read_vram(readings.vram.as_deref()));
 
         let mut ram_sample = MetricSample::new(
             MetricKind::RamUsage,
@@ -164,18 +195,40 @@ impl MetricsProvider for WindowsSensors {
             ));
         }
 
+        let gpu_name = gpu.name.as_deref();
         // Mismo orden que MetricKind::ALL.
         vec![
             MetricSample::new(MetricKind::CpuUsage, cpu, "%"),
+            // Requieren driver de kernel: no hay lectura fiable sin privilegios.
             MetricSample::new(MetricKind::CpuTemperature, None, "°C"),
             MetricSample::new(MetricKind::CpuPower, None, "W"),
-            MetricSample::new(MetricKind::GpuUsage, readings.gpu, "%"),
-            MetricSample::new(MetricKind::GpuTemperature, None, "°C"),
-            MetricSample::new(MetricKind::GpuPower, None, "W"),
+            MetricSample::new(MetricKind::GpuUsage, gpu_usage, "%"),
+            gpu_sample(
+                MetricKind::GpuTemperature,
+                gpu.temperature_c,
+                "°C",
+                gpu_name,
+            ),
+            gpu_sample(MetricKind::GpuPower, gpu.power_w, "W", gpu_name),
             ram_sample,
             vram_sample,
+            // Requiere ETW/PresentMon: no se mide por ahora.
             MetricSample::new(MetricKind::Fps, None, "FPS"),
         ]
+    }
+}
+
+/// Muestra de GPU con el nombre del adaptador como detalle solo si hay valor.
+fn gpu_sample(
+    kind: MetricKind,
+    value: Option<f32>,
+    unit: &'static str,
+    name: Option<&str>,
+) -> MetricSample {
+    let sample = MetricSample::new(kind, value, unit);
+    match (value, name) {
+        (Some(_), Some(name)) => sample.with_detail(name),
+        _ => sample,
     }
 }
 
@@ -410,12 +463,17 @@ mod tests {
         for (sample, kind) in first.iter().zip(MetricKind::ALL) {
             assert_eq!(sample.kind, *kind);
             if let Some(value) = sample.value {
-                assert!(value.is_finite());
-                assert!(
-                    (0.0..=100.0).contains(&value),
-                    "{:?} fuera de rango: {value}",
-                    sample.kind
-                );
+                assert!(value.is_finite(), "{:?} no finito: {value}", sample.kind);
+                assert!(value >= 0.0, "{:?} negativo: {value}", sample.kind);
+                if matches!(
+                    sample.kind,
+                    MetricKind::CpuUsage
+                        | MetricKind::GpuUsage
+                        | MetricKind::RamUsage
+                        | MetricKind::VramUsage
+                ) {
+                    assert!(value <= 100.0, "{:?} fuera de rango: {value}", sample.kind);
+                }
             }
         }
 
@@ -433,11 +491,17 @@ mod tests {
             by_kind(MetricKind::CpuUsage).value,
             Some(value) if (0.0..=100.0).contains(&value)
         ));
+        // Sin driver de kernel ni ETW: estas métricas siguen sin dato.
         assert_eq!(by_kind(MetricKind::CpuTemperature).value, None);
         assert_eq!(by_kind(MetricKind::CpuPower).value, None);
-        assert_eq!(by_kind(MetricKind::GpuTemperature).value, None);
-        assert_eq!(by_kind(MetricKind::GpuPower).value, None);
         assert_eq!(by_kind(MetricKind::Fps).value, None);
+        // GPU: con NVML hay temperatura y potencia; sin NVML quedan en N/D.
+        if let Some(value) = by_kind(MetricKind::GpuTemperature).value {
+            assert!(value.is_finite() && value >= 0.0);
+        }
+        if let Some(value) = by_kind(MetricKind::GpuPower).value {
+            assert!(value.is_finite() && value >= 0.0);
+        }
 
         let ram = by_kind(MetricKind::RamUsage);
         assert!(ram.value.is_some());

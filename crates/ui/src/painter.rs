@@ -4,11 +4,13 @@
 //! la escala del monitor va en la transformación para que el texto no varíe entre fotogramas.
 
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
+use windows::Win32::Foundation::E_OUTOFMEMORY;
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F, D2D1_GRADIENT_STOP};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, ID2D1RenderTarget,
-    ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE,
+    D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, ID2D1Geometry,
+    ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
@@ -16,7 +18,13 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
     DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory,
 };
-use windows::core::{PCWSTR, Result, w};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Shell::SHCreateMemStream;
+use windows::core::{Error, Interface, PCWSTR, Result, w};
 
 use crate::theme::Rgba;
 
@@ -324,6 +332,95 @@ impl<'a> Painter<'a> {
         )
     }
 
+    /// Dibuja `bytes` (PNG/JPEG/BMP/GIF) escalándolos a `rect`, con recorte redondeado
+    /// si `radius > 0`. Decodifica en memoria con WIC y respeta la transformación actual.
+    pub fn image(&mut self, rect: Rect, radius: f32, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty()
+            || rect.w <= 0.0
+            || rect.h <= 0.0
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+        {
+            return Ok(());
+        }
+        unsafe {
+            let stream =
+                SHCreateMemStream(Some(bytes)).ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let decoder = factory.CreateDecoderFromStream(
+                &stream,
+                core::ptr::null(),
+                WICDecodeMetadataCacheOnDemand,
+            )?;
+            let frame = decoder.GetFrame(0)?;
+            let frame_source: IWICBitmapSource = frame.cast()?;
+            let converter = factory.CreateFormatConverter()?;
+            converter.Initialize(
+                &frame_source,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )?;
+            let source: IWICBitmapSource = converter.cast()?;
+            let bitmap = self.target.CreateBitmapFromWicBitmap(&source, None)?;
+
+            let dest = rect.to_d2d();
+            let radius = if radius.is_finite() {
+                radius.clamp(0.0, rect.w.min(rect.h) / 2.0)
+            } else {
+                0.0
+            };
+            if radius > 0.0 {
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect: dest,
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                let d2d_factory = self.target.GetFactory()?;
+                let geometry = d2d_factory.CreateRoundedRectangleGeometry(&rounded)?;
+                let mask: ID2D1Geometry = geometry.cast()?;
+                let layer = self.target.CreateLayer(None)?;
+                let parameters = D2D1_LAYER_PARAMETERS {
+                    contentBounds: dest,
+                    geometricMask: core::mem::ManuallyDrop::new(Some(mask)),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2 {
+                        m11: 1.0,
+                        m12: 0.0,
+                        m21: 0.0,
+                        m22: 1.0,
+                        m31: 0.0,
+                        m32: 0.0,
+                    },
+                    opacity: 1.0,
+                    opacityBrush: core::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                };
+                self.target.PushLayer(&parameters, &layer);
+                self.target.DrawBitmap(
+                    &bitmap,
+                    Some(&dest),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+                self.target.PopLayer();
+            } else {
+                self.target.DrawBitmap(
+                    &bitmap,
+                    Some(&dest),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Texto de una línea, centrado verticalmente en `rect` y alineado según `style`.
     pub fn text(&mut self, text: &str, rect: Rect, style: TextStyle) -> Result<()> {
         self.text_in_font(text, rect, "Segoe UI", style)
@@ -551,6 +648,42 @@ mod tests {
         assert_eq!(sparkline_heights(&[0.0, 0.0], 4, 20.0), vec![2.0, 2.0]);
         // Altura menor que 2 DIP: nunca se sale del rectángulo.
         assert_eq!(sparkline_heights(&[0.0, 1.0], 4, 1.0), vec![1.0, 1.0]);
+    }
+
+    /// PNG 4×4 rojo generado con GDI+ (firma, IHDR, IDAT y IEND).
+    const PNG_ROJO: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 4, 8, 6,
+        0, 0, 0, 169, 241, 158, 126, 0, 0, 0, 1, 115, 82, 71, 66, 0, 174, 206, 28, 233, 0, 0, 0, 4,
+        103, 65, 77, 65, 0, 0, 177, 143, 11, 252, 97, 5, 0, 0, 0, 9, 112, 72, 89, 115, 0, 0, 14,
+        195, 0, 0, 14, 195, 1, 199, 111, 168, 100, 0, 0, 0, 18, 73, 68, 65, 84, 24, 87, 99, 184,
+        163, 97, 243, 31, 25, 51, 144, 46, 0, 0, 194, 120, 35, 241, 162, 64, 185, 43, 0, 0, 0, 0,
+        73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+
+    #[test]
+    fn image_decodifica_png_y_falla_sin_romper() {
+        use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        // WIC necesita COM en el hilo; si ya estaba inicializado el resultado se ignora.
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let Ok(target) = BitmapTarget::new(48, 48) else {
+            return;
+        };
+        let Ok(dwrite) = dwrite_factory() else {
+            return;
+        };
+        let valida = target.draw(|rt| {
+            crate::paint_target(rt, &dwrite, 1.0, |painter| {
+                painter.image(Rect::new(4.0, 4.0, 40.0, 40.0), 8.0, PNG_ROJO)
+            })
+        });
+        assert!(valida.is_ok(), "PNG valido: {valida:?}");
+        let invalida = target.draw(|rt| {
+            crate::paint_target(rt, &dwrite, 1.0, |painter| {
+                painter.image(Rect::new(4.0, 4.0, 40.0, 40.0), 0.0, &[1, 2, 3, 4])
+            })
+        });
+        assert!(invalida.is_err(), "bytes invalidos: {invalida:?}");
     }
 
     #[test]

@@ -174,12 +174,6 @@ impl SettingsView {
             &island,
             self.section == Section::Island,
         )?;
-        let version = format!("DUX {}", env!("CARGO_PKG_VERSION"));
-        painter.text(
-            &version,
-            Rect::new(20.0, height - 34.0, sidebar_w - 40.0, 18.0),
-            TextStyle::new(11.0, 500, theme.muted, Align::Left),
-        )?;
 
         // Contenido de la sección activa.
         let content_x = sidebar_w + 32.0;

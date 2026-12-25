@@ -31,6 +31,11 @@ pub fn ratio_percent(used: u64, total: u64) -> Option<f32> {
     Some((used as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32)
 }
 
+/// Convierte milivatios (NVML `nvmlDeviceGetPowerUsage`) a vatios.
+pub fn milliwatts_to_watts(milliwatts: u32) -> f32 {
+    milliwatts as f32 / 1000.0
+}
+
 /// Porcentaje de memoria física en uso a partir del total y el disponible.
 pub fn memory_percent(total: u64, available: u64) -> Option<f32> {
     ratio_percent(total.saturating_sub(available), total)
@@ -119,6 +124,25 @@ mod tests {
         assert_eq!(memory_percent(0, 0), None);
         // VRAM: uso / presupuesto.
         assert_eq!(ratio_percent(3 * 1024, 12 * 1024), Some(25.0));
+    }
+
+    #[test]
+    fn potencia_de_miliwatios_a_vatios() {
+        assert_eq!(milliwatts_to_watts(0), 0.0);
+        assert!((milliwatts_to_watts(41_000) - 41.0).abs() < 0.001);
+        assert!((milliwatts_to_watts(117_500) - 117.5).abs() < 0.001);
+        assert!((milliwatts_to_watts(12_345) - 12.345).abs() < 0.001);
+    }
+
+    #[test]
+    fn vram_de_nvml_porcentaje_y_limites() {
+        let total = 12 * 1024 * 1024 * 1024u64;
+        let used = 3 * 1024 * 1024 * 1024u64;
+        assert_eq!(ratio_percent(used, total), Some(25.0));
+        assert_eq!(ratio_percent(0, total), Some(0.0));
+        // Un uso inconsistente mayor que el total se acota a 100.
+        assert_eq!(ratio_percent(total + 1, total), Some(100.0));
+        assert_eq!(ratio_percent(1, 0), None);
     }
 
     #[test]
