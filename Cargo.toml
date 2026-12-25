@@ -5,6 +5,18 @@ members = [
     "crates/core",
     "crates/platform",
     "crates/ui",
+    "crates/settings",
+    "crates/tools",
+    "crates/downloads",
+    "crates/performance",
+    "crates/search",
+    "crates/music",
+    "crates/calendar",
+    "crates/notes",
+    "crates/todo",
+    "crates/taskmanager",
+    "crates/screentime",
+    "crates/sensors",
     "crates/app",
 ]
 

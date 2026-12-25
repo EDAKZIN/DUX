@@ -11,8 +11,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
-    IDWriteFactory,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory,
 };
 use windows::core::{Result, w};
 
@@ -82,6 +82,8 @@ impl TextStyle {
 pub struct Region {
     pub id: &'static str,
     pub rect: Rect,
+    /// Dato asociado a la región (por ejemplo el id de una tarea).
+    pub extra: u64,
 }
 
 /// Regiones de la última escena dibujada; la última registrada tiene prioridad.
@@ -97,11 +99,16 @@ impl HitMap {
 
     /// Id de la región que contiene el punto, si la hay.
     pub fn hit(&self, x: f32, y: f32) -> Option<&'static str> {
+        self.hit_region(x, y).map(|region| region.id)
+    }
+
+    /// Región que contiene el punto, con su dato asociado.
+    pub fn hit_region(&self, x: f32, y: f32) -> Option<Region> {
         self.regions
             .iter()
             .rev()
             .find(|region| region.rect.contains(x, y))
-            .map(|region| region.id)
+            .copied()
     }
 
     pub fn regions(&self) -> &[Region] {
@@ -220,9 +227,41 @@ impl<'a> Painter<'a> {
         Ok(())
     }
 
+    /// Ancho en DIPs que ocuparía `text` en una línea, con la misma fuente que `text`.
+    pub fn measure_text(&self, text: &str, size: f32, weight: u16) -> f32 {
+        unsafe {
+            let Ok(format) = self.dwrite.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT(weight as i32),
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("es-ES"),
+            ) else {
+                return 0.0;
+            };
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let Ok(layout) = self.dwrite.CreateTextLayout(&wide, &format, 4096.0, 4096.0) else {
+                return 0.0;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.width
+            } else {
+                0.0
+            }
+        }
+    }
+
     /// Registra una región de hit-test en DIPs.
     pub fn region(&mut self, id: &'static str, rect: Rect) {
-        self.regions.push(Region { id, rect });
+        self.region_with(id, rect, 0);
+    }
+
+    /// Registra una región de hit-test con un dato asociado.
+    pub fn region_with(&mut self, id: &'static str, rect: Rect, extra: u64) {
+        self.regions.push(Region { id, rect, extra });
     }
 
     pub(crate) fn into_regions(self) -> Vec<Region> {

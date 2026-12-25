@@ -67,6 +67,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dux-calendar"
+version = "0.1.0"
+
+[[package]]
 name = "dux-contracts"
 version = "0.1.0"
 
@@ -82,12 +86,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "dux-downloads"
+version = "0.1.0"
+
+[[package]]
+name = "dux-music"
+version = "0.1.0"
+
+[[package]]
+name = "dux-notes"
+version = "0.1.0"
+
+[[package]]
+name = "dux-performance"
+version = "0.1.0"
+
+[[package]]
 name = "dux-platform"
 version = "0.1.0"
 dependencies = [
  "chrono",
  "windows",
 ]
+
+[[package]]
+name = "dux-screentime"
+version = "0.1.0"
+
+[[package]]
+name = "dux-search"
+version = "0.1.0"
+
+[[package]]
+name = "dux-sensors"
+version = "0.1.0"
+
+[[package]]
+name = "dux-settings"
+version = "0.1.0"
+
+[[package]]
+name = "dux-taskmanager"
+version = "0.1.0"
+
+[[package]]
+name = "dux-todo"
+version = "0.1.0"
+
+[[package]]
+name = "dux-tools"
+version = "0.1.0"
 
 [[package]]
 name = "dux-ui"
