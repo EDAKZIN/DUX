@@ -1,30 +1,33 @@
 //! Panel de búsqueda: caja de texto, filtros por tipo y resultados agrupados por secciones.
 //!
-//! `draw`/`draw_embedded` guardan la geometría de la última vista (caja, chips y lista) y
-//! registran las regiones `search.input`, `search.filter` (extra = índice del chip) y
-//! `search.list` (extra = índice en los resultados visibles). `click` usa esa geometría.
+//! `draw`/`draw_embedded` guardan la geometría de la última vista (caja, chips, lista y
+//! menú) y registran las regiones `search.input`, `search.filter` (extra = índice del
+//! chip), `search.list` (extra = índice en los resultados visibles) y `search.action`
+//! (extra = opción del menú de acciones de una fila). `click` usa esa geometría.
 //! Enter no devuelve el valor directamente porque `key` solo informa si la tecla se
 //! manejó: la acción queda pendiente y se recoge con [`SearchPanel::take_action`].
 //!
 //! Filtros y secciones:
-//! - Siete chips compactos en el orden de [`FILTERS`]: Todo, Apps, Archivos, Ajustes,
-//!   Herramientas, Web y Calculadora. El texto se dibuja a 10.5 px y cada ancho se mide
-//!   en cada dibujo con `Painter::measure_text` más 18 DIP de relleno (mínimo 38 DIP). El
+//! - Seis chips compactos en el orden de [`FILTERS`]: Todo, Apps, Archivos, Ajustes,
+//!   Herramientas y Web. El texto se dibuja a 10.5 px y cada ancho se mide en cada
+//!   dibujo con `Painter::measure_text` más 18 DIP de relleno (mínimo 38 DIP). El
 //!   espacio sobrante se reparte por igual entre todos; si no caben se escalan en
 //!   proporción, sin scroll horizontal.
 //! - Con `Todo` los resultados se agrupan en secciones con encabezado de 22 DIP en este
-//!   orden: Calculadora, Apps, Archivos, Ajustes, Herramientas, Otros y Web. La web queda
-//!   siempre al final como acción aparte. La calculadora se destaca con el resultado a
-//!   16/700 y la expresión como subtítulo.
+//!   orden: Apps, Archivos, Ajustes, Herramientas, Otros y Web. La web queda siempre al
+//!   final como acción aparte.
 //! - Con un filtro concreto solo se muestra su sección, sin encabezado.
 //! - `results()` devuelve los resultados visibles en el orden en que se dibujan (tras
 //!   filtrar y agrupar); `selected()` y `activate_selected()` usan ese mismo índice y
 //!   `move_selection` recorre solo las filas de resultado, saltando los encabezados.
+//! - Al hacer clic en un resultado de tipo Archivo o App se abre un menú de acciones
+//!   anclado a la fila (Abrir, Mostrar en el explorador / Abrir ubicación y Copiar
+//!   ruta); el resto de tipos se abren directamente. Enter siempre abre el seleccionado.
 
 use dux_contracts::search::{SearchKind, SearchResult};
 use dux_ui::input::{Key, TextField};
 use dux_ui::list::ListState;
-use dux_ui::{Align, Painter, Rect, Result, TextStyle, Theme};
+use dux_ui::{Align, Painter, Rect, Result, Rgba, TextStyle, Theme};
 
 use crate::search::SearchService;
 use crate::text::t_or;
@@ -49,12 +52,22 @@ pub const INPUT_ID: &str = "search.input";
 pub const RESULT_ID: &str = "search.list";
 /// Región de cada chip de filtro; `extra` es el índice en [`FILTERS`].
 pub const SEARCH_FILTER: &str = "search.filter";
+/// Región de cada opción del menú de acciones; `extra` es [`ACTION_OPEN`],
+/// [`ACTION_REVEAL`] o [`ACTION_COPY`].
+pub const ACTION_ID: &str = "search.action";
+/// Opción "Abrir" del menú de acciones.
+pub const ACTION_OPEN: u64 = 0;
+/// Opción "Mostrar en el explorador" (archivos) o "Abrir ubicación" (apps).
+pub const ACTION_REVEAL: u64 = 1;
+/// Opción "Copiar ruta" del menú de acciones.
+pub const ACTION_COPY: u64 = 2;
 
 /// Acción que la app debe ejecutar tras un clic o una tecla.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PanelAction {
     Copy(String),
     Open(String),
+    Reveal(String),
 }
 
 /// Filtro activo de la fila de chips. `Other` solo aparece con `All`.
@@ -67,18 +80,16 @@ pub enum SearchFilter {
     Settings,
     Tools,
     Web,
-    Calculator,
 }
 
 /// Orden de los chips (y de sus índices en `SEARCH_FILTER`).
-pub const FILTERS: [SearchFilter; 7] = [
+pub const FILTERS: [SearchFilter; 6] = [
     SearchFilter::All,
     SearchFilter::Apps,
     SearchFilter::Files,
     SearchFilter::Settings,
     SearchFilter::Tools,
     SearchFilter::Web,
-    SearchFilter::Calculator,
 ];
 
 impl SearchFilter {
@@ -99,7 +110,6 @@ impl SearchFilter {
             Self::Settings => Some(Section::Settings),
             Self::Tools => Some(Section::Tools),
             Self::Web => Some(Section::Web),
-            Self::Calculator => Some(Section::Calculator),
         }
     }
 
@@ -111,7 +121,6 @@ impl SearchFilter {
             Self::Settings => "search.filter.settings",
             Self::Tools => "search.filter.tools",
             Self::Web => "search.filter.web",
-            Self::Calculator => "search.filter.calc",
         }
     }
 
@@ -123,7 +132,6 @@ impl SearchFilter {
             Self::Settings => "Ajustes",
             Self::Tools => "Herramientas",
             Self::Web => "Web",
-            Self::Calculator => "Calculadora",
         }
     }
 }
@@ -131,7 +139,6 @@ impl SearchFilter {
 /// Secciones de la vista `Todo`, en orden de dibujo (Web siempre al final).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
-    Calculator,
     Apps,
     Files,
     Settings,
@@ -140,8 +147,7 @@ enum Section {
     Web,
 }
 
-const SECTIONS: [Section; 7] = [
-    Section::Calculator,
+const SECTIONS: [Section; 6] = [
     Section::Apps,
     Section::Files,
     Section::Settings,
@@ -153,7 +159,6 @@ const SECTIONS: [Section; 7] = [
 impl Section {
     fn of(kind: SearchKind) -> Self {
         match kind {
-            SearchKind::Calculator => Section::Calculator,
             SearchKind::App => Section::Apps,
             SearchKind::File => Section::Files,
             SearchKind::Setting => Section::Settings,
@@ -169,7 +174,6 @@ impl Section {
 
     fn label_key(self) -> &'static str {
         match self {
-            Self::Calculator => "search.section.calc",
             Self::Apps => "search.section.apps",
             Self::Files => "search.section.files",
             Self::Settings => "search.section.settings",
@@ -181,13 +185,76 @@ impl Section {
 
     fn fallback(self) -> &'static str {
         match self {
-            Self::Calculator => "Calculadora",
             Self::Apps => "Apps",
             Self::Files => "Archivos",
             Self::Settings => "Ajustes",
             Self::Tools => "Herramientas",
             Self::Other => "Otros",
             Self::Web => "Web",
+        }
+    }
+}
+
+/// Opción del menú de acciones de una fila de Archivo o App.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuOption {
+    Open,
+    Reveal,
+    CopyPath,
+}
+
+impl MenuOption {
+    fn extra(self) -> u64 {
+        match self {
+            Self::Open => ACTION_OPEN,
+            Self::Reveal => ACTION_REVEAL,
+            Self::CopyPath => ACTION_COPY,
+        }
+    }
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Open => GLYPH_OPEN,
+            Self::Reveal => GLYPH_FOLDER,
+            Self::CopyPath => GLYPH_COPY,
+        }
+    }
+
+    fn label(self, kind: SearchKind) -> String {
+        match self {
+            Self::Open => t_or("search.action.open", "Abrir"),
+            Self::Reveal if kind == SearchKind::App => {
+                t_or("search.action.reveal_app", "Abrir ubicación")
+            }
+            Self::Reveal => t_or("search.action.reveal", "Mostrar en el explorador"),
+            Self::CopyPath => t_or("search.action.copy_path", "Copiar ruta"),
+        }
+    }
+}
+
+/// Opciones del menú según el tipo de resultado; vacío si el clic abre directamente.
+fn menu_options(kind: SearchKind) -> &'static [MenuOption] {
+    match kind {
+        SearchKind::File => &[MenuOption::Open, MenuOption::Reveal, MenuOption::CopyPath],
+        SearchKind::App => &[MenuOption::Open, MenuOption::Reveal],
+        _ => &[],
+    }
+}
+
+/// Menú de acciones abierto, anclado a la fila `row` de [`SearchPanel::results`].
+#[derive(Clone, Debug, PartialEq)]
+struct MenuState {
+    row: usize,
+    kind: SearchKind,
+    launch: String,
+}
+
+impl MenuState {
+    fn action(&self, option: MenuOption) -> PanelAction {
+        match option {
+            MenuOption::Open => PanelAction::Open(self.launch.clone()),
+            MenuOption::Reveal => PanelAction::Reveal(self.launch.clone()),
+            MenuOption::CopyPath => PanelAction::Copy(self.launch.clone()),
         }
     }
 }
@@ -242,8 +309,9 @@ const THUMB_W: f32 = 4.0;
 const THUMB_MIN: f32 = 24.0;
 
 // Teclas virtuales de Win32 usadas por el panel.
-const VK_RETURN: u32 = 0x0D;
 const VK_BACK: u32 = 0x08;
+const VK_RETURN: u32 = 0x0D;
+const VK_ESCAPE: u32 = 0x1B;
 const VK_END: u32 = 0x23;
 const VK_HOME: u32 = 0x24;
 const VK_LEFT: u32 = 0x25;
@@ -254,15 +322,29 @@ const VK_DELETE: u32 = 0x2E;
 const VK_A: u32 = 0x41;
 const VK_Y: u32 = 0x59;
 const VK_Z: u32 = 0x5A;
+const VK_APPS: u32 = 0x5D;
+const VK_F10: u32 = 0x79;
+
+// Menú de acciones por fila: tarjeta flotante sobre la lista.
+const MENU_W: f32 = 208.0;
+const MENU_ITEM_H: f32 = 30.0;
+const MENU_PAD: f32 = 5.0;
+const MENU_GAP: f32 = 4.0;
+const MENU_MARGIN: f32 = 4.0;
+const MENU_RADIUS: f32 = 11.0;
+const MENU_ICON: f32 = 16.0;
+const MENU_FONT: f32 = 12.0;
 
 // Glifos de Segoe Fluent Icons / Segoe MDL2 Assets.
 const GLYPH_SEARCH: &str = "\u{E721}";
-const GLYPH_CALC: &str = "\u{E8EF}";
 const GLYPH_SETTING: &str = "\u{E713}";
 const GLYPH_TOOL: &str = "\u{E90F}";
 const GLYPH_APP: &str = "\u{E71D}";
 const GLYPH_FILE: &str = "\u{E8A5}";
 const GLYPH_WEB: &str = "\u{E774}";
+const GLYPH_OPEN: &str = "\u{E8A7}";
+const GLYPH_FOLDER: &str = "\u{E838}";
+const GLYPH_COPY: &str = "\u{E8C8}";
 
 /// Resultados visibles para un filtro, en el orden de secciones de la vista.
 fn visible_results(all: &[SearchResult], filter: SearchFilter) -> Vec<SearchResult> {
@@ -454,6 +536,12 @@ pub struct SearchPanel {
     viewport_h: f32,
     /// Alto de fila de la última vista dibujada (52 en ventana, 48 embebido).
     row_h: f32,
+    /// Tamaño de la última vista dibujada; acota el menú de acciones.
+    view_size: (f32, f32),
+    /// Menú de acciones abierto sobre una fila de Archivo o App.
+    menu: Option<MenuState>,
+    menu_rect: Rect,
+    menu_rects: Vec<(MenuOption, Rect)>,
     pending: Option<PanelAction>,
 }
 
@@ -476,6 +564,10 @@ impl SearchPanel {
             list_rect: Rect::default(),
             viewport_h: 0.0,
             row_h: EMBED_ROW_H,
+            view_size: (0.0, 0.0),
+            menu: None,
+            menu_rect: Rect::default(),
+            menu_rects: Vec::new(),
             pending: None,
         }
     }
@@ -506,14 +598,26 @@ impl SearchPanel {
         self.list.selected
     }
 
+    /// Verdadero si el menú de acciones de una fila está abierto.
+    pub fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    /// Fila (índice en [`SearchPanel::results`]) a la que pertenece el menú abierto.
+    pub fn menu_row(&self) -> Option<usize> {
+        self.menu.as_ref().map(|menu| menu.row)
+    }
+
     /// Filtro activo de la fila de chips.
     pub fn filter(&self) -> SearchFilter {
         self.filter
     }
 
     /// Cambia el filtro activo y recalcula la vista sin volver a consultar proveedores;
-    /// la selección vuelve al primer resultado visible y el scroll a cero.
+    /// la selección vuelve al primer resultado visible y el scroll a cero. Cierra el
+    /// menú de acciones.
     pub fn set_filter(&mut self, filter: SearchFilter) -> bool {
+        self.close_menu();
         if self.filter == filter {
             return false;
         }
@@ -543,8 +647,9 @@ impl SearchPanel {
     }
 
     /// Mueve la selección `delta` filas de resultado (saltando encabezados) y la mantiene
-    /// visible. Devuelve si cambió.
+    /// visible. Cierra el menú de acciones. Devuelve si cambió.
     pub fn move_selection(&mut self, delta: isize) -> bool {
+        self.close_menu();
         if self.results.is_empty() {
             self.list.selected = None;
             return false;
@@ -604,6 +709,7 @@ impl SearchPanel {
         self.filter_rects.clear();
         self.list_rect = Rect::default();
         self.viewport_h = 0.0;
+        self.view_size = (width, height);
         if width <= 0.0 || height <= 0.0 {
             return Ok(());
         }
@@ -649,7 +755,7 @@ impl SearchPanel {
         self.input_rect = field_rect;
         let placeholder = t_or(
             "search.placeholder",
-            "Busca apps, archivos, ajustes o escribe una operación",
+            "Busca apps, archivos, ajustes o herramientas",
         );
         // En la isla la caja usa vidrio en vez de la tarjeta opaca del campo; el relleno
         // debe ser opaco para tapar el borde de foco pintado debajo.
@@ -700,14 +806,21 @@ impl SearchPanel {
         self.viewport_h = list_rect.h.max(0.0);
 
         if self.field.edit.text().trim().is_empty() {
+            self.close_menu();
             draw_hint(painter, theme, list_rect, embedded)?;
             return Ok(());
         }
         if self.results.is_empty() {
+            self.close_menu();
             draw_empty(painter, theme, list_rect, embedded)?;
             return Ok(());
         }
-        self.draw_entries(painter, theme, list_rect)
+        self.draw_entries(painter, theme, list_rect)?;
+        self.layout_menu();
+        if self.menu.is_some() {
+            self.draw_menu(painter, theme)?;
+        }
+        Ok(())
     }
 
     fn draw_entries(
@@ -780,9 +893,22 @@ impl SearchPanel {
     }
 
     /// Procesa un clic en coordenadas DIPs. En un chip cambia el filtro y no devuelve
-    /// acción; en una fila de resultado la selecciona y devuelve `Open`; un clic en la caja,
-    /// en un encabezado o fuera de la lista no hace nada.
+    /// acción; en un encabezado o fuera de la lista no hace nada. Con el menú de acciones
+    /// abierto, un clic en una opción devuelve su acción y cierra el menú; un clic fuera
+    /// solo lo cierra sin activar nada. Sin menú, un clic en una fila de Archivo o App la
+    /// selecciona y abre su menú (devuelve `None`); el resto de tipos devuelve `Open`.
     pub fn click(&mut self, x: f32, y: f32) -> Option<PanelAction> {
+        if self.menu.is_some() {
+            let option = self
+                .menu_rects
+                .iter()
+                .find(|(_, rect)| rect.contains(x, y))
+                .map(|(option, _)| *option);
+            let action =
+                option.and_then(|option| self.menu.as_ref().map(|menu| menu.action(option)));
+            self.close_menu();
+            return action;
+        }
         for (index, rect) in self.filter_rects.iter().enumerate() {
             if rect.contains(x, y) {
                 self.select_filter(index);
@@ -797,35 +923,55 @@ impl SearchPanel {
             return None;
         }
         let mut top = 0.0_f32;
+        let mut hit = None;
         for entry in &self.entries {
             let height = entry_height(*entry, self.row_h);
             if relative_y >= top && relative_y < top + height {
-                let Entry::Result(index) = *entry else {
-                    return None;
-                };
-                let launch = self.results.get(index)?.launch.clone();
-                self.list.selected = Some(index);
-                self.pending = None;
-                return Some(PanelAction::Open(launch));
+                if let Entry::Result(index) = *entry {
+                    hit = Some(index);
+                }
+                break;
             }
             top += height;
         }
+        let index = hit?;
+        let result = self.results.get(index)?;
+        let launch = result.launch.clone();
+        let kind = result.kind;
+        self.list.selected = Some(index);
+        self.pending = None;
+        if menu_options(kind).is_empty() {
+            return Some(PanelAction::Open(launch));
+        }
+        self.open_menu(index);
         None
     }
 
     /// Procesa una tecla virtual. Devuelve si se manejó. Ctrl+C y Ctrl+V no se manejan
-    /// aquí: la app usa `copy` y `paste` con el portapapeles del sistema.
+    /// aquí: la app usa `copy` y `paste` con el portapapeles del sistema. Con el menú
+    /// abierto, Escape lo cierra y consume la tecla, Enter abre directamente el resultado
+    /// seleccionado y las flechas mueven la selección; Mayús+F10 o la tecla Menú lo
+    /// abren o cierran para el resultado seleccionado.
     pub fn key(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
         match vk {
+            VK_ESCAPE if self.menu.is_some() => {
+                self.close_menu();
+                true
+            }
+            VK_APPS => self.toggle_menu_selected(),
+            VK_F10 if shift => self.toggle_menu_selected(),
             VK_UP => self.move_selection(-1),
             VK_DOWN => self.move_selection(1),
-            VK_RETURN => match self.activate_selected() {
-                Some(action) => {
-                    self.pending = Some(action);
-                    true
+            VK_RETURN => {
+                self.close_menu();
+                match self.activate_selected() {
+                    Some(action) => {
+                        self.pending = Some(action);
+                        true
+                    }
+                    None => false,
                 }
-                None => false,
-            },
+            }
             VK_A if ctrl => self.field.edit.select_all(),
             VK_Z if ctrl && shift => self.redo(),
             VK_Z if ctrl => self.undo(),
@@ -868,7 +1014,11 @@ impl SearchPanel {
         } else {
             0.0
         };
-        self.list.scroll != before
+        let changed = self.list.scroll != before;
+        if changed {
+            self.close_menu();
+        }
+        changed
     }
 
     /// Pega texto en la caja (saltos de línea como espacios) y recalcula.
@@ -903,6 +1053,139 @@ impl SearchPanel {
         self.list.selected = (!self.results.is_empty()).then_some(0);
         self.list.scroll = 0.0;
         self.pending = None;
+        self.close_menu();
+    }
+
+    fn close_menu(&mut self) {
+        self.menu = None;
+        self.menu_rect = Rect::default();
+        self.menu_rects.clear();
+    }
+
+    /// Abre el menú de acciones de la fila `row` si su tipo tiene opciones.
+    fn open_menu(&mut self, row: usize) {
+        let Some(result) = self.results.get(row) else {
+            self.close_menu();
+            return;
+        };
+        if menu_options(result.kind).is_empty() {
+            self.close_menu();
+            return;
+        }
+        self.menu = Some(MenuState {
+            row,
+            kind: result.kind,
+            launch: result.launch.clone(),
+        });
+        self.layout_menu();
+    }
+
+    /// Alterna el menú de acciones del resultado seleccionado (tecla Menú / Mayús+F10).
+    fn toggle_menu_selected(&mut self) -> bool {
+        if self.menu.is_some() {
+            self.close_menu();
+            return true;
+        }
+        let Some(row) = self.list.selected else {
+            return false;
+        };
+        let Some(result) = self.results.get(row) else {
+            return false;
+        };
+        if menu_options(result.kind).is_empty() {
+            return false;
+        }
+        self.open_menu(row);
+        true
+    }
+
+    /// Calcula el rectángulo del menú y el de sus opciones a partir de la geometría de
+    /// la última vista. Se ancla a la fila: debajo si cabe y si no, encima; siempre dentro
+    /// del panel.
+    fn layout_menu(&mut self) {
+        self.menu_rect = Rect::default();
+        self.menu_rects.clear();
+        let Some((row, kind)) = self.menu.as_ref().map(|menu| (menu.row, menu.kind)) else {
+            return;
+        };
+        let options = menu_options(kind);
+        let (view_w, view_h) = self.view_size;
+        if options.is_empty() || view_w <= 0.0 || view_h <= 0.0 || self.list_rect.w <= 0.0 {
+            return;
+        }
+        let Some((top, bottom)) = result_bounds(&self.entries, row, self.row_h) else {
+            return;
+        };
+        let row_top = self.list_rect.y - self.list.scroll + top;
+        let row_bottom = self.list_rect.y - self.list.scroll + bottom;
+        let width = MENU_W.min((view_w - MENU_MARGIN * 2.0).max(0.0));
+        if width <= 0.0 {
+            return;
+        }
+        let height = MENU_PAD * 2.0 + options.len() as f32 * MENU_ITEM_H;
+        let max_x = (view_w - MENU_MARGIN - width).max(MENU_MARGIN);
+        let x = (self.list_rect.x + 40.0).clamp(MENU_MARGIN, max_x);
+        let below = row_bottom + MENU_GAP;
+        let above = row_top - MENU_GAP - height;
+        let y = if below + height <= view_h - MENU_MARGIN {
+            below
+        } else if above >= MENU_MARGIN {
+            above
+        } else {
+            (view_h - MENU_MARGIN - height).max(MENU_MARGIN)
+        };
+        let rect = Rect::new(x, y, width, height);
+        self.menu_rect = rect;
+        for (index, option) in options.iter().enumerate() {
+            self.menu_rects.push((
+                *option,
+                Rect::new(
+                    rect.x + MENU_PAD,
+                    rect.y + MENU_PAD + index as f32 * MENU_ITEM_H,
+                    (rect.w - MENU_PAD * 2.0).max(0.0),
+                    MENU_ITEM_H,
+                ),
+            ));
+        }
+    }
+
+    /// Dibuja el menú de acciones encima de la lista y registra sus regiones después de
+    /// las de la lista para que tengan prioridad.
+    fn draw_menu(&mut self, painter: &mut Painter<'_>, theme: &Theme) -> Result<()> {
+        let Some(kind) = self.menu.as_ref().map(|menu| menu.kind) else {
+            return Ok(());
+        };
+        let rect = self.menu_rect;
+        if rect.w <= 0.0 || rect.h <= 0.0 || self.menu_rects.is_empty() {
+            return Ok(());
+        }
+        // Sombra suave, tarjeta y borde.
+        painter.rounded_rect(
+            Rect::new(rect.x + 1.0, rect.y + 3.0, (rect.w - 2.0).max(0.0), rect.h),
+            MENU_RADIUS,
+            Rgba(0, 0, 0, 70),
+        )?;
+        painter.rounded_rect(rect, MENU_RADIUS, theme.card)?;
+        painter.round_rect_stroke(rect, MENU_RADIUS, 1.0, theme.border)?;
+        for (option, item) in &self.menu_rects {
+            let icon = Rect::new(
+                item.x + 10.0,
+                item.y + (item.h - MENU_ICON) / 2.0,
+                MENU_ICON,
+                MENU_ICON,
+            );
+            painter.icon(option.glyph(), icon, 14.0, theme.accent, Align::Center)?;
+            let text_x = icon.x + icon.w + 9.0;
+            let text_w = (item.x + item.w - 10.0 - text_x).max(0.0);
+            let label = option.label(kind);
+            painter.text(
+                &label,
+                Rect::new(text_x, item.y, text_w, item.h),
+                TextStyle::new(MENU_FONT, 600, theme.text, Align::Left),
+            )?;
+            painter.region_with(ACTION_ID, *item, option.extra());
+        }
+        Ok(())
     }
 
     fn scroll_to_selected(&mut self) {
@@ -1050,7 +1333,10 @@ fn draw_centered_block(
 
 fn draw_hint(painter: &mut Painter<'_>, theme: &Theme, rect: Rect, embedded: bool) -> Result<()> {
     let heading = t_or("search.hint", "Escribe para buscar");
-    let suggestions = t_or("search.suggestions", "2+2 · 15% de 200 · nombre de una app");
+    let suggestions = t_or(
+        "search.suggestions",
+        "Prueba con el nombre de una app, un archivo o un ajuste",
+    );
     draw_centered_block(
         painter,
         theme,
@@ -1064,10 +1350,7 @@ fn draw_hint(painter: &mut Painter<'_>, theme: &Theme, rect: Rect, embedded: boo
 
 fn draw_empty(painter: &mut Painter<'_>, theme: &Theme, rect: Rect, embedded: bool) -> Result<()> {
     let heading = t_or("search.empty", "Sin resultados");
-    let hint = t_or(
-        "search.empty_hint",
-        "Prueba con otra palabra o escribe una operación",
-    );
+    let hint = t_or("search.empty_hint", "Prueba con otra palabra");
     draw_centered_block(
         painter,
         theme,
@@ -1082,7 +1365,6 @@ fn draw_empty(painter: &mut Painter<'_>, theme: &Theme, rect: Rect, embedded: bo
 /// Glifo del icono según el tipo de resultado.
 fn kind_glyph(kind: SearchKind) -> &'static str {
     match kind {
-        SearchKind::Calculator => GLYPH_CALC,
         SearchKind::Setting => GLYPH_SETTING,
         SearchKind::Tool => GLYPH_TOOL,
         SearchKind::App => GLYPH_APP,
@@ -1095,7 +1377,6 @@ fn kind_glyph(kind: SearchKind) -> &'static str {
 /// Etiqueta de tipo usada como subtítulo cuando el resultado no trae uno.
 fn kind_label(kind: SearchKind) -> String {
     match kind {
-        SearchKind::Calculator => t_or("search.kind.calc", "Cálculo"),
         SearchKind::Setting => t_or("search.kind.setting", "Ajuste"),
         SearchKind::Tool => t_or("search.kind.tool", "Herramienta"),
         SearchKind::App => t_or("search.kind.app", "Aplicación"),
@@ -1160,29 +1441,12 @@ fn draw_result_row(
         return Ok(());
     }
     let mid = row.y + row.h / 2.0;
-    // La calculadora destaca el resultado en grande con la expresión debajo.
-    let featured = result.kind == SearchKind::Calculator;
-    let (title_size, title_weight, title_rect, subtitle_rect, subtitle_size) = if featured {
-        (
-            16.0,
-            700,
-            Rect::new(text_x, mid - 22.0, text_w, 22.0),
-            Rect::new(text_x, mid + 1.0, text_w, 17.0),
-            11.0,
-        )
-    } else {
-        (
-            13.5,
-            600,
-            Rect::new(text_x, mid - 21.0, text_w, 20.0),
-            Rect::new(text_x, mid + 1.0, text_w, 18.0),
-            11.5,
-        )
-    };
+    let title_rect = Rect::new(text_x, mid - 21.0, text_w, 20.0);
+    let subtitle_rect = Rect::new(text_x, mid + 1.0, text_w, 18.0);
     painter.text(
         &result.title,
         title_rect,
-        TextStyle::new(title_size, title_weight, theme.text, Align::Left),
+        TextStyle::new(13.5, 600, theme.text, Align::Left),
     )?;
     let subtitle = if result.subtitle.trim().is_empty() {
         kind_label(result.kind)
@@ -1192,7 +1456,7 @@ fn draw_result_row(
     painter.text(
         &subtitle,
         subtitle_rect,
-        TextStyle::new(subtitle_size, 400, theme.muted, Align::Left),
+        TextStyle::new(11.5, 400, theme.muted, Align::Left),
     )
 }
 
@@ -1250,7 +1514,7 @@ mod tests {
         let mut service = SearchService::new();
         service.register(Box::new(Fake {
             results: vec![
-                result("alpha", "alpha", "calc:alpha", 0.9),
+                result("alpha", "alpha", "C:\\alpha.lnk", 0.9),
                 result("beta", "beta", "C:\\beta.lnk", 0.8),
                 result("gamma", "gamma", "tool:gamma", 0.7),
             ],
@@ -1263,7 +1527,6 @@ mod tests {
         let mut service = SearchService::new();
         service.register(Box::new(Fake {
             results: vec![
-                typed("calc-x", SearchKind::Calculator, 1.0),
                 typed("app-x", SearchKind::App, 0.9),
                 typed("file-x", SearchKind::File, 0.8),
                 typed("setting-x", SearchKind::Setting, 0.7),
@@ -1284,7 +1547,7 @@ mod tests {
         assert_eq!(panel.selected(), Some(0));
         assert_eq!(
             panel.activate_selected(),
-            Some(PanelAction::Open("calc:alpha".into()))
+            Some(PanelAction::Open("C:\\alpha.lnk".into()))
         );
     }
 
@@ -1356,7 +1619,7 @@ mod tests {
         assert_eq!(panel.selected(), Some(0));
         assert_eq!(
             panel.activate_selected(),
-            Some(PanelAction::Open("calc:alpha".into()))
+            Some(PanelAction::Open("C:\\alpha.lnk".into()))
         );
     }
 
@@ -1425,7 +1688,6 @@ mod tests {
     #[test]
     fn filtro_por_tipo_muestra_solo_su_categoria() {
         let all = vec![
-            typed("calc", SearchKind::Calculator, 1.0),
             typed("app", SearchKind::App, 0.9),
             typed("file", SearchKind::File, 0.8),
             typed("setting", SearchKind::Setting, 0.7),
@@ -1441,19 +1703,18 @@ mod tests {
         };
         assert_eq!(
             ids(SearchFilter::All),
-            vec!["calc", "app", "file", "setting", "tool", "other", "web"]
+            vec!["app", "file", "setting", "tool", "other", "web"]
         );
         assert_eq!(ids(SearchFilter::Apps), vec!["app"]);
         assert_eq!(ids(SearchFilter::Files), vec!["file"]);
         assert_eq!(ids(SearchFilter::Settings), vec!["setting"]);
         assert_eq!(ids(SearchFilter::Tools), vec!["tool"]);
         assert_eq!(ids(SearchFilter::Web), vec!["web"]);
-        assert_eq!(ids(SearchFilter::Calculator), vec!["calc"]);
-        assert_eq!(FILTERS.len(), 7);
+        assert_eq!(FILTERS.len(), 6);
         assert!(SearchFilter::All.accepts(SearchKind::Other));
         assert!(SearchFilter::Apps.accepts(SearchKind::App));
         assert!(!SearchFilter::Apps.accepts(SearchKind::File));
-        assert!(!SearchFilter::Calculator.accepts(SearchKind::Web));
+        assert!(!SearchFilter::Web.accepts(SearchKind::App));
     }
 
     #[test]
@@ -1463,35 +1724,29 @@ mod tests {
             typed("web", SearchKind::Web, 0.9),
             typed("app", SearchKind::App, 0.5),
             typed("file", SearchKind::File, 0.6),
-            typed("calc", SearchKind::Calculator, 0.1),
             typed("tool", SearchKind::Tool, 0.4),
             typed("setting", SearchKind::Setting, 0.3),
             typed("other", SearchKind::Other, 0.2),
         ];
         let visible = visible_results(&all, SearchFilter::All);
         let ids: Vec<&str> = visible.iter().map(|result| result.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec!["calc", "app", "file", "setting", "tool", "other", "web"]
-        );
+        assert_eq!(ids, vec!["app", "file", "setting", "tool", "other", "web"]);
         let entries = build_entries(&visible, SearchFilter::All);
         assert_eq!(
             entries,
             vec![
-                Entry::Header(Section::Calculator),
-                Entry::Result(0),
                 Entry::Header(Section::Apps),
-                Entry::Result(1),
+                Entry::Result(0),
                 Entry::Header(Section::Files),
-                Entry::Result(2),
+                Entry::Result(1),
                 Entry::Header(Section::Settings),
-                Entry::Result(3),
+                Entry::Result(2),
                 Entry::Header(Section::Tools),
-                Entry::Result(4),
+                Entry::Result(3),
                 Entry::Header(Section::Other),
-                Entry::Result(5),
+                Entry::Result(4),
                 Entry::Header(Section::Web),
-                Entry::Result(6),
+                Entry::Result(5),
             ]
         );
 
@@ -1534,9 +1789,9 @@ mod tests {
     #[test]
     fn navegacion_salta_encabezados_y_mantiene_visible_la_seleccion() {
         let entries = vec![
-            Entry::Header(Section::Calculator),
-            Entry::Result(0),
             Entry::Header(Section::Apps),
+            Entry::Result(0),
+            Entry::Header(Section::Files),
             Entry::Result(1),
             Entry::Result(2),
             Entry::Header(Section::Web),
@@ -1575,15 +1830,7 @@ mod tests {
         let ids: Vec<&str> = panel.results().iter().map(|r| r.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec![
-                "calc-x",
-                "app-x",
-                "file-x",
-                "setting-x",
-                "tool-x",
-                "other-x",
-                "web-x"
-            ]
+            vec!["app-x", "file-x", "setting-x", "tool-x", "other-x", "web-x"]
         );
         assert_eq!(panel.filter(), SearchFilter::All);
         assert_eq!(panel.selected(), Some(0));
@@ -1593,12 +1840,12 @@ mod tests {
         assert_eq!(panel.selected(), Some(1));
         assert_eq!(
             panel.activate_selected(),
-            Some(PanelAction::Open("launch:app-x".into()))
+            Some(PanelAction::Open("launch:file-x".into()))
         );
-        assert!(panel.move_selection(5));
-        assert_eq!(panel.selected(), Some(6));
+        assert!(panel.move_selection(4));
+        assert_eq!(panel.selected(), Some(5));
         assert!(!panel.move_selection(1));
-        assert_eq!(panel.selected(), Some(6));
+        assert_eq!(panel.selected(), Some(5));
 
         // Cambiar de filtro reinicia selección y scroll y no reordena los demás.
         panel.list.scroll = 80.0;
@@ -1626,19 +1873,19 @@ mod tests {
     }
 
     #[test]
-    fn enter_con_filtro_web_y_calculadora_abre_su_resultado() {
+    fn enter_con_filtro_herramientas_y_web_abre_su_resultado() {
         let mut panel = panel_mixto();
         panel.set_query("x");
 
-        // Filtro Calculadora (índice 6 en FILTERS).
-        assert!(panel.select_filter(6));
-        assert_eq!(panel.filter(), SearchFilter::Calculator);
+        // Filtro Herramientas (índice 4 en FILTERS).
+        assert!(panel.select_filter(4));
+        assert_eq!(panel.filter(), SearchFilter::Tools);
         assert_eq!(panel.results().len(), 1);
         assert_eq!(panel.selected(), Some(0));
         assert!(panel.key(VK_RETURN, false, false));
         assert_eq!(
             panel.take_action(),
-            Some(PanelAction::Open("launch:calc-x".into()))
+            Some(PanelAction::Open("launch:tool-x".into()))
         );
         assert_eq!(panel.take_action(), None);
 
@@ -1675,5 +1922,404 @@ mod tests {
         // Repetir en el chip activo no cambia nada ni devuelve acción.
         assert_eq!(panel.click(x, 55.0), None);
         assert_eq!(panel.filter(), SearchFilter::Files);
+    }
+
+    /// Simula la geometría que deja `draw_embedded` para probar clics sin Direct2D.
+    fn con_lista(panel: &mut SearchPanel, size: (f32, f32)) {
+        panel.view_size = size;
+        panel.row_h = EMBED_ROW_H;
+        panel.list_rect = Rect::new(20.0, 86.0, 480.0, 160.0);
+        panel.viewport_h = 160.0;
+        panel.input_rect = Rect::new(14.0, 6.0, 480.0, 42.0);
+    }
+
+    fn opcion_rect(panel: &SearchPanel, option: MenuOption) -> Rect {
+        panel
+            .menu_rects
+            .iter()
+            .find(|(candidate, _)| *candidate == option)
+            .map(|(_, rect)| *rect)
+            .expect("opción del menú")
+    }
+
+    fn click_opcion(panel: &mut SearchPanel, option: MenuOption) -> Option<PanelAction> {
+        let rect = opcion_rect(panel, option);
+        panel.click(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+    }
+
+    fn panel_dos_archivos() -> SearchPanel {
+        let mut service = SearchService::new();
+        service.register(Box::new(Fake {
+            results: vec![
+                typed("file-a", SearchKind::File, 0.9),
+                typed("file-b", SearchKind::File, 0.8),
+            ],
+        }));
+        let mut panel = SearchPanel::new(service);
+        panel.set_query("file");
+        panel.set_filter(SearchFilter::Files);
+        panel
+    }
+
+    #[test]
+    fn clic_en_archivo_abre_menu_y_cada_opcion_devuelve_su_accion() {
+        let mut panel = panel_mixto();
+        panel.set_query("x");
+        assert!(panel.set_filter(SearchFilter::Files));
+        con_lista(&mut panel, (528.0, 262.0));
+        let path = "launch:file-x";
+        let x = panel.list_rect.x + 40.0;
+        let y = panel.list_rect.y + 10.0;
+
+        assert_eq!(panel.click(x, y), None);
+        assert!(panel.menu_open());
+        assert_eq!(panel.menu_row(), Some(0));
+        assert_eq!(panel.selected(), Some(0));
+        let options: Vec<MenuOption> = panel.menu_rects.iter().map(|(option, _)| *option).collect();
+        assert_eq!(
+            options,
+            vec![MenuOption::Open, MenuOption::Reveal, MenuOption::CopyPath]
+        );
+        // Enter/activate_selected siguen abriendo directamente aunque el menú esté abierto.
+        assert_eq!(
+            panel.activate_selected(),
+            Some(PanelAction::Open(path.into()))
+        );
+
+        assert_eq!(
+            click_opcion(&mut panel, MenuOption::Reveal),
+            Some(PanelAction::Reveal(path.into()))
+        );
+        assert!(!panel.menu_open());
+
+        assert_eq!(panel.click(x, y), None);
+        assert_eq!(
+            click_opcion(&mut panel, MenuOption::CopyPath),
+            Some(PanelAction::Copy(path.into()))
+        );
+        assert!(!panel.menu_open());
+
+        assert_eq!(panel.click(x, y), None);
+        assert_eq!(
+            click_opcion(&mut panel, MenuOption::Open),
+            Some(PanelAction::Open(path.into()))
+        );
+        assert!(!panel.menu_open());
+    }
+
+    #[test]
+    fn menu_en_app_tiene_dos_opciones_y_abre_ubicacion() {
+        let mut panel = panel_mixto();
+        panel.set_query("x");
+        assert!(panel.set_filter(SearchFilter::Apps));
+        con_lista(&mut panel, (528.0, 262.0));
+        let x = panel.list_rect.x + 40.0;
+        let y = panel.list_rect.y + 10.0;
+
+        assert_eq!(panel.click(x, y), None);
+        assert!(panel.menu_open());
+        let options: Vec<MenuOption> = panel.menu_rects.iter().map(|(option, _)| *option).collect();
+        assert_eq!(options, vec![MenuOption::Open, MenuOption::Reveal]);
+        assert_eq!(
+            click_opcion(&mut panel, MenuOption::Reveal),
+            Some(PanelAction::Reveal("launch:app-x".into()))
+        );
+        assert!(!panel.menu_open());
+
+        assert_eq!(panel.click(x, y), None);
+        assert_eq!(
+            click_opcion(&mut panel, MenuOption::Open),
+            Some(PanelAction::Open("launch:app-x".into()))
+        );
+    }
+
+    #[test]
+    fn clic_fuera_del_menu_lo_cierra_sin_activar_la_fila_de_debajo() {
+        let mut panel = panel_dos_archivos();
+        con_lista(&mut panel, (528.0, 262.0));
+        let x = panel.list_rect.x + 40.0;
+        let row0_y = panel.list_rect.y + 10.0;
+        let row1_x = panel.list_rect.x + 400.0;
+        let row1_y = panel.list_rect.y + EMBED_ROW_H + 10.0;
+
+        // Abre el menú de la primera fila.
+        assert_eq!(panel.click(x, row0_y), None);
+        assert!(panel.menu_open());
+        // Un segundo clic en la misma fila cierra el menú sin acción.
+        assert_eq!(panel.click(x, row0_y), None);
+        assert!(!panel.menu_open());
+        assert_eq!(panel.selected(), Some(0));
+
+        // Reabrir y hacer clic en otra fila (fuera del rectángulo del menú): solo cierra.
+        assert_eq!(panel.click(x, row0_y), None);
+        assert!(panel.menu_open());
+        assert_eq!(panel.click(row1_x, row1_y), None);
+        assert!(!panel.menu_open());
+        assert_eq!(panel.selected(), Some(0));
+
+        // Un clic en cualquier otro sitio también lo cierra sin activar nada.
+        assert_eq!(panel.click(x, row0_y), None);
+        assert!(panel.menu_open());
+        assert_eq!(panel.click(2.0, 2.0), None);
+        assert!(!panel.menu_open());
+        assert_eq!(panel.take_action(), None);
+    }
+
+    #[test]
+    fn escape_cierra_el_menu_y_consume_la_tecla() {
+        let mut panel = panel_mixto();
+        panel.set_query("x");
+        assert!(panel.set_filter(SearchFilter::Files));
+        con_lista(&mut panel, (528.0, 262.0));
+        let x = panel.list_rect.x + 40.0;
+        let y = panel.list_rect.y + 10.0;
+
+        assert_eq!(panel.click(x, y), None);
+        assert!(panel.menu_open());
+        assert!(panel.key(VK_ESCAPE, false, false));
+        assert!(!panel.menu_open());
+        // Sin menú, Escape no se consume (la app colapsa la isla).
+        assert!(!panel.key(VK_ESCAPE, false, false));
+        assert_eq!(panel.take_action(), None);
+    }
+
+    #[test]
+    fn enter_abre_directo_y_cierra_el_menu() {
+        let mut panel = panel_mixto();
+        panel.set_query("x");
+        assert!(panel.set_filter(SearchFilter::Files));
+        con_lista(&mut panel, (528.0, 262.0));
+        let x = panel.list_rect.x + 40.0;
+        let y = panel.list_rect.y + 10.0;
+
+        assert_eq!(panel.click(x, y), None);
+        assert!(panel.menu_open());
+        assert!(panel.key(VK_RETURN, false, false));
+        assert!(!panel.menu_open());
+        assert_eq!(
+            panel.take_action(),
+            Some(PanelAction::Open("launch:file-x".into()))
+        );
+        assert_eq!(panel.take_action(), None);
+    }
+
+    #[test]
+    fn herramientas_ajustes_web_y_otros_abren_directo_con_clic() {
+        let mut panel = panel_mixto();
+        panel.set_query("x");
+        con_lista(&mut panel, (528.0, 262.0));
+        let x = panel.list_rect.x + 40.0;
+        let y = panel.list_rect.y + 10.0;
+        for (filter, expected) in [
+            (SearchFilter::Settings, "launch:setting-x"),
+            (SearchFilter::Tools, "launch:tool-x"),
+            (SearchFilter::Web, "launch:web-x"),
+        ] {
+            assert!(panel.set_filter(filter));
+            assert_eq!(panel.click(x, y), Some(PanelAction::Open(expected.into())));
+            assert!(!panel.menu_open());
+        }
+
+        // Otros no tiene filtro propio: en Todo lleva encabezado delante de la fila.
+        let mut solo_otro = SearchPanel::new({
+            let mut service = SearchService::new();
+            service.register(Box::new(Fake {
+                results: vec![typed("other-x", SearchKind::Other, 0.5)],
+            }));
+            service
+        });
+        solo_otro.set_query("x");
+        con_lista(&mut solo_otro, (528.0, 262.0));
+        assert_eq!(
+            solo_otro.click(x, solo_otro.list_rect.y + HEADER_H + 10.0),
+            Some(PanelAction::Open("launch:other-x".into()))
+        );
+        assert!(!solo_otro.menu_open());
+    }
+
+    #[test]
+    fn filtro_consulta_y_flechas_cierran_el_menu() {
+        let mut panel = panel_dos_archivos();
+        con_lista(&mut panel, (528.0, 262.0));
+        let (x, y) = (panel.list_rect.x + 40.0, panel.list_rect.y + 10.0);
+        let abrir = |panel: &mut SearchPanel| {
+            assert_eq!(panel.click(x, y), None);
+            assert!(panel.menu_open());
+        };
+
+        // Cambiar de filtro cierra el menú.
+        abrir(&mut panel);
+        assert!(panel.set_filter(SearchFilter::Apps));
+        assert!(!panel.menu_open());
+
+        // Cambiar la consulta (set_query, escritura o pegar) también lo cierra.
+        panel.set_query("file");
+        assert!(panel.set_filter(SearchFilter::Files));
+        abrir(&mut panel);
+        panel.set_query("file");
+        assert!(!panel.menu_open());
+
+        abrir(&mut panel);
+        assert!(panel.char_input('a'));
+        assert_eq!(panel.query(), "filea");
+        assert!(!panel.menu_open());
+
+        panel.set_query("file");
+        abrir(&mut panel);
+        assert!(panel.paste("x"));
+        assert_eq!(panel.query(), "filex");
+        assert!(!panel.menu_open());
+
+        // Las flechas cierran el menú y mueven la selección.
+        panel.set_query("file");
+        abrir(&mut panel);
+        assert!(panel.key(VK_DOWN, false, false));
+        assert!(!panel.menu_open());
+        assert_eq!(panel.selected(), Some(1));
+
+        // `move_selection` directo también cierra el menú aunque no cambie la selección.
+        panel.list.selected = Some(0);
+        abrir(&mut panel);
+        assert!(!panel.move_selection(-1));
+        assert!(!panel.menu_open());
+    }
+
+    #[test]
+    fn tecla_menu_abre_y_cierra_el_menu_del_seleccionado() {
+        let mut panel = panel_mixto();
+        panel.set_query("x");
+        assert!(panel.set_filter(SearchFilter::Tools));
+        con_lista(&mut panel, (528.0, 262.0));
+        // Una herramienta no tiene menú de acciones.
+        assert!(!panel.key(VK_APPS, false, false));
+        assert!(!panel.menu_open());
+        assert!(!panel.key(VK_F10, false, true));
+        assert!(!panel.menu_open());
+
+        assert!(panel.set_filter(SearchFilter::Apps));
+        assert!(panel.key(VK_APPS, false, false));
+        assert!(panel.menu_open());
+        assert_eq!(panel.menu_row(), Some(0));
+        assert!(panel.key(VK_F10, false, true));
+        assert!(!panel.menu_open());
+        assert!(panel.key(VK_F10, false, true));
+        assert!(panel.menu_open());
+        assert!(panel.key(VK_APPS, false, false));
+        assert!(!panel.menu_open());
+    }
+
+    #[test]
+    fn menu_se_abre_hacia_arriba_cerca_del_borde_inferior() {
+        let mut panel = panel_mixto();
+        panel.set_query("x");
+        assert!(panel.set_filter(SearchFilter::Files));
+        con_lista(&mut panel, (528.0, 262.0));
+        // Fila única pegada al borde inferior: debajo no cabe el menú de 3 opciones.
+        panel.list_rect = Rect::new(20.0, 190.0, 480.0, 60.0);
+        panel.viewport_h = 60.0;
+        assert_eq!(
+            panel.click(panel.list_rect.x + 40.0, panel.list_rect.y + 10.0),
+            None
+        );
+        assert!(panel.menu_open());
+        let rect = panel.menu_rect;
+        assert!(rect.y >= MENU_MARGIN, "no se sale por arriba: {rect:?}");
+        assert!(
+            rect.y + rect.h <= 262.0 - MENU_MARGIN,
+            "no se sale por abajo: {rect:?}"
+        );
+        assert!(
+            rect.y + rect.h <= panel.list_rect.y,
+            "debe quedar encima de la fila: {rect:?}"
+        );
+        assert!(rect.x >= MENU_MARGIN && rect.x + rect.w <= 528.0 - MENU_MARGIN);
+        // El menú abierto encima sigue respondiendo clics en sus opciones.
+        assert_eq!(
+            click_opcion(&mut panel, MenuOption::CopyPath),
+            Some(PanelAction::Copy("launch:file-x".into()))
+        );
+    }
+
+    fn pintar_embebido(panel: &mut SearchPanel, size: (f32, f32)) -> Option<Vec<dux_ui::Region>> {
+        use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+        use dux_ui::paint_target;
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let target = BitmapTarget::new(size.0 as u32, size.1 as u32).ok()?;
+        let dwrite = dwrite_factory().ok()?;
+        let theme = Theme::dark();
+        let hits = target
+            .draw(|rt| {
+                paint_target(rt, &dwrite, 1.0, |painter| {
+                    panel.draw_embedded(painter, &theme, size)
+                })
+            })
+            .ok()?;
+        Some(hits.regions().to_vec())
+    }
+
+    #[test]
+    fn dibujo_embebido_registra_el_menu_de_acciones_encima_de_la_lista() {
+        let mut panel = panel_mixto();
+        panel.set_query("x");
+        assert!(panel.set_filter(SearchFilter::Files));
+        let size = (528.0, 262.0);
+        let Some(regiones) = pintar_embebido(&mut panel, size) else {
+            return;
+        };
+        assert!(regiones.iter().any(|region| region.id == INPUT_ID));
+        assert!(regiones.iter().any(|region| region.id == SEARCH_FILTER));
+        let lista_pos = regiones
+            .iter()
+            .position(|region| region.id == RESULT_ID)
+            .expect("fila de archivo registrada");
+        assert_eq!(regiones[lista_pos].extra, 0);
+
+        // Clic real en la fila dibujada: abre el menú.
+        let fila = regiones[lista_pos].rect;
+        assert_eq!(panel.click(fila.x + 40.0, fila.y + 10.0), None);
+        assert!(panel.menu_open());
+
+        let Some(regiones) = pintar_embebido(&mut panel, size) else {
+            return;
+        };
+        let acciones: Vec<&dux_ui::Region> = regiones
+            .iter()
+            .filter(|region| region.id == ACTION_ID)
+            .collect();
+        let extras: Vec<u64> = acciones.iter().map(|region| region.extra).collect();
+        assert_eq!(extras, vec![ACTION_OPEN, ACTION_REVEAL, ACTION_COPY]);
+        // Las regiones del menú se registran después de las de la lista.
+        let ultima_lista = regiones
+            .iter()
+            .rposition(|region| region.id == RESULT_ID)
+            .expect("lista");
+        let primera_accion = regiones
+            .iter()
+            .position(|region| region.id == ACTION_ID)
+            .expect("acciones");
+        assert!(primera_accion > ultima_lista);
+        // El menú y sus opciones caben dentro del panel.
+        let menu = panel.menu_rect;
+        assert!(menu.x >= 0.0 && menu.y >= 0.0);
+        assert!(menu.x + menu.w <= size.0);
+        assert!(menu.y + menu.h <= size.1);
+        for accion in &acciones {
+            assert!(accion.rect.x >= menu.x && accion.rect.y >= menu.y);
+            assert!(accion.rect.x + accion.rect.w <= menu.x + menu.w);
+            assert!(accion.rect.y + accion.rect.h <= menu.y + menu.h);
+        }
+        // Las opciones se pueden pulsar por coordenadas reales.
+        let reveal = acciones
+            .iter()
+            .find(|region| region.extra == ACTION_REVEAL)
+            .expect("opción revelar")
+            .rect;
+        assert_eq!(
+            panel.click(reveal.x + reveal.w / 2.0, reveal.y + reveal.h / 2.0),
+            Some(PanelAction::Reveal("launch:file-x".into()))
+        );
+        assert!(!panel.menu_open());
     }
 }

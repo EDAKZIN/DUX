@@ -40,7 +40,6 @@ use dux_platform::{
 use dux_screentime::{ScreenTimePanel, ScreenTimeService};
 use dux_search::SearchPanel;
 use dux_search::apps::AppsProvider;
-use dux_search::calculator::CalculatorProvider;
 use dux_search::files::FilesProvider;
 use dux_search::search::SearchService;
 use dux_search::settings::{SettingEntry, SettingsProvider};
@@ -412,6 +411,7 @@ enum Module {
 enum ModuleAction {
     Copy(String),
     Open(String),
+    Reveal(String),
 }
 
 impl Module {
@@ -455,6 +455,7 @@ impl Module {
             Module::Search(panel) => panel.click(x, y).map(|action| match action {
                 dux_search::PanelAction::Copy(text) => ModuleAction::Copy(text),
                 dux_search::PanelAction::Open(target) => ModuleAction::Open(target),
+                dux_search::PanelAction::Reveal(target) => ModuleAction::Reveal(target),
             }),
             Module::Music(panel) => panel.click(x, y).map(|action| match action {
                 dux_music::PanelAction::Copy(text) => ModuleAction::Copy(text),
@@ -480,6 +481,7 @@ impl Module {
             panel.take_action().map(|action| match action {
                 dux_search::PanelAction::Copy(text) => ModuleAction::Copy(text),
                 dux_search::PanelAction::Open(target) => ModuleAction::Open(target),
+                dux_search::PanelAction::Reveal(target) => ModuleAction::Reveal(target),
             })
         } else {
             None
@@ -2428,6 +2430,11 @@ impl App {
                     logging::warn(&format!("no se pudo abrir: {target}"));
                 }
             }
+            ModuleAction::Reveal(target) => {
+                if !shell::reveal(&target) {
+                    logging::warn(&format!("no se pudo mostrar en el explorador: {target}"));
+                }
+            }
         }
         Ok(())
     }
@@ -2790,7 +2797,6 @@ fn taskmanager_action(action: dux_taskmanager::PanelAction) -> ModuleAction {
 /// Proveedores de la busqueda unificada.
 fn build_search_service(registry: &ToolRegistry) -> SearchService {
     let mut service = SearchService::new();
-    service.register(Box::new(CalculatorProvider::new()));
     service.register(Box::new(SettingsProvider::new(vec![
         SettingEntry::new("general", "settings.general", "settings:general"),
         SettingEntry::new("island", "settings.island", "settings:island"),

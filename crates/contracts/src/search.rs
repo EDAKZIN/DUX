@@ -7,7 +7,6 @@ pub enum SearchKind {
     File,
     Setting,
     Tool,
-    Calculator,
     Web,
     Other,
 }

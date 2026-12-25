@@ -1,7 +1,6 @@
-//! Búsqueda unificada: ajustes, herramientas, cálculo, apps, archivos y web.
+//! Búsqueda unificada: ajustes, herramientas, apps, archivos y web.
 
 pub mod apps;
-pub mod calculator;
 pub mod files;
 pub mod panel;
 pub mod search;

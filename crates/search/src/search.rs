@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use dux_contracts::search::{SearchKind, SearchProvider, SearchResult};
 
 pub use crate::apps::{AppEntry, AppsProvider, build_index};
-pub use crate::calculator::{CalculatorProvider, evaluate, format_result};
 pub use crate::files::FilesProvider;
 pub use crate::settings::{SettingEntry, SettingsProvider};
 pub use crate::text::{fold, score_match};
@@ -15,13 +14,12 @@ pub use crate::web::WebProvider;
 /// Prioridad de desempate entre tipos cuando dos resultados tienen la misma puntuación.
 fn kind_rank(kind: SearchKind) -> u8 {
     match kind {
-        SearchKind::Calculator => 0,
-        SearchKind::Setting => 1,
-        SearchKind::Tool => 2,
-        SearchKind::App => 3,
-        SearchKind::File => 4,
-        SearchKind::Other => 5,
-        SearchKind::Web => 6,
+        SearchKind::Setting => 0,
+        SearchKind::Tool => 1,
+        SearchKind::App => 2,
+        SearchKind::File => 3,
+        SearchKind::Other => 4,
+        SearchKind::Web => 5,
     }
 }
 
@@ -189,12 +187,12 @@ mod tests {
             vec![result("web", "x", SearchKind::Web, 0.5)],
         ));
         service.register(Fake::new(
-            SearchKind::Calculator,
-            vec![result("calc", "x", SearchKind::Calculator, 0.5)],
+            SearchKind::Setting,
+            vec![result("setting", "x", SearchKind::Setting, 0.5)],
         ));
         let results = service.query("x", 5);
         assert_eq!(results.len(), 2);
-        assert_eq!(results[0].kind, SearchKind::Calculator);
+        assert_eq!(results[0].kind, SearchKind::Setting);
         assert_eq!(results[1].kind, SearchKind::Web);
     }
 

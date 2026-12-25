@@ -664,6 +664,7 @@ version = "1.0.0"
 dependencies = [
  "dux-contracts",
  "dux-core",
+ "dux-platform",
  "dux-ui",
  "windows 0.101.0",
 ]

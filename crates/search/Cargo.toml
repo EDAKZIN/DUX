@@ -14,3 +14,6 @@ windows = { workspace = true, features = [
     "Win32_System_Com",
     "Win32_UI_Shell",
 ] }
+
+[dev-dependencies]
+dux-platform = { path = "../platform" }
