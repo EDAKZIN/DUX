@@ -27,11 +27,5 @@ pub fn is_win11() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn el_build_es_razonable() {
-        assert!(build() >= 10000);
-    }
-}
+#[path = "../tests/unit/winver_tests.rs"]
+mod tests;
