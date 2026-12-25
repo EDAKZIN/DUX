@@ -13,7 +13,7 @@ impl ToolRegistry {
         Self { tools: Vec::new() }
     }
 
-    /// Registro con todas las herramientas de la tanda 1.
+    /// Registro con todas las herramientas integradas (tanda 1 e imágenes).
     pub fn with_builtin() -> Self {
         let mut registry = Self::new();
         let builtin = [
@@ -22,6 +22,7 @@ impl ToolRegistry {
             crate::calc::tools(),
             crate::files::tools(),
             crate::misc::tools(),
+            crate::image::tools(),
         ];
         for tool in builtin.into_iter().flatten() {
             let added = registry.register(tool);
@@ -174,15 +175,18 @@ mod tests {
     }
 
     #[test]
-    fn catalogo_integrado_tiene_las_48_herramientas_y_respeta_la_nomenclatura() {
+    fn catalogo_integrado_tiene_las_herramientas_y_respeta_la_nomenclatura() {
         let registry = ToolRegistry::with_builtin();
-        assert_eq!(registry.len(), 48);
+        let image_count = crate::image::tools().len();
+        assert_eq!(image_count, 20);
+        assert_eq!(registry.len(), 48 + image_count);
         assert!(!registry.is_empty());
         let expected = [
             (Category::Text, 9),
             (Category::Dev, 14),
             (Category::Calc, 20),
             (Category::Files, 4),
+            (Category::Image, image_count),
             (Category::Misc, 1),
         ];
         let mut total_by_category = 0;
@@ -215,6 +219,7 @@ mod tests {
                     Category::Dev,
                     Category::Calc,
                     Category::Files,
+                    Category::Image,
                     Category::Misc
                 ]
                 .contains(category)),
@@ -271,7 +276,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(ids.len(), 48);
+        assert_eq!(ids.len(), 48 + image_count);
     }
 
     #[test]
@@ -281,7 +286,8 @@ mod tests {
         assert_eq!(json.len(), 5);
         assert!(json.iter().any(|tool| tool.id == "dev.json.format"));
         assert!(json.iter().any(|tool| tool.id == "dev.yaml.to_json"));
-        assert!(registry.search("  ").len() == 48);
+        let total = registry.len();
+        assert_eq!(registry.search("  ").len(), total);
         assert!(registry.search("inexistente-xyz").is_empty());
         let sha = registry.search("sha");
         assert_eq!(sha.len(), 2);

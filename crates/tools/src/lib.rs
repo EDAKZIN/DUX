@@ -4,6 +4,7 @@ pub mod calc;
 pub mod context;
 pub mod dev;
 pub mod files;
+pub mod image;
 pub mod misc;
 pub mod registry;
 pub mod text;
