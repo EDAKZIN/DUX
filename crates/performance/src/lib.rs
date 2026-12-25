@@ -1,5 +1,10 @@
 //! Monitor de rendimiento: ajustes persistentes, lógica de muestreo y formato de valores.
 
+pub mod panel;
+pub use panel::{
+    METRIC_TOGGLE, METRICS_BUTTON, PanelAction, PerformancePanel, VIEW_COMPACT, VIEW_EXTENDED,
+};
+
 use std::path::Path;
 
 use dux_contracts::metrics::{MetricKind, MetricSample, MetricsProvider};
