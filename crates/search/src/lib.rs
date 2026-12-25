@@ -1,1 +1,12 @@
 //! Búsqueda unificada: ajustes, herramientas, cálculo, apps, archivos y web.
+
+pub mod apps;
+pub mod calculator;
+pub mod files;
+pub mod search;
+pub mod settings;
+pub mod text;
+pub mod tools;
+pub mod web;
+
+pub use search::*;
