@@ -8,9 +8,11 @@
 //! se intenta por WMI ACPI y PDH Thermal Zone (hilo aparte, ver `thermal`), y si el firmware
 //! no expone zonas, por el archivo que escribe el helper elevado opcional
 //! `vendor/bin/lhm/cpu-temp.exe` (LibreHardwareMonitorLib + PawnIO; ver `helper`). Los FPS
-//! salen de PresentMon (`vendor/bin/presentmon`, ver `fps`) solo si la app inicia la captura
-//! con `start_fps_capture()`; si no, quedan en `None` (N/D). La potencia de CPU requiere
-//! driver de kernel y también queda en `None` (N/D) sin tratar el caso como error.
+//! salen de NVIDIA FrameView SDK (`vendor/bin/frameview/fv-fps.exe`, sin administrador si
+//! NVIDIA App está instalado) como fuente primaria y de PresentMon
+//! (`vendor/bin/presentmon`, ETW directo) como respaldo (ver `fps`), solo si la app inicia la
+//! captura con `start_fps_capture()`; si no, quedan en `None` (N/D). La potencia de CPU
+//! requiere driver de kernel y también queda en `None` (N/D) sin tratar el caso como error.
 
 mod calc;
 mod extra;
@@ -26,8 +28,9 @@ pub use calc::{
     ratio_percent, tenths_kelvin_to_celsius,
 };
 pub use fps::{
-    FPS_SESSION_NAME, FPS_SIDECAR_DIR, FPS_SIDECAR_EXE, cached_fps, fps_capture_running,
-    presentmon_path, start_fps_capture, stop_fps_capture,
+    FPS_FRAMEVIEW_DIR, FPS_FRAMEVIEW_EXE, FPS_SESSION_NAME, FPS_SIDECAR_DIR, FPS_SIDECAR_EXE,
+    FpsBackend, cached_fps, fps_backend, fps_capture_running, frameview_path,
+    frameview_sdk_available, presentmon_path, start_fps_capture, stop_fps_capture,
 };
 pub use helper::{
     CPU_TEMP_HELPER_DIR, CPU_TEMP_HELPER_EXE, cpu_temp_driver_available, cpu_temp_helper_path,
