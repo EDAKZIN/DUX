@@ -1,6 +1,7 @@
 //! Panel de Rendimiento: barra superior mínima (Extendido/Compacto, HUD, Métricas), popover
 //! de configuración del HUD, rejilla de tarjetas agrupada por familias con umbrales de aviso,
-//! selectores de métricas y ajustes de la superposición tipo Afterburner.
+//! selectores de métricas, fila de captura de FPS al pie (Activando/Capturando/Desactivar) y
+//! ajustes de la superposición tipo Afterburner.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -79,6 +80,60 @@ const POPOVER_ANCHOR_LABEL_W: f32 = 46.0;
 const POPOVER_TRANSPARENCY_LABEL_W: f32 = 78.0;
 /// Separación horizontal entre chips del popover.
 const POPOVER_CHIP_GAP: f32 = 4.0;
+
+/// Región del botón de la fila de FPS (activar/desactivar la captura). No se registra
+/// mientras hay un trabajo en curso (`Starting`/`Stopping`): el botón está deshabilitado.
+pub const FPS_BUTTON: &str = "performance.fps.toggle";
+/// Objetivo de [`PanelAction::Open`] que pide iniciar la captura de FPS.
+pub const FPS_START_TARGET: &str = "fps:start";
+/// Objetivo de [`PanelAction::Open`] que pide detener la captura de FPS.
+pub const FPS_STOP_TARGET: &str = "fps:stop";
+/// Recorte máximo (en caracteres) del error en el mensaje `performance.fps.failed`.
+pub const FPS_ERROR_MAX_CHARS: usize = 90;
+/// Alto de la fila de captura de FPS al pie del panel.
+const FPS_ROW_H: f32 = 26.0;
+/// Alto del botón de FPS dentro de su fila.
+const FPS_BUTTON_H: f32 = 24.0;
+/// Separación entre la fila de FPS y la nota de métricas sin dato.
+const FPS_ROW_GAP: f32 = 4.0;
+/// Radio del punto de estado de la fila de FPS.
+const FPS_DOT_R: f32 = 3.0;
+
+/// Fuente activa de la captura de FPS (solo para la etiqueta del panel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpsSource {
+    /// NVIDIA FrameView SDK.
+    FrameView,
+    /// PresentMon (respaldo).
+    PresentMon,
+}
+
+impl FpsSource {
+    /// Nombre visible de la fuente.
+    pub fn label(self) -> &'static str {
+        match self {
+            FpsSource::FrameView => "FrameView",
+            FpsSource::PresentMon => "PresentMon",
+        }
+    }
+}
+
+/// Estado de la captura de FPS tal como lo presenta el panel. La app lo actualiza con
+/// [`PerformancePanel::set_fps_ui_state`] según el resultado del trabajo en segundo plano.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum FpsUiState {
+    /// Sin captura: el botón ofrece activarla.
+    #[default]
+    Inactive,
+    /// Arranque en curso: botón deshabilitado y sin acción al pulsar.
+    Starting,
+    /// Capturando: el botón ofrece detenerla y el estado muestra la fuente si se conoce.
+    Active { source: Option<FpsSource> },
+    /// Parada en curso: botón deshabilitado y sin acción al pulsar.
+    Stopping,
+    /// El arranque falló; se muestra el mensaje mapeado y el botón reintenta.
+    Failed(String),
+}
 
 /// Familia de métricas para agrupar la rejilla y los rótulos (orden fijo).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,6 +364,97 @@ fn tr(key: &str, fallback: &str) -> String {
     } else {
         value
     }
+}
+
+/// Clave i18n que corresponde a un error de arranque de la captura de FPS.
+///
+/// - `performance.fps.requires_admin`: permisos (administrador, "Performance Log Users",
+///   "access denied", "insufficient privileges"...).
+/// - `performance.fps.missing`: falta la fuente/sidecar (no hay fuente de FPS, no se encontró
+///   el sidecar o PresentMon, no está instalado...).
+/// - `performance.fps.failed`: cualquier otro fallo (se muestra con `{error}` recortado).
+///
+/// La ausencia total de fuente ("no hay fuente de FPS...") gana aunque el mensaje mencione
+/// permisos, porque en ese caso no hay nada instalado que se pueda elevar.
+pub fn fps_error_key(error: &str) -> &'static str {
+    let text = error.to_lowercase();
+    let has_any = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+    if has_any(&["no hay fuente de fps"]) {
+        return "performance.fps.missing";
+    }
+    if has_any(&[
+        "access denied",
+        "access is denied",
+        "insufficient privileges",
+        "performance log users",
+        "administrador",
+        "permisos",
+        "privilegios",
+        "privileges",
+        "elevaci",
+        "admin",
+    ]) {
+        return "performance.fps.requires_admin";
+    }
+    if has_any(&[
+        "no se encontr",
+        "no instalad",
+        "no está instalad",
+        "no esta instalad",
+        "no encontrad",
+        "falta",
+        "missing",
+        "not found",
+        "no existe",
+        "ausente",
+    ]) {
+        return "performance.fps.missing";
+    }
+    "performance.fps.failed"
+}
+
+/// Normaliza espacios y recorta un texto a `max_chars` caracteres (con elipsis si sobra).
+fn truncate_fps_error(error: &str, max_chars: usize) -> String {
+    let clean = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() <= max_chars {
+        return clean;
+    }
+    let mut short: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+    short.push('…');
+    short
+}
+
+/// Texto visible de un fallo de captura de FPS: la clave de [`fps_error_key`] traducida y,
+/// para `performance.fps.failed`, el error normalizado y recortado a [`FPS_ERROR_MAX_CHARS`].
+pub fn fps_failure_text(error: &str) -> String {
+    match fps_error_key(error) {
+        "performance.fps.requires_admin" => tr(
+            "performance.fps.requires_admin",
+            "Los FPS necesitan administrador o pertenecer al grupo \"Usuarios de registro de rendimiento\" para iniciar la captura (PresentMon)",
+        ),
+        "performance.fps.missing" => tr(
+            "performance.fps.missing",
+            "Falta el componente de captura de FPS; revisa la instalación",
+        ),
+        _ => {
+            let short = truncate_fps_error(error, FPS_ERROR_MAX_CHARS);
+            tr(
+                "performance.fps.failed",
+                "No se pudo iniciar la captura de FPS: {error}",
+            )
+            .replace("{error}", &short)
+        }
+    }
+}
+
+/// Métricas que enumera la nota "Sin datos en este equipo": omite FPS mientras la captura
+/// está activa, porque la fila de FPS ya explica su estado (aunque aún no haya fotogramas).
+fn note_hidden_kinds(hidden: &[MetricKind], capturing: bool) -> Vec<MetricKind> {
+    hidden
+        .iter()
+        .copied()
+        .filter(|kind| !(capturing && *kind == MetricKind::Fps))
+        .collect()
 }
 
 fn metric_label(kind: MetricKind) -> String {
@@ -757,6 +903,8 @@ pub struct PerformancePanel {
     show_overlay_metrics: bool,
     show_hud_popover: bool,
     notice: Option<String>,
+    /// Estado de la captura de FPS que la app sincroniza con el hilo de trabajo.
+    fps_ui: FpsUiState,
     scroll: f32,
     grid_view_h: f32,
     grid_content_h: f32,
@@ -776,6 +924,7 @@ impl PerformancePanel {
             show_overlay_metrics: false,
             show_hud_popover: false,
             notice: None,
+            fps_ui: FpsUiState::Inactive,
             scroll: 0.0,
             grid_view_h: 0.0,
             grid_content_h: 0.0,
@@ -860,6 +1009,17 @@ impl PerformancePanel {
     /// Sin campos de texto enfocados.
     pub fn is_typing(&self) -> bool {
         false
+    }
+
+    /// Estado actual del control de captura de FPS.
+    pub fn fps_ui_state(&self) -> &FpsUiState {
+        &self.fps_ui
+    }
+
+    /// Fija el estado del control de FPS (lo llama la app al lanzar el trabajo en segundo
+    /// plano y al recibir su resultado). No guarda ajustes ni persiste nada.
+    pub fn set_fps_ui_state(&mut self, state: FpsUiState) {
+        self.fps_ui = state;
     }
 
     fn apply_settings(&mut self, settings: PerformanceSettings) {
@@ -1048,6 +1208,24 @@ impl PerformancePanel {
             OVERLAY_LABELS_WHITE => {
                 self.toggle_overlay_labels_white();
             }
+            FPS_BUTTON => {
+                // El panel deja el estado en curso y devuelve el objetivo a la app, que lanza
+                // el trabajo en un hilo; los modificadores `Starting`/`Stopping` no emiten.
+                self.show_metrics = false;
+                self.show_overlay_metrics = false;
+                self.show_hud_popover = false;
+                match &self.fps_ui {
+                    FpsUiState::Inactive | FpsUiState::Failed(_) => {
+                        self.fps_ui = FpsUiState::Starting;
+                        return Some(PanelAction::Open(FPS_START_TARGET.to_string()));
+                    }
+                    FpsUiState::Active { .. } => {
+                        self.fps_ui = FpsUiState::Stopping;
+                        return Some(PanelAction::Open(FPS_STOP_TARGET.to_string()));
+                    }
+                    FpsUiState::Starting | FpsUiState::Stopping => {}
+                }
+            }
             HUD_POPOVER => {}
             _ => {
                 self.show_metrics = false;
@@ -1136,6 +1314,9 @@ impl PerformancePanel {
     ///   rótulo de 10 DIP. La rejilla empieza justo bajo la barra y hace scroll con rueda.
     /// - Popover del HUD (`HUD_POPOVER`) anclado bajo el botón HUD y alineado a la derecha;
     ///   lo pinta [`Self::draw_hud_popover`] después de la rejilla.
+    /// - Fila de captura de FPS al pie (`FPS_BUTTON`), encima de la nota de métricas sin dato:
+    ///   visible en vista extendida y compacta; la app la actualiza con
+    ///   [`Self::set_fps_ui_state`] y recibe `fps:start`/`fps:stop` al pulsar el botón.
     /// - Selectores de métricas (panel o HUD) de 4 columnas × hasta 6 filas, encima de todo.
     ///
     /// Regiones: `VIEW_EXTENDED`, `VIEW_COMPACT`, `HUD_BUTTON`, `METRICS_BUTTON`,
@@ -1353,15 +1534,21 @@ impl PerformancePanel {
             }
         }
         let count = shown.len();
-        let show_footer = count > 0 && !hidden.is_empty();
+        let capturing = matches!(self.fps_ui, FpsUiState::Active { .. });
+        let note_hidden = note_hidden_kinds(&hidden, capturing);
+        let show_footer = count > 0 && !note_hidden.is_empty();
         let bottom_margin = if embedded { 6.0 } else { 22.0 };
         let footer_h = if show_footer { 18.0 } else { 0.0 };
+        let footer_gap = if show_footer { FPS_ROW_GAP } else { 0.0 };
+        // Al pie se reservan la fila de FPS y, debajo, la nota de métricas sin dato.
+        let bottom_reserved = FPS_ROW_H + footer_h + footer_gap;
         let grid_rect = Rect::new(
             margin,
             grid_top,
             inner_w,
-            (height - grid_top - bottom_margin - footer_h).max(0.0),
+            (height - grid_top - bottom_margin - bottom_reserved).max(0.0),
         );
+        let fps_y = height - bottom_margin - bottom_reserved;
 
         let cols: usize = if !compact {
             if inner_w >= 660.0 { 3 } else { 2 }
@@ -1470,9 +1657,13 @@ impl PerformancePanel {
             }
         }
 
-        // Pie con las métricas visibles que este equipo no sabe medir.
+        // Fila de captura de FPS al pie (siempre visible, también en vista compacta).
+        self.draw_fps_row(painter, theme, margin, inner_w, fps_y, embedded)?;
+
+        // Pie con las métricas visibles que este equipo no sabe medir (con captura de FPS
+        // activa no se enumera FPS: de su estado se encarga la fila superior).
         if show_footer {
-            let names: Vec<String> = hidden.iter().copied().map(metric_label).collect();
+            let names: Vec<String> = note_hidden.iter().copied().map(metric_label).collect();
             let line = tr(
                 "performance.hidden_metrics",
                 "Sin datos en este equipo: {list}",
@@ -1611,6 +1802,174 @@ impl PerformancePanel {
                         .unwrap_or(0) as u64;
                     self.hits.add_painted(painter, region, cell, index);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fila de captura de FPS al pie del panel.
+    ///
+    /// A la izquierda, un punto de estado y un texto: `FPS` atenuado en reposo o mientras hay
+    /// un trabajo en curso, "Capturando FPS · fuente" con `theme.load` si la captura está
+    /// activa, o el mensaje de fallo en `theme.danger`. A la derecha, un botón pill fantasma
+    /// con "Activar FPS" (glifo de reproducir) o "Desactivar FPS" (glifo de stop) que registra
+    /// [`FPS_BUTTON`]; en `Starting`/`Stopping` el botón se pinta deshabilitado sin región.
+    fn draw_fps_row(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        margin: f32,
+        inner_w: f32,
+        y: f32,
+        embedded: bool,
+    ) -> Result<()> {
+        let row = Rect::new(margin, y, inner_w, FPS_ROW_H);
+        if row.w <= 0.0 || row.h <= 0.0 {
+            return Ok(());
+        }
+        let font = if embedded { 11.0 } else { 12.0 };
+        let (label, glyph, enabled) = match &self.fps_ui {
+            FpsUiState::Inactive | FpsUiState::Failed(_) => (
+                tr("performance.fps.activate", "Activar FPS"),
+                Some("\u{E768}"),
+                true,
+            ),
+            FpsUiState::Starting => (
+                tr("performance.fps.starting", "Activando FPS…"),
+                None,
+                false,
+            ),
+            FpsUiState::Active { .. } => (
+                tr("performance.fps.deactivate", "Desactivar FPS"),
+                Some("\u{E71A}"),
+                true,
+            ),
+            FpsUiState::Stopping => (
+                tr("performance.fps.stopping", "Deteniendo FPS…"),
+                None,
+                false,
+            ),
+        };
+
+        // Botón a la derecha; el texto de estado ocupa el resto.
+        let label_w = painter.measure_text(&label, font, 600);
+        let text_slot = if glyph.is_some() { 15.0 } else { 0.0 };
+        let cap = (inner_w * 0.55).max(0.0);
+        let desired = label_w + text_slot + 24.0;
+        let button_w = desired.max(96.0_f32.min(cap)).min(cap);
+        let button_h = FPS_BUTTON_H.min(row.h);
+        let button = Rect::new(
+            row.x + row.w - button_w,
+            row.y + (row.h - button_h) / 2.0,
+            button_w,
+            button_h,
+        );
+        if enabled {
+            let (fill, color) = if embedded {
+                (theme.glass_strong, theme.text)
+            } else {
+                (theme.card, theme.text)
+            };
+            painter.rounded_rect(button, button_h / 2.0, fill)?;
+            painter.round_rect_stroke(button, button_h / 2.0, 1.0, theme.border)?;
+            let short = ellipsize(
+                painter,
+                &label,
+                font,
+                600,
+                (button.w - text_slot - 18.0).max(0.0),
+            );
+            let shown_w = painter.measure_text(&short, font, 600);
+            let icon_w = if glyph.is_some() { text_slot } else { 0.0 };
+            let gx = button.x + (button.w - icon_w - shown_w) / 2.0;
+            if let Some(glyph) = glyph {
+                painter.icon(
+                    glyph,
+                    Rect::new(gx, button.y, 13.0, button.h),
+                    11.0,
+                    color,
+                    Align::Center,
+                )?;
+            }
+            painter.text(
+                &short,
+                Rect::new(gx + icon_w, button.y, (shown_w + 2.0).max(0.0), button.h),
+                TextStyle::new(font, 600, color, Align::Left),
+            )?;
+            self.hits.add_painted(painter, FPS_BUTTON, button, 0);
+        } else {
+            painter.rounded_rect(button, button_h / 2.0, theme.glass)?;
+            painter.round_rect_stroke(button, button_h / 2.0, 1.0, theme.line)?;
+            let short = ellipsize(painter, &label, font, 500, (button.w - 16.0).max(0.0));
+            painter.text(
+                &short,
+                button,
+                TextStyle::new(font, 500, theme.muted, Align::Center),
+            )?;
+        }
+
+        // Punto de estado y texto a la izquierda del botón.
+        let text_x = row.x + 14.0;
+        let status_w = (button.x - 8.0 - text_x).max(0.0);
+        if status_w <= 8.0 {
+            return Ok(());
+        }
+        let cy = row.y + row.h / 2.0;
+        let dot_color = match &self.fps_ui {
+            FpsUiState::Inactive => theme.muted.with_alpha(120),
+            FpsUiState::Starting | FpsUiState::Stopping => theme.load.with_alpha(220),
+            FpsUiState::Active { .. } => theme.load,
+            FpsUiState::Failed(_) => theme.danger,
+        };
+        painter.rounded_rect(
+            Rect::new(
+                row.x + 4.5 - FPS_DOT_R,
+                cy - FPS_DOT_R,
+                FPS_DOT_R * 2.0,
+                FPS_DOT_R * 2.0,
+            ),
+            FPS_DOT_R,
+            dot_color,
+        )?;
+        match &self.fps_ui {
+            FpsUiState::Inactive | FpsUiState::Starting | FpsUiState::Stopping => {
+                let short = ellipsize(painter, &metric_label(MetricKind::Fps), font, 500, status_w);
+                painter.text(
+                    &short,
+                    Rect::new(text_x, row.y, status_w, row.h),
+                    TextStyle::new(font, 500, theme.muted, Align::Left),
+                )?;
+            }
+            FpsUiState::Active { source } => {
+                let label = tr("performance.fps.active", "Capturando FPS");
+                let short = ellipsize(painter, &label, font, 600, status_w);
+                let used = painter.measure_text(&short, font, 600);
+                painter.text(
+                    &short,
+                    Rect::new(text_x, row.y, (used + 2.0).min(status_w), row.h),
+                    TextStyle::new(font, 600, theme.text, Align::Left),
+                )?;
+                if let Some(source) = source {
+                    let avail = (status_w - used).max(0.0);
+                    if avail > 14.0 {
+                        let suffix =
+                            ellipsize(painter, &format!(" · {}", source.label()), font, 500, avail);
+                        painter.text(
+                            &suffix,
+                            Rect::new(text_x + used, row.y, avail, row.h),
+                            TextStyle::new(font, 500, theme.muted, Align::Left),
+                        )?;
+                    }
+                }
+            }
+            FpsUiState::Failed(error) => {
+                let message = fps_failure_text(error);
+                let short = ellipsize(painter, &message, font, 500, status_w);
+                painter.text(
+                    &short,
+                    Rect::new(text_x, row.y, status_w, row.h),
+                    TextStyle::new(font, 500, theme.danger, Align::Left),
+                )?;
             }
         }
         Ok(())
@@ -1896,1063 +2255,5 @@ impl PerformancePanel {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use dux_contracts::metrics::MetricsProvider;
-
-    use crate::{HISTORY_LEN, MAX_REFRESH_MS};
-    use dux_core::config::MIN_REFRESH_MS;
-
-    struct FakeProvider {
-        calls: Arc<AtomicUsize>,
-        samples: Vec<MetricSample>,
-    }
-
-    impl MetricsProvider for FakeProvider {
-        fn sample(&self) -> Vec<MetricSample> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.samples.clone()
-        }
-    }
-
-    fn temp_file(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("dux-performance-panel-{name}-{nanos}"));
-        dir.join("performance.json")
-    }
-
-    fn fake_monitor(refresh_ms: u32) -> (Arc<AtomicUsize>, Monitor) {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let samples = vec![
-            MetricSample::new(MetricKind::CpuUsage, Some(42.0), "%"),
-            MetricSample::new(MetricKind::GpuUsage, Some(40.0), "%"),
-            MetricSample::new(MetricKind::CpuTemperature, None, "°C"),
-        ];
-        let mut settings = PerformanceSettings::default();
-        settings.set_refresh_ms(refresh_ms);
-        let monitor = Monitor::new(
-            Box::new(FakeProvider {
-                calls: Arc::clone(&calls),
-                samples,
-            }),
-            settings,
-        );
-        (calls, monitor)
-    }
-
-    #[test]
-    fn muestra_inicial_y_ajustes_persisten() {
-        let path = temp_file("ajustes");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let (calls, monitor) = fake_monitor(MAX_REFRESH_MS);
-        let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "muestra inicial");
-        assert_eq!(panel.samples().len(), METRIC_ORDER.len());
-        assert_eq!(panel.samples()[0].kind, MetricKind::CpuUsage);
-        assert_eq!(panel.samples()[0].value, Some(42.0));
-        assert_eq!(
-            panel.samples()[0].unit,
-            "%",
-            "el panel no rellena ni cambia unidades"
-        );
-        assert!(!panel.show_metrics());
-        assert!(!panel.hud_popover_open());
-        assert!(!panel.overlay_enabled());
-        assert_eq!(panel.overlay_anchor(), OverlayAnchor::TopCenter);
-        assert_eq!(panel.overlay_transparency(), 12);
-        assert_eq!(panel.overlay_opacity(), 88);
-        assert!(!panel.is_typing());
-        assert_eq!(panel.history().len(MetricKind::CpuUsage), 1);
-
-        // Ocultar una métrica actualiza monitor, muestras y archivo.
-        panel.toggle_metric(MetricKind::GpuUsage);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(!panel.settings().is_visible(MetricKind::GpuUsage));
-        assert_eq!(panel.samples().len(), METRIC_ORDER.len() - 1);
-        assert!(
-            panel
-                .samples()
-                .iter()
-                .all(|sample| sample.kind != MetricKind::GpuUsage)
-        );
-        let saved = PerformanceSettings::load(&path);
-        assert_eq!(saved.visible, panel.settings().visible);
-        assert!(!saved.is_visible(MetricKind::GpuUsage));
-        let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("ram_usage"));
-
-        // Volver a mostrarla la devuelve en su posición canónica.
-        panel.toggle_metric(MetricKind::GpuUsage);
-        assert!(panel.settings().is_visible(MetricKind::GpuUsage));
-        assert_eq!(panel.samples().len(), METRIC_ORDER.len());
-        assert!(PerformanceSettings::load(&path).is_visible(MetricKind::GpuUsage));
-
-        // Vista compacta y de vuelta.
-        panel.set_compact(true);
-        assert!(panel.settings().compact);
-        assert!(PerformanceSettings::load(&path).compact);
-        panel.set_compact(true);
-        assert!(panel.settings().compact);
-        panel.set_compact(false);
-        assert!(!panel.settings().compact);
-        assert!(!PerformanceSettings::load(&path).compact);
-        assert_eq!(PerformanceSettings::load(&path).refresh_ms, MAX_REFRESH_MS);
-
-        // Superposición y anclaje se guardan igual que el resto.
-        panel.set_overlay(true);
-        assert!(panel.overlay_enabled());
-        assert!(PerformanceSettings::load(&path).overlay);
-        panel.set_overlay(true);
-        panel.set_overlay_anchor(OverlayAnchor::BottomRight);
-        assert_eq!(panel.overlay_anchor(), OverlayAnchor::BottomRight);
-        assert_eq!(
-            PerformanceSettings::load(&path).overlay_anchor,
-            OverlayAnchor::BottomRight
-        );
-        panel.set_overlay_anchor(OverlayAnchor::BottomRight);
-        panel.set_overlay(false);
-        assert!(!panel.overlay_enabled());
-        assert!(!PerformanceSettings::load(&path).overlay);
-        assert!(panel.notice.is_none());
-    }
-
-    #[test]
-    fn clic_en_superposicion_alterna_y_guarda() {
-        let path = temp_file("clic-overlay");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
-        let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
-        panel
-            .hits
-            .add(OVERLAY_TOGGLE, Rect::new(10.0, 10.0, 100.0, 30.0), 0);
-        assert_eq!(panel.click(20.0, 20.0), None);
-        assert!(panel.overlay_enabled());
-        assert!(PerformanceSettings::load(&path).overlay);
-        // Un clic fuera de las regiones cierra el selector y no cambia la superposición.
-        assert_eq!(panel.click(500.0, 500.0), None);
-        assert!(panel.overlay_enabled());
-        panel
-            .hits
-            .add(OVERLAY_TOGGLE, Rect::new(10.0, 10.0, 100.0, 30.0), 0);
-        panel.click(20.0, 20.0);
-        assert!(!panel.overlay_enabled());
-        assert!(!PerformanceSettings::load(&path).overlay);
-    }
-
-    #[test]
-    fn anclajes_de_la_superposicion_en_orden() {
-        assert_eq!(
-            OVERLAY_ANCHORS,
-            [
-                OverlayAnchor::TopCenter,
-                OverlayAnchor::TopRight,
-                OverlayAnchor::BottomRight,
-                OverlayAnchor::BottomLeft,
-            ]
-        );
-        let path = temp_file("anclajes");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
-        let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
-        for (index, anchor) in OVERLAY_ANCHORS.iter().enumerate() {
-            panel.hits.add(
-                OVERLAY_ANCHOR,
-                Rect::new(10.0, 10.0, 100.0, 26.0),
-                index as u64,
-            );
-            assert_eq!(panel.click(20.0, 20.0), None);
-            assert_eq!(panel.overlay_anchor(), *anchor, "indice {index}");
-            assert_eq!(PerformanceSettings::load(&path).overlay_anchor, *anchor);
-        }
-        // Indice fuera de rango: no toca el anclaje actual.
-        panel
-            .hits
-            .add(OVERLAY_ANCHOR, Rect::new(10.0, 10.0, 100.0, 26.0), 9);
-        panel.click(20.0, 20.0);
-        assert_eq!(panel.overlay_anchor(), OverlayAnchor::BottomLeft);
-    }
-
-    #[test]
-    fn metricas_de_superposicion_por_clic_y_persistencia() {
-        let path = temp_file("overlay-metricas");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
-        let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
-        assert_eq!(panel.overlay_visible(), crate::default_overlay_visible());
-
-        // El botón de métricas del HUD (ahora en el popover) abre el selector aunque la
-        // superposición esté apagada; un segundo clic lo cierra.
-        panel.hits.add(
-            OVERLAY_METRICS_BUTTON,
-            Rect::new(10.0, 10.0, 120.0, 26.0),
-            0,
-        );
-        panel.click(20.0, 20.0);
-        assert!(panel.show_overlay_metrics());
-        panel.hits.add(
-            OVERLAY_METRICS_BUTTON,
-            Rect::new(10.0, 10.0, 120.0, 26.0),
-            0,
-        );
-        panel.click(20.0, 20.0);
-        assert!(!panel.show_overlay_metrics());
-
-        // Botón Métricas abre el selector del panel; el del HUD lo cierra y abre el suyo.
-        panel.set_overlay(true);
-        panel
-            .hits
-            .add(METRICS_BUTTON, Rect::new(10.0, 10.0, 100.0, 32.0), 0);
-        panel.click(20.0, 20.0);
-        assert!(panel.show_metrics());
-        panel.hits.add(
-            OVERLAY_METRICS_BUTTON,
-            Rect::new(10.0, 10.0, 120.0, 26.0),
-            0,
-        );
-        panel.click(20.0, 20.0);
-        assert!(panel.show_overlay_metrics());
-        assert!(!panel.show_metrics());
-        assert_eq!(panel.overlay_visible(), crate::default_overlay_visible());
-
-        // El aspa de una métrica usa el índice de METRIC_ORDER y persiste.
-        let ram_index = METRIC_ORDER
-            .iter()
-            .position(|kind| *kind == MetricKind::RamUsage)
-            .unwrap() as u64;
-        panel.hits.add(
-            OVERLAY_METRIC,
-            Rect::new(10.0, 40.0, 200.0, 26.0),
-            ram_index,
-        );
-        panel.click(20.0, 50.0);
-        assert!(!panel.overlay_visible().contains(&MetricKind::RamUsage));
-        assert!(!panel.settings().is_overlay_visible(MetricKind::RamUsage));
-        assert!(!PerformanceSettings::load(&path).is_overlay_visible(MetricKind::RamUsage));
-        assert!(
-            panel.show_overlay_metrics(),
-            "el selector sigue abierto tras alternar"
-        );
-
-        // Un clic fuera cierra los selectores sin tocar los ajustes.
-        assert_eq!(panel.click(500.0, 500.0), None);
-        assert!(!panel.show_overlay_metrics());
-
-        // Volver a activarla la reinserta en orden canónico.
-        panel.toggle_overlay_metric(MetricKind::RamUsage);
-        assert_eq!(panel.overlay_visible(), crate::default_overlay_visible());
-        assert!(PerformanceSettings::load(&path).is_overlay_visible(MetricKind::RamUsage));
-
-        // El extra de OVERLAY_METRIC es el índice en METRIC_ORDER: se prueba con métricas que
-        // no vienen activas por defecto y con una del conjunto por defecto.
-        for kind in [
-            MetricKind::GpuFan,
-            MetricKind::GpuClock,
-            MetricKind::DiskRead,
-            MetricKind::DiskWrite,
-            MetricKind::CpuFrequency,
-            MetricKind::SwapUsage,
-            MetricKind::DiskUsage,
-            MetricKind::NetDown,
-            MetricKind::NetUp,
-            MetricKind::Ping,
-            MetricKind::ProcessCount,
-            MetricKind::Battery,
-            MetricKind::Uptime,
-        ] {
-            let index = METRIC_ORDER.iter().position(|item| *item == kind).unwrap();
-            assert_eq!(METRIC_ORDER[index], kind);
-            let before = panel.settings().is_overlay_visible(kind);
-            panel.hits.add(
-                OVERLAY_METRIC,
-                Rect::new(10.0, 40.0, 200.0, 26.0),
-                index as u64,
-            );
-            panel.click(20.0, 50.0);
-            assert_eq!(
-                panel.settings().is_overlay_visible(kind),
-                !before,
-                "{kind:?}"
-            );
-            assert_eq!(
-                PerformanceSettings::load(&path).is_overlay_visible(kind),
-                !before
-            );
-            panel.hits.add(
-                OVERLAY_METRIC,
-                Rect::new(10.0, 40.0, 200.0, 26.0),
-                index as u64,
-            );
-            panel.click(20.0, 50.0);
-            assert_eq!(
-                panel.settings().is_overlay_visible(kind),
-                before,
-                "{kind:?}"
-            );
-            assert_eq!(panel.overlay_visible(), crate::default_overlay_visible());
-        }
-
-        // Apagar la superposición cierra su selector.
-        panel.hits.add(
-            OVERLAY_METRICS_BUTTON,
-            Rect::new(10.0, 10.0, 120.0, 26.0),
-            0,
-        );
-        panel.click(20.0, 20.0);
-        assert!(panel.show_overlay_metrics());
-        panel.set_overlay(false);
-        assert!(!panel.show_overlay_metrics());
-    }
-
-    #[test]
-    fn controles_de_apariencia_de_la_superposicion_por_clic() {
-        assert_eq!(OVERLAY_TRANSPARENCIES, [0, 12, 30, 50, 100]);
-        let path = temp_file("apariencia-overlay");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
-        let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
-        assert_eq!(panel.overlay_opacity(), 88);
-        assert_eq!(panel.overlay_transparency(), 12);
-        assert!(!panel.overlay_labels_white());
-
-        // Interruptor de etiquetas blancas (dentro del popover del HUD).
-        panel
-            .hits
-            .add(OVERLAY_LABELS_WHITE, Rect::new(10.0, 10.0, 140.0, 24.0), 0);
-        assert_eq!(panel.click(20.0, 20.0), None);
-        assert!(panel.overlay_labels_white());
-        assert!(PerformanceSettings::load(&path).overlay_labels_white);
-        panel
-            .hits
-            .add(OVERLAY_LABELS_WHITE, Rect::new(10.0, 10.0, 140.0, 24.0), 0);
-        panel.click(20.0, 20.0);
-        assert!(!panel.overlay_labels_white());
-        assert!(!PerformanceSettings::load(&path).overlay_labels_white);
-
-        // Chips de transparencia: 0→opacidad 100, 12→88, 30→70, 50→50, 100→0; se guarda
-        // `overlay_opacity` en el JSON.
-        for (index, transparency) in OVERLAY_TRANSPARENCIES.iter().enumerate() {
-            let expected_opacity = 100 - *transparency;
-            panel.hits.add(
-                OVERLAY_TRANSPARENCY,
-                Rect::new(10.0, 80.0, 50.0, 24.0),
-                index as u64,
-            );
-            panel.click(20.0, 90.0);
-            assert_eq!(
-                panel.overlay_transparency(),
-                *transparency,
-                "indice {index}"
-            );
-            assert_eq!(panel.overlay_opacity(), expected_opacity, "indice {index}");
-            let saved = PerformanceSettings::load(&path);
-            assert_eq!(saved.overlay_opacity, expected_opacity);
-            assert_eq!(saved.overlay_transparency(), *transparency);
-        }
-
-        // Indice fuera de rango: conserva la transparencia actual (100 % = opacidad 0).
-        panel
-            .hits
-            .add(OVERLAY_TRANSPARENCY, Rect::new(10.0, 80.0, 50.0, 24.0), 9);
-        panel.click(20.0, 90.0);
-        assert_eq!(panel.overlay_transparency(), 100);
-        assert_eq!(panel.overlay_opacity(), 0);
-        assert!(panel.notice.is_none());
-
-        // Setters directos: opacidad interna 0..=100 y transparencia 0..=100.
-        panel.set_overlay_opacity(10);
-        assert_eq!(panel.overlay_opacity(), 10);
-        assert_eq!(panel.overlay_transparency(), 90);
-        assert_eq!(PerformanceSettings::load(&path).overlay_opacity, 10);
-        panel.set_overlay_opacity(10);
-        assert_eq!(panel.overlay_opacity(), 10);
-        panel.set_overlay_transparency(200);
-        assert_eq!(panel.overlay_transparency(), 100);
-        assert_eq!(panel.overlay_opacity(), 0);
-        assert_eq!(PerformanceSettings::load(&path).overlay_opacity, 0);
-        panel.set_overlay_transparency(30);
-        assert_eq!(panel.overlay_transparency(), 30);
-        assert_eq!(panel.overlay_opacity(), 70);
-        panel.toggle_overlay_labels_white();
-        assert!(panel.overlay_labels_white());
-        let saved = PerformanceSettings::load(&path);
-        assert_eq!(saved.overlay_opacity, 70);
-        assert!(saved.overlay_labels_white);
-    }
-
-    #[test]
-    fn metricas_con_dato_para_los_selectores() {
-        let samples = vec![
-            MetricSample::new(MetricKind::CpuUsage, Some(42.0), "%"),
-            MetricSample::new(MetricKind::CpuTemperature, None, "°C"),
-            MetricSample::new(MetricKind::CpuFrequency, Some(3400.0), "MHz"),
-            MetricSample::new(MetricKind::GpuUsage, Some(10.0), "%"),
-            MetricSample::new(MetricKind::GpuPower, Some(f32::NAN), "W"),
-            MetricSample::new(MetricKind::RamUsage, Some(50.0), "%"),
-            MetricSample::new(MetricKind::VramUsage, Some(f32::INFINITY), "%"),
-            MetricSample::new(MetricKind::SwapUsage, Some(52.0), "%"),
-            MetricSample::new(MetricKind::DiskUsage, Some(90.0), "%"),
-            MetricSample::new(MetricKind::NetDown, Some(0.5), "MB/s"),
-            MetricSample::new(MetricKind::NetUp, Some(0.0), "MB/s"),
-            MetricSample::new(MetricKind::Ping, Some(12.0), "ms"),
-            MetricSample::new(MetricKind::ProcessCount, Some(312.0), ""),
-            MetricSample::new(MetricKind::GpuFan, Some(45.0), "%"),
-            MetricSample::new(MetricKind::GpuClock, Some(1830.0), "MHz"),
-            MetricSample::new(MetricKind::DiskRead, Some(12.3), "MB/s"),
-            MetricSample::new(MetricKind::DiskWrite, None, "MB/s"),
-            MetricSample::new(MetricKind::Battery, Some(80.0), "%"),
-            MetricSample::new(MetricKind::Uptime, Some(12_000.0), ""),
-        ];
-        assert_eq!(
-            metrics_with_data(&samples),
-            vec![
-                MetricKind::CpuUsage,
-                MetricKind::CpuFrequency,
-                MetricKind::GpuUsage,
-                MetricKind::GpuFan,
-                MetricKind::GpuClock,
-                MetricKind::RamUsage,
-                MetricKind::SwapUsage,
-                MetricKind::DiskUsage,
-                MetricKind::DiskRead,
-                MetricKind::NetDown,
-                MetricKind::NetUp,
-                MetricKind::Ping,
-                MetricKind::ProcessCount,
-                MetricKind::Battery,
-                MetricKind::Uptime,
-            ]
-        );
-        assert!(metrics_with_data(&[]).is_empty());
-    }
-
-    #[test]
-    fn selector_de_metricas_cabe_en_el_area_embebida() {
-        // Área total embebida 628×312; con las sub-pestañas de la app el panel recibe 628×294
-        // (se prueba con la cota conservadora 282). La barra mide 32 DIP desde y = 4 y el
-        // selector se abre en y = 42 (bar_y + 32 + 6), igual con HUD activo o no.
-        let popup_y = 42.0;
-        let panel_h = 294.0;
-        // 4 columnas × 6 filas = 24 celdas: el catálogo actual tiene 22 métricas (21 previas
-        // + Ping; FPS ya estaba) y con las 22 con dato son 6 filas; 23 y 24 también caben.
-        // 20 serían 5 filas.
-        let layout = metric_popup_layout(20, true, 600.0, popup_y, panel_h);
-        assert_eq!(layout.cols, 4);
-        assert_eq!(layout.rows, 5);
-        assert_eq!(layout.header_h, 34.0);
-        assert_eq!(layout.cell_h, 24.0);
-        assert_eq!(layout.panel_w, 600.0);
-        assert_eq!(layout.panel_h, 34.0 + 5.0 * 24.0 + 6.0);
-        assert_eq!(layout.panel_y, popup_y);
-        assert!(layout.panel_y + layout.panel_h <= panel_h);
-        // Cota conservadora de 282: también cabe.
-        let layout = metric_popup_layout(20, true, 600.0, popup_y, 282.0);
-        assert_eq!(layout.panel_y, popup_y);
-        assert!(layout.panel_y + layout.panel_h <= 282.0);
-
-        // 17 métricas con dato (esta máquina) → 5 filas; 15 → 4 filas.
-        let layout = metric_popup_layout(17, true, 600.0, popup_y, panel_h);
-        assert_eq!(layout.rows, 5);
-        assert_eq!(layout.panel_y, popup_y);
-        assert!(layout.panel_y + layout.panel_h <= panel_h);
-        let layout = metric_popup_layout(15, true, 600.0, popup_y, panel_h);
-        assert_eq!(layout.rows, 4);
-        assert!(layout.panel_y + layout.panel_h <= panel_h);
-
-        // El catálogo completo con dato (22/22) llena 22 celdas de las 24 disponibles y cabe.
-        let todas: Vec<MetricSample> = MetricKind::ALL
-            .iter()
-            .map(|kind| MetricSample::new(*kind, Some(1.0), ""))
-            .collect();
-        let con_dato = metrics_with_data(&todas);
-        assert_eq!(con_dato.len(), 22);
-        let layout = metric_popup_layout(con_dato.len(), true, 600.0, popup_y, panel_h);
-        assert_eq!(layout.rows, 6);
-        assert_eq!(layout.panel_y, popup_y);
-        assert!(layout.panel_y + layout.panel_h <= 282.0);
-
-        // El catálogo actual (22/22 con dato) y 23/24 caben en 6 filas (máximo 4×6 = 24 celdas).
-        assert_eq!(METRIC_ORDER.len(), 22);
-        assert_eq!(MetricKind::ALL.len(), 22);
-        for count in [METRIC_ORDER.len(), 23, 24] {
-            let layout = metric_popup_layout(count, true, 600.0, popup_y, panel_h);
-            assert_eq!(layout.cols, 4);
-            assert_eq!(layout.rows, 6, "count {count}");
-            assert_eq!(layout.panel_h, 34.0 + 6.0 * 24.0 + 6.0, "count {count}");
-            assert_eq!(layout.panel_y, popup_y, "count {count}");
-            assert!(layout.panel_y + layout.panel_h <= panel_h, "count {count}");
-            assert!(
-                layout.panel_y + layout.panel_h <= 282.0,
-                "count {count} tambien en la cota 282"
-            );
-        }
-        // Incluso 7 filas (más allá de lo previsto) caben bajo la barra en 294 sin scroll.
-        let layout = metric_popup_layout(25, true, 600.0, popup_y, panel_h);
-        assert_eq!(layout.rows, 7);
-        assert!(layout.panel_y + layout.panel_h <= panel_h);
-
-        // Si no cabe abajo se empuja hacia arriba; nunca queda por encima del borde.
-        let layout = metric_popup_layout(METRIC_ORDER.len(), true, 600.0, 200.0, 312.0);
-        assert_eq!(layout.panel_y, 312.0 - layout.panel_h - 6.0);
-        // En ventana: bajo cabecera y barra (82 + 32 + 6 = 120), celdas de 30 DIP, ancho 640.
-        let layout = metric_popup_layout(METRIC_ORDER.len(), false, 772.0, 120.0, 560.0);
-        assert_eq!(layout.cols, 4);
-        assert_eq!(layout.rows, 6);
-        assert_eq!(layout.header_h, 56.0);
-        assert_eq!(layout.cell_h, 30.0);
-        assert_eq!(layout.panel_w, 640.0);
-        assert_eq!(layout.panel_y, 120.0);
-        assert!(layout.panel_y + layout.panel_h <= 560.0);
-        // Si la ventana es baja, el selector se pega arriba en lugar de salirse.
-        let layout = metric_popup_layout(METRIC_ORDER.len(), false, 772.0, 120.0, 200.0);
-        assert_eq!(layout.panel_y, 0.0);
-    }
-
-    #[test]
-    fn boton_hud_abre_popover_y_clic_fuera_o_escape_lo_cierra() {
-        let path = temp_file("popover-hud");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
-        let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
-        assert!(!panel.hud_popover_open());
-
-        // El botón HUD abre el popover (y cierra selectores si estaban abiertos).
-        panel
-            .hits
-            .add(HUD_BUTTON, Rect::new(10.0, 10.0, 80.0, 32.0), 0);
-        panel
-            .hits
-            .add(METRICS_BUTTON, Rect::new(100.0, 10.0, 100.0, 32.0), 0);
-        panel.click(20.0, 20.0);
-        assert!(panel.hud_popover_open());
-        assert!(!panel.show_metrics());
-        assert!(!panel.show_overlay_metrics());
-
-        // Un clic dentro del fondo del popover no lo cierra.
-        panel
-            .hits
-            .add(HUD_POPOVER, Rect::new(200.0, 50.0, 300.0, 160.0), 0);
-        panel.click(250.0, 100.0);
-        assert!(panel.hud_popover_open());
-
-        // Un clic fuera (sobre el botón Métricas de debajo) cierra el popover y NO activa
-        // el botón de debajo.
-        panel.click(120.0, 20.0);
-        assert!(!panel.hud_popover_open());
-        assert!(
-            !panel.show_metrics(),
-            "el clic fuera no debe activar lo de debajo"
-        );
-
-        // Volver a abrir con el botón HUD y alternar con otro clic en él.
-        panel
-            .hits
-            .add(HUD_BUTTON, Rect::new(10.0, 10.0, 80.0, 32.0), 0);
-        panel.click(20.0, 20.0);
-        assert!(panel.hud_popover_open());
-        panel
-            .hits
-            .add(HUD_BUTTON, Rect::new(10.0, 10.0, 80.0, 32.0), 0);
-        panel.click(20.0, 20.0);
-        assert!(!panel.hud_popover_open());
-
-        // Escape cierra el popover (y el selector) y consume la tecla; sin nada abierto no.
-        assert!(!panel.key(0x1B, false, false));
-        panel
-            .hits
-            .add(HUD_BUTTON, Rect::new(10.0, 10.0, 80.0, 32.0), 0);
-        panel.click(20.0, 20.0);
-        assert!(panel.hud_popover_open());
-        assert!(panel.key(0x1B, false, false));
-        assert!(!panel.hud_popover_open());
-        assert!(!panel.key(0x1B, false, false));
-        panel
-            .hits
-            .add(METRICS_BUTTON, Rect::new(100.0, 10.0, 100.0, 32.0), 0);
-        panel.click(120.0, 20.0);
-        assert!(panel.show_metrics());
-        assert!(panel.key(0x1B, false, false));
-        assert!(!panel.show_metrics());
-        assert!(!panel.key(0x41, false, false), "otra tecla no se consume");
-    }
-
-    #[test]
-    fn controles_del_popover_no_lo_cierran_y_mantienen_estado() {
-        let path = temp_file("popover-controles");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
-        let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
-        panel
-            .hits
-            .add(HUD_BUTTON, Rect::new(10.0, 10.0, 80.0, 32.0), 0);
-        panel.click(20.0, 20.0);
-        assert!(panel.hud_popover_open());
-
-        // Interruptor Superposición: cambia overlay y el popover sigue abierto.
-        panel
-            .hits
-            .add(HUD_POPOVER, Rect::new(150.0, 40.0, 400.0, 170.0), 0);
-        panel
-            .hits
-            .add(OVERLAY_TOGGLE, Rect::new(170.0, 52.0, 360.0, 26.0), 0);
-        panel.click(200.0, 60.0);
-        assert!(panel.overlay_enabled());
-        assert!(panel.hud_popover_open());
-
-        // Con el HUD apagado los controles del popover siguen siendo clicables.
-        panel.click(200.0, 60.0);
-        assert!(!panel.overlay_enabled());
-        panel
-            .hits
-            .add(OVERLAY_ANCHOR, Rect::new(250.0, 86.0, 70.0, 24.0), 2);
-        panel.click(260.0, 90.0);
-        assert_eq!(panel.overlay_anchor(), OverlayAnchor::BottomRight);
-        assert!(panel.hud_popover_open());
-        panel
-            .hits
-            .add(OVERLAY_TRANSPARENCY, Rect::new(420.0, 116.0, 50.0, 24.0), 4);
-        panel.click(430.0, 120.0);
-        assert_eq!(panel.overlay_transparency(), 100);
-        assert_eq!(panel.overlay_opacity(), 0);
-        assert!(panel.hud_popover_open());
-
-        // El botón de métricas del HUD cierra el popover y abre el selector del HUD.
-        panel.hits.add(
-            OVERLAY_METRICS_BUTTON,
-            Rect::new(170.0, 170.0, 360.0, 28.0),
-            0,
-        );
-        panel.click(200.0, 180.0);
-        assert!(!panel.hud_popover_open());
-        assert!(panel.show_overlay_metrics());
-    }
-
-    #[test]
-    fn rejilla_agrupada_por_familias() {
-        // Todas las métricas tienen familia y el orden de bloques es CPU, GPU, Memoria,
-        // Sistema y Red.
-        for kind in METRIC_ORDER {
-            assert!(MetricGroup::ALL.contains(&metric_group(kind)), "{kind:?}");
-        }
-        assert_eq!(metric_group(MetricKind::CpuUsage), MetricGroup::Cpu);
-        assert_eq!(metric_group(MetricKind::CpuTemperature), MetricGroup::Cpu);
-        assert_eq!(metric_group(MetricKind::GpuUsage), MetricGroup::Gpu);
-        assert_eq!(metric_group(MetricKind::GpuFan), MetricGroup::Gpu);
-        assert_eq!(metric_group(MetricKind::GpuClock), MetricGroup::Gpu);
-        assert_eq!(metric_group(MetricKind::Fps), MetricGroup::Gpu);
-        assert_eq!(metric_group(MetricKind::RamUsage), MetricGroup::Memory);
-        assert_eq!(metric_group(MetricKind::VramUsage), MetricGroup::Memory);
-        assert_eq!(metric_group(MetricKind::SwapUsage), MetricGroup::Memory);
-        assert_eq!(metric_group(MetricKind::DiskUsage), MetricGroup::System);
-        assert_eq!(metric_group(MetricKind::ProcessCount), MetricGroup::System);
-        assert_eq!(metric_group(MetricKind::Battery), MetricGroup::System);
-        assert_eq!(metric_group(MetricKind::Uptime), MetricGroup::System);
-        assert_eq!(metric_group(MetricKind::NetDown), MetricGroup::Network);
-        assert_eq!(metric_group(MetricKind::NetUp), MetricGroup::Network);
-        assert_eq!(metric_group(MetricKind::Ping), MetricGroup::Network);
-
-        let counts: Vec<(MetricGroup, usize)> = MetricGroup::ALL
-            .iter()
-            .map(|group| {
-                (
-                    *group,
-                    METRIC_ORDER
-                        .iter()
-                        .filter(|kind| metric_group(**kind) == *group)
-                        .count(),
-                )
-            })
-            .collect();
-        // Todos los bloques tienen métricas y el total cubre el catálogo completo.
-        assert!(counts.iter().all(|(_, count)| *count >= 2), "{counts:?}");
-        assert_eq!(
-            counts.iter().map(|(_, count)| *count).sum::<usize>(),
-            METRIC_ORDER.len()
-        );
-
-        // Vista extendida en 2 columnas con rótulos: una tarjeta por métrica, una cabecera
-        // por bloque y cada bloque arranca en su fila; sin huecos por bloques vacíos.
-        let plan = plan_grouped_grid(&counts, 2, CARD_H_EXTENDED, true);
-        assert_eq!(plan.headers.len(), MetricGroup::ALL.len());
-        assert_eq!(plan.cards.len(), METRIC_ORDER.len());
-        let mut y = 0.0_f32;
-        let mut card_index = 0usize;
-        for (position, (group, count)) in counts.iter().enumerate() {
-            assert_eq!(plan.headers[position], (*group, y), "{group:?}");
-            y += GROUP_LABEL_H;
-            let rows = count.div_ceil(2);
-            // Primera tarjeta del bloque: columna 0 y justo bajo su cabecera.
-            assert_eq!(plan.cards[card_index], (y, 0), "{group:?}");
-            for row in 0..rows {
-                for col in 0..2 {
-                    if row * 2 + col < *count {
-                        assert_eq!(
-                            plan.cards[card_index + row * 2 + col],
-                            (y + row as f32 * (CARD_H_EXTENDED + CARD_GAP), col),
-                            "{group:?}"
-                        );
-                    }
-                }
-            }
-            card_index += *count;
-            y += rows as f32 * CARD_H_EXTENDED + rows.saturating_sub(1) as f32 * CARD_GAP;
-            if position + 1 < counts.len() {
-                y += GROUP_GAP;
-                assert_eq!(plan.headers[position + 1].1, y, "{group:?}");
-            }
-        }
-        assert_eq!(plan.content_h, y);
-        assert_eq!(card_index, METRIC_ORDER.len());
-        // Orden de bloques fijo: CPU, GPU, Memoria, Sistema, Red.
-        let headers: Vec<MetricGroup> = plan.headers.iter().map(|(group, _)| *group).collect();
-        assert_eq!(headers, MetricGroup::ALL.to_vec());
-
-        // Vista compacta sin rótulos: mismas tarjetas y menos alto.
-        let compact = plan_grouped_grid(&counts, 3, CARD_H_COMPACT, false);
-        assert!(compact.headers.is_empty());
-        assert_eq!(compact.cards.len(), METRIC_ORDER.len());
-        assert!(compact.content_h < plan.content_h);
-
-        // Bloques vacíos no generan cabecera ni hueco.
-        let solo_red = [(MetricGroup::Cpu, 0), (MetricGroup::Network, 2)];
-        let plan = plan_grouped_grid(&solo_red, 2, CARD_H_EXTENDED, true);
-        assert_eq!(plan.headers, vec![(MetricGroup::Network, 0.0)]);
-        assert_eq!(plan.cards.len(), 2);
-        assert_eq!(plan.content_h, GROUP_LABEL_H + CARD_H_EXTENDED);
-        let vacio = [(MetricGroup::Cpu, 0), (MetricGroup::Gpu, 0)];
-        let plan = plan_grouped_grid(&vacio, 2, CARD_H_EXTENDED, true);
-        assert!(plan.headers.is_empty());
-        assert!(plan.cards.is_empty());
-        assert_eq!(plan.content_h, 0.0);
-
-        // La red agrupada tiene bajada, subida y ping; el ping queda detrás de las tasas y
-        // en 2 columnas ocupa la segunda fila del bloque sin cambiar el código del plan.
-        let red: Vec<MetricKind> = METRIC_ORDER
-            .iter()
-            .copied()
-            .filter(|kind| metric_group(*kind) == MetricGroup::Network)
-            .collect();
-        assert_eq!(
-            red,
-            vec![MetricKind::NetDown, MetricKind::NetUp, MetricKind::Ping]
-        );
-        let plan_red_3 = plan_grouped_grid(
-            &[
-                (MetricGroup::Cpu, 4),
-                (MetricGroup::Gpu, 6),
-                (MetricGroup::Memory, 3),
-                (MetricGroup::System, 6),
-                (MetricGroup::Network, 3),
-            ],
-            2,
-            CARD_H_EXTENDED,
-            true,
-        );
-        assert_eq!(plan_red_3.cards.len(), 22);
-        assert_eq!(plan_red_3.headers.len(), 5);
-        assert!(plan_red_3.content_h > plan.content_h - 1.0);
-    }
-
-    #[test]
-    fn umbrales_de_aviso_por_metrica() {
-        // CPU: > 90 aviso, > 97 peligro.
-        assert_eq!(metric_alert(MetricKind::CpuUsage, 89.9), None);
-        assert_eq!(metric_alert(MetricKind::CpuUsage, 90.0), None);
-        assert_eq!(
-            metric_alert(MetricKind::CpuUsage, 90.1),
-            Some(MetricAlert::Warning)
-        );
-        assert_eq!(
-            metric_alert(MetricKind::CpuUsage, 97.0),
-            Some(MetricAlert::Warning)
-        );
-        assert_eq!(
-            metric_alert(MetricKind::CpuUsage, 97.1),
-            Some(MetricAlert::Danger)
-        );
-        // Temperaturas: > 85 aviso, > 95 peligro.
-        assert_eq!(metric_alert(MetricKind::CpuTemperature, 85.0), None);
-        assert_eq!(
-            metric_alert(MetricKind::CpuTemperature, 85.1),
-            Some(MetricAlert::Warning)
-        );
-        assert_eq!(
-            metric_alert(MetricKind::GpuTemperature, 86.0),
-            Some(MetricAlert::Warning)
-        );
-        assert_eq!(
-            metric_alert(MetricKind::GpuTemperature, 95.1),
-            Some(MetricAlert::Danger)
-        );
-        // RAM: > 90 aviso, > 97 peligro.
-        assert_eq!(metric_alert(MetricKind::RamUsage, 90.0), None);
-        assert_eq!(
-            metric_alert(MetricKind::RamUsage, 91.0),
-            Some(MetricAlert::Warning)
-        );
-        assert_eq!(
-            metric_alert(MetricKind::RamUsage, 97.5),
-            Some(MetricAlert::Danger)
-        );
-        // Disco: > 95 aviso, > 99 peligro.
-        assert_eq!(metric_alert(MetricKind::DiskUsage, 95.0), None);
-        assert_eq!(
-            metric_alert(MetricKind::DiskUsage, 95.5),
-            Some(MetricAlert::Warning)
-        );
-        assert_eq!(
-            metric_alert(MetricKind::DiskUsage, 99.5),
-            Some(MetricAlert::Danger)
-        );
-        // El resto de métricas nunca avisa y los valores no finitos tampoco.
-        assert_eq!(metric_alert(MetricKind::GpuUsage, 100.0), None);
-        assert_eq!(metric_alert(MetricKind::SwapUsage, 99.0), None);
-        assert_eq!(metric_alert(MetricKind::CpuUsage, f32::NAN), None);
-        assert_eq!(metric_alert(MetricKind::CpuUsage, f32::INFINITY), None);
-        // La etiqueta de grupo tiene respaldo en los cinco bloques.
-        for group in MetricGroup::ALL {
-            assert!(!group.fallback().is_empty());
-            assert!(group.label_key().starts_with("performance.group."));
-            assert_eq!(group_label(group), group.fallback().to_uppercase());
-        }
-    }
-
-    #[test]
-    fn chips_y_alto_del_popover_caben_en_el_area_embebida() {
-        // Popover embebido: ancho 420 dentro de inner_w = 600, área de 628×294 bajo la barra.
-        let width = 600.0_f32.min(420.0);
-        let inner = width - 24.0;
-        let transparency_chip =
-            (inner - POPOVER_TRANSPARENCY_LABEL_W - POPOVER_CHIP_GAP * 4.0) / 5.0;
-        assert!(
-            transparency_chip >= 24.0,
-            "chip de transparencia demasiado estrecho: {transparency_chip}"
-        );
-        let anchor_chip = (inner - POPOVER_ANCHOR_LABEL_W - POPOVER_CHIP_GAP * 3.0) / 4.0;
-        assert!(
-            anchor_chip >= 80.0,
-            "chip de ancla demasiado estrecho: {anchor_chip}"
-        );
-        // Alto: pad 12 + 26 + 6 + 24 + 6 + 24 + 6 + 24 + 6 + 28 + 12 = 174.
-        let height = 12.0 + 26.0 + 6.0 + 24.0 + 6.0 + 24.0 + 6.0 + 24.0 + 6.0 + 28.0 + 12.0;
-        assert_eq!(height, 174.0);
-        // Bajo la barra (y = 42 en módulo) cabe de sobra en 294 y también en la cota 282.
-        assert!(42.0 + height <= 282.0);
-        // Y deja ver la rejilla por debajo: 42 + 174 = 216 < 294.
-        assert_eq!(42.0 + height, 216.0);
-    }
-
-    #[test]
-    fn etiquetas_y_formato_de_las_metricas_nuevas_en_tarjetas() {
-        // value_parts da el formato compacto de uptime y las unidades nuevas.
-        let uptime = MetricSample::new(MetricKind::Uptime, Some(12_000.0), "");
-        assert_eq!(value_parts(&uptime), Some(("3h20m".to_string(), "")));
-        assert_eq!(display_value(&uptime), "3 h 20 min");
-        let fan = MetricSample::new(MetricKind::GpuFan, Some(45.0), "%");
-        assert_eq!(value_parts(&fan), Some(("45".to_string(), "%")));
-        let clock = MetricSample::new(MetricKind::GpuClock, Some(1830.0), "MHz");
-        assert_eq!(value_parts(&clock), Some(("1830".to_string(), "MHz")));
-        let read = MetricSample::new(MetricKind::DiskRead, Some(12.3), "MB/s");
-        assert_eq!(value_parts(&read), Some(("12.30".to_string(), "MB/s")));
-        let battery = MetricSample::new(MetricKind::Battery, Some(80.0), "%");
-        assert_eq!(value_parts(&battery), Some(("80".to_string(), "%")));
-        let ping = MetricSample::new(MetricKind::Ping, Some(12.0), "ms");
-        assert_eq!(value_parts(&ping), Some(("12".to_string(), "ms")));
-        assert_eq!(sample_text(&ping), "12 ms");
-        let ping_bajo = MetricSample::new(MetricKind::Ping, Some(0.0), "ms");
-        assert_eq!(value_parts(&ping_bajo), Some(("<1".to_string(), "ms")));
-        assert_eq!(sample_text(&ping_bajo), "<1 ms");
-        // Etiquetas de respaldo (sin i18n cargado) para las métricas nuevas.
-        for (kind, label, key) in [
-            (
-                MetricKind::GpuFan,
-                "Ventilador de GPU",
-                "performance.metric.gpu_fan",
-            ),
-            (
-                MetricKind::GpuClock,
-                "Reloj de GPU",
-                "performance.metric.gpu_clock",
-            ),
-            (
-                MetricKind::DiskRead,
-                "Disco (lectura)",
-                "performance.metric.disk_read",
-            ),
-            (
-                MetricKind::DiskWrite,
-                "Disco (escritura)",
-                "performance.metric.disk_write",
-            ),
-            (MetricKind::Battery, "Batería", "performance.metric.battery"),
-            (
-                MetricKind::Uptime,
-                "Tiempo encendido",
-                "performance.metric.uptime",
-            ),
-            (MetricKind::Ping, "Ping", "performance.metric.ping"),
-        ] {
-            assert_eq!(metric_label_key(kind), key);
-            assert_eq!(metric_label(kind), label);
-        }
-    }
-
-    #[test]
-    fn sin_ruta_no_guarda_pero_aplica_los_cambios() {
-        let (calls, monitor) = fake_monitor(MAX_REFRESH_MS);
-        let mut panel = PerformancePanel::new(monitor, None);
-        let initial = calls.load(Ordering::SeqCst);
-        panel.toggle_metric(MetricKind::Fps);
-        assert!(!panel.settings().is_visible(MetricKind::Fps));
-        assert_eq!(calls.load(Ordering::SeqCst), initial + 1);
-        panel.set_compact(true);
-        assert!(panel.settings().compact);
-        panel.set_overlay(true);
-        assert!(panel.overlay_enabled());
-        assert_eq!(panel.click(1.0, 1.0), None);
-        assert!(!panel.key(0x41, false, false));
-        assert!(!panel.char_input('a'));
-        assert!(!panel.paste("x"));
-        assert!(!panel.wheel(-120));
-        assert_eq!(panel.copy(), None);
-    }
-
-    #[test]
-    fn tick_y_advance_respetan_el_refresco() {
-        let (calls, monitor) = fake_monitor(MAX_REFRESH_MS);
-        let mut panel = PerformancePanel::new(monitor, None);
-        let initial = calls.load(Ordering::SeqCst);
-        assert_eq!(initial, 1);
-        assert!(panel.wants_ticks());
-        panel.tick();
-        assert_eq!(calls.load(Ordering::SeqCst), initial);
-        let last = panel.monitor.last_sample_ms().expect("muestra inicial");
-        panel.advance(last + 999);
-        assert_eq!(calls.load(Ordering::SeqCst), initial);
-        panel.advance(last + MAX_REFRESH_MS as u64);
-        assert_eq!(calls.load(Ordering::SeqCst), initial + 1);
-        panel.advance(last + MAX_REFRESH_MS as u64 + 10);
-        assert_eq!(calls.load(Ordering::SeqCst), initial + 1);
-    }
-
-    #[test]
-    fn historial_crece_con_cada_muestra_y_se_acota() {
-        let (_, monitor) = fake_monitor(MIN_REFRESH_MS);
-        let mut panel = PerformancePanel::new(monitor, None);
-        assert_eq!(panel.history().len(MetricKind::CpuUsage), 1);
-        let mut now = panel.monitor.last_sample_ms().unwrap();
-        for _ in 0..(HISTORY_LEN + 10) {
-            now += u64::from(MIN_REFRESH_MS);
-            panel.advance(now);
-        }
-        assert_eq!(panel.history().len(MetricKind::CpuUsage), HISTORY_LEN);
-        assert_eq!(
-            panel.history().values(MetricKind::CpuUsage).back(),
-            Some(&42.0)
-        );
-        // La métrica sin dato no acumula historial.
-        assert!(panel.history().is_empty(MetricKind::CpuTemperature));
-    }
-
-    #[test]
-    fn archivo_corrupto_no_rompe_el_panel() {
-        let path = temp_file("corrupto");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "{ esto no es json").unwrap();
-        let (_, monitor) = fake_monitor(MIN_REFRESH_MS);
-        let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
-        panel.set_compact(true);
-        assert!(
-            panel.notice.is_none(),
-            "guardar reemplaza el archivo corrupto"
-        );
-        assert!(PerformanceSettings::load(&path).compact);
-    }
-
-    #[test]
-    fn formato_de_valor_con_na_traducido() {
-        let percent = MetricSample::new(MetricKind::CpuUsage, Some(42.0), "%");
-        assert_eq!(sample_text(&percent), "42%");
-        let power = MetricSample::new(MetricKind::CpuPower, Some(35.26), "W");
-        assert_eq!(sample_text(&power), "35.3 W");
-        let temp = MetricSample::new(MetricKind::CpuTemperature, Some(45.0), "°C");
-        assert_eq!(sample_text(&temp), "45°C");
-        let fps = MetricSample::new(MetricKind::Fps, Some(144.0), "FPS");
-        assert_eq!(sample_text(&fps), "144 FPS");
-        let na = tr("performance.na", "N/D");
-        assert_eq!(
-            sample_text(&MetricSample::new(MetricKind::CpuTemperature, None, "°C")),
-            na
-        );
-        assert_eq!(
-            sample_text(&MetricSample::new(MetricKind::Fps, Some(f32::NAN), "FPS")),
-            na
-        );
-        assert_eq!(
-            sample_text(&MetricSample::new(
-                MetricKind::GpuPower,
-                Some(f32::INFINITY),
-                "W"
-            )),
-            na
-        );
-
-        // Separación número/unidad para las tarjetas; sin dato no hay partes.
-        assert_eq!(value_parts(&percent), Some(("42".into(), "%")));
-        assert_eq!(value_parts(&power), Some(("35.3".into(), "W")));
-        assert_eq!(value_parts(&temp), Some(("45".into(), "°C")));
-        assert_eq!(value_parts(&fps), Some(("144".into(), "FPS")));
-        assert_eq!(
-            value_parts(&MetricSample::new(
-                MetricKind::CpuFrequency,
-                Some(3399.6),
-                "MHz"
-            )),
-            Some(("3400".into(), "MHz"))
-        );
-        assert_eq!(
-            value_parts(&MetricSample::new(MetricKind::NetDown, Some(0.845), "MB/s")),
-            Some(("0.85".into(), "MB/s"))
-        );
-        assert_eq!(
-            value_parts(&MetricSample::new(MetricKind::NetUp, Some(123.45), "MB/s")),
-            Some(("123.4".into(), "MB/s"))
-        );
-        assert_eq!(
-            value_parts(&MetricSample::new(
-                MetricKind::ProcessCount,
-                Some(312.0),
-                ""
-            )),
-            Some(("312".into(), ""))
-        );
-        assert_eq!(
-            value_parts(&MetricSample::new(MetricKind::SwapUsage, Some(52.34), "%")),
-            Some(("52.3".into(), "%"))
-        );
-        assert_eq!(
-            value_parts(&MetricSample::new(MetricKind::DiskUsage, Some(90.01), "%")),
-            Some(("90".into(), "%"))
-        );
-        // Unidad vacía en el contrato usa la unidad por defecto (procesos: sin unidad).
-        assert_eq!(
-            value_parts(&MetricSample::new(
-                MetricKind::ProcessCount,
-                Some(282.0),
-                ""
-            )),
-            Some(("282".into(), ""))
-        );
-        assert_eq!(
-            value_parts(&MetricSample::new(MetricKind::CpuTemperature, None, "°C")),
-            None
-        );
-    }
-}
+#[path = "../tests/unit/panel_tests.rs"]
+mod tests;
