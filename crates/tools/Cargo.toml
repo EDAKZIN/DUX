@@ -5,3 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+dux-contracts = { path = "../contracts" }
+dux-core = { path = "../core" }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = "0.22"
+chrono-tz = "0.10"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+serde_yaml = "0.9"
+sha1 = "0.10"
+sha2 = "0.10"
