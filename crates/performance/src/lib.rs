@@ -1,1 +1,682 @@
-//! Monitor de rendimiento: métricas y vistas compacta y extendida.
+//! Monitor de rendimiento: ajustes persistentes, lógica de muestreo y formato de valores.
+
+use std::path::Path;
+
+use dux_contracts::metrics::{MetricKind, MetricSample, MetricsProvider};
+use dux_core::config::MIN_REFRESH_MS;
+use dux_core::{logging, storage};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// Refresco máximo aceptado; por encima se acota para no dejar el monitor congelado.
+pub const MAX_REFRESH_MS: u32 = 60_000;
+/// Texto fijo para valores no disponibles (clave i18n `performance.na`).
+pub const NA: &str = "N/D";
+
+/// Orden canónico de las métricas, el mismo del catálogo y de la vista.
+pub const METRIC_ORDER: [MetricKind; 9] = [
+    MetricKind::CpuUsage,
+    MetricKind::CpuTemperature,
+    MetricKind::CpuPower,
+    MetricKind::GpuUsage,
+    MetricKind::GpuTemperature,
+    MetricKind::GpuPower,
+    MetricKind::Fps,
+    MetricKind::RamUsage,
+    MetricKind::VramUsage,
+];
+
+/// Nombre estable de una métrica para el JSON de ajustes.
+pub fn metric_key(kind: MetricKind) -> &'static str {
+    match kind {
+        MetricKind::CpuUsage => "cpu_usage",
+        MetricKind::CpuTemperature => "cpu_temperature",
+        MetricKind::CpuPower => "cpu_power",
+        MetricKind::GpuUsage => "gpu_usage",
+        MetricKind::GpuTemperature => "gpu_temperature",
+        MetricKind::GpuPower => "gpu_power",
+        MetricKind::Fps => "fps",
+        MetricKind::RamUsage => "ram_usage",
+        MetricKind::VramUsage => "vram_usage",
+    }
+}
+
+/// Inversa de `metric_key`; `None` si el nombre no se reconoce.
+pub fn metric_from_key(key: &str) -> Option<MetricKind> {
+    METRIC_ORDER
+        .iter()
+        .copied()
+        .find(|kind| metric_key(*kind) == key)
+}
+
+/// Clave i18n del nombre visible de una métrica.
+pub fn metric_label_key(kind: MetricKind) -> &'static str {
+    match kind {
+        MetricKind::CpuUsage => "performance.metric.cpu_usage",
+        MetricKind::CpuTemperature => "performance.metric.cpu_temperature",
+        MetricKind::CpuPower => "performance.metric.cpu_power",
+        MetricKind::GpuUsage => "performance.metric.gpu_usage",
+        MetricKind::GpuTemperature => "performance.metric.gpu_temperature",
+        MetricKind::GpuPower => "performance.metric.gpu_power",
+        MetricKind::Fps => "performance.metric.fps",
+        MetricKind::RamUsage => "performance.metric.ram_usage",
+        MetricKind::VramUsage => "performance.metric.vram_usage",
+    }
+}
+
+/// Unidad por defecto de cada métrica cuando el proveedor no entrega muestra.
+pub fn default_unit(kind: MetricKind) -> &'static str {
+    match kind {
+        MetricKind::CpuUsage
+        | MetricKind::GpuUsage
+        | MetricKind::RamUsage
+        | MetricKind::VramUsage => "%",
+        MetricKind::CpuTemperature | MetricKind::GpuTemperature => "°C",
+        MetricKind::CpuPower | MetricKind::GpuPower => "W",
+        MetricKind::Fps => "FPS",
+    }
+}
+
+/// Deduplica y ordena según el catálogo.
+fn normalize_visible(kinds: impl IntoIterator<Item = MetricKind>) -> Vec<MetricKind> {
+    let wanted: Vec<MetricKind> = kinds.into_iter().collect();
+    METRIC_ORDER
+        .iter()
+        .copied()
+        .filter(|kind| wanted.contains(kind))
+        .collect()
+}
+
+fn serialize_visible<S: Serializer>(
+    visible: &[MetricKind],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut seq = serializer.serialize_seq(Some(visible.len()))?;
+    for kind in visible {
+        seq.serialize_element(metric_key(*kind))?;
+    }
+    seq.end()
+}
+
+fn deserialize_visible<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<MetricKind>, D::Error> {
+    let keys = Vec::<String>::deserialize(deserializer)?;
+    Ok(normalize_visible(
+        keys.iter().filter_map(|key| metric_from_key(key)),
+    ))
+}
+
+/// Ajustes del monitor, persistidos en su propio JSON (`data/performance.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerformanceSettings {
+    /// Métricas visibles; se guardan como nombres (`"cpu_usage"`, ...) y en orden canónico.
+    #[serde(
+        serialize_with = "serialize_visible",
+        deserialize_with = "deserialize_visible"
+    )]
+    pub visible: Vec<MetricKind>,
+    /// `true` vista compacta, `false` vista extendida.
+    pub compact: bool,
+    /// Intervalo de refresco en milisegundos, acotado a `MIN_REFRESH_MS..=MAX_REFRESH_MS`.
+    pub refresh_ms: u32,
+    /// Posición opcional `(x, y)` en píxeles de pantalla.
+    pub position: Option<(i32, i32)>,
+    /// Tamaño opcional `(ancho, alto)` en píxeles.
+    pub size: Option<(u32, u32)>,
+}
+
+impl Default for PerformanceSettings {
+    fn default() -> Self {
+        Self {
+            visible: METRIC_ORDER.to_vec(),
+            // Por defecto vista extendida: con todas las métricas visibles es la más legible.
+            compact: false,
+            refresh_ms: Self::DEFAULT_REFRESH_MS,
+            position: None,
+            size: None,
+        }
+    }
+}
+
+impl PerformanceSettings {
+    pub const DEFAULT_REFRESH_MS: u32 = 1000;
+
+    /// Carga los ajustes; si el archivo no existe, está corrupto o tiene valores fuera de
+    /// rango, devuelve unos ajustes válidos (el archivo corrupto se aparta a `.bad`).
+    pub fn load(path: &Path) -> Self {
+        let result = storage::load_or_recover::<Self>(path);
+        if let Some(error) = result.error() {
+            logging::warn(&format!(
+                "performance: ajustes no validos en {}: {error}",
+                path.display()
+            ));
+        }
+        result.data.normalized()
+    }
+
+    /// Guarda los ajustes de forma atómica (`.tmp` + renombrado).
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        storage::save(path, &self.clone().normalized()).map_err(|error| error.to_string())
+    }
+
+    /// Corrige los valores fuera de rango o fuera de orden.
+    pub fn normalize(&mut self) {
+        self.refresh_ms = self.refresh_ms.clamp(MIN_REFRESH_MS, MAX_REFRESH_MS);
+        self.visible = normalize_visible(self.visible.iter().copied());
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.normalize();
+        self
+    }
+
+    pub fn is_visible(&self, kind: MetricKind) -> bool {
+        self.visible.contains(&kind)
+    }
+
+    /// Añade la métrica en su posición canónica o la quita si ya estaba.
+    pub fn toggle_metric(&mut self, kind: MetricKind) {
+        if let Some(index) = self.visible.iter().position(|item| *item == kind) {
+            self.visible.remove(index);
+        } else {
+            self.visible.push(kind);
+        }
+        self.visible = normalize_visible(self.visible.iter().copied());
+    }
+
+    pub fn set_compact(&mut self, compact: bool) {
+        self.compact = compact;
+    }
+
+    pub fn set_refresh_ms(&mut self, refresh_ms: u32) {
+        self.refresh_ms = refresh_ms.clamp(MIN_REFRESH_MS, MAX_REFRESH_MS);
+    }
+
+    pub fn set_position(&mut self, position: Option<(i32, i32)>) {
+        self.position = position;
+    }
+
+    pub fn set_size(&mut self, size: Option<(u32, u32)>) {
+        self.size = size;
+    }
+}
+
+/// Envuelve un proveedor de métricas y decide cuándo muestrear según los ajustes.
+pub struct Monitor {
+    provider: Box<dyn MetricsProvider>,
+    settings: PerformanceSettings,
+    paused: bool,
+    last_sample_ms: Option<u64>,
+}
+
+impl Monitor {
+    pub fn new(provider: Box<dyn MetricsProvider>, settings: PerformanceSettings) -> Self {
+        Self {
+            provider,
+            settings: settings.normalized(),
+            paused: false,
+            last_sample_ms: None,
+        }
+    }
+
+    /// Indica si toca muestrear en `now_ms`; al devolver `true` fija ese instante como muestra.
+    pub fn tick(&mut self, now_ms: u64) -> bool {
+        if self.paused {
+            return false;
+        }
+        let due = match self.last_sample_ms {
+            None => true,
+            Some(last) => now_ms.saturating_sub(last) >= u64::from(self.settings.refresh_ms),
+        };
+        if due {
+            self.last_sample_ms = Some(now_ms);
+        }
+        due
+    }
+
+    /// Muestrea el proveedor y devuelve solo las métricas visibles en orden canónico.
+    /// Si el proveedor omite una métrica visible, se entrega con valor `None`.
+    pub fn sample(&self) -> Vec<MetricSample> {
+        let raw = self.provider.sample();
+        let mut samples = Vec::with_capacity(self.settings.visible.len());
+        for kind in METRIC_ORDER {
+            if !self.settings.is_visible(kind) {
+                continue;
+            }
+            let sample = raw
+                .iter()
+                .find(|sample| sample.kind == kind)
+                .cloned()
+                .unwrap_or_else(|| MetricSample::new(kind, None, default_unit(kind)));
+            samples.push(sample);
+        }
+        samples
+    }
+
+    /// Pausa el muestreo (por ejemplo, con una aplicación en pantalla completa).
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    pub fn resume(&mut self) {
+        self.paused = false;
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn set_settings(&mut self, settings: PerformanceSettings) {
+        self.settings = settings.normalized();
+    }
+
+    pub fn settings(&self) -> &PerformanceSettings {
+        &self.settings
+    }
+
+    pub fn last_sample_ms(&self) -> Option<u64> {
+        self.last_sample_ms
+    }
+}
+
+/// Valor listo para mostrar: `"42%"`, `"45°C"`, `"35.2 W"`, `"144 FPS"`, `"8.2 GB"` o `"N/D"`.
+pub fn display_value(sample: &MetricSample) -> String {
+    let Some(value) = sample.value.filter(|value| value.is_finite()) else {
+        return NA.to_string();
+    };
+    match sample.unit {
+        "%" => format!("{}%", trim_number(value, 1)),
+        "°C" => format!("{}°C", trim_number(value, 1)),
+        "W" => format!("{} W", trim_number(value, 1)),
+        "FPS" | "fps" => format!("{:.0} FPS", value.max(0.0)),
+        "GB" | "MB" => format!("{} {}", trim_number(value, 1), sample.unit),
+        other => format!("{} {}", trim_number(value, 1), other),
+    }
+}
+
+fn trim_number(value: f32, decimals: usize) -> String {
+    let mut text = format!("{value:.decimals$}");
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    if text == "-0" {
+        text = "0".into()
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_file(name: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("dux-performance-{name}-{nanos}"));
+        dir.join("performance.json")
+    }
+
+    struct FakeProvider {
+        calls: Arc<AtomicUsize>,
+        samples: Vec<MetricSample>,
+    }
+
+    impl FakeProvider {
+        fn new(calls: Arc<AtomicUsize>, samples: Vec<MetricSample>) -> Self {
+            Self { calls, samples }
+        }
+    }
+
+    impl MetricsProvider for FakeProvider {
+        fn sample(&self) -> Vec<MetricSample> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.samples.clone()
+        }
+    }
+
+    fn provider_with(samples: Vec<MetricSample>) -> (Arc<AtomicUsize>, Box<dyn MetricsProvider>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = Box::new(FakeProvider::new(calls.clone(), samples));
+        (calls, provider)
+    }
+
+    #[test]
+    fn ajustes_por_defecto() {
+        let settings = PerformanceSettings::default();
+        assert_eq!(settings.visible, METRIC_ORDER.to_vec());
+        assert_eq!(
+            settings.visible,
+            vec![
+                MetricKind::CpuUsage,
+                MetricKind::CpuTemperature,
+                MetricKind::CpuPower,
+                MetricKind::GpuUsage,
+                MetricKind::GpuTemperature,
+                MetricKind::GpuPower,
+                MetricKind::Fps,
+                MetricKind::RamUsage,
+                MetricKind::VramUsage,
+            ]
+        );
+        assert!(!settings.compact);
+        assert_eq!(settings.refresh_ms, 1000);
+        assert_eq!(settings.position, None);
+        assert_eq!(settings.size, None);
+    }
+
+    #[test]
+    fn toggle_mantiene_orden_canonico() {
+        let mut settings = PerformanceSettings::default();
+
+        settings.toggle_metric(MetricKind::GpuUsage);
+        assert!(!settings.is_visible(MetricKind::GpuUsage));
+        assert_eq!(settings.visible.len(), 8);
+
+        settings.toggle_metric(MetricKind::GpuUsage);
+        assert!(settings.is_visible(MetricKind::GpuUsage));
+        assert_eq!(settings.visible, METRIC_ORDER.to_vec());
+
+        let mut solo_ram = PerformanceSettings {
+            visible: Vec::new(),
+            ..PerformanceSettings::default()
+        };
+        solo_ram.toggle_metric(MetricKind::VramUsage);
+        solo_ram.toggle_metric(MetricKind::CpuUsage);
+        solo_ram.toggle_metric(MetricKind::Fps);
+        assert_eq!(
+            solo_ram.visible,
+            vec![MetricKind::CpuUsage, MetricKind::Fps, MetricKind::VramUsage]
+        );
+
+        solo_ram.toggle_metric(MetricKind::Fps);
+        assert_eq!(
+            solo_ram.visible,
+            vec![MetricKind::CpuUsage, MetricKind::VramUsage]
+        );
+    }
+
+    #[test]
+    fn setters_y_validacion() {
+        let mut settings = PerformanceSettings::default();
+
+        settings.set_compact(true);
+        assert!(settings.compact);
+
+        settings.set_refresh_ms(10);
+        assert_eq!(settings.refresh_ms, MIN_REFRESH_MS);
+        settings.set_refresh_ms(MIN_REFRESH_MS);
+        assert_eq!(settings.refresh_ms, MIN_REFRESH_MS);
+        settings.set_refresh_ms(1500);
+        assert_eq!(settings.refresh_ms, 1500);
+        settings.set_refresh_ms(u32::MAX);
+        assert_eq!(settings.refresh_ms, MAX_REFRESH_MS);
+
+        settings.set_position(Some((120, -40)));
+        assert_eq!(settings.position, Some((120, -40)));
+        settings.set_position(None);
+        assert_eq!(settings.position, None);
+
+        settings.set_size(Some((320, 180)));
+        assert_eq!(settings.size, Some((320, 180)));
+
+        // normalize corrige refresh y visible manipulados directamente.
+        settings.refresh_ms = 1;
+        settings.visible = vec![
+            MetricKind::VramUsage,
+            MetricKind::CpuUsage,
+            MetricKind::VramUsage,
+        ];
+        settings.normalize();
+        assert_eq!(settings.refresh_ms, MIN_REFRESH_MS);
+        assert_eq!(
+            settings.visible,
+            vec![MetricKind::CpuUsage, MetricKind::VramUsage]
+        );
+    }
+
+    #[test]
+    fn claves_de_metricas_ida_y_vuelta() {
+        for kind in METRIC_ORDER {
+            let key = metric_key(kind);
+            assert_eq!(metric_from_key(key), Some(kind));
+            assert!(metric_label_key(kind).starts_with("performance.metric."));
+            assert!(!default_unit(kind).is_empty());
+        }
+        assert_eq!(metric_from_key("desconocida"), None);
+        assert_eq!(metric_key(MetricKind::CpuUsage), "cpu_usage");
+        assert_eq!(metric_key(MetricKind::Fps), "fps");
+        assert_eq!(metric_key(MetricKind::VramUsage), "vram_usage");
+    }
+
+    #[test]
+    fn json_parcial_usa_los_defaults_del_campo_ausente() {
+        let path = temp_file("json-parcial");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"compact": true, "refresh_ms": 2000}"#).unwrap();
+        let loaded = PerformanceSettings::load(&path);
+        assert_eq!(loaded.visible, METRIC_ORDER.to_vec());
+        assert!(loaded.compact);
+        assert_eq!(loaded.refresh_ms, 2000);
+        assert_eq!(loaded.position, None);
+        assert_eq!(loaded.size, None);
+
+        fs::write(&path, r#"{"visible": []}"#).unwrap();
+        let loaded = PerformanceSettings::load(&path);
+        assert!(loaded.visible.is_empty());
+        assert!(!loaded.compact);
+        assert_eq!(loaded.refresh_ms, PerformanceSettings::DEFAULT_REFRESH_MS);
+    }
+
+    #[test]
+    fn persistencia_roundtrip() {
+        let path = temp_file("roundtrip");
+        let mut settings = PerformanceSettings::default();
+        settings.toggle_metric(MetricKind::GpuUsage);
+        settings.set_compact(true);
+        settings.set_refresh_ms(750);
+        settings.set_position(Some((10, 20)));
+        settings.set_size(Some((280, 160)));
+        settings.save(&path).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"cpu_usage\""));
+        assert!(text.contains("\"vram_usage\""));
+        assert!(!text.contains("GpuUsage"));
+        assert!(!path.with_extension("json.tmp").exists());
+
+        assert_eq!(PerformanceSettings::load(&path), settings);
+    }
+
+    #[test]
+    fn carga_archivo_ausente_o_con_valores_invalidos() {
+        let path = temp_file("ausente");
+        assert_eq!(
+            PerformanceSettings::load(&path),
+            PerformanceSettings::default()
+        );
+
+        let path = temp_file("parcial");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{
+                "visible": ["gpu_usage", "cpu_usage", "cpu_usage", "inexistente"],
+                "compact": true,
+                "refresh_ms": 5,
+                "position": [100, 200]
+            }"#,
+        )
+        .unwrap();
+        let loaded = PerformanceSettings::load(&path);
+        assert_eq!(
+            loaded.visible,
+            vec![MetricKind::CpuUsage, MetricKind::GpuUsage]
+        );
+        assert!(loaded.compact);
+        assert_eq!(loaded.refresh_ms, MIN_REFRESH_MS);
+        assert_eq!(loaded.position, Some((100, 200)));
+        assert_eq!(loaded.size, None);
+    }
+
+    #[test]
+    fn archivo_corrupto_se_aparta_y_devuelve_defaults() {
+        let path = temp_file("corrupto");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{ esto no es json").unwrap();
+        let loaded = PerformanceSettings::load(&path);
+        assert_eq!(loaded, PerformanceSettings::default());
+        let backup = path.with_file_name("performance.json.bad");
+        assert!(backup.exists());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn tick_respeta_el_refresco() {
+        let (calls, provider) = provider_with(Vec::new());
+        let mut settings = PerformanceSettings::default();
+        settings.set_refresh_ms(500);
+        let mut monitor = Monitor::new(provider, settings);
+
+        assert!(monitor.tick(1000));
+        assert_eq!(monitor.last_sample_ms(), Some(1000));
+        assert!(!monitor.tick(1200));
+        assert!(!monitor.tick(1499));
+        assert!(monitor.tick(1500));
+        assert!(monitor.tick(2000));
+        // Un reloj que retrocede no dispara una muestra.
+        assert!(!monitor.tick(100));
+        assert_eq!(monitor.last_sample_ms(), Some(2000));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn pausa_detiene_el_muestreo_y_reanuda() {
+        let (calls, provider) = provider_with(Vec::new());
+        let mut monitor = Monitor::new(provider, PerformanceSettings::default());
+        assert!(monitor.tick(0));
+        assert!(!monitor.tick(500));
+
+        monitor.pause();
+        assert!(monitor.is_paused());
+        assert!(!monitor.tick(5000));
+
+        monitor.resume();
+        assert!(!monitor.is_paused());
+        assert!(monitor.tick(5000));
+        assert!(monitor.sample().len() == 9);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn sample_filtra_ordena_y_rellena_ausentes() {
+        let raw = vec![
+            MetricSample::new(MetricKind::CpuUsage, Some(25.5), "%"),
+            MetricSample::new(MetricKind::GpuUsage, Some(40.0), "%"),
+            MetricSample::new(MetricKind::RamUsage, Some(62.0), "%").with_detail("10 GB / 16 GB"),
+            MetricSample::new(MetricKind::VramUsage, None, "%"),
+            // Fps no viene: se rellena con None y su unidad por defecto.
+        ];
+        let (calls, provider) = provider_with(raw);
+        let mut settings = PerformanceSettings::default();
+        settings.toggle_metric(MetricKind::CpuTemperature);
+        let monitor = Monitor::new(provider, settings);
+
+        let samples = monitor.sample();
+        let kinds: Vec<MetricKind> = samples.iter().map(|sample| sample.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                MetricKind::CpuUsage,
+                MetricKind::CpuPower,
+                MetricKind::GpuUsage,
+                MetricKind::GpuTemperature,
+                MetricKind::GpuPower,
+                MetricKind::Fps,
+                MetricKind::RamUsage,
+                MetricKind::VramUsage,
+            ]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let by_kind = |kind: MetricKind| samples.iter().find(|sample| sample.kind == kind).unwrap();
+        assert_eq!(by_kind(MetricKind::CpuUsage).value, Some(25.5));
+        assert_eq!(by_kind(MetricKind::CpuPower).value, None);
+        assert_eq!(by_kind(MetricKind::CpuPower).unit, "W");
+        assert_eq!(by_kind(MetricKind::GpuUsage).value, Some(40.0));
+        assert_eq!(by_kind(MetricKind::VramUsage).value, None);
+        assert_eq!(by_kind(MetricKind::VramUsage).unit, "%");
+        assert_eq!(
+            by_kind(MetricKind::RamUsage).detail.as_deref(),
+            Some("10 GB / 16 GB")
+        );
+        let fps = by_kind(MetricKind::Fps);
+        assert_eq!(fps.value, None);
+        assert_eq!(fps.unit, "FPS");
+        assert_eq!(display_value(fps), "N/D");
+    }
+
+    #[test]
+    fn set_settings_normaliza_y_aplica_al_siguiente_tick() {
+        let (calls, provider) = provider_with(vec![MetricSample::new(
+            MetricKind::RamUsage,
+            Some(50.0),
+            "%",
+        )]);
+        let mut monitor = Monitor::new(provider, PerformanceSettings::default());
+        assert!(monitor.tick(0));
+
+        let mut settings = PerformanceSettings {
+            visible: vec![MetricKind::RamUsage],
+            compact: true,
+            refresh_ms: 1,
+            position: None,
+            size: None,
+        };
+        monitor.set_settings(settings.clone());
+        assert_eq!(monitor.settings().refresh_ms, MIN_REFRESH_MS);
+        assert_eq!(monitor.settings().visible, vec![MetricKind::RamUsage]);
+
+        // El refresco nuevo es 250 ms.
+        assert!(!monitor.tick(249));
+        assert!(monitor.tick(250));
+
+        settings.visible.clear();
+        monitor.set_settings(settings);
+        assert!(monitor.sample().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn formato_de_valores() {
+        let sample = |value: Option<f32>, unit: &'static str| {
+            display_value(&MetricSample::new(MetricKind::CpuUsage, value, unit))
+        };
+        assert_eq!(sample(Some(42.0), "%"), "42%");
+        assert_eq!(sample(Some(42.46), "%"), "42.5%");
+        assert_eq!(sample(Some(0.0), "%"), "0%");
+        assert_eq!(sample(Some(45.0), "°C"), "45°C");
+        assert_eq!(sample(Some(45.3), "°C"), "45.3°C");
+        assert_eq!(sample(Some(35.26), "W"), "35.3 W");
+        assert_eq!(sample(Some(144.4), "FPS"), "144 FPS");
+        assert_eq!(sample(Some(60.0), "fps"), "60 FPS");
+        assert_eq!(sample(Some(8.24), "GB"), "8.2 GB");
+        assert_eq!(sample(Some(512.0), "MB"), "512 MB");
+        assert_eq!(sample(Some(-0.01), "%"), "0%");
+        assert_eq!(sample(None, "%"), "N/D");
+        assert_eq!(sample(Some(f32::NAN), "%"), "N/D");
+        assert_eq!(sample(Some(f32::INFINITY), "W"), "N/D");
+    }
+}
