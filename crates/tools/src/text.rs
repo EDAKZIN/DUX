@@ -7,6 +7,7 @@ use dux_contracts::tool::{
     ToolRunContext,
 };
 use dux_core::i18n::t;
+use similar::{Algorithm, ChangeTag, TextDiff};
 
 const CATEGORIES: &[Category] = &[Category::Text];
 
@@ -424,51 +425,22 @@ impl Tool for Diff {
     }
 }
 
-/// Diff por líneas con LCS; si el bloque es enorme, muestra todo como eliminado y añadido.
+/// Diff por líneas con Myers; conserva el formato `"= "` igual, `"- "` eliminada y `"+ "` añadida.
 fn diff_lines(left: &[&str], right: &[&str]) -> String {
-    let n = left.len();
-    let m = right.len();
-    let mut lines: Vec<String> = Vec::new();
-    if n.saturating_mul(m) > 4_000_000 {
-        lines.extend(left.iter().map(|line| format!("- {line}")));
-        lines.extend(right.iter().map(|line| format!("+ {line}")));
-        return lines.join("\n");
-    }
-    // LCS de sufijos: table[i][j] = longitud del LCS de left[i..] y right[j..].
-    let width = m + 1;
-    let mut table = vec![0u32; (n + 1) * width];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            table[i * width + j] = if left[i] == right[j] {
-                table[(i + 1) * width + j + 1] + 1
-            } else {
-                table[(i + 1) * width + j].max(table[i * width + j + 1])
+    let diff = TextDiff::configure()
+        .algorithm(Algorithm::Myers)
+        .diff_slices(left, right);
+    diff.iter_all_changes()
+        .map(|change| {
+            let sign = match change.tag() {
+                ChangeTag::Equal => '=',
+                ChangeTag::Delete => '-',
+                ChangeTag::Insert => '+',
             };
-        }
-    }
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < n && j < m {
-        if left[i] == right[j] {
-            lines.push(format!("= {}", left[i]));
-            i += 1;
-            j += 1;
-        } else if table[(i + 1) * width + j] >= table[i * width + j + 1] {
-            lines.push(format!("- {}", left[i]));
-            i += 1;
-        } else {
-            lines.push(format!("+ {}", right[j]));
-            j += 1;
-        }
-    }
-    while i < n {
-        lines.push(format!("- {}", left[i]));
-        i += 1;
-    }
-    while j < m {
-        lines.push(format!("+ {}", right[j]));
-        j += 1;
-    }
-    lines.join("\n")
+            format!("{sign} {}", change.value())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 struct LoremIpsum;
@@ -757,6 +729,36 @@ mod tests {
             run(&tool, ToolInput::new().with("left", "  ").with("right", "")),
             Err(ToolError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn diff_por_lineas_inserciones_borrados_y_vacios() {
+        assert_eq!(diff_lines(&[], &["x", "y"]), "+ x\n+ y");
+        assert_eq!(diff_lines(&["x", "y"], &[]), "- x\n- y");
+        assert_eq!(diff_lines(&["igual"], &["igual"]), "= igual");
+
+        let reemplazo = diff_lines(&["a", "b", "c"], &["a", "x", "c"]);
+        assert_eq!(reemplazo, "= a\n- b\n+ x\n= c");
+
+        let insercion = text_of(
+            &Diff,
+            ToolInput::new()
+                .with("left", "uno\ndos")
+                .with("right", "cero\nuno\ndos\ntres\n"),
+        );
+        assert_eq!(insercion, "+ cero\n= uno\n= dos\n+ tres");
+
+        // Lineas CRLF y sin salto final: se comparan por lineas logicas.
+        let crlf = text_of(
+            &Diff,
+            ToolInput::new()
+                .with("left", "uno\r\ndos\r\n")
+                .with("right", "uno\ndos"),
+        );
+        assert_eq!(crlf, es("tools.text.diff.out.no_diff"));
+        let reordenado = diff_lines(&["b", "a"], &["a", "b"]);
+        assert!(reordenado.contains("= a") || reordenado.contains("= b"));
+        assert!(reordenado.contains("- ") && reordenado.contains("+ "));
     }
 
     #[test]

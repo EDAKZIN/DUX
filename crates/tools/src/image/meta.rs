@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{BufReader, Cursor};
 use std::path::Path;
 
+use auto_palette::{Algorithm, ImageData, Palette as AutoPalette};
 use dux_contracts::tool::{
     FieldKind, Tool, ToolError, ToolField, ToolInput, ToolOutput, ToolRunContext,
 };
@@ -87,7 +88,7 @@ impl Tool for PickColor {
 }
 
 // ---------------------------------------------------------------------------
-// Extractor de paletas (median-cut)
+// Extractor de paletas (auto-palette)
 // ---------------------------------------------------------------------------
 
 struct Palette;
@@ -134,92 +135,45 @@ impl Tool for Palette {
     }
 }
 
-/// Muestrea una imagen si es muy grande para mantener la paleta rápida.
-const MAX_PALETTE_SAMPLES: usize = 200_000;
-
-fn sample_rgb(image: &RgbaImage) -> Vec<[u8; 3]> {
-    let total = image.pixels().len().max(1);
-    let step = total.div_ceil(MAX_PALETTE_SAMPLES).max(1);
-    image
-        .pixels()
-        .step_by(step)
-        .map(|pixel| [pixel[0], pixel[1], pixel[2]])
-        .collect()
-}
-
-/// Canal con mayor rango y su amplitud; `None` si todos los píxeles son iguales.
-fn widest_channel(pixels: &[[u8; 3]]) -> Option<(usize, u8)> {
-    let mut min = [u8::MAX; 3];
-    let mut max = [0u8; 3];
-    for pixel in pixels {
-        for channel in 0..3 {
-            min[channel] = min[channel].min(pixel[channel]);
-            max[channel] = max[channel].max(pixel[channel]);
-        }
-    }
-    let ranges = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
-    let mut best = 0usize;
-    for channel in 1..3 {
-        if ranges[channel] > ranges[best] {
-            best = channel;
-        }
-    }
-    (ranges[best] > 0).then_some((best, ranges[best]))
-}
-
-/// Paleta por median-cut: divide el cubo de color por el canal dominante hasta
-/// obtener `max_colors` grupos; cada grupo aporta su color medio y su proporción.
+/// Extrae hasta `max_colors` colores dominantes con K-means de `auto-palette` y devuelve
+/// cada color con su porcentaje normalizado sobre los colores mostrados.
 pub(crate) fn extract_palette(image: &RgbaImage, max_colors: usize) -> Vec<([u8; 3], f64)> {
-    let samples = sample_rgb(image);
-    let total = samples.len().max(1);
-    let mut buckets: Vec<Vec<[u8; 3]>> = vec![samples];
-    while buckets.len() < max_colors {
-        let mut best: Option<(usize, u8)> = None;
-        for (index, bucket) in buckets.iter().enumerate() {
-            if let Some((channel, range)) = widest_channel(bucket)
-                && best.is_none_or(|(_, best_range)| range > best_range)
-            {
-                best = Some((index, channel as u8));
-            }
-        }
-        let Some((index, channel)) = best else {
-            break;
-        };
-        let channel = usize::from(channel);
-        let mut bucket = std::mem::take(&mut buckets[index]);
-        bucket.sort_by_key(|pixel| pixel[channel]);
-        let right = bucket.split_off(bucket.len() / 2);
-        buckets[index] = bucket;
-        buckets.push(right);
+    let Ok(data) = ImageData::new(image.width(), image.height(), image.as_raw()) else {
+        return Vec::new();
+    };
+    let palette: AutoPalette<f64> = match AutoPalette::builder()
+        .algorithm(Algorithm::KMeans)
+        .max_swatches(max_colors)
+        .build(&data)
+    {
+        Ok(palette) => palette,
+        Err(_) => return Vec::new(),
+    };
+    // Se fusionan swatches con el mismo HEX y se acumula su proporción.
+    let mut merged: BTreeMap<String, (f64, [u8; 3])> = BTreeMap::new();
+    for swatch in palette.swatches() {
+        let rgb = swatch.color().to_rgb();
+        let color = [rgb.r, rgb.g, rgb.b];
+        let entry = merged.entry(rgb_hex(color)).or_insert((0.0, color));
+        entry.0 += swatch.ratio();
     }
-    let mut merged: BTreeMap<String, (u64, [u8; 3])> = BTreeMap::new();
-    for bucket in &buckets {
-        if bucket.is_empty() {
-            continue;
-        }
-        let mut sum = [0u64; 3];
-        for pixel in bucket {
-            for channel in 0..3 {
-                sum[channel] += u64::from(pixel[channel]);
-            }
-        }
-        let count = bucket.len() as u64;
-        let average = [
-            ((sum[0] + count / 2) / count) as u8,
-            ((sum[1] + count / 2) / count) as u8,
-            ((sum[2] + count / 2) / count) as u8,
-        ];
-        let entry = merged.entry(rgb_hex(average)).or_insert((0, average));
-        entry.0 += count;
+    let total: f64 = merged.values().map(|(ratio, _)| *ratio).sum();
+    if total <= 0.0 {
+        return Vec::new();
     }
-    let mut palette: Vec<(String, u64, [u8; 3])> = merged
+    let mut palette: Vec<(String, f64, [u8; 3])> = merged
         .into_iter()
-        .map(|(hex, (count, color))| (hex, count, color))
+        .map(|(hex, (ratio, color))| (hex, ratio, color))
         .collect();
-    palette.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    palette.sort_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.cmp(&right.0))
+    });
     palette
         .into_iter()
-        .map(|(_, count, color)| (color, count as f64 * 100.0 / total as f64))
+        .map(|(_, ratio, color)| (color, ratio * 100.0 / total))
         .collect()
 }
 
@@ -417,7 +371,7 @@ mod tests {
     use super::*;
     use crate::image::ImgFormat;
     use crate::image::test_util::{
-        TempDir, gradient_jpeg, gradient_png, gradient_rgb, path_text, rgba_png, run, save_webp,
+        gradient_jpeg, gradient_png, gradient_rgb, path_text, rgba_png, run, save_webp, temp_dir,
     };
     use image::{DynamicImage, GenericImageView};
     use img_parts::png::PngChunk;
@@ -452,8 +406,8 @@ mod tests {
 
     #[test]
     fn selector_de_color_por_pixel() {
-        let dir = TempDir::new("pick");
-        let png = dir.join("pixeles.png");
+        let dir = temp_dir("pick");
+        let png = dir.path().join("pixeles.png");
         let pixels = vec![
             [255, 0, 0, 255],
             [0, 128, 255, 255],
@@ -486,7 +440,7 @@ mod tests {
             tool_input(&png).with("x", "-1").with("y", "0"),
             tool_input(&png).with("x", "0"),
             tool_input(&png).with("x", "a").with("y", "0"),
-            tool_input(&dir.join("no.png"))
+            tool_input(&dir.path().join("no.png"))
                 .with("x", "0")
                 .with("y", "0"),
         ] {
@@ -499,8 +453,8 @@ mod tests {
 
     #[test]
     fn paleta_ordena_por_frecuencia() {
-        let dir = TempDir::new("palette");
-        let png = dir.join("colores.png");
+        let dir = temp_dir("palette");
+        let png = dir.path().join("colores.png");
         // 4x1: tres rojos y un azul.
         let pixels = vec![
             [255, 0, 0, 255],
@@ -509,8 +463,8 @@ mod tests {
             [0, 0, 255, 255],
         ];
         rgba_png(&png, 4, 1, &pixels);
-        // Con 3 colores el median-cut separa el azul y los rojos; las dos cajas rojas
-        // se fusionan y suman el 75 %.
+        // Con 3 colores, K-means separa el azul y los rojos; los dos tonos rojos
+        // se fusionan por HEX y suman el 75 %.
         let out = run(&Palette, tool_input(&png).with("colors", "3"))
             .unwrap()
             .text
@@ -523,7 +477,7 @@ mod tests {
         assert!(lines[1].ends_with("25.0%"), "línea: {}", lines[1]);
 
         // Empate al 50 %: orden estable por HEX ascendente.
-        let empate = dir.join("empate.png");
+        let empate = dir.path().join("empate.png");
         rgba_png(&empate, 2, 1, &[[0, 0, 255, 255], [255, 0, 0, 255]]);
         let out = run(
             &Palette,
@@ -540,7 +494,7 @@ mod tests {
         assert!(lines[1].starts_with("#FF0000 "));
 
         // Un degradado con 8 colores no supera el máximo pedido y suma ~100 %.
-        let grad = dir.join("grad.png");
+        let grad = dir.path().join("grad.png");
         gradient_png(&grad, 64, 32);
         let out = run(&Palette, tool_input(&grad).with("colors", "8"))
             .unwrap()
@@ -570,7 +524,7 @@ mod tests {
             tool_input(&png).with("colors", "1"),
             tool_input(&png).with("colors", "33"),
             tool_input(&png).with("colors", "ocho"),
-            tool_input(&dir.join("no.png")),
+            tool_input(&dir.path().join("no.png")),
         ] {
             assert!(
                 matches!(run(&Palette, input), Err(ToolError::Invalid(_))),
@@ -581,8 +535,8 @@ mod tests {
 
     #[test]
     fn visor_exif_lee_etiquetas_y_dimensiones() {
-        let dir = TempDir::new("exif");
-        let jpg = dir.join("camara.jpg");
+        let dir = temp_dir("exif");
+        let jpg = dir.path().join("camara.jpg");
         jpeg_with_exif(&jpg, "DUX Camara");
         let out = run(&ExifView, tool_input(&jpg)).unwrap().text.unwrap();
         assert!(out.contains(&format!("{}: JPEG", t("tools.image.exif_view.out.format"))));
@@ -594,29 +548,29 @@ mod tests {
         assert!(out.contains("Make:"));
         assert!(out.contains("DUX Camara"), "salida: {out}");
 
-        let sin_exif = dir.join("normal.png");
+        let sin_exif = dir.path().join("normal.png");
         gradient_png(&sin_exif, 10, 6);
         let out = run(&ExifView, tool_input(&sin_exif)).unwrap().text.unwrap();
         assert!(out.contains("PNG"));
         assert!(out.contains("10 x 6"));
         assert!(out.contains(&t("tools.image.exif_view.out.no_exif")));
 
-        let falso = dir.join("falso.jpg");
+        let falso = dir.path().join("falso.jpg");
         fs::write(&falso, b"no imagen").unwrap();
         assert!(matches!(
             run(&ExifView, tool_input(&falso)),
             Err(ToolError::Invalid(_))
         ));
         assert!(matches!(
-            run(&ExifView, tool_input(&dir.join("no.jpg"))),
+            run(&ExifView, tool_input(&dir.path().join("no.jpg"))),
             Err(ToolError::Invalid(_))
         ));
     }
 
     #[test]
     fn eliminar_metadatos_jpeg_sin_recomprimir() {
-        let dir = TempDir::new("strip-jpeg");
-        let jpg = dir.join("con_exif.jpg");
+        let dir = temp_dir("strip-jpeg");
+        let jpg = dir.path().join("con_exif.jpg");
         gradient_jpeg(&jpg, 32, 24, 90);
         let base = fs::read(&jpg).unwrap();
         let mut jpeg = Jpeg::from_bytes(Bytes::from(base)).unwrap();
@@ -641,10 +595,10 @@ mod tests {
 
         let result = run(
             &StripMetadata,
-            tool_input(&jpg).with("output", path_text(&dir.join("limpio.jpg"))),
+            tool_input(&jpg).with("output", path_text(&dir.path().join("limpio.jpg"))),
         )
         .unwrap();
-        let out = dir.join("limpio.jpg");
+        let out = dir.path().join("limpio.jpg");
         assert_eq!(result.files, vec![out.clone()]);
         let clean = fs::read(&out).unwrap();
         assert!(
@@ -667,13 +621,16 @@ mod tests {
 
         // Salida por defecto con sufijo.
         let default = run(&StripMetadata, tool_input(&jpg)).unwrap();
-        assert_eq!(default.files, vec![dir.join("con_exif-sin-metadatos.jpg")]);
+        assert_eq!(
+            default.files,
+            vec![dir.path().join("con_exif-sin-metadatos.jpg")]
+        );
     }
 
     #[test]
     fn eliminar_metadatos_png_y_webp_y_errores() {
-        let dir = TempDir::new("strip-png");
-        let png = dir.join("grafico.png");
+        let dir = temp_dir("strip-png");
+        let png = dir.path().join("grafico.png");
         gradient_png(&png, 16, 12);
         let mut parsed = Png::from_bytes(Bytes::from(fs::read(&png).unwrap())).unwrap();
         parsed.set_exif(Some(Bytes::from(tiff_with_make("DUX"))));
@@ -684,7 +641,7 @@ mod tests {
         fs::write(&png, parsed.encoder().bytes()).unwrap();
 
         let result = run(&StripMetadata, tool_input(&png)).unwrap();
-        let out = dir.join("grafico-sin-metadatos.png");
+        let out = dir.path().join("grafico-sin-metadatos.png");
         assert_eq!(result.files, vec![out.clone()]);
         let clean = Png::from_bytes(Bytes::from(fs::read(&out).unwrap())).unwrap();
         assert!(clean.chunk_by_type(*b"eXIf").is_none());
@@ -692,7 +649,7 @@ mod tests {
         assert_eq!(image::open(&out).unwrap().dimensions(), (16, 12));
 
         // WebP: quitar EXIF/ICC/XMP manteniendo la imagen.
-        let webp = dir.join("foto.webp");
+        let webp = dir.path().join("foto.webp");
         save_webp(&DynamicImage::ImageRgb8(gradient_rgb(16, 12)), &webp, 80);
         let mut w = WebP::from_bytes(Bytes::from(fs::read(&webp).unwrap())).unwrap();
         w.set_exif(Some(Bytes::from(tiff_with_make("DUX"))));
@@ -714,10 +671,10 @@ mod tests {
             &StripMetadata,
             ToolInput::new()
                 .with("file", path_text(&png))
-                .with("output", path_text(&dir.join("copia.jpg"))),
+                .with("output", path_text(&dir.path().join("copia.jpg"))),
         )
         .unwrap();
-        let jpg = dir.join("copia.jpg");
+        let jpg = dir.path().join("copia.jpg");
         assert_eq!(converted.files, vec![jpg.clone()]);
         assert!(
             exif::Reader::new()
@@ -726,14 +683,14 @@ mod tests {
         );
         assert!(ImgFormat::from_extension(&jpg) == Some(ImgFormat::Jpeg));
 
-        let falso = dir.join("falso.png");
+        let falso = dir.path().join("falso.png");
         fs::write(&falso, b"no imagen").unwrap();
         assert!(matches!(
             run(&StripMetadata, tool_input(&falso)),
             Err(ToolError::Invalid(_))
         ));
         assert!(matches!(
-            run(&StripMetadata, tool_input(&dir.join("no.png"))),
+            run(&StripMetadata, tool_input(&dir.path().join("no.png"))),
             Err(ToolError::Invalid(_))
         ));
     }

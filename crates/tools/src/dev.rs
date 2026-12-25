@@ -4,8 +4,10 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
+use barcoders::sym::code128::Code128;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use csv::{ReaderBuilder, Terminator, WriterBuilder};
 use dux_contracts::tool::{
     Category, Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
@@ -13,10 +15,13 @@ use dux_contracts::tool::{
 use dux_core::i18n::t;
 use qrcode::QrCode;
 use qrcode::render::svg;
+use quick_xml::events::{BytesEnd, BytesText, Event};
+use quick_xml::{Reader, Writer};
 use serde::Serialize;
 use serde_json::Value;
-use sha1::{Digest, Sha1};
-use sha2::Sha256;
+use sha1::{Digest as _, Sha1};
+use sha2::{Digest as _, Sha256};
+use uuid::Uuid;
 
 const CATEGORIES: &[Category] = &[Category::Dev];
 
@@ -149,7 +154,11 @@ impl Tool for JsonToYaml {
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let raw = required_non_empty(input, "json", "el JSON está vacío")?;
         let value = parse_json(raw)?;
-        let yaml = serde_yaml::to_string(&value)
+        let mut options = serde_saphyr::SerializerOptions::default();
+        // Estilo YAML 1.2 sin directiva, como la salida que daba `serde_yaml` (no cita `n`, `yes`, etc.).
+        options.yaml_12 = true;
+        options.no_lang_directive = true;
+        let yaml = serde_saphyr::to_string_with_options(&value, options)
             .map_err(|error| ToolError::failed(format!("no se pudo convertir a YAML: {error}")))?;
         Ok(ToolOutput::text(yaml.trim_end()))
     }
@@ -182,7 +191,7 @@ impl Tool for YamlToJson {
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let raw = required_non_empty(input, "yaml", "el YAML está vacío")?;
-        let value: Value = serde_yaml::from_str(raw)
+        let value: Value = serde_saphyr::from_str(raw)
             .map_err(|error| ToolError::invalid(format!("YAML no válido: {error}")))?;
         let json = serde_json::to_string_pretty(&value)
             .map_err(|error| ToolError::failed(format!("no se pudo convertir a JSON: {error}")))?;
@@ -190,79 +199,56 @@ impl Tool for YamlToJson {
     }
 }
 
-fn csv_escape(field: &str) -> String {
-    if field.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
-    }
-}
-
-#[derive(Default)]
-struct CsvParseState {
-    rows: Vec<Vec<String>>,
-    row: Vec<String>,
-    field: String,
-    in_quotes: bool,
-    field_started: bool,
-}
-
-impl CsvParseState {
-    fn end_field(&mut self) {
-        self.row.push(std::mem::take(&mut self.field));
-        self.field_started = false;
-    }
-
-    fn end_row(&mut self) {
-        if self.field_started || !self.field.is_empty() || !self.row.is_empty() {
-            self.end_field();
-            self.rows.push(std::mem::take(&mut self.row));
-        }
-    }
-}
-
-/// Parser CSV según RFC 4180: comillas dobles, comas y saltos de línea dentro de comillas.
-fn parse_csv(input: &str) -> Result<Vec<Vec<String>>, ToolError> {
-    let mut state = CsvParseState::default();
+/// Valida las comillas según RFC 4180: el crate `csv` tolera comillas sin cerrar al final.
+fn validate_csv_quotes(input: &str) -> Result<(), ToolError> {
     let mut chars = input.chars().peekable();
+    let mut in_quotes = false;
+    let mut field_start = true;
     while let Some(ch) = chars.next() {
-        if state.in_quotes {
+        if in_quotes {
             if ch == '"' {
                 if chars.peek() == Some(&'"') {
                     chars.next();
-                    state.field.push('"');
                 } else {
-                    state.in_quotes = false;
+                    in_quotes = false;
                 }
-            } else {
-                state.field.push(ch);
             }
             continue;
         }
         match ch {
-            '"' if !state.field_started => {
-                state.in_quotes = true;
-                state.field_started = true;
+            '"' if field_start => {
+                in_quotes = true;
+                field_start = false;
             }
             '"' => return Err(ToolError::invalid("hay comillas mal colocadas en el CSV")),
-            ',' => state.end_field(),
-            '\r' | '\n' => {
-                if ch == '\r' && chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                state.end_row();
-            }
-            other => {
-                state.field.push(other);
-                state.field_started = true;
-            }
+            ',' | '\r' | '\n' => field_start = true,
+            _ => field_start = false,
         }
     }
-    if state.in_quotes {
+    if in_quotes {
         return Err(ToolError::invalid("hay comillas sin cerrar en el CSV"));
     }
-    state.end_row();
-    Ok(state.rows)
+    Ok(())
+}
+
+/// Parsea CSV con el crate `csv` (RFC 4180): comillas dobles, comas y saltos de línea entre comillas.
+fn parse_csv(input: &str) -> Result<Vec<Vec<String>>, ToolError> {
+    validate_csv_quotes(input)?;
+    let mut reader = ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(input.as_bytes());
+    let mut rows = Vec::new();
+    for record in reader.records() {
+        let record =
+            record.map_err(|error| ToolError::invalid(format!("CSV no válido: {error}")))?;
+        // Las líneas vacías no cuentan como fila, igual que con el parser anterior.
+        if record.len() <= 1 && record.get(0).is_none_or(str::is_empty) {
+            continue;
+        }
+        rows.push(record.iter().map(str::to_string).collect());
+    }
+    Ok(rows)
 }
 
 struct JsonToCsv;
@@ -319,27 +305,34 @@ impl Tool for JsonToCsv {
             return Err(ToolError::invalid("los objetos no tienen claves"));
         }
         let headers: Vec<String> = headers.into_iter().collect();
-        let mut lines = Vec::with_capacity(rows.len() + 1);
-        lines.push(
-            headers
-                .iter()
-                .map(|header| csv_escape(header))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
+        let mut writer = WriterBuilder::new()
+            .terminator(Terminator::Any(b'\n'))
+            .from_writer(Vec::new());
+        let csv_error =
+            |error: csv::Error| ToolError::failed(format!("no se pudo generar el CSV: {error}"));
+        writer.write_record(headers.iter()).map_err(csv_error)?;
         for row in rows {
             let object = row.as_object().expect("ya validado como objeto");
             let cells: Vec<String> = headers
                 .iter()
                 .map(|header| match object.get(header) {
                     None | Some(Value::Null) => String::new(),
-                    Some(Value::String(text)) => csv_escape(text),
-                    Some(other) => csv_escape(&other.to_string()),
+                    Some(Value::String(text)) => text.clone(),
+                    Some(other) => other.to_string(),
                 })
                 .collect();
-            lines.push(cells.join(","));
+            writer.write_record(cells.iter()).map_err(csv_error)?;
         }
-        Ok(ToolOutput::text(&lines.join("\n")))
+        let mut bytes = writer
+            .into_inner()
+            .map_err(|error| ToolError::failed(format!("no se pudo generar el CSV: {error}")))?;
+        // Se quita el terminador final para mantener la salida sin salto de línea al cierre.
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+        }
+        let csv = String::from_utf8(bytes)
+            .map_err(|error| ToolError::failed(format!("no se pudo generar el CSV: {error}")))?;
+        Ok(ToolOutput::text(&csv))
     }
 }
 
@@ -413,292 +406,248 @@ impl Tool for CsvToJson {
 // XML
 // ---------------------------------------------------------------------------
 
-enum XmlToken {
-    Declaration(String),
-    Comment(String),
-    Doctype(String),
-    Cdata(String),
-    Open {
-        raw: String,
-        name: String,
-        self_closing: bool,
-    },
-    Close(String),
-    Text(String),
+/// Marco de un elemento abierto durante el formateo XML.
+struct XmlFrame {
+    name: String,
+    has_content: bool,
+    ends_with_cdata: bool,
 }
 
-enum XmlNode {
-    Element {
-        open: String,
-        name: String,
-        children: Vec<XmlNode>,
-    },
-    Text(String),
-    Raw(String),
+fn xml_name(name: &str) -> String {
+    name.to_string()
 }
 
-/// Busca el `>` que cierra una etiqueta respetando comillas y, si toca, corchetes internos.
-fn find_tag_end(input: &str, from: usize, brackets: bool) -> Option<usize> {
-    let bytes = input.as_bytes();
-    let mut index = from;
-    let mut quote: Option<u8> = None;
-    let mut depth = 0i32;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        match quote {
-            Some(active) => {
-                if byte == active {
-                    quote = None;
-                }
-            }
-            None => match byte {
-                b'"' | b'\'' => quote = Some(byte),
-                b'[' if brackets => depth += 1,
-                b']' if brackets => depth -= 1,
-                b'>' if depth <= 0 => return Some(index + 1),
-                _ => {}
-            },
-        }
-        index += 1;
+/// Vuelca el texto pendiente de un elemento con la indentación de 2 espacios del formato.
+fn flush_xml_text(
+    writer: &mut Writer<Vec<u8>>,
+    pending: &mut String,
+    inline: bool,
+    stack_len: usize,
+    sibling: bool,
+) -> Result<(), String> {
+    let trimmed = pending.trim();
+    if trimmed.is_empty() {
+        pending.clear();
+        return Ok(());
     }
-    None
-}
-
-fn tokenize_xml(input: &str) -> Result<Vec<XmlToken>, String> {
-    let mut tokens = Vec::new();
-    let mut pos = 0usize;
-    while pos < input.len() {
-        let Some(relative) = input[pos..].find('<') else {
-            tokens.push(XmlToken::Text(input[pos..].to_string()));
-            break;
-        };
-        let start = pos + relative;
-        if start > pos {
-            tokens.push(XmlToken::Text(input[pos..start].to_string()));
-        }
-        let rest = &input[start..];
-        if rest.starts_with("<!--") {
-            let end = input[start + 4..]
-                .find("-->")
-                .ok_or("comentario XML sin cerrar")?
-                + start
-                + 7;
-            tokens.push(XmlToken::Comment(input[start..end].to_string()));
-            pos = end;
-        } else if rest.starts_with("<![CDATA[") {
-            let end = input[start + 9..]
-                .find("]]>")
-                .ok_or("sección CDATA sin cerrar")?
-                + start
-                + 12;
-            tokens.push(XmlToken::Cdata(input[start..end].to_string()));
-            pos = end;
-        } else if rest.starts_with("<?") {
-            let end = input[start + 2..]
-                .find("?>")
-                .ok_or("instrucción de procesamiento sin cerrar")?
-                + start
-                + 4;
-            tokens.push(XmlToken::Declaration(input[start..end].to_string()));
-            pos = end;
-        } else if rest.starts_with("<!") {
-            let end = find_tag_end(input, start + 2, true).ok_or("declaración XML sin cerrar")?;
-            tokens.push(XmlToken::Doctype(input[start..end].to_string()));
-            pos = end;
-        } else {
-            let end = find_tag_end(input, start + 1, false).ok_or("etiqueta XML sin cerrar")?;
-            let inner = input[start + 1..end - 1].trim();
-            if let Some(close) = inner.strip_prefix('/') {
-                let name = close.trim();
-                if name.is_empty() || name.chars().any(char::is_whitespace) {
-                    return Err("etiqueta de cierre no válida".into());
-                }
-                tokens.push(XmlToken::Close(name.to_string()));
-            } else {
-                let self_closing = inner.ends_with('/');
-                let body = if self_closing {
-                    inner[..inner.len() - 1].trim_end()
-                } else {
-                    inner
-                };
-                let name_end = body
-                    .find(|ch: char| ch.is_whitespace())
-                    .unwrap_or(body.len());
-                let name = &body[..name_end];
-                if name.is_empty() {
-                    return Err("etiqueta XML sin nombre".into());
-                }
-                tokens.push(XmlToken::Open {
-                    raw: input[start..end].trim().to_string(),
-                    name: name.to_string(),
-                    self_closing,
-                });
-            }
-            pos = end;
-        }
+    let parent_pad = "  ".repeat(stack_len.saturating_sub(1));
+    let child_pad = "  ".repeat(stack_len);
+    let multiline = trimmed.contains('\n');
+    let mut out = String::new();
+    if !inline || multiline || sibling {
+        out.push('\n');
+        out.push_str(&child_pad);
     }
-    Ok(tokens)
-}
-
-fn push_xml_node(
-    stack: &mut [(String, String, Vec<XmlNode>)],
-    roots: &mut Vec<XmlNode>,
-    node: XmlNode,
-) {
-    if let Some((_, _, children)) = stack.last_mut() {
-        children.push(node);
+    if multiline {
+        let lines: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        out.push_str(&lines.join(&format!("\n{child_pad}")));
     } else {
-        roots.push(node);
+        out.push_str(trimmed);
     }
+    if multiline || sibling || !inline {
+        out.push('\n');
+        out.push_str(if sibling { &child_pad } else { &parent_pad });
+    }
+    writer
+        .write_event(Event::Text(BytesText::from_escaped(&out)))
+        .map_err(|error| error.to_string())?;
+    pending.clear();
+    Ok(())
 }
 
-fn parse_xml(input: &str) -> Result<Vec<XmlNode>, String> {
-    let tokens = tokenize_xml(input)?;
-    let mut roots: Vec<XmlNode> = Vec::new();
-    let mut stack: Vec<(String, String, Vec<XmlNode>)> = Vec::new();
+/// Valida y formatea XML con `quick_xml::Reader` + `Writer` (indentación de 2 espacios).
+fn format_xml_events(input: &str) -> Result<String, String> {
+    let mut reader = Reader::from_str(input);
+    let mut writer = Writer::new_with_indent(Vec::new(), ' ', 2);
+    let mut stack: Vec<XmlFrame> = Vec::new();
     let mut root_elements = 0usize;
-    for token in tokens {
-        match token {
-            XmlToken::Open {
-                raw,
-                name,
-                self_closing,
-            } => {
+    let mut pending = String::new();
+    let mut pending_inline = false;
+
+    loop {
+        let event = reader.read_event().map_err(|error| error.to_string())?;
+        match event {
+            Event::Start(start) => {
+                let name = xml_name(start.name().as_ref());
                 if stack.is_empty() {
                     root_elements += 1;
                     if root_elements > 1 {
                         return Err("el XML tiene más de un elemento raíz".into());
                     }
                 }
-                if self_closing {
-                    let node = XmlNode::Element {
-                        open: raw,
-                        name,
-                        children: Vec::new(),
-                    };
-                    push_xml_node(&mut stack, &mut roots, node);
-                } else {
-                    stack.push((name, raw, Vec::new()));
+                flush_xml_text(&mut writer, &mut pending, pending_inline, stack.len(), true)?;
+                if let Some(parent) = stack.last_mut() {
+                    parent.has_content = true;
+                    parent.ends_with_cdata = false;
+                }
+                writer
+                    .write_event(Event::Start(start))
+                    .map_err(|error| error.to_string())?;
+                stack.push(XmlFrame {
+                    name,
+                    has_content: false,
+                    ends_with_cdata: false,
+                });
+            }
+            Event::Empty(start) => {
+                if stack.is_empty() {
+                    root_elements += 1;
+                    if root_elements > 1 {
+                        return Err("el XML tiene más de un elemento raíz".into());
+                    }
+                }
+                flush_xml_text(&mut writer, &mut pending, pending_inline, stack.len(), true)?;
+                writer
+                    .write_event(Event::Empty(start))
+                    .map_err(|error| error.to_string())?;
+                if let Some(parent) = stack.last_mut() {
+                    parent.has_content = true;
+                    parent.ends_with_cdata = false;
                 }
             }
-            XmlToken::Close(name) => {
-                let Some((open_name, raw, children)) = stack.pop() else {
+            Event::End(end) => {
+                let name = xml_name(end.name().as_ref());
+                let Some(frame) = stack.last() else {
                     return Err(format!("etiqueta de cierre </{name}> sin apertura"));
                 };
-                if open_name != name {
+                if frame.name != name {
                     return Err(format!(
-                        "se esperaba </{open_name}> y se encontró </{name}>"
+                        "se esperaba </{}> y se encontró </{name}>",
+                        frame.name
                     ));
                 }
-                let node = XmlNode::Element {
-                    open: raw,
-                    name: open_name,
-                    children,
-                };
-                push_xml_node(&mut stack, &mut roots, node);
+                let had_text = !pending.trim().is_empty();
+                flush_xml_text(
+                    &mut writer,
+                    &mut pending,
+                    pending_inline,
+                    stack.len(),
+                    false,
+                )?;
+                let frame = stack.last().expect("elemento comprobado");
+                if !frame.has_content && !had_text {
+                    // Elemento sin contenido: `<a></a>` en una sola línea.
+                    writer
+                        .write_event(Event::Text(BytesText::new("")))
+                        .map_err(|error| error.to_string())?;
+                } else if frame.ends_with_cdata {
+                    let pad = "  ".repeat(stack.len().saturating_sub(1));
+                    writer
+                        .write_event(Event::Text(BytesText::new(&format!("\n{pad}"))))
+                        .map_err(|error| error.to_string())?;
+                }
+                writer
+                    .write_event(Event::End(BytesEnd::new(name)))
+                    .map_err(|error| error.to_string())?;
+                stack.pop();
+                if let Some(parent) = stack.last_mut() {
+                    parent.has_content = true;
+                    parent.ends_with_cdata = false;
+                }
             }
-            XmlToken::Text(text) => {
-                if text.trim().is_empty() {
+            Event::Text(text) => {
+                let raw = text.into_inner();
+                if stack.is_empty() {
+                    if !raw.trim().is_empty() {
+                        return Err("hay texto fuera del elemento raíz".into());
+                    }
                     continue;
                 }
+                if pending.is_empty() {
+                    pending_inline = !stack.last().expect("pila no vacía").has_content;
+                }
+                if !raw.trim().is_empty() {
+                    stack.last_mut().expect("pila no vacía").ends_with_cdata = false;
+                }
+                pending.push_str(&raw);
+            }
+            Event::GeneralRef(reference) => {
                 if stack.is_empty() {
                     return Err("hay texto fuera del elemento raíz".into());
                 }
-                push_xml_node(&mut stack, &mut roots, XmlNode::Text(text));
+                if pending.is_empty() {
+                    pending_inline = !stack.last().expect("pila no vacía").has_content;
+                }
+                stack.last_mut().expect("pila no vacía").ends_with_cdata = false;
+                pending.push('&');
+                pending.push_str(&reference.into_inner());
+                pending.push(';');
             }
-            XmlToken::Cdata(raw) => {
+            Event::CData(data) => {
                 if stack.is_empty() {
                     return Err("hay CDATA fuera del elemento raíz".into());
                 }
-                push_xml_node(&mut stack, &mut roots, XmlNode::Raw(raw));
+                let had_text = !pending.trim().is_empty();
+                flush_xml_text(&mut writer, &mut pending, pending_inline, stack.len(), true)?;
+                if !had_text {
+                    writer.write_indent().map_err(|error| error.to_string())?;
+                }
+                writer
+                    .write_event(Event::CData(data))
+                    .map_err(|error| error.to_string())?;
+                let frame = stack.last_mut().expect("pila no vacía");
+                frame.has_content = true;
+                frame.ends_with_cdata = true;
             }
-            XmlToken::Comment(raw) | XmlToken::Declaration(raw) | XmlToken::Doctype(raw) => {
-                if let Some((_, _, children)) = stack.last_mut() {
-                    children.push(XmlNode::Raw(raw));
-                } else {
-                    roots.push(XmlNode::Raw(raw));
+            Event::Comment(comment) => {
+                flush_xml_text(&mut writer, &mut pending, pending_inline, stack.len(), true)?;
+                writer
+                    .write_event(Event::Comment(comment))
+                    .map_err(|error| error.to_string())?;
+                if let Some(frame) = stack.last_mut() {
+                    frame.has_content = true;
+                    frame.ends_with_cdata = false;
                 }
             }
+            Event::Decl(decl) => {
+                flush_xml_text(&mut writer, &mut pending, pending_inline, stack.len(), true)?;
+                writer
+                    .write_event(Event::Decl(decl))
+                    .map_err(|error| error.to_string())?;
+            }
+            Event::PI(pi) => {
+                flush_xml_text(&mut writer, &mut pending, pending_inline, stack.len(), true)?;
+                writer
+                    .write_event(Event::PI(pi))
+                    .map_err(|error| error.to_string())?;
+                if let Some(frame) = stack.last_mut() {
+                    frame.has_content = true;
+                    frame.ends_with_cdata = false;
+                }
+            }
+            Event::DocType(doctype) => {
+                flush_xml_text(&mut writer, &mut pending, pending_inline, stack.len(), true)?;
+                writer
+                    .write_event(Event::DocType(doctype))
+                    .map_err(|error| error.to_string())?;
+                if let Some(frame) = stack.last_mut() {
+                    frame.has_content = true;
+                    frame.ends_with_cdata = false;
+                }
+            }
+            Event::Eof => break,
         }
     }
-    if let Some((name, _, _)) = stack.last() {
-        return Err(format!("falta cerrar </{name}>"));
+    if let Some(frame) = stack.last() {
+        return Err(format!("falta cerrar </{}>", frame.name));
     }
     if root_elements == 0 {
         return Err("no hay ningún elemento raíz".into());
     }
-    Ok(roots)
-}
-
-fn format_xml_nodes(nodes: &[XmlNode], depth: usize, out: &mut Vec<String>) {
-    let pad = "  ".repeat(depth);
-    for node in nodes {
-        match node {
-            XmlNode::Raw(raw) => out.push(format!("{pad}{raw}")),
-            XmlNode::Text(text) => {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    out.push(format!("{pad}{trimmed}"));
-                }
-            }
-            XmlNode::Element {
-                open,
-                name,
-                children,
-            } => {
-                if open.ends_with("/>") {
-                    out.push(format!("{pad}{open}"));
-                    continue;
-                }
-                if children.is_empty() {
-                    out.push(format!("{pad}{open}</{name}>"));
-                    continue;
-                }
-                let text_only = children
-                    .iter()
-                    .all(|child| matches!(child, XmlNode::Text(_)));
-                if text_only {
-                    let joined = children
-                        .iter()
-                        .filter_map(|child| match child {
-                            XmlNode::Text(text) => Some(text.trim()),
-                            _ => None,
-                        })
-                        .filter(|text| !text.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    if !joined.contains('\n') {
-                        out.push(format!("{pad}{open}{joined}</{name}>"));
-                    } else {
-                        out.push(format!("{pad}{open}"));
-                        for line in joined
-                            .lines()
-                            .map(str::trim)
-                            .filter(|line| !line.is_empty())
-                        {
-                            out.push(format!("{pad}  {line}"));
-                        }
-                        out.push(format!("{pad}</{name}>"));
-                    }
-                    continue;
-                }
-                out.push(format!("{pad}{open}"));
-                format_xml_nodes(children, depth + 1, out);
-                out.push(format!("{pad}</{name}>"));
-            }
-        }
-    }
+    String::from_utf8(writer.into_inner()).map_err(|error| error.to_string())
 }
 
 fn format_xml(input: &str) -> Result<String, ToolError> {
     if input.trim().is_empty() {
         return Err(ToolError::invalid("el XML está vacío"));
     }
-    let nodes = parse_xml(input)
+    let formatted = format_xml_events(input)
         .map_err(|message| ToolError::invalid(format!("XML no válido: {message}")))?;
-    let mut lines = Vec::new();
-    format_xml_nodes(&nodes, 0, &mut lines);
-    Ok(lines.join("\n"))
+    Ok(formatted)
 }
 
 struct XmlFormat;
@@ -852,20 +801,11 @@ impl Tool for UuidGenerate {
         let uppercase = input.bool("uppercase");
         let mut lines = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            let mut bytes = crate::rng::bytes16();
-            // Versión 4 y variante RFC 4122.
-            bytes[6] = (bytes[6] & 0x0f) | 0x40;
-            bytes[8] = (bytes[8] & 0x3f) | 0x80;
-            let hex = hex_encode(&bytes);
-            let uuid = format!(
-                "{}-{}-{}-{}-{}",
-                &hex[0..8],
-                &hex[8..12],
-                &hex[12..16],
-                &hex[16..20],
-                &hex[20..32]
-            );
-            lines.push(if uppercase { uuid.to_uppercase() } else { uuid });
+            let mut uuid = Uuid::new_v4().hyphenated().to_string();
+            if uppercase {
+                uuid = uuid.to_uppercase();
+            }
+            lines.push(uuid);
         }
         Ok(ToolOutput::text(&lines.join("\n")))
     }
@@ -1191,23 +1131,10 @@ impl Tool for QrGenerate {
     }
 }
 
-/// Patrones Code128 (0..=105 y parada 106) como anchos de barra/espacio alternos.
-const CODE128_PATTERNS: [&str; 107] = [
-    "212222", "222122", "222221", "121223", "121322", "131222", "122213", "122312", "132212",
-    "221213", "221312", "231212", "112232", "122132", "122231", "113222", "123122", "123221",
-    "223211", "221132", "221231", "213212", "223112", "312131", "311222", "321122", "321221",
-    "312212", "322112", "322211", "212123", "212321", "232121", "111323", "131123", "131321",
-    "112313", "132113", "132311", "211313", "231113", "231311", "112133", "112331", "132131",
-    "113123", "113321", "133121", "313121", "211331", "231131", "213113", "213311", "213131",
-    "311123", "311321", "331121", "312113", "312311", "332111", "314111", "221411", "431111",
-    "111224", "111422", "121124", "121421", "141122", "141221", "112214", "112412", "122114",
-    "122411", "142112", "142211", "241211", "221114", "413111", "241112", "134111", "111242",
-    "121142", "121241", "114212", "124112", "124211", "411212", "421112", "421211", "212141",
-    "214121", "412121", "111143", "111341", "131141", "114113", "114311", "411113", "411311",
-    "113141", "114131", "311141", "411131", "211412", "211214", "211232", "2331112",
-];
-
 /// Genera un Code128-B en SVG (juego B: ASCII imprimible de 32 a 126).
+///
+/// La codificación y el checksum salen de `barcoders`; el SVG se compone aquí para conservar
+/// la zona de silencio, las barras agrupadas por anchura y el tamaño del formato anterior.
 fn code128_svg(text: &str) -> Result<String, ToolError> {
     if text.is_empty() {
         return Err(ToolError::invalid("el texto está vacío"));
@@ -1217,33 +1144,31 @@ fn code128_svg(text: &str) -> Result<String, ToolError> {
             "el código de barras Code128 solo admite caracteres ASCII imprimibles (32 a 126)",
         ));
     }
-    let mut values = vec![104usize]; // Start B
-    values.extend(text.bytes().map(|byte| usize::from(byte - 32)));
-    let checksum = values
-        .iter()
-        .enumerate()
-        .map(|(position, value)| position * value)
-        .sum::<usize>()
-        % 103;
-    values.push(checksum);
-    values.push(106); // parada
+    // El prefijo U+0181 indica a barcoders que use el juego B desde el inicio.
+    let barcode = Code128::new(format!("\u{0181}{text}")).map_err(|error| {
+        ToolError::invalid(format!("no se pudo codificar el código de barras: {error}"))
+    })?;
+    let bits = barcode.encode();
 
     let quiet = 10u32;
     let bar_height = 60u32;
     let mut x = quiet;
     let mut rects = String::new();
-    for code in values {
-        let pattern = CODE128_PATTERNS[code];
-        for (index, digit) in pattern.bytes().enumerate() {
-            let width = u32::from(digit - b'0');
-            if index % 2 == 0 {
-                let _ = write!(
-                    rects,
-                    "<rect x=\"{x}\" y=\"0\" width=\"{width}\" height=\"{bar_height}\"/>"
-                );
-            }
-            x += width;
+    let mut index = 0usize;
+    while index < bits.len() {
+        let bit = bits[index];
+        let start = index;
+        while index < bits.len() && bits[index] == bit {
+            index += 1;
         }
+        let width = (index - start) as u32;
+        if bit == 1 {
+            let _ = write!(
+                rects,
+                "<rect x=\"{x}\" y=\"0\" width=\"{width}\" height=\"{bar_height}\"/>"
+            );
+        }
+        x += width;
     }
     let total_width = x + quiet;
     Ok(format!(
@@ -1378,6 +1303,26 @@ mod tests {
     }
 
     #[test]
+    fn yaml_con_claves_reservadas_y_anidado() {
+        let yaml = text_of(
+            &JsonToYaml,
+            ToolInput::new().with(
+                "json",
+                r#"{"n":2,"name":"DUX","yes":"true","items":["uno",2]}"#,
+            ),
+        );
+        // El estilo YAML 1.2 no cita claves como `n`, igual que la salida anterior.
+        assert!(yaml.lines().any(|line| line == "n: 2"), "{yaml}");
+        let roundtrip: Value =
+            serde_json::from_str(&text_of(&YamlToJson, ToolInput::new().with("yaml", &yaml)))
+                .unwrap();
+        assert_eq!(roundtrip["n"], 2);
+        assert_eq!(roundtrip["yes"], "true");
+        assert_eq!(roundtrip["items"][0], "uno");
+        assert_eq!(roundtrip["items"][1], 2);
+    }
+
+    #[test]
     fn json_a_csv_con_union_de_claves_y_escape() {
         let tool = JsonToCsv;
         let out = text_of(
@@ -1447,6 +1392,68 @@ mod tests {
     }
 
     #[test]
+    fn csv_casos_raros_comillas_saltos_y_vacios() {
+        let tool = CsvToJson;
+        // Cabecera con coma entre comillas, campos vacíos y CR como salto de línea.
+        let out = text_of(
+            &tool,
+            ToolInput::new().with(
+                "csv",
+                "\"nombre, completo\",edad,nota\r\"Ana\",30,\"\"\r\"Luis\",,\"x\"\"y\"",
+            ),
+        );
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 2);
+        assert_eq!(parsed[0]["nombre, completo"], "Ana");
+        assert_eq!(parsed[0]["nota"], "");
+        assert_eq!(parsed[1]["edad"], "");
+        assert_eq!(parsed[1]["nota"], "x\"y");
+
+        // Líneas en blanco intermedias y campo entrecomillado que termina en salto.
+        let out = text_of(
+            &tool,
+            ToolInput::new().with("csv", "a,b\n\n1,\"dos\n\"\n\n"),
+        );
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 1);
+        assert_eq!(parsed[0]["b"], "dos\n");
+        assert_eq!(parsed[0]["a"], "1");
+
+        // Cabecera con columna vacía, comilla sin cerrar y solo cabecera.
+        assert!(matches!(
+            run(&tool, ToolInput::new().with("csv", "a,\n1,2")),
+            Err(ToolError::Invalid(_))
+        ));
+        assert!(matches!(
+            run(&tool, ToolInput::new().with("csv", "a,b\n1,\"2")),
+            Err(ToolError::Invalid(_))
+        ));
+        assert!(matches!(
+            run(&tool, ToolInput::new().with("csv", "a,b\n1,2\"3")),
+            Err(ToolError::Invalid(_))
+        ));
+        assert_eq!(text_of(&tool, ToolInput::new().with("csv", "a,b\n")), "[]");
+    }
+
+    #[test]
+    fn json_a_csv_tipos_nulos_y_roundtrip() {
+        let out = text_of(
+            &JsonToCsv,
+            ToolInput::new().with(
+                "json",
+                r#"[{"b":1.5,"a":null,"c":false},{"a":"","c":"con,coma\ny salto"}]"#,
+            ),
+        );
+        assert_eq!(out, "a,b,c\n,1.5,false\n,,\"con,coma\ny salto\"");
+        let roundtrip: Value =
+            serde_json::from_str(&text_of(&CsvToJson, ToolInput::new().with("csv", &out))).unwrap();
+        assert_eq!(roundtrip[0]["a"], "");
+        assert_eq!(roundtrip[0]["b"], "1.5");
+        assert_eq!(roundtrip[0]["c"], "false");
+        assert_eq!(roundtrip[1]["c"], "con,coma\ny salto");
+    }
+
+    #[test]
     fn xml_se_formatea_y_valida() {
         let tool = XmlFormat;
         let out = text_of(
@@ -1481,6 +1488,56 @@ mod tests {
             run(&tool, ToolInput::new().with("xml", "   ")),
             Err(ToolError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn xml_con_cdata_entidades_y_texto_multilinea() {
+        let tool = XmlFormat;
+        let out = text_of(
+            &tool,
+            ToolInput::new().with(
+                "xml",
+                "<root a='1'><!-- c --><x><![CDATA[a < b]]></x><y>uno &amp; dos</y><z> línea1\nlínea2 </z><w>hola <b>mundo</b></w></root>",
+            ),
+        );
+        assert_eq!(
+            out,
+            "<root a='1'>\n  <!-- c -->\n  <x>\n    <![CDATA[a < b]]>\n  </x>\n  <y>uno &amp; dos</y>\n  <z>\n    línea1\n    línea2\n  </z>\n  <w>\n    hola\n    <b>mundo</b>\n  </w>\n</root>"
+        );
+        assert_eq!(
+            text_of(&tool, ToolInput::new().with("xml", "<a>texto</a>")),
+            "<a>texto</a>"
+        );
+        assert_eq!(
+            text_of(&tool, ToolInput::new().with("xml", "<a></a>")),
+            "<a></a>"
+        );
+        assert_eq!(
+            text_of(
+                &tool,
+                ToolInput::new().with(
+                    "xml",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><r><n/></r>"
+                )
+            ),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<r>\n  <n/>\n</r>"
+        );
+        for invalid in [
+            "<a>texto</a> fuera",
+            "</a>",
+            "<a><![CDATA[sin cerrar</a>",
+            "<a><b></a></b>",
+            "<a>texto",
+            "<>",
+        ] {
+            assert!(
+                matches!(
+                    run(&tool, ToolInput::new().with("xml", invalid)),
+                    Err(ToolError::Invalid(_))
+                ),
+                "debía fallar: {invalid}"
+            );
+        }
     }
 
     #[test]
@@ -1667,6 +1724,9 @@ mod tests {
         assert!(svg.ends_with("</svg>"));
         // Inicio + 8 datos + control + parada = 11 símbolos: 10*3 barras + 4 de la parada.
         assert_eq!(svg.matches("<rect x=").count(), 34);
+        // 123 módulos de código + 10 de margen a cada lado.
+        assert!(svg.contains("viewBox=\"0 0 143 60\""), "{svg}");
+        assert!(svg.contains("width=\"286\" height=\"120\""), "{svg}");
         let other = text_of(&tool, ToolInput::new().with("text", "DUX-2027"));
         assert_ne!(svg, other);
         assert!(matches!(

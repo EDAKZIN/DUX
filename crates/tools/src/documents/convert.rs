@@ -4,6 +4,7 @@ use dux_contracts::tool::{
     FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput, ToolRunContext,
 };
 use dux_core::i18n::t;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use super::docxutil::{self, DocxParagraph};
 use super::pdfutil::{
@@ -576,94 +577,57 @@ impl Tool for TxtToPdf {
 
 struct MarkdownToPdf;
 
-#[derive(Clone, Copy)]
-struct InlineBase {
+/// Estilos inline activos mientras se recorre el Markdown.
+#[derive(Default)]
+struct MarkdownInline {
     bold: bool,
     italic: bool,
-    size: f32,
-    color: (u8, u8, u8),
 }
 
-fn flush_inline(
-    buffer: &mut String,
-    spans: &mut Vec<Span>,
-    base: InlineBase,
-    bold: bool,
-    italic: bool,
-    mono: bool,
-) {
-    if buffer.is_empty() {
+fn push_span(spans: &mut Vec<Span>, text: &str, style: Style) {
+    if text.is_empty() {
         return;
     }
-    let style = if mono {
-        Style {
-            kind: FontKind::Mono,
-            size: (base.size * 0.9).max(6.0),
-            color: base.color,
-        }
-    } else {
-        Style {
-            kind: FontKind::from_style(base.bold ^ bold, base.italic ^ italic),
-            size: base.size,
-            color: base.color,
-        }
-    };
-    let piece = std::mem::take(buffer);
     if let Some(last) = spans.last_mut()
         && last.style == style
     {
-        last.text.push_str(&piece);
+        last.text.push_str(text);
     } else {
-        spans.push(Span::new(piece, style));
+        spans.push(Span::new(text, style));
     }
 }
 
-/// Subconjunto de Markdown en línea: `**negrita**`, `*cursiva*` y `` `código` ``.
-fn parse_inline(text: &str, base: InlineBase) -> Vec<Span> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut spans: Vec<Span> = Vec::new();
-    let mut buffer = String::new();
-    let mut bold = false;
-    let mut italic = false;
-    let mut mono = false;
-    let mut index = 0;
-    while index < chars.len() {
-        let ch = chars[index];
-        if mono {
-            if ch == '`' {
-                mono = false;
-                flush_inline(&mut buffer, &mut spans, base, bold, italic, mono);
-            } else {
-                buffer.push(ch);
-            }
-            index += 1;
-            continue;
+/// Estilo de un fragmento según el bloque (título, cita o párrafo), el énfasis inline,
+/// el código en línea y si forma parte de un enlace.
+fn markdown_style(
+    inline: &MarkdownInline,
+    heading: Option<usize>,
+    quote: bool,
+    mono: bool,
+    link: bool,
+) -> Style {
+    let (size, color, bold, italic) = if let Some(level) = heading {
+        (heading_size(level), (17, 24, 39), true, false)
+    } else if quote {
+        (10.5, (95, 99, 108), false, true)
+    } else {
+        (11.0, (30, 30, 30), false, false)
+    };
+    // Los enlaces se distinguen en azul; el código conserva el color del bloque.
+    let color = if link { (37, 99, 235) } else { color };
+    if mono {
+        Style {
+            kind: FontKind::Mono,
+            size: (size * 0.9).max(6.0),
+            color,
         }
-        match ch {
-            '`' => {
-                flush_inline(&mut buffer, &mut spans, base, bold, italic, mono);
-                mono = true;
-                index += 1;
-            }
-            '*' => {
-                if index + 1 < chars.len() && chars[index + 1] == '*' {
-                    flush_inline(&mut buffer, &mut spans, base, bold, italic, mono);
-                    bold = !bold;
-                    index += 2;
-                } else {
-                    flush_inline(&mut buffer, &mut spans, base, bold, italic, mono);
-                    italic = !italic;
-                    index += 1;
-                }
-            }
-            _ => {
-                buffer.push(ch);
-                index += 1;
-            }
+    } else {
+        Style {
+            kind: FontKind::from_style(bold || inline.bold, italic || inline.italic),
+            size,
+            color,
         }
     }
-    flush_inline(&mut buffer, &mut spans, base, bold, italic, mono);
-    spans
 }
 
 fn heading_size(level: usize) -> f32 {
@@ -676,154 +640,203 @@ fn heading_size(level: usize) -> f32 {
     }
 }
 
-fn is_rule(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.len() >= 3
-        && (trimmed.chars().all(|ch| ch == '-')
-            || trimmed.chars().all(|ch| ch == '*')
-            || trimmed.chars().all(|ch| ch == '_'))
-}
-
-fn ordered_marker(line: &str) -> Option<(String, &str)> {
-    let (digits, rest) = line.split_once('.')?;
-    if digits.is_empty() || !digits.chars().all(|ch| ch.is_ascii_digit()) {
-        return None;
+/// Vuelca los spans pendientes como un bloque; los ítems de lista llevan su marcador y sangría.
+fn flush_markdown_spans(
+    flow: &mut FlowWriter,
+    spans: &mut Vec<Span>,
+    item_marker: &mut Option<String>,
+    list_depth: usize,
+    quote_depth: usize,
+    space_after: Option<f32>,
+) {
+    let indent = if list_depth > 0 {
+        18.0 * list_depth as f32
+    } else if quote_depth > 0 {
+        16.0 * quote_depth as f32
+    } else {
+        0.0
+    };
+    let default_space = if list_depth > 0 {
+        4.0
+    } else if quote_depth > 0 {
+        6.0
+    } else {
+        7.0
+    };
+    let space_after = space_after.unwrap_or(default_space);
+    if let Some(marker) = item_marker.take() {
+        let mut with_marker = vec![Span::new(marker, Style::regular(11.0, (80, 80, 80)))];
+        with_marker.append(spans);
+        flow.draw_spans(&with_marker, indent, 0.0, space_after);
+    } else if !spans.is_empty() {
+        flow.draw_spans(spans, indent, 0.0, space_after);
     }
-    let rest = rest.strip_prefix(' ')?;
-    Some((format!("{digits}."), rest))
+    spans.clear();
 }
 
-fn flush_markdown_paragraph(flow: &mut FlowWriter, paragraph: &mut Vec<String>) {
-    if paragraph.is_empty() {
-        return;
-    }
-    let joined = paragraph.join(" ");
-    paragraph.clear();
-    let spans = parse_inline(
-        &joined,
-        InlineBase {
-            bold: false,
-            italic: false,
-            size: 11.0,
-            color: (30, 30, 30),
-        },
-    );
-    flow.draw_spans(&spans, 0.0, 0.0, 7.0);
-}
-
+/// Renderiza Markdown con `pulldown-cmark` alimentando el `FlowWriter` existente.
 fn render_markdown(text: &str) -> FlowWriter {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
     let mut flow = FlowWriter::new();
-    let mut paragraph: Vec<String> = Vec::new();
-    let mut index = 0usize;
-    while index < lines.len() {
-        let raw = lines[index];
-        let trimmed = raw.trim();
-        if trimmed.starts_with("```") {
-            flush_markdown_paragraph(&mut flow, &mut paragraph);
-            index += 1;
-            let mut code_lines: Vec<&str> = Vec::new();
-            while index < lines.len() && !lines[index].trim().starts_with("```") {
-                code_lines.push(lines[index]);
-                index += 1;
+    let mut inline = MarkdownInline::default();
+    let mut spans: Vec<Span> = Vec::new();
+    let mut heading: Option<usize> = None;
+    let mut quote_depth = 0usize;
+    // Pila de listas: `Some(n)` guarda el siguiente número de una lista ordenada.
+    let mut lists: Vec<Option<u64>> = Vec::new();
+    let mut item_marker: Option<String> = None;
+    let mut code_block = false;
+    // Etiqueta y URL del enlace o imagen en curso.
+    let mut link: Option<(String, String)> = None;
+
+    let parser = Parser::new_ext(
+        text,
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
+    );
+    for event in parser {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                heading = Some(level as usize);
+                let size = heading_size(level as usize);
+                flow.ensure(size * 2.2);
+                flow.y += 6.0;
             }
-            if index < lines.len() {
-                index += 1;
+            Event::End(TagEnd::Heading(_)) => {
+                flush_markdown_spans(
+                    &mut flow,
+                    &mut spans,
+                    &mut item_marker,
+                    lists.len(),
+                    quote_depth,
+                    Some(8.0),
+                );
+                heading = None;
             }
-            for code_line in code_lines {
-                flow.draw_mono_line(code_line, 14.0, 9.5, (45, 50, 60), Some((243, 244, 246)));
+            Event::End(TagEnd::Paragraph) => {
+                flush_markdown_spans(
+                    &mut flow,
+                    &mut spans,
+                    &mut item_marker,
+                    lists.len(),
+                    quote_depth,
+                    None,
+                );
             }
-            flow.blank(6.0);
-            continue;
+            Event::Start(Tag::BlockQuote(_)) => quote_depth += 1,
+            Event::End(TagEnd::BlockQuote(_)) => {
+                quote_depth = quote_depth.saturating_sub(1);
+            }
+            Event::Start(Tag::CodeBlock(_)) => code_block = true,
+            Event::End(TagEnd::CodeBlock) => {
+                code_block = false;
+                flow.blank(6.0);
+            }
+            Event::Start(Tag::List(start)) => lists.push(start),
+            Event::End(TagEnd::List(_)) => {
+                lists.pop();
+            }
+            Event::Start(Tag::Item) => {
+                item_marker = Some(match lists.last_mut() {
+                    Some(Some(next)) => {
+                        let marker = format!("{next}.");
+                        *next += 1;
+                        marker
+                    }
+                    _ => "•".to_string(),
+                });
+            }
+            Event::End(TagEnd::Item) => {
+                // Las listas compactas no envuelven el texto en un párrafo; se vuelca aquí.
+                flush_markdown_spans(
+                    &mut flow,
+                    &mut spans,
+                    &mut item_marker,
+                    lists.len(),
+                    quote_depth,
+                    None,
+                );
+            }
+            Event::Start(Tag::Emphasis) => inline.italic = true,
+            Event::End(TagEnd::Emphasis) => inline.italic = false,
+            Event::Start(Tag::Strong) => inline.bold = true,
+            Event::End(TagEnd::Strong) => inline.bold = false,
+            Event::Start(Tag::Link { dest_url, .. })
+            | Event::Start(Tag::Image { dest_url, .. }) => {
+                link = Some((String::new(), dest_url.to_string()));
+            }
+            Event::End(TagEnd::Link) | Event::End(TagEnd::Image) => {
+                if let Some((label, url)) = link.take() {
+                    let label = label.trim();
+                    if !url.is_empty() && label != url {
+                        let suffix = if label.is_empty() {
+                            url.clone()
+                        } else {
+                            format!(" ({url})")
+                        };
+                        let style = markdown_style(&inline, heading, quote_depth > 0, false, false);
+                        push_span(&mut spans, &suffix, style);
+                    }
+                }
+            }
+            Event::Text(text) => {
+                if code_block {
+                    let body = text.strip_suffix('\n').unwrap_or(&text);
+                    for line in body.split('\n') {
+                        flow.draw_mono_line(line, 14.0, 9.5, (45, 50, 60), Some((243, 244, 246)));
+                    }
+                } else {
+                    let style =
+                        markdown_style(&inline, heading, quote_depth > 0, false, link.is_some());
+                    push_span(&mut spans, &text, style);
+                    if let Some((label, _)) = link.as_mut() {
+                        label.push_str(&text);
+                    }
+                }
+            }
+            Event::Code(text) => {
+                let style = markdown_style(&inline, heading, quote_depth > 0, true, false);
+                push_span(&mut spans, &text, style);
+                if let Some((label, _)) = link.as_mut() {
+                    label.push_str(&text);
+                }
+            }
+            Event::SoftBreak => {
+                let style =
+                    markdown_style(&inline, heading, quote_depth > 0, false, link.is_some());
+                push_span(&mut spans, " ", style);
+                if let Some((label, _)) = link.as_mut() {
+                    label.push(' ');
+                }
+            }
+            Event::HardBreak => {
+                flush_markdown_spans(
+                    &mut flow,
+                    &mut spans,
+                    &mut item_marker,
+                    lists.len(),
+                    quote_depth,
+                    Some(0.0),
+                );
+            }
+            Event::Rule => flow.rule(),
+            Event::Html(html) | Event::InlineHtml(html) => {
+                let style = markdown_style(&inline, heading, quote_depth > 0, false, false);
+                push_span(&mut spans, &html, style);
+            }
+            Event::TaskListMarker(checked) => {
+                let style = Style::regular(11.0, (80, 80, 80));
+                push_span(&mut spans, if checked { "[x] " } else { "[ ] " }, style);
+            }
+            _ => {}
         }
-        if trimmed.is_empty() {
-            flush_markdown_paragraph(&mut flow, &mut paragraph);
-            index += 1;
-            continue;
-        }
-        let hashes = trimmed.chars().take_while(|&ch| ch == '#').count();
-        if (1..=6).contains(&hashes) && trimmed.chars().nth(hashes) == Some(' ') {
-            flush_markdown_paragraph(&mut flow, &mut paragraph);
-            let heading_text = trimmed[hashes..].trim();
-            let size = heading_size(hashes);
-            let spans = parse_inline(
-                heading_text,
-                InlineBase {
-                    bold: true,
-                    italic: false,
-                    size,
-                    color: (17, 24, 39),
-                },
-            );
-            flow.ensure(size * 2.2);
-            flow.y += 6.0;
-            flow.draw_spans(&spans, 0.0, 0.0, 8.0);
-            index += 1;
-            continue;
-        }
-        if is_rule(trimmed) {
-            flush_markdown_paragraph(&mut flow, &mut paragraph);
-            flow.rule();
-            index += 1;
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix('>') {
-            flush_markdown_paragraph(&mut flow, &mut paragraph);
-            let quote = rest.trim();
-            let spans = parse_inline(
-                quote,
-                InlineBase {
-                    bold: false,
-                    italic: true,
-                    size: 10.5,
-                    color: (95, 99, 108),
-                },
-            );
-            flow.draw_spans(&spans, 16.0, 0.0, 6.0);
-            index += 1;
-            continue;
-        }
-        if let Some(rest) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-            .or_else(|| trimmed.strip_prefix("+ "))
-        {
-            flush_markdown_paragraph(&mut flow, &mut paragraph);
-            let mut spans = vec![Span::new("•", Style::regular(11.0, (80, 80, 80)))];
-            spans.extend(parse_inline(
-                rest.trim(),
-                InlineBase {
-                    bold: false,
-                    italic: false,
-                    size: 11.0,
-                    color: (30, 30, 30),
-                },
-            ));
-            flow.draw_spans(&spans, 18.0, 0.0, 4.0);
-            index += 1;
-            continue;
-        }
-        if let Some((marker, rest)) = ordered_marker(trimmed) {
-            flush_markdown_paragraph(&mut flow, &mut paragraph);
-            let mut spans = vec![Span::new(marker, Style::regular(11.0, (80, 80, 80)))];
-            spans.extend(parse_inline(
-                rest.trim(),
-                InlineBase {
-                    bold: false,
-                    italic: false,
-                    size: 11.0,
-                    color: (30, 30, 30),
-                },
-            ));
-            flow.draw_spans(&spans, 18.0, 0.0, 4.0);
-            index += 1;
-            continue;
-        }
-        paragraph.push(trimmed.to_string());
-        index += 1;
     }
-    flush_markdown_paragraph(&mut flow, &mut paragraph);
+    flush_markdown_spans(
+        &mut flow,
+        &mut spans,
+        &mut item_marker,
+        lists.len(),
+        quote_depth,
+        None,
+    );
     flow
 }
 

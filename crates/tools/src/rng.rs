@@ -67,20 +67,6 @@ impl Rng {
             (self.next_u64() % limit as u64) as usize
         }
     }
-
-    pub fn fill_bytes(&mut self, out: &mut [u8]) {
-        for chunk in out.chunks_mut(8) {
-            let bytes = self.next_u64().to_le_bytes();
-            chunk.copy_from_slice(&bytes[..chunk.len()]);
-        }
-    }
-}
-
-/// 16 bytes aleatorios para UUID v4.
-pub fn bytes16() -> [u8; 16] {
-    let mut buffer = [0u8; 16];
-    Rng::seeded().fill_bytes(&mut buffer);
-    buffer
 }
 
 #[cfg(test)]
@@ -98,9 +84,6 @@ mod tests {
             assert!(a.below(5) < 5);
         }
         assert_eq!(a.below(0), 0);
-        let mut bytes = [0u8; 16];
-        a.fill_bytes(&mut bytes);
-        assert!(bytes.iter().any(|byte| *byte != 0));
     }
 
     #[test]

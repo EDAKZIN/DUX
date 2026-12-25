@@ -1,9 +1,10 @@
 //! Backend HLS: descarga de playlist maestra o de medios, segmentos a un archivo temporal y
 //! remux a MP4 con el sidecar `ffmpeg` propio.
 //!
-//! Limitaciones documentadas: no se soportan listas cifradas con AES-128 ni `EXT-X-BYTERANGE`;
-//! solo se admite un `EXT-X-MAP` (init fMP4) por lista.
+//! Las listas se interpretan con `m3u8-rs`. Limitaciones del motor: no se soportan listas
+//! cifradas con AES-128 ni `EXT-X-BYTERANGE`; solo se admite un `EXT-X-MAP` (init fMP4) por lista.
 
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use dux_contracts::download::{
 };
 use dux_contracts::task::Progress;
 use dux_core::process::{self, CommandSpec, ProcessError};
+use m3u8_rs::{KeyMethod, Playlist};
 use ureq::ResponseExt;
 
 use super::{
@@ -52,152 +54,139 @@ pub struct MediaPlaylist {
     pub total_duration_secs: f64,
 }
 
-/// Atributos `CLAVE=VALOR` de una etiqueta HLS (`#EXT-X-...:A=1,B="dos,tres"`).
-fn parse_attributes(raw: &str) -> Vec<(String, String)> {
-    let mut attrs = Vec::new();
-    let mut rest = raw.trim();
-    while !rest.is_empty() {
-        let Some((key, after_key)) = rest.split_once('=') else {
-            break;
-        };
-        let key = key
-            .trim()
-            .trim_start_matches(',')
-            .trim()
-            .to_ascii_uppercase();
-        let after_key = after_key.trim_start();
-        let (value, remaining) = if let Some(quoted) = after_key.strip_prefix('"') {
-            match quoted.find('"') {
-                Some(end) => (&quoted[..end], &quoted[end + 1..]),
-                None => (quoted, ""),
-            }
-        } else {
-            match after_key.find(',') {
-                Some(end) => (&after_key[..end], &after_key[end..]),
-                None => (after_key, ""),
-            }
-        };
-        attrs.push((key, value.trim().to_string()));
-        rest = remaining.trim_start_matches(',').trim_start();
-    }
-    attrs
-}
-
-fn attr_value<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    attrs
-        .iter()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value.as_str())
-}
-
 /// Indica si el texto es una playlist maestra (contiene `#EXT-X-STREAM-INF`).
 pub fn is_master_playlist(text: &str) -> bool {
-    text.lines()
-        .any(|line| line.trim().starts_with("#EXT-X-STREAM-INF"))
+    m3u8_rs::is_master_playlist(text.as_bytes())
 }
 
-/// Parsea una playlist maestra y devuelve sus variantes con URLs absolutas.
+/// Parsea una playlist maestra con `m3u8-rs` y devuelve sus variantes con URLs absolutas.
 pub fn parse_master_playlist(text: &str, base_url: &str) -> Vec<StreamVariant> {
-    let lines: Vec<&str> = text.lines().collect();
+    let Ok(Playlist::MasterPlaylist(master)) = m3u8_rs::parse_playlist_res(text.as_bytes()) else {
+        return Vec::new();
+    };
     let mut variants = Vec::new();
-    let mut index = 0;
-    while index < lines.len() {
-        let line = lines[index].trim();
-        if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
-            let attrs = parse_attributes(rest);
-            let bandwidth = attr_value(&attrs, "BANDWIDTH").and_then(|v| v.parse::<u64>().ok());
-            let (width, height) = attr_value(&attrs, "RESOLUTION")
-                .and_then(|v| v.split_once('x'))
-                .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
-                .map(|(w, h): (u32, u32)| (Some(w), Some(h)))
-                .unwrap_or((None, None));
-            let name = attr_value(&attrs, "NAME").map(str::to_string);
-            // La URI de la variante es la siguiente línea no vacía que no sea comentario.
-            index += 1;
-            while index < lines.len() {
-                let candidate = lines[index].trim();
-                if candidate.is_empty() || candidate.starts_with('#') {
-                    index += 1;
-                    continue;
-                }
-                if let Some(url) = resolve_url(base_url, candidate) {
-                    variants.push(StreamVariant {
-                        url,
-                        bandwidth,
-                        width,
-                        height,
-                        name,
-                    });
-                }
-                break;
-            }
+    for variant in master.variants {
+        if variant.is_i_frame {
+            continue;
         }
-        index += 1;
+        let Some(url) = resolve_url(base_url, &variant.uri) else {
+            continue;
+        };
+        let name = variant
+            .other_attributes
+            .as_ref()
+            .and_then(|attrs| attrs.get("NAME"))
+            .map(|name| name.as_str().to_string());
+        let (width, height) = match variant.resolution {
+            Some(resolution) => (
+                u32::try_from(resolution.width).ok(),
+                u32::try_from(resolution.height).ok(),
+            ),
+            None => (None, None),
+        };
+        variants.push(StreamVariant {
+            url,
+            bandwidth: (variant.bandwidth > 0).then_some(variant.bandwidth),
+            width,
+            height,
+            name,
+        });
     }
     variants
 }
 
-/// Parsea una playlist de medios. Falla con un error legible si usa cifrado o rangos no soportados.
+/// `m3u8-rs` 6.0.1 rechaza `#EXT-X-KEY:METHOD=NONE` sin IV; esas líneas no cifran nada y se omiten.
+fn strip_none_keys(text: &str) -> Cow<'_, str> {
+    let is_none_key = |line: &str| {
+        line.trim()
+            .strip_prefix("#EXT-X-KEY:")
+            .is_some_and(|attrs| {
+                attrs
+                    .split(',')
+                    .any(|attr| attr.trim().eq_ignore_ascii_case("METHOD=NONE"))
+            })
+    };
+    if !text.lines().any(is_none_key) {
+        return Cow::Borrowed(text);
+    }
+    let mut cleaned = String::with_capacity(text.len());
+    for line in text.lines() {
+        if is_none_key(line) {
+            continue;
+        }
+        cleaned.push_str(line);
+        cleaned.push('\n');
+    }
+    Cow::Owned(cleaned)
+}
+
+/// Parsea una playlist de medios con `m3u8-rs`. Falla con un error legible si usa cifrado o rangos no soportados.
 pub fn parse_media_playlist(text: &str, base_url: &str) -> Result<MediaPlaylist, DownloadError> {
+    let cleaned = strip_none_keys(text);
+    let playlist = m3u8_rs::parse_playlist_res(cleaned.as_bytes())
+        .map_err(|_| DownloadError::new("la lista HLS no es válida"))?;
+    let Playlist::MediaPlaylist(media) = playlist else {
+        return Err(DownloadError::new("la lista HLS no es una lista de medios"));
+    };
+    if media.segments.is_empty() {
+        return Err(DownloadError::new(
+            "la lista HLS no contiene segmentos descargables",
+        ));
+    }
     let mut segments = Vec::new();
     let mut init: Option<String> = None;
     let mut total_duration_secs = 0.0f64;
-    let mut pending_duration: Option<f64> = None;
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
+    // `m3u8-rs` reinicia la clave y el mapa en cada segmento; se propagan como manda HLS.
+    let mut current_key: Option<m3u8_rs::Key> = None;
+    let mut current_map: Option<String> = None;
+    for segment in &media.segments {
+        if let Some(key) = &segment.key {
+            current_key = Some(key.clone());
         }
-        if let Some(rest) = line.strip_prefix("#EXTINF:") {
-            let value = rest.split(',').next().unwrap_or("").trim();
-            pending_duration = value.parse::<f64>().ok();
-            continue;
+        if let Some(key) = &current_key
+            && !matches!(&key.method, KeyMethod::None)
+            && !matches!(&key.method, KeyMethod::Other(name) if name.eq_ignore_ascii_case("NONE"))
+        {
+            return Err(DownloadError::new(format!(
+                "HLS cifrado ({}) no soportado: esta lista requiere AES-128 o DRM",
+                key.method
+            )));
         }
-        if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
-            let attrs = parse_attributes(rest);
-            let method = attr_value(&attrs, "METHOD").unwrap_or("NONE");
-            if !method.eq_ignore_ascii_case("NONE") {
-                return Err(DownloadError::new(format!(
-                    "HLS cifrado ({method}) no soportado: esta lista requiere AES-128 o DRM"
-                )));
+        if let Some(map) = &segment.map {
+            if map.byte_range.is_some() {
+                return Err(DownloadError::new(
+                    "HLS con EXT-X-BYTERANGE no soportado por el motor",
+                ));
             }
-            continue;
+            current_map = Some(map.uri.clone());
         }
-        if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
-            let attrs = parse_attributes(rest);
-            if let Some(uri) = attr_value(&attrs, "URI")
-                && let Some(resolved) = resolve_url(base_url, uri)
-            {
-                match &init {
-                    Some(existing) if existing != &resolved => {
-                        return Err(DownloadError::new(
-                            "HLS con varios EXT-X-MAP no soportado por el motor",
-                        ));
-                    }
-                    _ => init = Some(resolved),
+        if let Some(uri) = &current_map
+            && let Some(resolved) = resolve_url(base_url, uri)
+        {
+            match &init {
+                Some(existing) if existing != &resolved => {
+                    return Err(DownloadError::new(
+                        "HLS con varios EXT-X-MAP no soportado por el motor",
+                    ));
                 }
+                _ => init = Some(resolved),
             }
-            continue;
         }
-        if line.starts_with("#EXT-X-BYTERANGE") {
+        if segment.byte_range.is_some() {
             return Err(DownloadError::new(
                 "HLS con EXT-X-BYTERANGE no soportado por el motor",
             ));
         }
-        if line.starts_with('#') {
-            continue;
+        if let Some(url) = resolve_url(base_url, &segment.uri) {
+            let duration = f64::from(segment.duration).max(0.0);
+            total_duration_secs += duration;
+            segments.push(MediaSegment {
+                url,
+                // `m3u8-rs` guarda la duración como f32; se redondea a milisegundos.
+                duration_ms: Some((duration * 1000.0).round() as u64),
+            });
         }
-        if let Some(url) = resolve_url(base_url, line) {
-            let duration_ms = pending_duration.map(|secs| (secs.max(0.0) * 1000.0) as u64);
-            if let Some(secs) = pending_duration {
-                total_duration_secs += secs.max(0.0);
-            }
-            segments.push(MediaSegment { url, duration_ms });
-        }
-        pending_duration = None;
     }
-
     if segments.is_empty() {
         return Err(DownloadError::new(
             "la lista HLS no contiene segmentos descargables",
@@ -799,6 +788,41 @@ https://otro.test/seg2.ts
 
         let two_maps = "#EXTM3U\n#EXT-X-MAP:URI=\"a.mp4\"\n#EXTINF:2,\na.ts\n#EXT-X-MAP:URI=\"b.mp4\"\n#EXTINF:2,\nb.ts\n";
         assert!(parse_media_playlist(two_maps, "https://x.test/a.m3u8").is_err());
+    }
+
+    #[test]
+    fn propaga_mapa_y_clave_por_todos_los_segmentos() {
+        // Un solo EXT-X-MAP se propaga a los segmentos siguientes.
+        let con_mapa = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg0.m4s\n#EXTINF:4.0,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+        let playlist = parse_media_playlist(con_mapa, "https://x.test/a.m3u8").unwrap();
+        assert_eq!(playlist.segments.len(), 2);
+        assert_eq!(playlist.init.as_deref(), Some("https://x.test/init.mp4"));
+
+        // La clave AES-128 sigue activa en el segundo segmento aunque no se repita la etiqueta.
+        let cifrada = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-KEY:METHOD=AES-128,URI=\"clave.key\"\n#EXTINF:4.0,\nseg0.ts\n#EXTINF:4.0,\nseg1.ts\n";
+        let error = parse_media_playlist(cifrada, "https://x.test/a.m3u8").unwrap_err();
+        assert!(error.to_string().contains("AES-128"), "{error}");
+
+        // BYTERANGE dentro de EXT-X-MAP (atributo) tampoco se admite.
+        let mapa_rango =
+            "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"100@0\"\n#EXTINF:4.0,\nseg0.m4s\n";
+        assert!(parse_media_playlist(mapa_rango, "https://x.test/a.m3u8").is_err());
+
+        // Lista de medios inválida y lista maestra pasada como de medios.
+        assert!(parse_media_playlist("no es una lista", "https://x.test/a.m3u8").is_err());
+        assert!(parse_media_playlist(MASTER, "https://x.test/a.m3u8").is_err());
+    }
+
+    #[test]
+    fn ignora_variantes_i_frame_y_lee_nombres() {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,NAME=\"720p\"\n720/index.m3u8\n#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=100000,URI=\"iframe.m3u8\"\n";
+        let variants = parse_master_playlist(master, "https://x.test/master.m3u8");
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0].name.as_deref(), Some("720p"));
+        assert_eq!(variants[0].width, Some(1280));
+        assert_eq!(variants[0].height, Some(720));
+        assert_eq!(variants[0].bandwidth, Some(1_000_000));
+        assert_eq!(variants[0].url, "https://x.test/720/index.m3u8");
     }
 
     #[test]

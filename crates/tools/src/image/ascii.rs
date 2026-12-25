@@ -111,7 +111,7 @@ pub(crate) fn to_ascii(
     let rows = ((f64::from(columns) * f64::from(source_height) / f64::from(source_width)) * 0.5)
         .round()
         .clamp(1.0, f64::from(MAX_ROWS)) as u32;
-    let resized = image::imageops::resize(image, columns, rows, FilterType::Triangle);
+    let resized = super::resize_rgba(image, columns, rows, FilterType::Triangle);
     let last_index = (charset.len() - 1) as f32;
     let mut lines = Vec::with_capacity(rows as usize);
     for y in 0..rows {
@@ -149,12 +149,12 @@ pub(crate) fn to_ascii(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::test_util::{TempDir, path_text, rgba_png, run, solid_png};
+    use crate::image::test_util::{path_text, rgba_png, run, solid_png, temp_dir};
 
     #[test]
     fn ascii_blanco_y_negro_respeta_proporcion_e_inversion() {
-        let dir = TempDir::new("ascii");
-        let png = dir.join("mitades.png");
+        let dir = temp_dir("ascii");
+        let png = dir.path().join("mitades.png");
         let mut pixels = Vec::new();
         for _y in 0..40u32 {
             for x in 0..40u32 {
@@ -222,8 +222,8 @@ mod tests {
 
     #[test]
     fn ascii_con_color_ansi_y_errores() {
-        let dir = TempDir::new("ascii-color");
-        let red = dir.join("rojo.png");
+        let dir = temp_dir("ascii-color");
+        let red = dir.path().join("rojo.png");
         solid_png(&red, 20, 20, [255, 0, 0, 255]);
         let out = run(
             &ToAscii,
@@ -267,14 +267,14 @@ mod tests {
             ToolInput::new()
                 .with("file", path_text(&red))
                 .with("charset", "bloques"),
-            ToolInput::new().with("file", path_text(&dir.join("no.png"))),
+            ToolInput::new().with("file", path_text(&dir.path().join("no.png"))),
         ] {
             assert!(
                 matches!(run(&ToAscii, input), Err(ToolError::Invalid(_))),
                 "debía fallar"
             );
         }
-        let fake = dir.join("falso.png");
+        let fake = dir.path().join("falso.png");
         std::fs::write(&fake, b"texto").unwrap();
         assert!(matches!(
             run(&ToAscii, ToolInput::new().with("file", path_text(&fake))),

@@ -262,39 +262,13 @@ fn paint_selection(hdc: HDC, screen: &FrozenScreen, drag: QrDrag) {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::path::Path;
 
     use image::{GenericImageView, Luma, Rgb, RgbImage};
 
     use super::*;
     use crate::SimpleContext;
-
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(1);
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path =
-                std::env::temp_dir().join(format!("dux-qr-{}-{id}-{name}", std::process::id()));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-
-        fn join(&self, name: &str) -> PathBuf {
-            self.path.join(name)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
+    use crate::temp_dir;
 
     fn path_text(path: &Path) -> String {
         path.to_string_lossy().into_owned()
@@ -346,8 +320,8 @@ mod tests {
 
     #[test]
     fn decodifica_qr_desde_archivo_png() {
-        let dir = TempDir::new("archivo");
-        let png = dir.join("qr.png");
+        let dir = temp_dir("archivo");
+        let png = dir.path().join("qr.png");
         save_qr_png(&png, "https://dux.local/hola?x=1", 8, 4);
         let output = run_file(&png).unwrap();
         assert_eq!(output.text.as_deref(), Some("https://dux.local/hola?x=1"));
@@ -356,13 +330,13 @@ mod tests {
 
     #[test]
     fn decodifica_qr_rotado_y_pequeno() {
-        let dir = TempDir::new("rotado");
-        let png = dir.join("qr.png");
+        let dir = temp_dir("rotado");
+        let png = dir.path().join("qr.png");
         let content = "DUX lector QR 123";
         save_qr_png(&png, content, 8, 4);
 
         // Rotado 90 grados: debe leerse igual (se prueba la imagen tal cual y rotaciones).
-        let rotated = dir.join("rotado.png");
+        let rotated = dir.path().join("rotado.png");
         image::open(&png)
             .unwrap()
             .rotate90()
@@ -379,16 +353,16 @@ mod tests {
             .unwrap()
             .resize_exact(110, 110, FilterType::Triangle);
         assert_eq!(decode_qr(&small), vec![content.to_string()]);
-        let small_png = dir.join("pequeno.png");
+        let small_png = dir.path().join("pequeno.png");
         small.save(&small_png).unwrap();
         assert_eq!(run_file(&small_png).unwrap().text.as_deref(), Some(content));
     }
 
     #[test]
     fn decodifica_varios_qr_en_la_misma_imagen() {
-        let dir = TempDir::new("varios");
-        let first = dir.join("uno.png");
-        let second = dir.join("dos.png");
+        let dir = temp_dir("varios");
+        let first = dir.path().join("uno.png");
+        let second = dir.path().join("dos.png");
         save_qr_png(&first, "PRIMERO", 6, 4);
         save_qr_png(&second, "SEGUNDO", 6, 4);
         let first_image = image::open(&first).unwrap();
@@ -402,7 +376,7 @@ mod tests {
             i64::from(width) + 30,
             10i64,
         );
-        let combined = dir.join("combinado.png");
+        let combined = dir.path().join("combinado.png");
         DynamicImage::ImageRgb8(canvas).save(&combined).unwrap();
         let output = run_file(&combined).unwrap();
         let text = output.text.unwrap();
@@ -414,8 +388,8 @@ mod tests {
 
     #[test]
     fn imagen_sin_qr_y_archivos_invalidos() {
-        let dir = TempDir::new("errores");
-        let plain = dir.join("degradado.png");
+        let dir = temp_dir("errores");
+        let plain = dir.path().join("degradado.png");
         let mut image = RgbImage::new(160, 120);
         for (x, y, pixel) in image.enumerate_pixels_mut() {
             *pixel = Rgb([(x * 255 / 160) as u8, (y * 255 / 120) as u8, 128]);
@@ -425,10 +399,10 @@ mod tests {
         let result = run_file(&plain);
         assert!(matches!(result, Err(ToolError::Failed(_))), "{result:?}");
 
-        let missing = run_file(&dir.join("no-existe.png"));
+        let missing = run_file(&dir.path().join("no-existe.png"));
         assert!(matches!(missing, Err(ToolError::Invalid(_))));
 
-        let text_file = dir.join("texto.png");
+        let text_file = dir.path().join("texto.png");
         fs::write(&text_file, b"no soy una imagen").unwrap();
         let invalid = run_file(&text_file);
         assert!(matches!(invalid, Err(ToolError::Invalid(_))));

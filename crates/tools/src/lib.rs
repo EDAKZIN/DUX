@@ -18,6 +18,15 @@ mod rng;
 pub use context::{LocalContext, ProgressEvent, SimpleContext};
 pub use registry::ToolRegistry;
 
+/// Carpeta temporal aislada para pruebas, limpiada por `tempfile` al soltarla.
+#[cfg(test)]
+pub(crate) fn temp_dir(name: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("dux-{name}-"))
+        .tempdir()
+        .unwrap()
+}
+
 /// Nomenclatura aceptada para las claves de pista (`hint`) y placeholder de un campo: la
 /// clásica `tools.<id>.field.<campo>.<sufijo>` o la nueva de UX `tools.<id>.<sufijo>.<campo>`
 /// (documentada en `I18N_NEW_UX.md`).

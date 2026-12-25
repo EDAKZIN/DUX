@@ -592,7 +592,7 @@ fn remove_background_color(
 mod tests {
     use super::*;
     use crate::image::test_util::{
-        TempDir, gradient_png, load_rgba, path_text, rgba_png, run, solid_png,
+        gradient_png, load_rgba, path_text, rgba_png, run, solid_png, temp_dir,
     };
     use std::fs;
 
@@ -602,8 +602,8 @@ mod tests {
 
     #[test]
     fn rotar_90_180_y_270() {
-        let dir = TempDir::new("rotate");
-        let png = dir.join("foto.png");
+        let dir = temp_dir("rotate");
+        let png = dir.path().join("foto.png");
         // 2x3: píxeles con el índice en el canal R.
         let mut pixels = Vec::new();
         for value in 0..6u8 {
@@ -612,8 +612,8 @@ mod tests {
         rgba_png(&png, 2, 3, &pixels); // filas: [0,1], [2,3], [4,5]
 
         let r90 = run(&Rotate, tool_input(&png).with("angle", "90")).unwrap();
-        assert_eq!(r90.files, vec![dir.join("foto-rotado.png")]);
-        let image = load_rgba(&dir.join("foto-rotado.png"));
+        assert_eq!(r90.files, vec![dir.path().join("foto-rotado.png")]);
+        let image = load_rgba(&dir.path().join("foto-rotado.png"));
         assert_eq!((image.width(), image.height()), (3, 2));
         // rotate90 (horario): la primera columna original pasa a la última fila invertida.
         let reds: Vec<u8> = image.pixels().map(|pixel| pixel[0]).collect();
@@ -623,11 +623,11 @@ mod tests {
             &Rotate,
             tool_input(&png)
                 .with("angle", "180")
-                .with("output", path_text(&dir.join("r180.png"))),
+                .with("output", path_text(&dir.path().join("r180.png"))),
         )
         .unwrap();
-        assert_eq!(r180.files, vec![dir.join("r180.png")]);
-        let image = load_rgba(&dir.join("r180.png"));
+        assert_eq!(r180.files, vec![dir.path().join("r180.png")]);
+        let image = load_rgba(&dir.path().join("r180.png"));
         let reds: Vec<u8> = image.pixels().map(|pixel| pixel[0]).collect();
         assert_eq!(reds, vec![5, 4, 3, 2, 1, 0]);
 
@@ -635,11 +635,11 @@ mod tests {
             &Rotate,
             tool_input(&png)
                 .with("angle", "270")
-                .with("output", path_text(&dir.join("r270.png"))),
+                .with("output", path_text(&dir.path().join("r270.png"))),
         )
         .unwrap();
         assert_eq!(r270.files.len(), 1);
-        let image = load_rgba(&dir.join("r270.png"));
+        let image = load_rgba(&dir.path().join("r270.png"));
         assert_eq!((image.width(), image.height()), (3, 2));
         let reds: Vec<u8> = image.pixels().map(|pixel| pixel[0]).collect();
         assert_eq!(reds, vec![1, 3, 5, 0, 2, 4]);
@@ -649,15 +649,15 @@ mod tests {
             Err(ToolError::Invalid(_))
         ));
         assert!(matches!(
-            run(&Rotate, tool_input(&dir.join("no.png"))),
+            run(&Rotate, tool_input(&dir.path().join("no.png"))),
             Err(ToolError::Invalid(_))
         ));
     }
 
     #[test]
     fn voltear_horizontal_vertical_y_ambos() {
-        let dir = TempDir::new("flip");
-        let png = dir.join("foto.png");
+        let dir = temp_dir("flip");
+        let png = dir.path().join("foto.png");
         let pixels = vec![
             [1, 0, 0, 255],
             [2, 0, 0, 255],
@@ -667,8 +667,8 @@ mod tests {
         rgba_png(&png, 2, 2, &pixels);
 
         let horizontal = run(&Flip, tool_input(&png)).unwrap();
-        assert_eq!(horizontal.files, vec![dir.join("foto-volteado.png")]);
-        let reds: Vec<u8> = load_rgba(&dir.join("foto-volteado.png"))
+        assert_eq!(horizontal.files, vec![dir.path().join("foto-volteado.png")]);
+        let reds: Vec<u8> = load_rgba(&dir.path().join("foto-volteado.png"))
             .pixels()
             .map(|pixel| pixel[0])
             .collect();
@@ -678,10 +678,10 @@ mod tests {
             &Flip,
             tool_input(&png)
                 .with("direction", "vertical")
-                .with("output", path_text(&dir.join("v.png"))),
+                .with("output", path_text(&dir.path().join("v.png"))),
         )
         .unwrap();
-        let reds: Vec<u8> = load_rgba(&dir.join("v.png"))
+        let reds: Vec<u8> = load_rgba(&dir.path().join("v.png"))
             .pixels()
             .map(|pixel| pixel[0])
             .collect();
@@ -691,10 +691,10 @@ mod tests {
             &Flip,
             tool_input(&png)
                 .with("direction", "both")
-                .with("output", path_text(&dir.join("b.png"))),
+                .with("output", path_text(&dir.path().join("b.png"))),
         )
         .unwrap();
-        let reds: Vec<u8> = load_rgba(&dir.join("b.png"))
+        let reds: Vec<u8> = load_rgba(&dir.path().join("b.png"))
             .pixels()
             .map(|pixel| pixel[0])
             .collect();
@@ -705,15 +705,15 @@ mod tests {
             Err(ToolError::Invalid(_))
         ));
         assert!(matches!(
-            run(&Flip, tool_input(&dir.join("no.png"))),
+            run(&Flip, tool_input(&dir.path().join("no.png"))),
             Err(ToolError::Invalid(_))
         ));
     }
 
     #[test]
     fn marca_de_agua_con_color_posicion_y_opacidad() {
-        let dir = TempDir::new("watermark");
-        let png = dir.join("foto.png");
+        let dir = temp_dir("watermark");
+        let png = dir.path().join("foto.png");
         solid_png(&png, 160, 100, [255, 255, 255, 255]);
 
         let result = run(
@@ -726,7 +726,7 @@ mod tests {
                 .with("color", "#FF0000"),
         )
         .unwrap();
-        let out = dir.join("foto-marca.png");
+        let out = dir.path().join("foto-marca.png");
         assert_eq!(result.files, vec![out.clone()]);
         let marked = load_rgba(&out);
         assert_eq!((marked.width(), marked.height()), (160, 100));
@@ -745,10 +745,10 @@ mod tests {
             tool_input(&png)
                 .with("text", "DUX")
                 .with("opacity", "0")
-                .with("output", path_text(&dir.join("invisible.png"))),
+                .with("output", path_text(&dir.path().join("invisible.png"))),
         )
         .unwrap();
-        let invisible = load_rgba(&dir.join("invisible.png"));
+        let invisible = load_rgba(&dir.path().join("invisible.png"));
         assert!(
             invisible
                 .pixels()
@@ -764,10 +764,10 @@ mod tests {
                 .with("size", "20")
                 .with("opacity", "100")
                 .with("color", "#0000FF")
-                .with("output", path_text(&dir.join("arriba.png"))),
+                .with("output", path_text(&dir.path().join("arriba.png"))),
         )
         .unwrap();
-        let top_left = load_rgba(&dir.join("arriba.png"));
+        let top_left = load_rgba(&dir.path().join("arriba.png"));
         let painted = top_left
             .enumerate_pixels()
             .filter(|(x, y, pixel)| *x < 80 && *y < 50 && pixel[2] > 200 && pixel[0] < 90)
@@ -795,7 +795,7 @@ mod tests {
         assert!(matches!(
             run(
                 &Watermark,
-                tool_input(&dir.join("no.png")).with("text", "DUX")
+                tool_input(&dir.path().join("no.png")).with("text", "DUX")
             ),
             Err(ToolError::Invalid(_))
         ));
@@ -803,8 +803,8 @@ mod tests {
 
     #[test]
     fn eliminar_fondo_por_color_detectado() {
-        let dir = TempDir::new("bg");
-        let png = dir.join("foto.png");
+        let dir = temp_dir("bg");
+        let png = dir.path().join("foto.png");
         let (width, height) = (40u32, 40u32);
         let mut pixels = Vec::new();
         for y in 0..height {
@@ -826,7 +826,7 @@ mod tests {
                 .with("feather", "false"),
         )
         .unwrap();
-        let out = dir.join("foto-sin-fondo.png");
+        let out = dir.path().join("foto-sin-fondo.png");
         assert_eq!(result.files, vec![out.clone()]);
         let image = load_rgba(&out);
         assert_eq!(image.get_pixel(0, 0).0, [255, 255, 255, 0]);
@@ -839,8 +839,8 @@ mod tests {
 
     #[test]
     fn eliminar_fondo_con_color_elegido_y_suavizado() {
-        let dir = TempDir::new("bg-extra");
-        let png = dir.join("fondo.png");
+        let dir = temp_dir("bg-extra");
+        let png = dir.path().join("fondo.png");
         let (width, height) = (20u32, 20u32);
         let mut pixels = Vec::new();
         for y in 0..height {
@@ -868,7 +868,7 @@ mod tests {
                 .with("feather", "false"),
         )
         .unwrap();
-        let out = dir.join("fondo-sin-fondo.png");
+        let out = dir.path().join("fondo-sin-fondo.png");
         assert_eq!(result.files, vec![out.clone()]);
         let image = load_rgba(&out);
         assert_eq!(image.get_pixel(10, 10).0[3], 0);
@@ -883,14 +883,14 @@ mod tests {
                 .with("color", "#FFFFFF")
                 .with("tolerance", "10")
                 .with("feather", "true")
-                .with("output", path_text(&dir.join("suave.png"))),
+                .with("output", path_text(&dir.path().join("suave.png"))),
         )
         .unwrap();
-        let soft = load_rgba(&dir.join("suave.png")).get_pixel(10, 10).0[3];
+        let soft = load_rgba(&dir.path().join("suave.png")).get_pixel(10, 10).0[3];
         assert!(soft > 0 && soft < 255, "alfa suavizado: {soft}");
 
         // Detección automática con fondo ligeramente teñido en el borde.
-        let teñida = dir.join("tenida.png");
+        let teñida = dir.path().join("tenida.png");
         let mut pixels = Vec::new();
         for y in 0..12u32 {
             for x in 0..12u32 {
@@ -918,8 +918,8 @@ mod tests {
             tool_input(&png).with("tolerance", "101"),
             tool_input(&png).with("tolerance", "-1"),
             tool_input(&png).with("color", "verde"),
-            tool_input(&png).with("output", path_text(&dir.join("salida.jpg"))),
-            tool_input(&dir.join("no-existe.png")),
+            tool_input(&png).with("output", path_text(&dir.path().join("salida.jpg"))),
+            tool_input(&dir.path().join("no-existe.png")),
         ] {
             assert!(
                 matches!(run(&RemoveBackground, input), Err(ToolError::Invalid(_))),
@@ -928,16 +928,16 @@ mod tests {
         }
 
         // Gradiente PNG válido como entrada para comprobar el formato de salida forzado.
-        let grad = dir.join("grad.png");
+        let grad = dir.path().join("grad.png");
         gradient_png(&grad, 8, 8);
         let salida = run(
             &RemoveBackground,
             tool_input(&grad)
                 .with("tolerance", "0")
-                .with("output", path_text(&dir.join("forzado"))),
+                .with("output", path_text(&dir.path().join("forzado"))),
         )
         .unwrap();
-        assert_eq!(salida.files, vec![dir.join("forzado.png")]);
+        assert_eq!(salida.files, vec![dir.path().join("forzado.png")]);
         assert!(fs::metadata(&salida.files[0]).is_ok());
     }
 }

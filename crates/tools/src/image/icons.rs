@@ -34,7 +34,7 @@ fn write_folder(folder: &Path) -> Result<(), ToolError> {
 
 /// PNG cuadrado redimensionado con alta calidad.
 fn square_png(square: &RgbaImage, size: u32) -> Result<Vec<u8>, ToolError> {
-    let resized = image::imageops::resize(square, size, size, FilterType::Lanczos3);
+    let resized = super::resize_rgba(square, size, size, FilterType::Lanczos3);
     encode_image(&DynamicImage::ImageRgba8(resized), ImgFormat::Png, 85)
 }
 
@@ -157,7 +157,7 @@ impl Tool for AppIcons {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::test_util::{TempDir, gradient_png, path_text, run, save_png};
+    use crate::image::test_util::{gradient_png, path_text, run, save_png, temp_dir};
     use std::io::BufReader;
 
     fn names(files: &[std::path::PathBuf]) -> Vec<String> {
@@ -169,10 +169,10 @@ mod tests {
 
     #[test]
     fn favicon_genera_ico_y_png() {
-        let dir = TempDir::new("favicon");
-        let source = dir.join("origen.png");
+        let dir = temp_dir("favicon");
+        let source = dir.path().join("origen.png");
         gradient_png(&source, 64, 32);
-        let out = dir.join("web");
+        let out = dir.path().join("web");
         let result = run(
             &Favicon,
             ToolInput::new()
@@ -205,7 +205,7 @@ mod tests {
         assert!(text.contains("favicon-48x48.png"));
 
         // Sin carpeta de salida: junto a la imagen de origen.
-        let sub = dir.join("sub");
+        let sub = dir.path().join("sub");
         fs::create_dir_all(&sub).unwrap();
         let local = sub.join("local.png");
         gradient_png(&local, 20, 20);
@@ -216,11 +216,11 @@ mod tests {
         assert!(matches!(
             run(
                 &Favicon,
-                ToolInput::new().with("file", path_text(&dir.join("no.png")))
+                ToolInput::new().with("file", path_text(&dir.path().join("no.png")))
             ),
             Err(ToolError::Invalid(_))
         ));
-        let falso = dir.join("falso.png");
+        let falso = dir.path().join("falso.png");
         fs::write(&falso, b"no imagen").unwrap();
         assert!(matches!(
             run(&Favicon, ToolInput::new().with("file", path_text(&falso))),
@@ -230,10 +230,10 @@ mod tests {
 
     #[test]
     fn iconos_de_aplicacion_generan_png_y_app_ico() {
-        let dir = TempDir::new("app-icons");
-        let source = dir.join("marca.png");
+        let dir = temp_dir("app-icons");
+        let source = dir.path().join("marca.png");
         gradient_png(&source, 300, 200);
-        let out = dir.join("iconos");
+        let out = dir.path().join("iconos");
         let result = run(
             &AppIcons,
             ToolInput::new()
@@ -274,13 +274,13 @@ mod tests {
         assert!(result.text.unwrap().contains("app.ico"));
 
         // Una imagen cuadrada pequeña no debe fallar.
-        let small = dir.join("pequena.png");
+        let small = dir.path().join("pequena.png");
         save_png(&DynamicImage::ImageRgb8(image::RgbImage::new(8, 8)), &small);
         let result = run(
             &AppIcons,
             ToolInput::new()
                 .with("file", path_text(&small))
-                .with("output_folder", path_text(&dir.join("mini"))),
+                .with("output_folder", path_text(&dir.path().join("mini"))),
         )
         .unwrap();
         assert_eq!(result.files.len(), 8);
@@ -288,7 +288,7 @@ mod tests {
         assert!(matches!(
             run(
                 &AppIcons,
-                ToolInput::new().with("file", path_text(&dir.join("no.png")))
+                ToolInput::new().with("file", path_text(&dir.path().join("no.png")))
             ),
             Err(ToolError::Invalid(_))
         ));

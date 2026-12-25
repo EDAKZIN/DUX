@@ -199,7 +199,7 @@ fn parse_ico_sizes(raw: &str) -> Result<Vec<u32>, ToolError> {
 pub(crate) fn build_ico(square: &RgbaImage, sizes: &[u32]) -> Result<Vec<u8>, ToolError> {
     let mut icon_dir = ico::IconDir::new(ico::ResourceType::Icon);
     for &size in sizes {
-        let resized = image::imageops::resize(square, size, size, FilterType::Lanczos3);
+        let resized = super::resize_rgba(square, size, size, FilterType::Lanczos3);
         let icon_image = ico::IconImage::from_rgba_data(size, size, resized.into_raw());
         let entry = ico::IconDirEntry::encode(&icon_image).map_err(|error| {
             ToolError::failed(format!(
@@ -698,7 +698,7 @@ fn extract_image(
 mod tests {
     use super::*;
     use crate::image::test_util::{
-        TempDir, gradient_jpeg, gradient_png, load_rgba, path_text, rgba_png, run, save_jpeg,
+        gradient_jpeg, gradient_png, load_rgba, path_text, rgba_png, run, save_jpeg, temp_dir,
     };
     use image::GenericImageView;
     use std::io::BufReader;
@@ -711,12 +711,12 @@ mod tests {
 
     #[test]
     fn svg_a_png_con_tamano_fondo_y_errores() {
-        let dir = TempDir::new("svg");
-        let svg = dir.join("logo.svg");
+        let dir = temp_dir("svg");
+        let svg = dir.path().join("logo.svg");
         fs::write(&svg, MINIMAL_SVG).unwrap();
 
         let result = run(&SvgToPng, tool_input(&svg)).unwrap();
-        let out = dir.join("logo.png");
+        let out = dir.path().join("logo.png");
         assert_eq!(result.files, vec![out.clone()]);
         let image = load_rgba(&out);
         assert_eq!((image.width(), image.height()), (20, 10));
@@ -732,14 +732,14 @@ mod tests {
             &SvgToPng,
             tool_input(&svg)
                 .with("height", "5")
-                .with("output", path_text(&dir.join("alto.png"))),
+                .with("output", path_text(&dir.path().join("alto.png"))),
         )
         .unwrap();
-        let image = load_rgba(&dir.join("alto.png"));
+        let image = load_rgba(&dir.path().join("alto.png"));
         assert_eq!((image.width(), image.height()), (10, 5));
 
         // Fondo transparente y fondo de color con un SVG con zona vacía.
-        let hueco = dir.join("hueco.svg");
+        let hueco = dir.path().join("hueco.svg");
         fs::write(
             &hueco,
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="10" height="10" fill="#ff0000"/></svg>"##,
@@ -762,7 +762,7 @@ mod tests {
         assert_eq!((image.width(), image.height()), (10, 10));
         assert_eq!(image.get_pixel(8, 8).0, [0, 0, 255, 255]);
 
-        let bad_svg = dir.join("malo.svg");
+        let bad_svg = dir.path().join("malo.svg");
         fs::write(&bad_svg, "<svg><rect").unwrap();
         assert!(matches!(
             run(&SvgToPng, tool_input(&bad_svg)),
@@ -772,7 +772,7 @@ mod tests {
             tool_input(&svg).with("width", "0"),
             tool_input(&svg).with("height", "-5"),
             tool_input(&svg).with("background", "azul"),
-            tool_input(&dir.join("no.svg")),
+            tool_input(&dir.path().join("no.svg")),
         ] {
             assert!(
                 matches!(run(&SvgToPng, input), Err(ToolError::Invalid(_))),
@@ -783,12 +783,12 @@ mod tests {
 
     #[test]
     fn png_a_ico_con_tamanos_personalizados() {
-        let dir = TempDir::new("ico");
-        let png = dir.join("logo.png");
+        let dir = temp_dir("ico");
+        let png = dir.path().join("logo.png");
         gradient_png(&png, 64, 48);
 
         let result = run(&PngToIco, tool_input(&png)).unwrap();
-        let out = dir.join("logo.ico");
+        let out = dir.path().join("logo.ico");
         assert_eq!(result.files, vec![out.clone()]);
         let icon = ico::IconDir::read(BufReader::new(fs::File::open(&out).unwrap())).unwrap();
         let sizes: Vec<u32> = icon.entries().iter().map(|entry| entry.width()).collect();
@@ -811,7 +811,7 @@ mod tests {
             tool_input(&png).with("sizes", "257"),
             tool_input(&png).with("sizes", "16,abc"),
             tool_input(&png).with("sizes", " , "),
-            tool_input(&dir.join("no.png")),
+            tool_input(&dir.path().join("no.png")),
         ] {
             assert!(
                 matches!(run(&PngToIco, input), Err(ToolError::Invalid(_))),
@@ -822,9 +822,9 @@ mod tests {
 
     #[test]
     fn imagenes_a_pdf_y_extraer_de_vuelta() {
-        let dir = TempDir::new("pdf");
-        let png = dir.join("primera.png");
-        let jpg = dir.join("segunda.jpg");
+        let dir = temp_dir("pdf");
+        let png = dir.path().join("primera.png");
+        let jpg = dir.path().join("segunda.jpg");
         let mut pixels = Vec::new();
         for y in 0..30u32 {
             for x in 0..40u32 {
@@ -834,7 +834,7 @@ mod tests {
         rgba_png(&png, 40, 30, &pixels);
         gradient_jpeg(&jpg, 20, 10, 85);
 
-        let pdf = dir.join("album.pdf");
+        let pdf = dir.path().join("album.pdf");
         let list = format!("{}\n{}", path_text(&png), path_text(&jpg));
         let result = run(
             &ToPdf,
@@ -885,7 +885,7 @@ mod tests {
         assert!(filters.iter().any(|name| name == b"DCTDecode"));
 
         // Extraer imágenes del PDF generado.
-        let extraidas = dir.join("extraidas");
+        let extraidas = dir.path().join("extraidas");
         let output = run(
             &PdfExtract,
             tool_input(&pdf).with("output_folder", path_text(&extraidas)),
@@ -916,11 +916,11 @@ mod tests {
         assert!(text.contains(&format!("{}: 0", t("tools.image.pdf_extract.out.omitted"))));
 
         // Extracción por defecto: junto al PDF.
-        let salida_defecto = dir.join("salida.pdf");
+        let salida_defecto = dir.path().join("salida.pdf");
         fs::copy(&pdf, &salida_defecto).unwrap();
         let _ = fs::remove_file(&pdf);
         let default_output = run(&PdfExtract, tool_input(&salida_defecto)).unwrap();
-        assert_eq!(default_output.folder, Some(dir.path.clone()));
+        assert_eq!(default_output.folder, Some(dir.path().to_path_buf()));
         assert_eq!(default_output.files.len(), 2);
         for path in default_output.files {
             let _ = fs::remove_file(path);
@@ -929,8 +929,8 @@ mod tests {
 
     #[test]
     fn imagenes_a_pdf_por_carpeta_y_errores() {
-        let dir = TempDir::new("pdf-folder");
-        let folder = dir.join("fotos");
+        let dir = temp_dir("pdf-folder");
+        let folder = dir.path().join("fotos");
         fs::create_dir_all(&folder).unwrap();
         gradient_png(&folder.join("b.png"), 8, 8);
         gradient_png(&folder.join("a.png"), 12, 6);
@@ -952,7 +952,7 @@ mod tests {
 
         let bad = folder.join("malo.png");
         fs::write(&bad, b"no es imagen").unwrap();
-        let empty = dir.join("vacia");
+        let empty = dir.path().join("vacia");
         fs::create_dir_all(&empty).unwrap();
         for input in [
             ToolInput::new(),
@@ -960,7 +960,7 @@ mod tests {
                 .with("files", path_text(&single))
                 .with("folder", path_text(&folder)),
             ToolInput::new().with("folder", path_text(&empty)),
-            ToolInput::new().with("folder", path_text(&dir.join("no-existe"))),
+            ToolInput::new().with("folder", path_text(&dir.path().join("no-existe"))),
             ToolInput::new().with("files", path_text(&folder.join("no.png"))),
             ToolInput::new().with("files", path_text(&bad)),
             ToolInput::new()
@@ -976,7 +976,7 @@ mod tests {
 
     #[test]
     fn pdf_extract_omite_formatos_no_admitidos_y_valida_entrada() {
-        let dir = TempDir::new("pdf-raro");
+        let dir = temp_dir("pdf-raro");
         // PDF mínimo con una imagen JPX (no admitida) y una imagen RGB sin comprimir.
         let mut doc = Document::with_version("1.5");
         let pages_id = doc.new_object_id();
@@ -1016,10 +1016,10 @@ mod tests {
         doc.objects.insert(pages_id, Object::Dictionary(pages));
         let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
         doc.trailer.set("Root", catalog_id);
-        let weird = dir.join("raro.pdf");
+        let weird = dir.path().join("raro.pdf");
         doc.save(&weird).unwrap();
 
-        let out_dir = dir.join("fuera");
+        let out_dir = dir.path().join("fuera");
         let result = run(
             &PdfExtract,
             tool_input(&weird).with("output_folder", path_text(&out_dir)),
@@ -1036,7 +1036,7 @@ mod tests {
         assert!(text.contains(&format!("{}: 1", t("tools.image.pdf_extract.out.omitted"))));
 
         // PDF sin imágenes: cero extraídas.
-        let vacio = dir.join("vacio.pdf");
+        let vacio = dir.path().join("vacio.pdf");
         let mut doc = Document::with_version("1.5");
         let pages_id = doc.new_object_id();
         let page_id = doc.add_object(dictionary! {
@@ -1055,7 +1055,7 @@ mod tests {
         doc.save(&vacio).unwrap();
         let result = run(
             &PdfExtract,
-            tool_input(&vacio).with("output_folder", path_text(&dir.join("vacio-out"))),
+            tool_input(&vacio).with("output_folder", path_text(&dir.path().join("vacio-out"))),
         )
         .unwrap();
         assert!(result.files.is_empty());
@@ -1064,18 +1064,18 @@ mod tests {
             t("tools.image.pdf_extract.out.extracted")
         )));
 
-        let no_pdf = dir.join("texto.pdf");
+        let no_pdf = dir.path().join("texto.pdf");
         fs::write(&no_pdf, b"no soy un pdf").unwrap();
         assert!(matches!(
             run(&PdfExtract, tool_input(&no_pdf)),
             Err(ToolError::Invalid(_))
         ));
         assert!(matches!(
-            run(&PdfExtract, tool_input(&dir.join("no.pdf"))),
+            run(&PdfExtract, tool_input(&dir.path().join("no.pdf"))),
             Err(ToolError::Invalid(_))
         ));
         // Un JPEG no es un PDF.
-        let jpg = dir.join("imagen.jpg");
+        let jpg = dir.path().join("imagen.jpg");
         save_jpeg(
             &DynamicImage::ImageRgb8(image::RgbImage::new(4, 4)),
             &jpg,

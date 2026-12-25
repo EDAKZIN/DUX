@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use dux_contracts::tool::{
     Category, Choice, FileFilter, Tool, ToolDescriptor, ToolError, ToolInput,
 };
+use fast_image_resize::{FilterType as ResampleFilter, ResizeAlg, ResizeOptions, Resizer};
 use image::codecs::bmp::BmpEncoder;
 use image::codecs::gif::GifEncoder;
 use image::codecs::jpeg::JpegEncoder;
@@ -576,6 +577,49 @@ pub(crate) fn encode_image(
     outcome.map_err(|error| ToolError::failed(format!("no se pudo codificar la imagen: {error}")))
 }
 
+/// Traduce el filtro de `image` al algoritmo equivalente de `fast_image_resize`.
+fn resample_alg(filter: FilterType) -> ResizeAlg {
+    match filter {
+        FilterType::Nearest => ResizeAlg::Nearest,
+        FilterType::Triangle => ResizeAlg::Convolution(ResampleFilter::Bilinear),
+        FilterType::CatmullRom => ResizeAlg::Convolution(ResampleFilter::CatmullRom),
+        FilterType::Gaussian => ResizeAlg::Convolution(ResampleFilter::Gaussian),
+        FilterType::Lanczos3 => ResizeAlg::Convolution(ResampleFilter::Lanczos3),
+    }
+}
+
+/// Redimensiona con `fast_image_resize` (SIMD) conservando el tipo de color de la imagen.
+pub(crate) fn resize_image(
+    image: &DynamicImage,
+    width: u32,
+    height: u32,
+    filter: FilterType,
+) -> DynamicImage {
+    let mut resized = DynamicImage::new(width, height, image.color());
+    let options = ResizeOptions::new().resize_alg(resample_alg(filter));
+    if Resizer::new().resize(image, &mut resized, &options).is_ok() {
+        resized
+    } else {
+        image.resize_exact(width, height, filter)
+    }
+}
+
+/// Igual que `resize_image` para imágenes RGBA (iconos, ASCII y lotes).
+pub(crate) fn resize_rgba(
+    image: &image::RgbaImage,
+    width: u32,
+    height: u32,
+    filter: FilterType,
+) -> image::RgbaImage {
+    let mut resized = image::RgbaImage::new(width, height);
+    let options = ResizeOptions::new().resize_alg(resample_alg(filter));
+    if Resizer::new().resize(image, &mut resized, &options).is_ok() {
+        resized
+    } else {
+        image::imageops::resize(image, width, height, filter)
+    }
+}
+
 /// Recorte cuadrado centrado en RGBA (para iconos).
 pub(crate) fn center_square(image: &DynamicImage) -> image::RgbaImage {
     let width = image.width();
@@ -733,40 +777,16 @@ pub(crate) fn resize_filter(input: &ToolInput) -> Result<FilterType, ToolError> 
 
 #[cfg(test)]
 pub(crate) mod test_util {
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::path::Path;
 
     use dux_contracts::tool::{ToolError, ToolInput, ToolOutput};
     use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 
     use crate::SimpleContext;
 
-    static NEXT_DIR: AtomicUsize = AtomicUsize::new(1);
-
-    /// Carpeta temporal única por test, borrada al soltar.
-    pub struct TempDir {
-        pub path: PathBuf,
-    }
-
-    impl TempDir {
-        pub fn new(name: &str) -> Self {
-            let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-            let path =
-                std::env::temp_dir().join(format!("dux-image-{}-{id}-{name}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-
-        pub fn join(&self, name: &str) -> PathBuf {
-            self.path.join(name)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
+    /// Carpeta temporal única por test, gestionada por `tempfile`.
+    pub fn temp_dir(name: &str) -> tempfile::TempDir {
+        crate::temp_dir(&format!("image-{name}"))
     }
 
     pub fn path_text(path: &Path) -> String {
@@ -1029,41 +1049,46 @@ mod tests {
 
     #[test]
     fn decodificacion_detecta_el_formato_real() {
-        let dir = test_util::TempDir::new("deteccion");
-        let png = dir.join("falsa.jpg");
+        let dir = test_util::temp_dir("deteccion");
+        let png = dir.path().join("falsa.jpg");
         test_util::gradient_png(&png, 8, 6);
         let (bytes, image, format) = load_image_file(&png).unwrap();
         assert!(!bytes.is_empty());
         assert_eq!(format, ImgFormat::Png);
         assert_eq!((image.width(), image.height()), (8, 6));
 
-        let texto = dir.join("texto.png");
+        let texto = dir.path().join("texto.png");
         std::fs::write(&texto, b"no soy una imagen").unwrap();
         assert!(matches!(
             load_image_file(&texto),
             Err(ToolError::Invalid(_))
         ));
         assert!(matches!(
-            load_image_file(&dir.join("inexistente.png")),
+            load_image_file(&dir.path().join("inexistente.png")),
             Err(ToolError::Invalid(_))
         ));
     }
 
     #[test]
     fn resolucion_de_salida_con_y_sin_conflicto() {
-        let dir = test_util::TempDir::new("salida");
-        let input = dir.join("foto.png");
+        let dir = test_util::temp_dir("salida");
+        let input = dir.path().join("foto.png");
         std::fs::write(&input, b"x").unwrap();
         // Cambio de extensión: no hay conflicto.
         let converted = resolve_output(&input, "", "jpg", "-convertido").unwrap();
-        assert_eq!(converted, dir.join("foto.jpg"));
+        assert_eq!(converted, dir.path().join("foto.jpg"));
         // Mismo formato: se añade sufijo.
         let same = resolve_output(&input, "", "png", "-recortado").unwrap();
-        assert_eq!(same, dir.join("foto-recortado.png"));
+        assert_eq!(same, dir.path().join("foto-recortado.png"));
         // Ruta explícita sin extensión: se añade.
-        let explicit =
-            resolve_output(&input, &dir.join("salida").to_string_lossy(), "png", "-x").unwrap();
-        assert_eq!(explicit, dir.join("salida.png"));
+        let explicit = resolve_output(
+            &input,
+            &dir.path().join("salida").to_string_lossy(),
+            "png",
+            "-x",
+        )
+        .unwrap();
+        assert_eq!(explicit, dir.path().join("salida.png"));
         // Ruta explícita igual a la entrada: error.
         assert!(matches!(
             resolve_output(&input, &input.to_string_lossy(), "png", "-x"),

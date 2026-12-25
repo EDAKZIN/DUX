@@ -298,7 +298,7 @@ impl Tool for Resize {
             (None, None) => unreachable!("ya se comprobó que falta al menos una dimensión"),
         };
         let filter = resize_filter(input)?;
-        let resized = image.resize_exact(new_width, new_height, filter);
+        let resized = super::resize_image(&image, new_width, new_height, filter);
         let target_format = output_format(format, input.text("output"));
         let bytes = encode_image(&resized, target_format, REENCODE_QUALITY)?;
         let output = resolve_output(
@@ -556,7 +556,7 @@ mod tests {
     use super::*;
     use crate::SimpleContext;
     use crate::image::test_util::{
-        TempDir, gradient_jpeg, gradient_png, load_rgba, path_text, rgba_png, run,
+        gradient_jpeg, gradient_png, load_rgba, path_text, rgba_png, run, temp_dir,
     };
     use dux_contracts::tool::Tool;
     use image::GenericImageView;
@@ -567,8 +567,8 @@ mod tests {
 
     #[test]
     fn convertir_a_jpg_webp_gif_y_png() {
-        let dir = TempDir::new("convert");
-        let png = dir.join("foto.png");
+        let dir = temp_dir("convert");
+        let png = dir.path().join("foto.png");
         gradient_png(&png, 40, 30);
 
         let result = run(
@@ -576,7 +576,7 @@ mod tests {
             tool_input(&png).with("format", "jpg").with("quality", "80"),
         )
         .unwrap();
-        let jpg = dir.join("foto.jpg");
+        let jpg = dir.path().join("foto.jpg");
         assert_eq!(result.files, vec![jpg.clone()]);
         let decoded = image::open(&jpg).unwrap();
         assert_eq!(decoded.dimensions(), (40, 30));
@@ -588,7 +588,7 @@ mod tests {
                 .with("quality", "70"),
         )
         .unwrap();
-        let webp = dir.join("foto.webp");
+        let webp = dir.path().join("foto.webp");
         assert_eq!(result.files, vec![webp.clone()]);
         let bytes = fs::read(&webp).unwrap();
         assert_eq!(&bytes[0..4], b"RIFF");
@@ -596,27 +596,27 @@ mod tests {
         assert_eq!(image::open(&webp).unwrap().dimensions(), (40, 30));
 
         let gif = run(&Convert, tool_input(&png).with("format", "gif")).unwrap();
-        assert_eq!(gif.files, vec![dir.join("foto.gif")]);
+        assert_eq!(gif.files, vec![dir.path().join("foto.gif")]);
 
         // Mismo formato por defecto: se añade sufijo para no pisar la entrada.
         let same = run(&Convert, tool_input(&png).with("format", "png")).unwrap();
-        assert_eq!(same.files, vec![dir.join("foto-convertido.png")]);
+        assert_eq!(same.files, vec![dir.path().join("foto-convertido.png")]);
 
         // Salida explícita sin extensión: se añade la del formato.
         let custom = run(
             &Convert,
             tool_input(&png)
                 .with("format", "bmp")
-                .with("output", path_text(&dir.join("copia"))),
+                .with("output", path_text(&dir.path().join("copia"))),
         )
         .unwrap();
-        assert_eq!(custom.files, vec![dir.join("copia.bmp")]);
+        assert_eq!(custom.files, vec![dir.path().join("copia.bmp")]);
     }
 
     #[test]
     fn convertir_errores_de_entrada() {
-        let dir = TempDir::new("convert-errores");
-        let png = dir.join("foto.png");
+        let dir = temp_dir("convert-errores");
+        let png = dir.path().join("foto.png");
         gradient_png(&png, 8, 8);
         assert!(matches!(
             run(&Convert, tool_input(&png).with("format", "avif")),
@@ -642,12 +642,12 @@ mod tests {
             run(&Convert, ToolInput::new().with("format", "png")),
             Err(ToolError::Invalid(_))
         ));
-        let missing = dir.join("no-existe.png");
+        let missing = dir.path().join("no-existe.png");
         assert!(matches!(
             run(&Convert, tool_input(&missing)),
             Err(ToolError::Invalid(_))
         ));
-        let fake = dir.join("falso.png");
+        let fake = dir.path().join("falso.png");
         fs::write(&fake, b"esto no es una imagen").unwrap();
         assert!(matches!(
             run(&Convert, tool_input(&fake)),
@@ -657,12 +657,12 @@ mod tests {
 
     #[test]
     fn comprimir_jpg_png_y_errores() {
-        let dir = TempDir::new("compress");
-        let jpg = dir.join("grande.jpg");
+        let dir = temp_dir("compress");
+        let jpg = dir.path().join("grande.jpg");
         gradient_jpeg(&jpg, 160, 120, 96);
         let before = fs::metadata(&jpg).unwrap().len();
         let result = run(&Compress, tool_input(&jpg).with("quality", "30")).unwrap();
-        let compressed = dir.join("grande-comprimido.jpg");
+        let compressed = dir.path().join("grande-comprimido.jpg");
         assert_eq!(result.files, vec![compressed.clone()]);
         let after = fs::metadata(&compressed).unwrap().len();
         assert!(after < before, "jpg comprimido: {after} < {before}");
@@ -673,14 +673,14 @@ mod tests {
         assert_eq!(image::open(&compressed).unwrap().dimensions(), (160, 120));
 
         // PNG sin pérdida: nivel por defecto y salida junto al original.
-        let png = dir.join("grafico.png");
+        let png = dir.path().join("grafico.png");
         gradient_png(&png, 64, 48);
         let result = run(&Compress, tool_input(&png)).unwrap();
-        let optimized = dir.join("grafico-comprimido.png");
+        let optimized = dir.path().join("grafico-comprimido.png");
         assert_eq!(result.files, vec![optimized.clone()]);
         assert_eq!(image::open(&optimized).unwrap().dimensions(), (64, 48));
         let level_ok = run(&Compress, tool_input(&png).with("quality", "0")).unwrap();
-        assert!(dir.join("grafico-comprimido.png").exists());
+        assert!(dir.path().join("grafico-comprimido.png").exists());
         assert_eq!(level_ok.files.len(), 1);
         assert!(matches!(
             run(&Compress, tool_input(&png).with("quality", "7")),
@@ -688,7 +688,7 @@ mod tests {
         ));
 
         // WebP con pérdida.
-        let webp = dir.join("foto.webp");
+        let webp = dir.path().join("foto.webp");
         gradient_png(&png, 40, 40);
         run(
             &Convert,
@@ -700,10 +700,10 @@ mod tests {
         let compressed_webp = run(&Compress, tool_input(&webp).with("quality", "40")).unwrap();
         assert_eq!(
             compressed_webp.files,
-            vec![dir.join("foto-comprimido.webp")]
+            vec![dir.path().join("foto-comprimido.webp")]
         );
         assert_eq!(
-            image::open(dir.join("foto-comprimido.webp"))
+            image::open(dir.path().join("foto-comprimido.webp"))
                 .unwrap()
                 .dimensions(),
             (40, 40)
@@ -718,19 +718,19 @@ mod tests {
             Err(ToolError::Invalid(_))
         ));
         assert!(matches!(
-            run(&Compress, tool_input(&dir.join("falta.jpg"))),
+            run(&Compress, tool_input(&dir.path().join("falta.jpg"))),
             Err(ToolError::Invalid(_))
         ));
     }
 
     #[test]
     fn redimensionar_con_y_sin_proporcion() {
-        let dir = TempDir::new("resize");
-        let png = dir.join("foto.png");
+        let dir = temp_dir("resize");
+        let png = dir.path().join("foto.png");
         gradient_png(&png, 80, 40);
 
         let only_width = run(&Resize, tool_input(&png).with("width", "40")).unwrap();
-        let out = dir.join("foto-redimensionado.png");
+        let out = dir.path().join("foto-redimensionado.png");
         assert_eq!(only_width.files, vec![out.clone()]);
         assert_eq!(image::open(&out).unwrap().dimensions(), (40, 20));
 
@@ -738,12 +738,14 @@ mod tests {
             &Resize,
             tool_input(&png)
                 .with("height", "10")
-                .with("output", path_text(&dir.join("alto.png"))),
+                .with("output", path_text(&dir.path().join("alto.png"))),
         )
         .unwrap();
-        assert_eq!(only_height.files, vec![dir.join("alto.png")]);
+        assert_eq!(only_height.files, vec![dir.path().join("alto.png")]);
         assert_eq!(
-            image::open(dir.join("alto.png")).unwrap().dimensions(),
+            image::open(dir.path().join("alto.png"))
+                .unwrap()
+                .dimensions(),
             (20, 10)
         );
 
@@ -753,12 +755,14 @@ mod tests {
                 .with("width", "30")
                 .with("height", "50")
                 .with("filter", "nearest")
-                .with("output", path_text(&dir.join("exacto.png"))),
+                .with("output", path_text(&dir.path().join("exacto.png"))),
         )
         .unwrap();
-        assert_eq!(both.files, vec![dir.join("exacto.png")]);
+        assert_eq!(both.files, vec![dir.path().join("exacto.png")]);
         assert_eq!(
-            image::open(dir.join("exacto.png")).unwrap().dimensions(),
+            image::open(dir.path().join("exacto.png"))
+                .unwrap()
+                .dimensions(),
             (30, 50)
         );
 
@@ -777,15 +781,42 @@ mod tests {
             );
         }
         assert!(matches!(
-            run(&Resize, tool_input(&dir.join("no.png")).with("width", "10")),
+            run(
+                &Resize,
+                tool_input(&dir.path().join("no.png")).with("width", "10")
+            ),
             Err(ToolError::Invalid(_))
         ));
     }
 
     #[test]
+    fn redimensionar_conserva_el_color_de_una_imagen_solida() {
+        let dir = temp_dir("resize-solida");
+        let png = dir.path().join("rojo.png");
+        rgba_png(&png, 12, 12, &[[220, 30, 40, 255]; 144]);
+        for filter in ["nearest", "lanczos3", "triangle"] {
+            let out = dir.path().join(format!("rojo-{filter}.png"));
+            run(
+                &Resize,
+                tool_input(&png)
+                    .with("width", "6")
+                    .with("height", "6")
+                    .with("filter", filter)
+                    .with("output", path_text(&out)),
+            )
+            .unwrap();
+            let resized = load_rgba(&out);
+            assert_eq!((resized.width(), resized.height()), (6, 6));
+            for pixel in resized.pixels() {
+                assert_eq!(pixel.0, [220, 30, 40, 255], "filtro {filter}");
+            }
+        }
+    }
+
+    #[test]
     fn recortar_y_validar_limites() {
-        let dir = TempDir::new("crop");
-        let png = dir.join("foto.png");
+        let dir = temp_dir("crop");
+        let png = dir.path().join("foto.png");
         let mut pixels = Vec::new();
         for y in 0..4u8 {
             for x in 0..4u8 {
@@ -802,7 +833,7 @@ mod tests {
                 .with("height", "2"),
         )
         .unwrap();
-        let out = dir.join("foto-recortado.png");
+        let out = dir.path().join("foto-recortado.png");
         assert_eq!(result.files, vec![out.clone()]);
         let cropped = load_rgba(&out);
         assert_eq!((cropped.width(), cropped.height()), (2, 2));
@@ -841,7 +872,7 @@ mod tests {
         assert!(matches!(
             run(
                 &Crop,
-                tool_input(&dir.join("no.png"))
+                tool_input(&dir.path().join("no.png"))
                     .with("x", "0")
                     .with("y", "0")
                     .with("width", "1")
@@ -853,8 +884,8 @@ mod tests {
 
     #[test]
     fn lote_por_carpeta_y_por_lista() {
-        let dir = TempDir::new("batch");
-        let folder = dir.join("lote");
+        let dir = temp_dir("batch");
+        let folder = dir.path().join("lote");
         fs::create_dir_all(&folder).unwrap();
         gradient_png(&folder.join("b.png"), 20, 10);
         gradient_png(&folder.join("a.png"), 16, 12);
@@ -885,7 +916,7 @@ mod tests {
         assert!(text.contains(&format!("{}: 0", t("tools.image.batch_convert.out.failed"))));
 
         // Lista explícita (un archivo por línea) con carpeta de salida propia.
-        let salida = dir.join("salida");
+        let salida = dir.path().join("salida");
         let list = format!(
             "{}\n{}\n",
             path_text(&folder.join("a.png")),
@@ -907,18 +938,18 @@ mod tests {
 
     #[test]
     fn lote_progreso_errores_y_cancelacion() {
-        let dir = TempDir::new("batch-extra");
-        let good = dir.join("buena.png");
+        let dir = temp_dir("batch-extra");
+        let good = dir.path().join("buena.png");
         gradient_png(&good, 12, 12);
-        let bad = dir.join("mala.png");
+        let bad = dir.path().join("mala.png");
         fs::write(&bad, "contenido inválido").unwrap();
-        let out = dir.join("out");
+        let out = dir.path().join("out");
         let list = format!("{}\n{}", path_text(&good), path_text(&bad));
         let input = ToolInput::new()
             .with("files", list)
             .with("format", "jpg")
             .with("output_folder", path_text(&out));
-        let ctx = SimpleContext::new(&dir.path);
+        let ctx = SimpleContext::new(dir.path());
         let output = BatchConvert.run(&input, &ctx).unwrap();
         assert_eq!(output.files, vec![out.join("buena.jpg")]);
         assert!(!out.join("mala.jpg").exists());
@@ -934,12 +965,12 @@ mod tests {
         assert_eq!(events.last().unwrap().fraction, Some(1.0));
 
         // Pre-cancelado: no se crea nada.
-        let out_cancel = dir.join("cancelado");
+        let out_cancel = dir.path().join("cancelado");
         let input_cancel = ToolInput::new()
             .with("files", path_text(&good))
             .with("format", "jpg")
             .with("output_folder", path_text(&out_cancel));
-        let ctx = SimpleContext::new(&dir.path);
+        let ctx = SimpleContext::new(dir.path());
         ctx.cancel_token().cancel();
         assert!(matches!(
             BatchConvert.run(&input_cancel, &ctx),
@@ -948,14 +979,14 @@ mod tests {
         assert!(!out_cancel.join("buena.jpg").exists());
 
         // Entradas inválidas.
-        let empty = dir.join("vacia");
+        let empty = dir.path().join("vacia");
         fs::create_dir_all(&empty).unwrap();
         fs::write(empty.join("uno.txt"), b"x").unwrap();
         for input in [
             ToolInput::new().with("format", "jpg"),
             ToolInput::new()
                 .with("files", path_text(&good))
-                .with("folder", path_text(&dir.path))
+                .with("folder", path_text(dir.path()))
                 .with("format", "jpg"),
             ToolInput::new()
                 .with("folder", path_text(&empty))
@@ -968,7 +999,7 @@ mod tests {
                 .with("format", "jpg")
                 .with("quality", "150"),
             ToolInput::new()
-                .with("folder", path_text(&dir.join("no-existe")))
+                .with("folder", path_text(&dir.path().join("no-existe")))
                 .with("format", "jpg"),
         ] {
             assert!(

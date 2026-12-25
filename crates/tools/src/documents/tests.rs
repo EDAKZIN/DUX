@@ -3,8 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Cursor, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 
 use dux_contracts::tool::{Category, FieldKind, ToolError, ToolInput, ToolOutput};
 use dux_core::i18n::t;
@@ -20,33 +19,7 @@ use super::pdfutil::{
     wrap_text,
 };
 use crate::SimpleContext;
-
-static NEXT_DIR: AtomicUsize = AtomicUsize::new(1);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("dux-documents-{}-{id}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use crate::temp_dir;
 
 fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
@@ -208,8 +181,8 @@ fn winansi_escape_y_ajuste_de_linea() {
 
 #[test]
 fn pdf_base_se_lee_y_extrae_texto() {
-    let dir = TempDir::new("base");
-    let pdf = dir.join("base.pdf");
+    let dir = temp_dir("base");
+    let pdf = dir.path().join("base.pdf");
     fixture_pdf(
         &pdf,
         &["Contenido uno", "Canción y ñandú", "Tercera página"],
@@ -225,12 +198,12 @@ fn pdf_base_se_lee_y_extrae_texto() {
 
 #[test]
 fn unir_pdf_conserva_orden_y_paginas() {
-    let dir = TempDir::new("merge");
-    let first = dir.join("a.pdf");
-    let second = dir.join("b.pdf");
+    let dir = temp_dir("merge");
+    let first = dir.path().join("a.pdf");
+    let second = dir.path().join("b.pdf");
     fixture_pdf(&first, &["A uno", "A dos", "A tres"]);
     fixture_pdf(&second, &["B uno", "B dos"]);
-    let output = dir.join("unido.pdf");
+    let output = dir.path().join("unido.pdf");
     let input = ToolInput::new()
         .with(
             "files",
@@ -274,7 +247,7 @@ fn unir_pdf_conserva_orden_y_paginas() {
         .iter()
         .find(|tool| tool.descriptor().id == "pdf.merge")
         .unwrap();
-    let ctx = SimpleContext::new(dir.path.clone());
+    let ctx = SimpleContext::new(dir.path());
     ctx.cancel_token().cancel();
     let cancelled = tool.run(
         &ToolInput::new().with(
@@ -288,8 +261,8 @@ fn unir_pdf_conserva_orden_y_paginas() {
 
 #[test]
 fn dividir_pdf_por_rangos_y_cada_n() {
-    let dir = TempDir::new("split");
-    let source = dir.join("cinco.pdf");
+    let dir = temp_dir("split");
+    let source = dir.path().join("cinco.pdf");
     fixture_pdf(
         &source,
         &[
@@ -300,7 +273,7 @@ fn dividir_pdf_por_rangos_y_cada_n() {
             "Página cinco",
         ],
     );
-    let folder = dir.join("partes");
+    let folder = dir.path().join("partes");
     let result = run(
         "pdf.split",
         ToolInput::new()
@@ -320,7 +293,7 @@ fn dividir_pdf_por_rangos_y_cada_n() {
     let text = result.text.unwrap();
     assert!(text.contains(&format!("{}: 2", t("tools.pdf.split.out.parts"))));
 
-    let each_two = dir.join("cada-dos");
+    let each_two = dir.path().join("cada-dos");
     let result = run(
         "pdf.split",
         ToolInput::new()
@@ -345,7 +318,7 @@ fn dividir_pdf_por_rangos_y_cada_n() {
             .with("ranges", "5"),
     )
     .unwrap();
-    assert_eq!(default.folder, Some(dir.join("cinco-partes")));
+    assert_eq!(default.folder, Some(dir.path().join("cinco-partes")));
 
     for input in [
         ToolInput::new().with("file", path_text(&source)),
@@ -369,12 +342,12 @@ fn dividir_pdf_por_rangos_y_cada_n() {
 
 #[test]
 fn extraer_eliminar_y_reordenar_paginas() {
-    let dir = TempDir::new("paginas");
-    let source = dir.join("doc.pdf");
+    let dir = temp_dir("paginas");
+    let source = dir.path().join("doc.pdf");
     fixture_pdf(&source, &["Uno", "Dos", "Tres", "Cuatro", "Cinco"]);
 
     // Extraer.
-    let extracted = dir.join("extraido.pdf");
+    let extracted = dir.path().join("extraido.pdf");
     let result = run(
         "pdf.extract_pages",
         ToolInput::new()
@@ -395,7 +368,7 @@ fn extraer_eliminar_y_reordenar_paginas() {
         ToolInput::new()
             .with("file", path_text(&source))
             .with("pages", "4,2")
-            .with("output", path_text(&dir.join("ordenado.pdf"))),
+            .with("output", path_text(&dir.path().join("ordenado.pdf"))),
     )
     .unwrap();
     let texts = page_texts(&ordered.files[0]);
@@ -403,7 +376,7 @@ fn extraer_eliminar_y_reordenar_paginas() {
     assert!(texts[1].contains("Dos"));
 
     // Eliminar.
-    let removed = dir.join("restante.pdf");
+    let removed = dir.path().join("restante.pdf");
     let result = run(
         "pdf.remove_pages",
         ToolInput::new()
@@ -433,8 +406,8 @@ fn extraer_eliminar_y_reordenar_paginas() {
     ));
 
     // Reordenar.
-    let reordered = dir.join("reordenado.pdf");
-    let three = dir.join("tres.pdf");
+    let reordered = dir.path().join("reordenado.pdf");
+    let three = dir.path().join("tres.pdf");
     fixture_pdf(&three, &["Alfa", "Beta", "Gamma"]);
     let result = run(
         "pdf.reorder_pages",
@@ -464,10 +437,10 @@ fn extraer_eliminar_y_reordenar_paginas() {
 
 #[test]
 fn rotar_paginas_y_persistencia() {
-    let dir = TempDir::new("rotar");
-    let source = dir.join("base.pdf");
+    let dir = temp_dir("rotar");
+    let source = dir.path().join("base.pdf");
     fixture_pdf(&source, &["Uno", "Dos", "Tres"]);
-    let rotated = dir.join("rotado.pdf");
+    let rotated = dir.path().join("rotado.pdf");
     let result = run(
         "pdf.rotate_pages",
         ToolInput::new()
@@ -483,7 +456,7 @@ fn rotar_paginas_y_persistencia() {
         assert_eq!(page.get(b"Rotate").unwrap().as_i64().unwrap(), 90);
     }
 
-    let partial = dir.join("parcial.pdf");
+    let partial = dir.path().join("parcial.pdf");
     run(
         "pdf.rotate_pages",
         ToolInput::new()
@@ -506,7 +479,7 @@ fn rotar_paginas_y_persistencia() {
         180
     );
 
-    let again = dir.join("otra.pdf");
+    let again = dir.path().join("otra.pdf");
     run(
         "pdf.rotate_pages",
         ToolInput::new()
@@ -516,7 +489,7 @@ fn rotar_paginas_y_persistencia() {
             .with("output", path_text(&again)),
     )
     .unwrap();
-    let twice = dir.join("dos-veces.pdf");
+    let twice = dir.path().join("dos-veces.pdf");
     run(
         "pdf.rotate_pages",
         ToolInput::new()
@@ -549,10 +522,10 @@ fn rotar_paginas_y_persistencia() {
 
 #[test]
 fn marca_de_agua_visible_y_recursos() {
-    let dir = TempDir::new("marca");
-    let source = dir.join("base.pdf");
+    let dir = temp_dir("marca");
+    let source = dir.path().join("base.pdf");
     fixture_pdf(&source, &["Uno", "Dos"]);
-    let output = dir.join("marca.pdf");
+    let output = dir.path().join("marca.pdf");
     let result = run(
         "pdf.watermark",
         ToolInput::new()
@@ -596,7 +569,7 @@ fn marca_de_agua_visible_y_recursos() {
     assert!(page_texts(&output)[0].contains("CONFIDENCIAL"));
 
     // Esquina y errores de entrada.
-    let corner = dir.join("esquina.pdf");
+    let corner = dir.path().join("esquina.pdf");
     run(
         "pdf.watermark",
         ToolInput::new()
@@ -641,11 +614,11 @@ fn marca_de_agua_visible_y_recursos() {
 
 #[test]
 fn numeracion_de_paginas_formatos_y_rango() {
-    let dir = TempDir::new("numeros");
-    let source = dir.join("base.pdf");
+    let dir = temp_dir("numeros");
+    let source = dir.path().join("base.pdf");
     fixture_pdf(&source, &["uno", "dos", "tres"]);
 
-    let with_total = dir.join("total.pdf");
+    let with_total = dir.path().join("total.pdf");
     run(
         "pdf.page_numbers",
         ToolInput::new()
@@ -662,7 +635,7 @@ fn numeracion_de_paginas_formatos_y_rango() {
     assert!(texts[1].contains("1/2"));
     assert!(texts[2].contains("2/2"));
 
-    let page_of = dir.join("page_of.pdf");
+    let page_of = dir.path().join("page_of.pdf");
     run(
         "pdf.page_numbers",
         ToolInput::new()
@@ -678,7 +651,7 @@ fn numeracion_de_paginas_formatos_y_rango() {
     assert!(texts[2].contains(&format!("{label} 3")));
     assert!(texts[2].contains(&t("tools.pdf.page_numbers.label.of")));
 
-    let plain = dir.join("plain.pdf");
+    let plain = dir.path().join("plain.pdf");
     run(
         "pdf.page_numbers",
         ToolInput::new()
@@ -719,8 +692,8 @@ fn numeracion_de_paginas_formatos_y_rango() {
 
 #[test]
 fn comprimir_pdf_reduce_o_iguala_y_conserva_texto() {
-    let dir = TempDir::new("comprimir");
-    let source = dir.join("grande.pdf");
+    let dir = temp_dir("comprimir");
+    let source = dir.path().join("grande.pdf");
     let mut doc = Document::with_version("1.5");
     let pages_id = doc.new_object_id();
     let font_id = doc.add_object(dictionary! {
@@ -754,7 +727,7 @@ fn comprimir_pdf_reduce_o_iguala_y_conserva_texto() {
     doc.save(&source).unwrap();
     let before = fs::metadata(&source).unwrap().len();
 
-    let output = dir.join("pequeno.pdf");
+    let output = dir.path().join("pequeno.pdf");
     let result = run(
         "pdf.compress",
         ToolInput::new()
@@ -774,7 +747,7 @@ fn comprimir_pdf_reduce_o_iguala_y_conserva_texto() {
     assert!(text.contains(&format!("{}:", t("tools.pdf.compress.out.after"))));
     assert!(text.contains(&format!("{}:", t("tools.pdf.compress.out.saved"))));
     // Un PDF ya optimizado no crece.
-    let again = dir.join("otra-vez.pdf");
+    let again = dir.path().join("otra-vez.pdf");
     run(
         "pdf.compress",
         ToolInput::new()
@@ -787,8 +760,8 @@ fn comprimir_pdf_reduce_o_iguala_y_conserva_texto() {
 
 #[test]
 fn extraer_texto_con_separador_y_paginas() {
-    let dir = TempDir::new("texto");
-    let source = dir.join("base.pdf");
+    let dir = temp_dir("texto");
+    let source = dir.path().join("base.pdf");
     fixture_pdf(&source, &["alfa", "beta", "gamma"]);
     let result = run(
         "pdf.extract_text",
@@ -829,7 +802,7 @@ fn extraer_texto_con_separador_y_paginas() {
         Err(ToolError::Invalid(_))
     ));
     // PDF sin texto extraíble.
-    let empty = dir.join("vacio.pdf");
+    let empty = dir.path().join("vacio.pdf");
     let mut builder = PdfBuilder::new();
     builder.add_a4_page();
     builder.save(&empty).unwrap();
@@ -846,10 +819,10 @@ fn extraer_texto_con_separador_y_paginas() {
 
 #[test]
 fn metadatos_lee_actualiza_y_guarda() {
-    let dir = TempDir::new("metadatos");
-    let source = dir.join("base.pdf");
+    let dir = temp_dir("metadatos");
+    let source = dir.path().join("base.pdf");
     fixture_pdf(&source, &["Contenido"]);
-    let output = dir.join("meta.pdf");
+    let output = dir.path().join("meta.pdf");
     let result = run(
         "pdf.metadata",
         ToolInput::new()
@@ -885,7 +858,7 @@ fn metadatos_lee_actualiza_y_guarda() {
     assert_eq!(value(b"Creator"), "DUX");
 
     // Campos vacíos conservan los valores existentes.
-    let output2 = dir.join("meta2.pdf");
+    let output2 = dir.path().join("meta2.pdf");
     let result = run(
         "pdf.metadata",
         ToolInput::new()
@@ -909,10 +882,10 @@ fn metadatos_lee_actualiza_y_guarda() {
 
 #[test]
 fn proteger_pdf_y_descifrar_con_contrasena() {
-    let dir = TempDir::new("proteger");
-    let source = dir.join("base.pdf");
+    let dir = temp_dir("proteger");
+    let source = dir.path().join("base.pdf");
     fixture_pdf(&source, &["Secreto uno", "Secreto dos"]);
-    let output = dir.join("protegido.pdf");
+    let output = dir.path().join("protegido.pdf");
     let result = run(
         "pdf.protect",
         ToolInput::new()
@@ -969,15 +942,15 @@ fn proteger_pdf_y_descifrar_con_contrasena() {
 
 #[test]
 fn pdf_a_word_genera_docx_valido() {
-    let dir = TempDir::new("pdf_word");
-    let source = dir.join("base.pdf");
+    let dir = temp_dir("pdf_word");
+    let source = dir.path().join("base.pdf");
     fixture_pdf(&source, &["Hola mundo", "A & B < C"]);
     let result = run(
         "pdf.pdf_to_word",
         ToolInput::new().with("file", path_text(&source)),
     )
     .unwrap();
-    let output = dir.join("base.docx");
+    let output = dir.path().join("base.docx");
     assert_eq!(result.files, vec![output.clone()]);
     let bytes = fs::read(&output).unwrap();
     let mut archive = ZipArchive::new(Cursor::new(bytes.clone())).unwrap();
@@ -1014,15 +987,15 @@ fn pdf_a_word_genera_docx_valido() {
 
 #[test]
 fn word_a_pdf_respeta_parrafos_formato_y_tablas() {
-    let dir = TempDir::new("word_pdf");
-    let source = dir.join("doc.docx");
+    let dir = temp_dir("word_pdf");
+    let source = dir.path().join("doc.docx");
     write_raw_docx(&source, rich_docx_body());
     let result = run(
         "doc.word_to_pdf",
         ToolInput::new().with("file", path_text(&source)),
     )
     .unwrap();
-    let output = dir.join("doc.pdf");
+    let output = dir.path().join("doc.pdf");
     assert_eq!(result.files, vec![output.clone()]);
     let doc = Document::load(&output).unwrap();
     assert!(!doc.get_pages().is_empty());
@@ -1054,7 +1027,7 @@ fn word_a_pdf_respeta_parrafos_formato_y_tablas() {
     );
 
     // Un DOCX inválido falla con error de entrada.
-    let bad = dir.join("malo.docx");
+    let bad = dir.path().join("malo.docx");
     fs::write(&bad, b"no es un docx").unwrap();
     assert!(matches!(
         run(
@@ -1067,15 +1040,15 @@ fn word_a_pdf_respeta_parrafos_formato_y_tablas() {
 
 #[test]
 fn docx_a_txt_con_tablas_y_parrafos() {
-    let dir = TempDir::new("docx_txt");
-    let source = dir.join("doc.docx");
+    let dir = temp_dir("docx_txt");
+    let source = dir.path().join("doc.docx");
     write_raw_docx(&source, rich_docx_body());
     let result = run(
         "doc.docx_to_txt",
         ToolInput::new().with("file", path_text(&source)),
     )
     .unwrap();
-    let output = dir.join("doc.txt");
+    let output = dir.path().join("doc.txt");
     assert_eq!(result.files, vec![output.clone()]);
     let content = fs::read_to_string(&output).unwrap();
     let lines: Vec<&str> = content.lines().collect();
@@ -1094,8 +1067,8 @@ fn docx_a_txt_con_tablas_y_parrafos() {
 
 #[test]
 fn txt_a_pdf_detecta_utf8_latin1_y_ajusta_lineas() {
-    let dir = TempDir::new("txt_pdf");
-    let source = dir.join("texto.txt");
+    let dir = temp_dir("txt_pdf");
+    let source = dir.path().join("texto.txt");
     let mut content = String::from("Canción de prueba ñandú\r\n\r\n");
     for index in 0..90 {
         content.push_str(&format!(
@@ -1108,7 +1081,7 @@ fn txt_a_pdf_detecta_utf8_latin1_y_ajusta_lineas() {
         ToolInput::new().with("file", path_text(&source)),
     )
     .unwrap();
-    let output = dir.join("texto.pdf");
+    let output = dir.path().join("texto.pdf");
     assert_eq!(result.files, vec![output.clone()]);
     let doc = Document::load(&output).unwrap();
     let pages = doc.get_pages().len();
@@ -1122,9 +1095,9 @@ fn txt_a_pdf_detecta_utf8_latin1_y_ajusta_lineas() {
     assert!(all.contains("Línea 89"));
 
     // Latin-1 si no es UTF-8 válido.
-    let latin = dir.join("latin.txt");
+    let latin = dir.path().join("latin.txt");
     fs::write(&latin, b"Ma\xf1ana\r\nl\xednea dos\r\n").unwrap();
-    let output_latin = dir.join("latin.pdf");
+    let output_latin = dir.path().join("latin.pdf");
     run(
         "doc.txt_to_pdf",
         ToolInput::new()
@@ -1140,8 +1113,8 @@ fn txt_a_pdf_detecta_utf8_latin1_y_ajusta_lineas() {
 
 #[test]
 fn markdown_a_pdf_soporta_subconjunto() {
-    let dir = TempDir::new("md_pdf");
-    let source = dir.join("doc.md");
+    let dir = temp_dir("md_pdf");
+    let source = dir.path().join("doc.md");
     let mut markdown = String::from(
         "# Título principal\n\n\
          ## Sección dos\n\n\
@@ -1170,7 +1143,7 @@ fn markdown_a_pdf_soporta_subconjunto() {
         ToolInput::new().with("file", path_text(&source)),
     )
     .unwrap();
-    let output = dir.join("doc.pdf");
+    let output = dir.path().join("doc.pdf");
     assert_eq!(result.files, vec![output.clone()]);
     let doc = Document::load(&output).unwrap();
     let pages = doc.get_pages().len();
@@ -1211,11 +1184,58 @@ fn markdown_a_pdf_soporta_subconjunto() {
 }
 
 #[test]
+fn markdown_a_pdf_enlaces_listas_y_estilos() {
+    let dir = temp_dir("md_pdf_extra");
+    let source = dir.path().join("extra.md");
+    let markdown = "# Título con **negrita** y `código`\n\n\
+        Un párrafo con *cursiva* y [enlace a DUX](https://dux.local/docs).\n\n\
+        ## Lista anidada\n\n\
+        - uno\n\
+          - dentro\n\
+        - dos\n\n\
+        1. primero\n\
+        2. segundo\n\n\
+        > cita con **negrita**\n\n\
+        ---\n\n\
+        ### Tareas\n\n\
+        - [x] hecha\n\
+        - [ ] pendiente\n";
+    fs::write(&source, markdown.as_bytes()).unwrap();
+    let result = run(
+        "doc.markdown_to_pdf",
+        ToolInput::new().with("file", path_text(&source)),
+    )
+    .unwrap();
+    let output = dir.path().join("extra.pdf");
+    assert_eq!(result.files, vec![output.clone()]);
+    let doc = Document::load(&output).unwrap();
+    let pages = doc.get_pages().len() as u32;
+    let all = doc.extract_text(&(1..=pages).collect::<Vec<_>>()).unwrap();
+    for fragment in [
+        "Título con negrita y código",
+        "enlace a DUX",
+        "https://dux.local/docs",
+        "dentro",
+        "primero",
+        "segundo",
+        "cita con negrita",
+        "[x] hecha",
+        "[ ] pendiente",
+    ] {
+        assert!(all.contains(fragment), "falta '{fragment}' en: {all}");
+    }
+    let content = page_content(&output, 1);
+    assert!(content.contains("/F2"), "negrita con Helvetica-Bold");
+    assert!(content.contains("/F3"), "cursiva con Helvetica-Oblique");
+    assert!(content.contains("/F5"), "código con Courier");
+}
+
+#[test]
 fn pdf_a_imagenes_con_pdfium() {
-    let dir = TempDir::new("pdf_imagenes");
-    let source = dir.join("base.pdf");
+    let dir = temp_dir("pdf_imagenes");
+    let source = dir.path().join("base.pdf");
     fixture_pdf(&source, &["Página uno", "Página dos"]);
-    let folder = dir.join("imagenes");
+    let folder = dir.path().join("imagenes");
     let result = run(
         "pdf.pdf_to_images",
         ToolInput::new()
@@ -1250,7 +1270,7 @@ fn pdf_a_imagenes_con_pdfium() {
     );
 
     // Solo una página en JPG y a 72 ppp.
-    let jpg_folder = dir.join("jpg");
+    let jpg_folder = dir.path().join("jpg");
     let jpg = run(
         "pdf.pdf_to_images",
         ToolInput::new()
@@ -1267,7 +1287,7 @@ fn pdf_a_imagenes_con_pdfium() {
     assert_eq!(image.dimensions(), (595, 842));
 
     // A 150 ppp crece el tamaño.
-    let high_folder = dir.join("alta");
+    let high_folder = dir.path().join("alta");
     let high = run(
         "pdf.pdf_to_images",
         ToolInput::new()
