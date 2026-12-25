@@ -7,8 +7,9 @@
 //! `next`, `previous`) tampoco bloquean al llamador: encolan la petición y el hilo la ejecuta.
 //!
 //! La posición se extrapola entre refrescos con el reloj local mientras el estado es
-//! `Playing`; cada cambio de timeline, de estado o de medios y el refresco periódico
-//! reanclan la posición base.
+//! `Playing`. Las lecturas del reproductor no mueven la barra: solo ajustan su velocidad
+//! de forma suave (slew) para converger sin saltos; un salto grande, un cambio de pista o
+//! de estado reanclan la posición exacta.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -93,10 +94,12 @@ impl Signal {
     }
 }
 
-/// Última posición base del timeline y el instante local en que se leyó.
+/// Última posición base del timeline, el instante local en que se leyó y la velocidad
+/// simulada de la barra (`1.0` = tiempo real).
 struct TimelineState {
     base_position_ms: u64,
     updated_at: Instant,
+    rate: f64,
 }
 
 impl TimelineState {
@@ -104,60 +107,104 @@ impl TimelineState {
         Self {
             base_position_ms: 0,
             updated_at: Instant::now(),
+            rate: 1.0,
         }
     }
 
-    /// Reancla con una posición leída de la sesión. Mientras suena ignora lecturas
-    /// algo por detrás de lo extrapolado (latencia del reproductor) para que la barra
-    /// no dé tirones hacia atrás; un salto grande hacia atrás (seek) sí se aplica.
+    /// Reancla con una posición leída de la sesión. Si el desfase es pequeño no mueve la
+    /// barra: deja la base donde se está mostrando y ajusta la velocidad para converger.
     fn anchor(&mut self, position_ms: u64, playing: bool) {
         let now = Instant::now();
         let elapsed_ms = now.duration_since(self.updated_at).as_millis() as u64;
-        if should_ignore_backward(self.base_position_ms, elapsed_ms, position_ms, playing) {
-            return;
-        }
-        self.force_anchor(position_ms, now);
+        let (base, rate) = reanchor(
+            self.base_position_ms,
+            elapsed_ms,
+            self.rate,
+            position_ms,
+            playing,
+        );
+        self.base_position_ms = base;
+        self.rate = rate;
+        self.updated_at = now;
     }
 
-    /// Ancla siempre (cambio de pista, pausa, seek grande o fin de sesión).
+    /// Ancla exactamente (cambio de pista, cambio de estado, fin de sesión o sin timeline).
     fn force_anchor(&mut self, position_ms: u64, now: Instant) {
         self.base_position_ms = position_ms;
+        self.rate = 1.0;
         self.updated_at = now;
     }
 
     /// Posición actual extrapolada según el estado de reproducción.
     fn position(&self, duration_ms: u64, playing: bool) -> u64 {
         let elapsed_ms = self.updated_at.elapsed().as_millis() as u64;
-        extrapolate(self.base_position_ms, elapsed_ms, duration_ms, playing)
+        extrapolate_rate(
+            self.base_position_ms,
+            elapsed_ms,
+            self.rate,
+            duration_ms,
+            playing,
+        )
     }
 }
 
-/// Retraso máximo del reproductor que se ignora mientras suena (ms). Por encima es un
-/// salto real de posición (seek hacia atrás) y se reancla.
-const MAX_BACKWARD_DRIFT_MS: u64 = 1500;
+/// Diferencia (ms) a partir de la cual una lectura se considera un salto real de posición.
+const SNAP_THRESHOLD_MS: f64 = 1200.0;
+/// Ventana (ms) en la que se reparte la corrección de velocidad de un desfase.
+const CORRECTION_WINDOW_MS: f64 = 2000.0;
+/// Desfase (ms) por debajo del cual no se corrige la velocidad para no oscilar.
+const RATE_DEADBAND_MS: f64 = 60.0;
+/// Velocidad mínima y máxima de la barra durante la corrección (±10 %).
+const MIN_RATE: f64 = 0.90;
+const MAX_RATE: f64 = 1.10;
 
-/// `true` si la lectura llega por detrás de lo extrapolado pero dentro del margen de
-/// latencia del reproductor: no hay que reanclar hacia atrás.
-fn should_ignore_backward(base_ms: u64, elapsed_ms: u64, reading_ms: u64, playing: bool) -> bool {
-    if !playing {
-        return false;
-    }
-    let predicted = base_ms.saturating_add(elapsed_ms);
-    reading_ms < predicted && predicted - reading_ms <= MAX_BACKWARD_DRIFT_MS
-}
-
-/// Posición extrapolada del timeline: avanza con el reloj solo mientras suena y se
+/// Posición mostrada: avanza con el reloj a la velocidad indicada mientras suena y se
 /// satura en la duración cuando se conoce.
-fn extrapolate(position_ms: u64, elapsed_ms: u64, duration_ms: u64, playing: bool) -> u64 {
+fn extrapolate_rate(
+    base_ms: u64,
+    elapsed_ms: u64,
+    rate: f64,
+    duration_ms: u64,
+    playing: bool,
+) -> u64 {
     if !playing {
-        return position_ms;
+        return base_ms;
     }
-    let advanced = position_ms.saturating_add(elapsed_ms);
+    let delta = (elapsed_ms as f64 * rate).round().max(0.0) as u64;
+    let advanced = base_ms.saturating_add(delta);
     if duration_ms > 0 {
         advanced.min(duration_ms)
     } else {
         advanced
     }
+}
+
+/// Calcula `(base, velocidad)` tras una lectura del reproductor. Un desfase mayor que
+/// `SNAP_THRESHOLD_MS` es un salto real (seek) y se ancla exacto; si no, la base sigue en
+/// la posición mostrada y solo se ajusta la velocidad (`diff / 2000 s`) dentro de ±10 %.
+/// En pausa la posición leída es la real y no se extrapola.
+fn reanchor(
+    base_ms: u64,
+    elapsed_ms: u64,
+    rate: f64,
+    reading_ms: u64,
+    playing: bool,
+) -> (u64, f64) {
+    if !playing {
+        return (reading_ms, 1.0);
+    }
+    let shown = base_ms as f64 + elapsed_ms as f64 * rate;
+    let diff = reading_ms as f64 - shown;
+    if diff.abs() > SNAP_THRESHOLD_MS {
+        return (reading_ms, 1.0);
+    }
+    let new_base = shown.round().clamp(0.0, u64::MAX as f64) as u64;
+    let new_rate = if diff.abs() < RATE_DEADBAND_MS {
+        1.0
+    } else {
+        (1.0 + diff / CORRECTION_WINDOW_MS).clamp(MIN_RATE, MAX_RATE)
+    };
+    (new_base, new_rate)
 }
 
 struct Shared {
@@ -470,6 +517,7 @@ fn refresh_playback(shared: &Shared, hooks: Option<&SessionHooks>) -> bool {
         return false;
     };
     let mut next = shared.base_snapshot();
+    let previous_status = next.status;
     if let Ok(info) = hooks.session.GetPlaybackInfo() {
         if let Ok(status) = info.PlaybackStatus() {
             next.status = playback_status_from_raw(status.0);
@@ -482,6 +530,7 @@ fn refresh_playback(shared: &Shared, hooks: Option<&SessionHooks>) -> bool {
         }
     }
     let playing = next.status == PlaybackStatus::Playing;
+    let status_changed = next.status != previous_status;
     let mut anchored = next.position_ms;
     let mut has_timeline = false;
     if let Some((position_ms, duration_ms)) = session_timeline(hooks) {
@@ -501,7 +550,12 @@ fn refresh_playback(shared: &Shared, hooks: Option<&SessionHooks>) -> bool {
         true
     };
     if has_timeline {
-        shared.anchor_timeline(anchored, playing);
+        if status_changed {
+            // Pausar o reanudar cambia el estado: se ancla exacto y a velocidad normal.
+            shared.anchor_timeline_force(anchored);
+        } else {
+            shared.anchor_timeline(anchored, playing);
+        }
     } else {
         // Sin timeline legible se reancla con lo último conocido para no seguir sumando.
         shared.anchor_timeline_force(anchored);
@@ -779,36 +833,102 @@ mod tests {
 
     #[test]
     fn extrapolacion_del_timeline() {
-        // Sonando avanza con el reloj local y se satura en la duración.
-        assert_eq!(extrapolate(30_000, 500, 120_000, true), 30_500);
-        assert_eq!(extrapolate(119_800, 500, 120_000, true), 120_000);
+        // A velocidad normal avanza con el reloj local y se satura en la duración.
+        assert_eq!(extrapolate_rate(30_000, 500, 1.0, 120_000, true), 30_500);
+        assert_eq!(extrapolate_rate(119_800, 500, 1.0, 120_000, true), 120_000);
+        // Con velocidad ajustada avanza solo esa fracción del tiempo.
+        assert_eq!(extrapolate_rate(30_000, 1_000, 0.9, 120_000, true), 30_900);
+        assert_eq!(extrapolate_rate(30_000, 1_000, 1.1, 120_000, true), 31_100);
+        // Redondeo al milisegundo más cercano.
+        assert_eq!(extrapolate_rate(30_000, 333, 0.9, 0, true), 30_300);
+        assert_eq!(extrapolate_rate(30_000, 5, 0.5, 0, true), 30_003);
         // Sin duración conocida no hay tope.
-        assert_eq!(extrapolate(30_000, 500, 0, true), 30_500);
+        assert_eq!(extrapolate_rate(30_000, 500, 1.0, 0, true), 30_500);
         // En pausa o detenido devuelve la base sin avanzar.
-        assert_eq!(extrapolate(30_000, 5_000, 120_000, false), 30_000);
-        assert_eq!(extrapolate(0, 1_000, 0, false), 0);
+        assert_eq!(extrapolate_rate(30_000, 5_000, 1.1, 120_000, false), 30_000);
+        assert_eq!(extrapolate_rate(0, 1_000, 1.0, 0, false), 0);
         // El tiempo cero no cambia la posición y la suma no desborda.
-        assert_eq!(extrapolate(30_000, 0, 0, true), 30_000);
-        assert_eq!(extrapolate(u64::MAX, 10, 0, true), u64::MAX);
-        assert_eq!(extrapolate(u64::MAX, 10, 60_000, true), 60_000);
+        assert_eq!(extrapolate_rate(30_000, 0, 1.0, 0, true), 30_000);
+        assert_eq!(extrapolate_rate(u64::MAX, 10, 1.0, 0, true), u64::MAX);
+        assert_eq!(extrapolate_rate(u64::MAX, 10, 1.0, 60_000, true), 60_000);
+        // La saturación en la duración también aplica con velocidad acelerada.
+        assert_eq!(
+            extrapolate_rate(119_950, 1_000, 1.1, 120_000, true),
+            120_000
+        );
     }
 
     #[test]
-    fn no_retrocede_por_lecturas_atrasadas_del_reproductor() {
-        // Sonando, la posicion prevista es 31_000; una lectura 400 ms por detras se ignora.
-        assert!(should_ignore_backward(30_000, 1_000, 30_600, true));
-        assert!(should_ignore_backward(30_000, 1_000, 30_000, true));
-        // Justo en el limite del margen tambien se ignora.
-        assert!(should_ignore_backward(30_000, 2_000, 30_500, true));
-        // Un salto hacia atras grande (seek) si reancla.
-        assert!(!should_ignore_backward(30_000, 1_000, 20_000, true));
-        assert!(!should_ignore_backward(30_000, 3_000, 30_000, true));
-        // Leer por delante de lo previsto siempre reancla.
-        assert!(!should_ignore_backward(30_000, 1_000, 31_500, true));
-        // En pausa no se ignora nada.
-        assert!(!should_ignore_backward(30_000, 10_000, 30_000, false));
-        // Sin desbordes con valores extremos.
-        assert!(!should_ignore_backward(u64::MAX, 10, 0, true));
+    fn reanclaje_suave_por_desfase_de_lectura() {
+        // Lectura 300 ms por delante: no salta, acelera al máximo (+10 %).
+        let (base, rate) = reanchor(30_000, 1_000, 1.0, 31_300, true);
+        assert_eq!(base, 31_000);
+        assert!((rate - 1.10).abs() < 1e-9);
+        // Lectura 400 ms por detrás: no retrocede, frena al mínimo (-10 %).
+        let (base, rate) = reanchor(30_000, 1_000, 1.0, 30_600, true);
+        assert_eq!(base, 31_000);
+        assert!((rate - 0.90).abs() < 1e-9);
+        // Desfase intermedio: el ajuste es diff / 2000 sin tocar los topes.
+        let (base, rate) = reanchor(30_000, 1_000, 1.0, 31_100, true);
+        assert_eq!(base, 31_000);
+        assert!((rate - 1.05).abs() < 1e-9);
+        let (base, rate) = reanchor(30_000, 1_000, 1.0, 30_900, true);
+        assert_eq!(base, 31_000);
+        assert!((rate - 0.95).abs() < 1e-9);
+        // Desfase dentro de la banda muerta: mantiene velocidad para no oscilar.
+        let (base, rate) = reanchor(30_000, 1_000, 1.0, 31_030, true);
+        assert_eq!(base, 31_000);
+        assert_eq!(rate, 1.0);
+    }
+
+    #[test]
+    fn reanclaje_exacto_en_saltos_pausa_y_redondeo() {
+        // Más de 1200 ms por delante: salto real (seek hacia delante).
+        assert_eq!(reanchor(30_000, 1_000, 1.0, 32_500, true), (32_500, 1.0));
+        // Más de 1200 ms por detrás: salto real (seek hacia atrás).
+        assert_eq!(reanchor(30_000, 1_000, 1.0, 20_000, true), (20_000, 1.0));
+        // Justo en el umbral todavía no es salto: corrige con la velocidad limitada.
+        let (base, rate) = reanchor(30_000, 1_000, 1.0, 32_200, true);
+        assert_eq!(base, 31_000);
+        assert!((rate - 1.10).abs() < 1e-9);
+        let (base, rate) = reanchor(30_000, 1_000, 1.0, 29_800, true);
+        assert_eq!(base, 31_000);
+        assert!((rate - 0.90).abs() < 1e-9);
+        // En pausa la posición es la real, sin extrapolar ni suavizar.
+        assert_eq!(reanchor(30_000, 1_000, 1.1, 29_000, false), (29_000, 1.0));
+        assert_eq!(reanchor(30_000, 1_000, 0.9, 31_000, false), (31_000, 1.0));
+        // Redondeo del nuevo anclaje al milisegundo más cercano.
+        let (base, rate) = reanchor(30_000, 333, 0.9, 30_300, true);
+        assert_eq!(base, 30_300);
+        assert_eq!(rate, 1.0);
+        // Valores extremos sin desbordar.
+        assert_eq!(reanchor(u64::MAX, 10, 1.0, 0, true), (0, 1.0));
+        let (base, _) = reanchor(u64::MAX, 10, 1.0, u64::MAX, true);
+        assert_eq!(base, u64::MAX);
+    }
+
+    #[test]
+    fn timeline_suaviza_y_reancla_exacto_al_pausar() {
+        let mut timeline = TimelineState {
+            base_position_ms: 30_000,
+            updated_at: Instant::now() - Duration::from_secs(5),
+            rate: 1.1,
+        };
+        // En pausa el anclaje es exacto y vuelve a velocidad normal.
+        timeline.anchor(12_000, false);
+        assert_eq!(timeline.base_position_ms, 12_000);
+        assert_eq!(timeline.rate, 1.0);
+        assert_eq!(timeline.position(120_000, false), 12_000);
+        // Un desfase grande al sonar también reancla exacto.
+        timeline.updated_at = Instant::now() - Duration::from_secs(5);
+        timeline.anchor(30_300, true);
+        assert_eq!(timeline.base_position_ms, 30_300);
+        assert_eq!(timeline.rate, 1.0);
+        // El anclaje forzado vuelve a la base exacta y a velocidad 1.
+        timeline.force_anchor(500, Instant::now());
+        assert_eq!(timeline.base_position_ms, 500);
+        assert_eq!(timeline.rate, 1.0);
+        assert_eq!(timeline.position(120_000, false), 500);
     }
 
     #[test]
