@@ -65,7 +65,6 @@ settings.hide_fullscreen = Hide in full screen
 settings.hide_fullscreen.hint = Hide the island when an app fills the screen.
 settings.shrink = Shrink over maximized windows
 settings.shrink.hint = Shrink the island when a window covers the top.
-settings.saved_hint = Changes are saved to config.toml
 performance.title = Performance
 performance.metric.cpu_usage = CPU usage
 performance.metric.cpu_temperature = CPU temperature

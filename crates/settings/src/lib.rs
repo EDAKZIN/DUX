@@ -214,14 +214,6 @@ impl SettingsView {
             Section::Island => self.draw_island(painter, theme, content_x, content_w)?,
         }
 
-        // Pie: recordatorio de dónde se guardan los cambios.
-        let dot = Rect::new(content_x, height - 32.0, 6.0, 6.0);
-        painter.rounded_rect(dot, 3.0, theme.accent)?;
-        painter.text(
-            &i18n::t("settings.saved_hint"),
-            Rect::new(content_x + 12.0, height - 40.0, content_w - 12.0, 22.0),
-            TextStyle::new(11.5, 500, theme.muted, Align::Left),
-        )?;
         Ok(())
     }
 

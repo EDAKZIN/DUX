@@ -65,7 +65,6 @@ settings.hide_fullscreen = Ocultar en pantalla completa
 settings.hide_fullscreen.hint = Oculta la isla cuando una app llena la pantalla.
 settings.shrink = Reducir con ventanas maximizadas
 settings.shrink.hint = Reduce la isla si una ventana tapa la parte superior.
-settings.saved_hint = Los cambios se guardan en config.toml
 performance.title = Rendimiento
 performance.metric.cpu_usage = Uso de CPU
 performance.metric.cpu_temperature = Temperatura de CPU
