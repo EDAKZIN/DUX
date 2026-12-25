@@ -27,9 +27,12 @@ const TIMER_ANIM: usize = 1;
 const TIMER_CLOCK: usize = 2;
 const TIMER_SMOKE: usize = 3;
 const TIMER_CONFIG: usize = 4;
+const TIMER_FOREGROUND: usize = 5;
 const ANIM_MS: u64 = 180;
 const SMOKE_MS: u32 = 1000;
 const CONFIG_POLL_MS: u32 = 1000;
+/// Espera tras el último aviso de primer plano para reevaluar con el estado ya asentado.
+const FOREGROUND_SETTLE_MS: u32 = 150;
 
 /// Comandos del menú contextual.
 const CMD_CLOCK_12H: u32 = 1;
@@ -138,7 +141,15 @@ impl App {
             }
             Event::ContextMenu | Event::TrayMenu => self.open_menu(overlay)?,
             Event::TaskbarCreated => self.tray.readd(),
-            Event::ForegroundChanged => self.refresh_presence(overlay)?,
+            Event::ForegroundChanged => {
+                self.refresh_presence(overlay)?;
+                // El cambio de primer plano puede tardar en reflejarse; se revalida al asentarse.
+                overlay.set_timer(TIMER_FOREGROUND, FOREGROUND_SETTLE_MS);
+            }
+            Event::Timer(TIMER_FOREGROUND) => {
+                overlay.clear_timer(TIMER_FOREGROUND);
+                self.refresh_presence(overlay)?;
+            }
             Event::Timer(TIMER_ANIM) => self.step_animation(overlay)?,
             Event::Timer(TIMER_CLOCK) => {
                 overlay.clear_timer(TIMER_CLOCK);
