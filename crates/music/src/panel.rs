@@ -40,6 +40,18 @@ const SIDE_R: f32 = 22.0;
 const CONTROL_GAP: f32 = 92.0;
 const BAR_H: f32 = 6.0;
 
+// Modo embebido dentro de la isla: sin cabecera, vidrio y controles más compactos.
+const EMBED_PAD: f32 = 14.0;
+const EMBED_TOP: f32 = 6.0;
+const EMBED_BOTTOM: f32 = 6.0;
+const EMBED_RADIUS: f32 = 14.0;
+const EMBED_COVER: f32 = 108.0;
+const EMBED_COVER_NARROW: f32 = 84.0;
+const EMBED_PLAY_R: f32 = 25.0;
+const EMBED_SIDE_R: f32 = 19.0;
+const EMBED_CONTROL_GAP: f32 = 70.0;
+const EMBED_BAR_H: f32 = 4.5;
+
 // Teclas virtuales de Win32.
 const VK_SPACE: u32 = 0x20;
 const VK_LEFT: u32 = 0x25;
@@ -178,6 +190,11 @@ impl MusicPanel {
         self.source.snapshot()
     }
 
+    /// El panel no tiene campos de texto enfocados.
+    pub fn is_typing(&self) -> bool {
+        false
+    }
+
     /// Dibuja la vista completa en `size` DIPs y registra las regiones de los controles.
     pub fn draw(
         &mut self,
@@ -185,8 +202,29 @@ impl MusicPanel {
         theme: &Theme,
         size: (f32, f32),
     ) -> Result<()> {
-        let (width, height) = (size.0.max(0.0), size.1.max(0.0));
         painter.clear(theme.window);
+        self.draw_view(painter, theme, size, false)
+    }
+
+    /// Dibuja la vista embebida en la isla: sin `clear` ni cabecera, tarjeta de vidrio y
+    /// controles compactos (reduce la carátula si el ancho baja de 480 DIP).
+    pub fn draw_embedded(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+    ) -> Result<()> {
+        self.draw_view(painter, theme, size, true)
+    }
+
+    fn draw_view(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+        embedded: bool,
+    ) -> Result<()> {
+        let (width, height) = (size.0.max(0.0), size.1.max(0.0));
         self.prev_rect = None;
         self.play_rect = None;
         self.next_rect = None;
@@ -196,14 +234,16 @@ impl MusicPanel {
         let snapshot = self.source.snapshot();
         self.phase = (self.phase + 0.02) % 1.0;
 
-        let title = t_or("music.title", "Música");
-        let subtitle = t_or("music.subtitle", "Controla la reproducción del sistema");
-        draw_header(painter, theme, width, &title, &subtitle)?;
+        if !embedded {
+            let title = t_or("music.title", "Música");
+            let subtitle = t_or("music.subtitle", "Controla la reproducción del sistema");
+            draw_header(painter, theme, width, &title, &subtitle)?;
+        }
 
         if has_session(&snapshot) {
-            self.draw_session(painter, theme, width, height, &snapshot)
+            self.draw_session(painter, theme, width, height, &snapshot, embedded)
         } else {
-            draw_empty(painter, theme, width, height)
+            draw_empty(painter, theme, width, height, embedded)
         }
     }
 
@@ -272,7 +312,11 @@ impl MusicPanel {
         width: f32,
         height: f32,
         snapshot: &MediaSnapshot,
+        embedded: bool,
     ) -> Result<()> {
+        if embedded {
+            return self.draw_session_embedded(painter, theme, width, height, snapshot);
+        }
         let card = Rect::new(
             PAD,
             CARD_Y,
@@ -304,21 +348,7 @@ impl MusicPanel {
         let text_w = (card.x + card.w - CARD_PAD - text_x).max(0.0);
         if text_w > 1.0 {
             let top = card.y + CARD_PAD + 4.0;
-            let title = if snapshot.title.trim().is_empty() {
-                t_or("music.unknown_title", "Sin título")
-            } else {
-                snapshot.title.trim().to_string()
-            };
-            let artist = if snapshot.artist.trim().is_empty() {
-                t_or("music.unknown_artist", "Artista desconocido")
-            } else {
-                snapshot.artist.trim().to_string()
-            };
-            let album = if snapshot.album.trim().is_empty() {
-                t_or("music.unknown_album", "Álbum desconocido")
-            } else {
-                snapshot.album.trim().to_string()
-            };
+            let (title, artist, album) = session_texts(snapshot);
             painter.text(
                 &title,
                 Rect::new(text_x, top, text_w, 32.0),
@@ -417,6 +447,231 @@ impl MusicPanel {
         }
         Ok(())
     }
+
+    fn draw_session_embedded(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        width: f32,
+        height: f32,
+        snapshot: &MediaSnapshot,
+    ) -> Result<()> {
+        let card = Rect::new(
+            EMBED_PAD,
+            EMBED_TOP,
+            (width - EMBED_PAD * 2.0).max(0.0),
+            (height - EMBED_TOP - EMBED_BOTTOM).max(0.0),
+        );
+        if card.w <= 1.0 || card.h <= 1.0 {
+            return Ok(());
+        }
+        glass_card(painter, theme, card, EMBED_RADIUS)?;
+
+        let narrow = width < 480.0;
+        let pad = if narrow { 14.0 } else { 16.0 };
+
+        // Portada genérica: se reduce en anchos estrechos (< 480).
+        let cover_max = if narrow {
+            EMBED_COVER_NARROW
+        } else {
+            EMBED_COVER
+        };
+        let cover_side = cover_max
+            .min((card.h - pad * 2.0).max(0.0))
+            .min((card.w - pad * 2.0).max(0.0));
+        let cover_rect = Rect::new(
+            card.x + pad,
+            card.y + (card.h - cover_side) / 2.0,
+            cover_side,
+            cover_side,
+        );
+        if cover_side > 1.0 {
+            painter.rounded_rect(cover_rect, 16.0, theme.accent_soft)?;
+            painter.icon(
+                GLYPH_MUSIC,
+                cover_rect,
+                (cover_side * 0.36).clamp(16.0, 40.0),
+                theme.accent,
+                Align::Center,
+            )?;
+        }
+        let source = snapshot.source_app.trim();
+        if !source.is_empty() && cover_side > 1.0 {
+            let label = ellipsize(painter, source, 10.5, 500, cover_rect.w);
+            painter.text(
+                &label,
+                Rect::new(
+                    cover_rect.x,
+                    cover_rect.y + cover_rect.h + 4.0,
+                    cover_rect.w,
+                    16.0,
+                ),
+                TextStyle::new(10.5, 500, theme.muted, Align::Center),
+            )?;
+        }
+
+        let col_x = cover_rect.x + cover_rect.w + if narrow { 14.0 } else { 18.0 };
+        let col_w = (card.x + card.w - pad - col_x).max(0.0);
+
+        // Metadatos: título, artista en acento y álbum.
+        let title_size = if narrow { 16.0 } else { 19.0 };
+        if col_w > 1.0 {
+            let top = card.y + if narrow { 12.0 } else { 14.0 };
+            let (title, artist, album) = session_texts(snapshot);
+            let title = ellipsize(painter, &title, title_size, 700, col_w);
+            painter.text(
+                &title,
+                Rect::new(col_x, top, col_w, 28.0),
+                TextStyle::new(title_size, 700, theme.text, Align::Left),
+            )?;
+            let artist = ellipsize(painter, &artist, 13.0, 500, col_w);
+            painter.text(
+                &artist,
+                Rect::new(col_x, top + 28.0, col_w, 18.0),
+                TextStyle::new(13.0, 500, theme.accent, Align::Left),
+            )?;
+            let album = ellipsize(painter, &album, 11.5, 400, col_w);
+            painter.text(
+                &album,
+                Rect::new(col_x, top + 47.0, col_w, 16.0),
+                TextStyle::new(11.5, 400, theme.muted, Align::Left),
+            )?;
+        }
+
+        // Progreso y tiempos compactos.
+        if col_w >= 60.0 {
+            let bar_y = card.y + 86.0;
+            widgets::progress(
+                painter,
+                theme,
+                Rect::new(col_x, bar_y, col_w, EMBED_BAR_H),
+                progress_fraction(snapshot),
+                self.phase,
+            )?;
+            let position = if snapshot.duration_ms > 0 {
+                snapshot.position_ms.min(snapshot.duration_ms)
+            } else {
+                snapshot.position_ms
+            };
+            let time_w = 100.0_f32.min(col_w / 2.0);
+            painter.text(
+                &format_time(position),
+                Rect::new(col_x, bar_y + 9.0, time_w, 16.0),
+                TextStyle::new(11.0, 500, theme.muted, Align::Left),
+            )?;
+            painter.text(
+                &format_remaining(position, snapshot.duration_ms),
+                Rect::new(col_x + col_w - time_w, bar_y + 9.0, time_w, 16.0),
+                TextStyle::new(11.0, 500, theme.muted, Align::Right),
+            )?;
+        }
+
+        // Controles centrados en la columna derecha.
+        let cx = col_x + col_w / 2.0;
+        let cy = card.y + card.h - 14.0 - EMBED_PLAY_R;
+        let (prev_on, play_on, next_on) = controls_enabled(snapshot);
+        let prev_rect = Rect::new(
+            cx - EMBED_CONTROL_GAP - EMBED_SIDE_R,
+            cy - EMBED_SIDE_R,
+            EMBED_SIDE_R * 2.0,
+            EMBED_SIDE_R * 2.0,
+        );
+        let play_rect = Rect::new(
+            cx - EMBED_PLAY_R,
+            cy - EMBED_PLAY_R,
+            EMBED_PLAY_R * 2.0,
+            EMBED_PLAY_R * 2.0,
+        );
+        let next_rect = Rect::new(
+            cx + EMBED_CONTROL_GAP - EMBED_SIDE_R,
+            cy - EMBED_SIDE_R,
+            EMBED_SIDE_R * 2.0,
+            EMBED_SIDE_R * 2.0,
+        );
+        draw_control(
+            painter, theme, PREV_ID, prev_rect, GLYPH_PREV, prev_on, false, 16.0,
+        )?;
+        let play_glyph = if snapshot.status == PlaybackStatus::Playing {
+            GLYPH_PAUSE
+        } else {
+            GLYPH_PLAY
+        };
+        draw_control(
+            painter, theme, PLAY_ID, play_rect, play_glyph, play_on, true, 22.0,
+        )?;
+        draw_control(
+            painter, theme, NEXT_ID, next_rect, GLYPH_NEXT, next_on, false, 16.0,
+        )?;
+        self.prev_rect = Some(prev_rect);
+        self.play_rect = Some(play_rect);
+        self.next_rect = Some(next_rect);
+        Ok(())
+    }
+}
+
+/// Metadatos visibles de la sesión con textos de respaldo traducidos.
+fn session_texts(snapshot: &MediaSnapshot) -> (String, String, String) {
+    let title = if snapshot.title.trim().is_empty() {
+        t_or("music.unknown_title", "Sin título")
+    } else {
+        snapshot.title.trim().to_string()
+    };
+    let artist = if snapshot.artist.trim().is_empty() {
+        t_or("music.unknown_artist", "Artista desconocido")
+    } else {
+        snapshot.artist.trim().to_string()
+    };
+    let album = if snapshot.album.trim().is_empty() {
+        t_or("music.unknown_album", "Álbum desconocido")
+    } else {
+        snapshot.album.trim().to_string()
+    };
+    (title, artist, album)
+}
+
+/// Tarjeta de vidrio: borde exterior de 1 DIP (`line`) y relleno interior (`glass`).
+fn glass_card(painter: &mut Painter<'_>, theme: &Theme, rect: Rect, radius: f32) -> Result<()> {
+    painter.rounded_rect(rect, radius, theme.line)?;
+    let inset = 1.0_f32.min(rect.w / 2.0).min(rect.h / 2.0);
+    if inset > 0.0 {
+        painter.rounded_rect(
+            Rect::new(
+                rect.x + inset,
+                rect.y + inset,
+                rect.w - inset * 2.0,
+                rect.h - inset * 2.0,
+            ),
+            (radius - inset).max(0.0),
+            theme.glass,
+        )?;
+    }
+    Ok(())
+}
+
+fn ellipsize(painter: &Painter<'_>, text: &str, size: f32, weight: u16, max_w: f32) -> String {
+    if max_w <= 0.0 {
+        return String::new();
+    }
+    if painter.measure_text(text, size, weight) <= max_w {
+        return text.to_string();
+    }
+    let budget = (max_w - painter.measure_text("…", size, weight)).max(0.0);
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let byte = chars.get(mid).map_or(text.len(), |(index, _)| *index);
+        if painter.measure_text(&text[..byte], size, weight) <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let byte = chars.get(lo).map_or(text.len(), |(index, _)| *index);
+    let mut out = text[..byte].trim_end().to_string();
+    out.push('…');
+    out
 }
 
 fn draw_header(
@@ -446,23 +701,49 @@ fn draw_header(
     )
 }
 
-fn draw_empty(painter: &mut Painter<'_>, theme: &Theme, width: f32, height: f32) -> Result<()> {
-    let area = Rect::new(
-        PAD,
-        CARD_Y,
-        (width - PAD * 2.0).max(0.0),
-        (height - CARD_Y - BOTTOM_PAD).max(0.0),
-    );
+fn draw_empty(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    width: f32,
+    height: f32,
+    embedded: bool,
+) -> Result<()> {
+    let area = if embedded {
+        Rect::new(
+            EMBED_PAD,
+            EMBED_TOP,
+            (width - EMBED_PAD * 2.0).max(0.0),
+            (height - EMBED_TOP - EMBED_BOTTOM).max(0.0),
+        )
+    } else {
+        Rect::new(
+            PAD,
+            CARD_Y,
+            (width - PAD * 2.0).max(0.0),
+            (height - CARD_Y - BOTTOM_PAD).max(0.0),
+        )
+    };
     if area.w <= 1.0 || area.h <= 1.0 {
         return Ok(());
     }
-    let circle = 96.0;
-    let block_h = circle + 18.0 + 26.0 + 8.0 + 20.0;
-    let top = area.y + ((area.h - block_h) / 2.0).max(16.0);
+    if embedded {
+        glass_card(painter, theme, area, EMBED_RADIUS)?;
+    }
+    let circle = if embedded { 64.0 } else { 96.0 };
+    let gap = if embedded { 12.0 } else { 18.0 };
+    let heading_h = if embedded { 22.0 } else { 26.0 };
+    let block_h = circle + gap + heading_h + 6.0 + 20.0;
+    let top = area.y + ((area.h - block_h) / 2.0).max(if embedded { 10.0 } else { 16.0 });
     let cx = area.x + area.w / 2.0;
     let icon_rect = Rect::new(cx - circle / 2.0, top, circle, circle);
     painter.rounded_rect(icon_rect, circle / 2.0, theme.accent_soft)?;
-    painter.icon(GLYPH_MUSIC, icon_rect, 42.0, theme.accent, Align::Center)?;
+    painter.icon(
+        GLYPH_MUSIC,
+        icon_rect,
+        if embedded { 28.0 } else { 42.0 },
+        theme.accent,
+        Align::Center,
+    )?;
 
     let text_w = (area.w - 48.0).max(0.0);
     let heading = t_or("music.nothing", "No hay nada reproduciéndose");
@@ -470,20 +751,26 @@ fn draw_empty(painter: &mut Painter<'_>, theme: &Theme, width: f32, height: f32)
         "music.nothing_hint",
         "Reproduce algo en cualquier app y aparecerá aquí",
     );
+    let heading_size = if embedded { 15.0 } else { 17.0 };
     painter.text(
         &heading,
-        Rect::new(area.x + 24.0, top + circle + 18.0, text_w, 26.0),
-        TextStyle::new(17.0, 600, theme.text, Align::Center),
+        Rect::new(area.x + 24.0, top + circle + gap, text_w, heading_h),
+        TextStyle::new(heading_size, 600, theme.text, Align::Center),
     )?;
     painter.text(
         &hint,
         Rect::new(
             area.x + 24.0,
-            top + circle + 18.0 + 26.0 + 8.0,
+            top + circle + gap + heading_h + 6.0,
             text_w,
             20.0,
         ),
-        TextStyle::new(12.5, 400, theme.muted, Align::Center),
+        TextStyle::new(
+            if embedded { 11.5 } else { 12.5 },
+            400,
+            theme.muted,
+            Align::Center,
+        ),
     )
 }
 
@@ -692,6 +979,7 @@ mod tests {
     #[test]
     fn sin_entrada_de_texto_ni_portapapeles() {
         let (mut panel, _, _, _) = fake_panel(playing());
+        assert!(!panel.is_typing());
         assert!(!panel.char_input('a'));
         assert!(!panel.wheel(120));
         assert!(!panel.paste("texto"));

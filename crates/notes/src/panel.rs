@@ -21,7 +21,7 @@ use dux_ui::input::{Key, TextArea, TextEdit, TextField};
 use dux_ui::list::{ListState, draw_list};
 use dux_ui::painter::{Align, Painter, Rect, Region, TextStyle};
 use dux_ui::widgets;
-use dux_ui::{Result, Theme};
+use dux_ui::{Result, Rgba, Theme};
 
 use crate::NoteStore;
 
@@ -51,9 +51,52 @@ const SEARCH_H: f32 = 34.0;
 const SEARCH_GAP: f32 = 10.0;
 const ROW_H: f32 = 56.0;
 const FOOTER_SPACE: f32 = 36.0;
+const EMBED_PAD: f32 = 14.0;
+const EMBED_TOP: f32 = 6.0;
+const EMBED_LIST_GAP: f32 = 12.0;
+const EMBED_ROW_H: f32 = 44.0;
+const EMBED_FOOTER_H: f32 = 16.0;
+/// Por debajo de este ancho embebido se oculta la lista y su busqueda.
+const EMBED_SPLIT_MIN: f32 = 480.0;
 const ICON_PIN: &str = "\u{E718}";
 const ICON_DELETE: &str = "\u{E74D}";
 const ICON_NOTES: &str = "\u{E70F}";
+
+/// En modo embebido la lista solo se muestra si cabe junto al editor.
+fn embed_shows_list(width: f32) -> bool {
+    width >= EMBED_SPLIT_MIN
+}
+
+/// Color opaco que aproxima `glass_strong` sobre el fondo de la isla. Los campos dibujan
+/// su borde bajo el relleno, asi que el relleno debe taparlo (no puede ser translucido).
+fn glass_fill(theme: &Theme) -> Rgba {
+    let base = theme.window;
+    let top = theme.glass_strong;
+    let a = u32::from(top.3);
+    let inv = 255 - a;
+    Rgba(
+        ((u32::from(top.0) * a + u32::from(base.0) * inv) / 255) as u8,
+        ((u32::from(top.1) * a + u32::from(base.1) * inv) / 255) as u8,
+        ((u32::from(top.2) * a + u32::from(base.2) * inv) / 255) as u8,
+        255,
+    )
+}
+
+/// Tarjeta: opaca en ventana y de vidrio con borde interior en modo embebido.
+fn draw_card(painter: &mut Painter<'_>, theme: &Theme, rect: Rect, embedded: bool) -> Result<()> {
+    if embedded {
+        painter.rounded_rect(rect, 14.0, theme.line)?;
+        let inner = Rect::new(
+            rect.x + 1.0,
+            rect.y + 1.0,
+            (rect.w - 2.0).max(0.0),
+            (rect.h - 2.0).max(0.0),
+        );
+        painter.rounded_rect(inner, 13.0, theme.glass)
+    } else {
+        painter.rounded_rect(rect, 16.0, theme.card)
+    }
+}
 
 /// Accion que la app debe ejecutar tras un clic del panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -295,87 +338,210 @@ impl NotesPanel {
         theme: &Theme,
         size: (f32, f32),
     ) -> Result<()> {
-        let (width, height) = size;
         painter.clear(theme.window);
+        self.draw_body(painter, theme, size, false)
+    }
+
+    /// Dibuja solo el contenido dentro de la isla (sin fondo ni cabecera) en modo compacto.
+    pub fn draw_embedded(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+    ) -> Result<()> {
+        self.draw_body(painter, theme, size, true)
+    }
+
+    /// Verdadero si hay un campo de texto enfocado.
+    pub fn is_typing(&self) -> bool {
+        self.focus.is_some()
+    }
+
+    fn draw_body(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+        embedded: bool,
+    ) -> Result<()> {
+        let (width, height) = size;
         self.regions.clear();
         self.list_state.selected = self.selected_index();
 
-        // Cabecera.
-        let icon_rect = Rect::new(PAD, 20.0, 30.0, 30.0);
-        painter.rounded_rect(icon_rect, 9.0, theme.accent_soft)?;
-        painter.icon(ICON_NOTES, icon_rect, 15.0, theme.accent, Align::Center)?;
-        let title_w = (width - PAD * 2.0 - 44.0).max(0.0);
-        painter.text(
-            &i18n::t("notes.title"),
-            Rect::new(PAD + 42.0, 14.0, title_w, 36.0),
-            TextStyle::new(26.0, 700, theme.text, Align::Left),
-        )?;
-        painter.text(
-            &i18n::t("notes.subtitle"),
-            Rect::new(PAD + 42.0, 50.0, title_w, 18.0),
-            TextStyle::new(12.5, 400, theme.muted, Align::Left),
-        )?;
-
-        // Boton "+ Nueva nota".
+        // En modo embebido los campos usan un vidrio oscuro en vez de tarjeta opaca.
+        let field_theme = if embedded {
+            Theme {
+                card: glass_fill(theme),
+                ..*theme
+            }
+        } else {
+            *theme
+        };
+        let pad = if embedded { EMBED_PAD } else { PAD };
         let new_label = i18n::t("notes.new");
-        let new_w = (painter.measure_text(&new_label, 13.0, 600) + 36.0).clamp(112.0, 190.0);
-        let new_rect = Rect::new(
-            (width - PAD - new_w).max(PAD),
-            24.0,
-            new_w.min((width - PAD * 2.0).max(0.0)),
-            32.0,
-        );
-        if new_rect.w > 20.0 {
-            widgets::button(painter, theme, NEW_NOTE, new_rect, &new_label, true)?;
+        let mut search_rect: Option<Rect> = None;
+        let mut list_card: Option<Rect> = None;
+        let mut editor_card: Option<Rect> = None;
+        let footer_rect: Rect;
+
+        if embedded {
+            let content_w = (width - pad * 2.0).max(0.0);
+            if content_w < 120.0 || height < 76.0 {
+                return Ok(());
+            }
+            let top = EMBED_TOP;
+            let row_h = 30.0;
+            let show_list = embed_shows_list(width);
+            let list_w = if show_list {
+                (content_w * 0.34).clamp(196.0, 224.0).min(content_w * 0.42)
+            } else {
+                0.0
+            };
+            let editor_x = if show_list {
+                pad + list_w + EMBED_LIST_GAP
+            } else {
+                pad
+            };
+            let editor_w = if show_list {
+                (content_w - list_w - EMBED_LIST_GAP).max(0.0)
+            } else {
+                content_w
+            };
+
+            // Fila superior: busqueda a la izquierda y boton de nota nueva a la derecha.
+            let new_w = (painter.measure_text(&new_label, 12.5, 600) + 30.0).clamp(104.0, 160.0);
+            let new_rect = Rect::new(
+                (width - pad - new_w).max(pad),
+                top,
+                new_w.min(content_w),
+                row_h,
+            );
+            if new_rect.w > 20.0 {
+                widgets::button(painter, theme, NEW_NOTE, new_rect, &new_label, true)?;
+                self.regions.push(Region {
+                    id: NEW_NOTE,
+                    rect: new_rect,
+                    extra: 0,
+                });
+            }
+            if show_list && list_w > 40.0 {
+                search_rect = Some(Rect::new(pad, top, list_w, row_h));
+                list_card = Some(Rect::new(pad, top + row_h + 8.0, list_w, 0.0));
+            }
+            let content_top = top + row_h + 8.0;
+            let footer_y = (height - 10.0 - EMBED_FOOTER_H).max(content_top + 20.0);
+            let content_bottom = (footer_y - 4.0).max(content_top);
+            if let Some(card) = list_card.as_mut() {
+                card.h = (content_bottom - content_top).max(0.0);
+            }
+            if editor_w >= 100.0 && content_bottom > content_top {
+                editor_card = Some(Rect::new(
+                    editor_x,
+                    content_top,
+                    editor_w,
+                    content_bottom - content_top,
+                ));
+            }
+            footer_rect = Rect::new(editor_x, footer_y, editor_w, EMBED_FOOTER_H);
+        } else {
+            // Cabecera.
+            let icon_rect = Rect::new(PAD, 20.0, 30.0, 30.0);
+            painter.rounded_rect(icon_rect, 9.0, theme.accent_soft)?;
+            painter.icon(ICON_NOTES, icon_rect, 15.0, theme.accent, Align::Center)?;
+            let title_w = (width - PAD * 2.0 - 44.0).max(0.0);
+            painter.text(
+                &i18n::t("notes.title"),
+                Rect::new(PAD + 42.0, 14.0, title_w, 36.0),
+                TextStyle::new(26.0, 700, theme.text, Align::Left),
+            )?;
+            painter.text(
+                &i18n::t("notes.subtitle"),
+                Rect::new(PAD + 42.0, 50.0, title_w, 18.0),
+                TextStyle::new(12.5, 400, theme.muted, Align::Left),
+            )?;
+
+            // Boton "+ Nueva nota".
+            let new_w = (painter.measure_text(&new_label, 13.0, 600) + 36.0).clamp(112.0, 190.0);
+            let new_rect = Rect::new(
+                (width - PAD - new_w).max(PAD),
+                24.0,
+                new_w.min((width - PAD * 2.0).max(0.0)),
+                32.0,
+            );
+            if new_rect.w > 20.0 {
+                widgets::button(painter, theme, NEW_NOTE, new_rect, &new_label, true)?;
+                self.regions.push(Region {
+                    id: NEW_NOTE,
+                    rect: new_rect,
+                    extra: 0,
+                });
+            }
+
+            let content_w = (width - PAD * 2.0).max(0.0);
+            let content_bottom = (height - FOOTER_SPACE).max(CONTENT_TOP);
+            if content_w < 120.0 || content_bottom <= CONTENT_TOP {
+                return Ok(());
+            }
+            let list_w = (content_w * 0.4).clamp(200.0, 260.0).min(content_w);
+            let editor_x = PAD + list_w + LIST_GAP;
+            let editor_w = (content_w - list_w - LIST_GAP).max(0.0);
+            search_rect = Some(Rect::new(PAD, CONTENT_TOP, list_w, SEARCH_H));
+            list_card = Some(Rect::new(
+                PAD,
+                CONTENT_TOP + SEARCH_H + SEARCH_GAP,
+                list_w,
+                (content_bottom - (CONTENT_TOP + SEARCH_H + SEARCH_GAP)).max(0.0),
+            ));
+            if editor_w >= 100.0 && content_bottom > CONTENT_TOP {
+                editor_card = Some(Rect::new(
+                    editor_x,
+                    CONTENT_TOP,
+                    editor_w,
+                    content_bottom - CONTENT_TOP,
+                ));
+            }
+            let status_x = if editor_w >= 100.0 { editor_x } else { PAD };
+            let status_w = if editor_w >= 100.0 {
+                editor_w
+            } else {
+                content_w
+            };
+            footer_rect = Rect::new(status_x, height - 28.0, status_w, 18.0);
+        }
+
+        // Columna izquierda: busqueda.
+        if let Some(search_rect) = search_rect {
+            let placeholder = i18n::t("notes.search.placeholder");
+            self.search.draw(
+                painter,
+                &field_theme,
+                SEARCH,
+                search_rect,
+                self.focus == Some(NotesFocus::Search),
+                Some(&placeholder),
+            )?;
             self.regions.push(Region {
-                id: NEW_NOTE,
-                rect: new_rect,
+                id: SEARCH,
+                rect: search_rect,
                 extra: 0,
             });
         }
 
-        let content_w = (width - PAD * 2.0).max(0.0);
-        let content_bottom = (height - FOOTER_SPACE).max(CONTENT_TOP);
-        if content_w < 120.0 || content_bottom <= CONTENT_TOP {
-            return Ok(());
-        }
-        let list_w = (content_w * 0.4).clamp(200.0, 260.0).min(content_w);
-        let editor_x = PAD + list_w + LIST_GAP;
-        let editor_w = (content_w - list_w - LIST_GAP).max(0.0);
-
-        // Columna izquierda: busqueda y lista.
-        let placeholder = i18n::t("notes.search.placeholder");
-        let search_rect = Rect::new(PAD, CONTENT_TOP, list_w, SEARCH_H);
-        self.search.draw(
-            painter,
-            theme,
-            SEARCH,
-            search_rect,
-            self.focus == Some(NotesFocus::Search),
-            Some(&placeholder),
-        )?;
-        self.regions.push(Region {
-            id: SEARCH,
-            rect: search_rect,
-            extra: 0,
-        });
-
-        let list_card = Rect::new(
-            PAD,
-            CONTENT_TOP + SEARCH_H + SEARCH_GAP,
-            list_w,
-            (content_bottom - (CONTENT_TOP + SEARCH_H + SEARCH_GAP)).max(0.0),
-        );
-        if list_card.h > 8.0 {
-            painter.rounded_rect(list_card, 16.0, theme.card)?;
+        // Columna izquierda: lista.
+        if let Some(card) = list_card
+            && card.h > 8.0
+        {
+            draw_card(painter, theme, card, embedded)?;
+            let inset = if embedded { 5.0 } else { 6.0 };
             let list_inner = Rect::new(
-                list_card.x + 6.0,
-                list_card.y + 6.0,
-                (list_card.w - 12.0).max(0.0),
-                (list_card.h - 12.0).max(0.0),
+                card.x + inset,
+                card.y + inset,
+                (card.w - inset * 2.0).max(0.0),
+                (card.h - inset * 2.0).max(0.0),
             );
             self.list_rect = list_inner;
-            self.list_row_h = ROW_H;
+            let list_row_h = if embedded { EMBED_ROW_H } else { ROW_H };
+            self.list_row_h = list_row_h;
 
             let untitled = i18n::t("notes.untitled");
             let rows: Vec<(bool, String, String, bool)> = self
@@ -407,9 +573,16 @@ impl NotesPanel {
                         list_inner.w,
                         24.0,
                     ),
-                    TextStyle::new(12.5, 400, theme.muted, Align::Center),
+                    TextStyle::new(
+                        if embedded { 12.0 } else { 12.5 },
+                        400,
+                        theme.muted,
+                        Align::Center,
+                    ),
                 )?;
             } else {
+                let title_size = if embedded { 13.0 } else { 13.5 };
+                let preview_size = if embedded { 11.0 } else { 11.5 };
                 let list_state = &mut self.list_state;
                 let regions = &mut self.regions;
                 draw_list(
@@ -419,22 +592,45 @@ impl NotesPanel {
                     ITEM,
                     list_inner,
                     rows.len(),
-                    ROW_H,
+                    list_row_h,
                     |painter, row, index, selected| {
                         let (is_untitled, title, preview, pinned) = &rows[index];
                         if selected {
-                            painter.rounded_rect(
-                                Rect::new(
-                                    row.x + 2.0,
-                                    row.y + 3.0,
-                                    (row.w - 4.0).max(0.0),
-                                    (row.h - 6.0).max(0.0),
-                                ),
-                                10.0,
-                                theme.accent_soft,
-                            )?;
+                            if embedded {
+                                painter.rounded_rect(
+                                    Rect::new(
+                                        row.x + 2.0,
+                                        row.y + 2.0,
+                                        (row.w - 4.0).max(0.0),
+                                        (row.h - 4.0).max(0.0),
+                                    ),
+                                    9.0,
+                                    theme.glass_strong,
+                                )?;
+                                // Barra lateral en el acento del modulo.
+                                painter.rounded_rect(
+                                    Rect::new(row.x + 3.0, row.y + (row.h - 18.0) / 2.0, 3.0, 18.0),
+                                    1.5,
+                                    theme.accent,
+                                )?;
+                            } else {
+                                painter.rounded_rect(
+                                    Rect::new(
+                                        row.x + 2.0,
+                                        row.y + 3.0,
+                                        (row.w - 4.0).max(0.0),
+                                        (row.h - 6.0).max(0.0),
+                                    ),
+                                    10.0,
+                                    theme.accent_soft,
+                                )?;
+                            }
                         }
-                        let pin_w = if *pinned { 18.0 } else { 0.0 };
+                        let pin_w = if *pinned {
+                            if embedded { 16.0 } else { 18.0 }
+                        } else {
+                            0.0
+                        };
                         let text_x = row.x + 12.0;
                         let text_w = (row.w - 12.0 - 12.0 - pin_w).max(0.0);
                         let color = if *is_untitled {
@@ -442,26 +638,35 @@ impl NotesPanel {
                         } else {
                             theme.text
                         };
+                        let title_rect = if embedded {
+                            Rect::new(text_x, row.y + 5.0, text_w, 18.0)
+                        } else {
+                            Rect::new(text_x, row.y + 8.0, text_w, 20.0)
+                        };
                         painter.text(
                             title,
-                            Rect::new(text_x, row.y + 8.0, text_w, 20.0),
-                            TextStyle::new(13.5, 600, color, Align::Left),
+                            title_rect,
+                            TextStyle::new(title_size, 600, color, Align::Left),
                         )?;
                         if !preview.is_empty() {
+                            let preview_rect = if embedded {
+                                Rect::new(text_x, row.y + 23.0, text_w, 14.0)
+                            } else {
+                                Rect::new(text_x, row.y + 28.0, text_w, 16.0)
+                            };
                             painter.text(
                                 preview,
-                                Rect::new(text_x, row.y + 28.0, text_w, 16.0),
-                                TextStyle::new(11.5, 400, theme.muted, Align::Left),
+                                preview_rect,
+                                TextStyle::new(preview_size, 400, theme.muted, Align::Left),
                             )?;
                         }
                         if *pinned {
-                            painter.icon(
-                                ICON_PIN,
-                                Rect::new(row.x + row.w - 26.0, row.y, 18.0, row.h),
-                                11.0,
-                                theme.accent,
-                                Align::Center,
-                            )?;
+                            let pin_rect = if embedded {
+                                Rect::new(row.x + row.w - 24.0, row.y, 16.0, row.h)
+                            } else {
+                                Rect::new(row.x + row.w - 26.0, row.y, 18.0, row.h)
+                            };
+                            painter.icon(ICON_PIN, pin_rect, 11.0, theme.accent, Align::Center)?;
                         }
                         let visible_top = row.y.max(list_inner.y);
                         let visible_bottom = (row.y + row.h).min(list_inner.y + list_inner.h);
@@ -484,32 +689,31 @@ impl NotesPanel {
         }
 
         // Columna derecha: editor.
-        if editor_w >= 100.0 && content_bottom > CONTENT_TOP {
-            let card = Rect::new(
-                editor_x,
-                CONTENT_TOP,
-                editor_w,
-                content_bottom - CONTENT_TOP,
-            );
-            painter.rounded_rect(card, 16.0, theme.card)?;
+        if let Some(card) = editor_card {
+            draw_card(painter, theme, card, embedded)?;
             let selected = self
                 .selected_id
                 .as_ref()
                 .and_then(|id| self.store.get(id))
                 .cloned();
             if let Some(note) = selected {
-                let pad = 16.0;
+                let pad = if embedded { 12.0 } else { 16.0 };
                 let inner_x = card.x + pad;
                 let inner_w = (card.w - pad * 2.0).max(0.0);
                 let row_y = card.y + pad;
-                let row_h = 38.0;
+                let row_h = if embedded { 32.0 } else { 38.0 };
+                let btn = if embedded { 30.0 } else { 36.0 };
+                let btn_gap = if embedded { 6.0 } else { 8.0 };
+                let btn_radius = if embedded { 9.0 } else { 10.0 };
+                let btn_text_gap = if embedded { 8.0 } else { 10.0 };
+                let icon_size = if embedded { 13.0 } else { 14.0 };
 
-                let delete_rect = Rect::new(inner_x + inner_w - 36.0, row_y + 1.0, 36.0, 36.0);
-                let pin_rect = Rect::new(delete_rect.x - 8.0 - 36.0, row_y + 1.0, 36.0, 36.0);
+                let delete_rect = Rect::new(inner_x + inner_w - btn, row_y + 1.0, btn, btn);
+                let pin_rect = Rect::new(delete_rect.x - btn_gap - btn, row_y + 1.0, btn, btn);
                 let title_rect = Rect::new(
                     inner_x,
                     row_y,
-                    (pin_rect.x - 10.0 - inner_x).max(0.0),
+                    (pin_rect.x - btn_text_gap - inner_x).max(0.0),
                     row_h,
                 );
 
@@ -517,7 +721,7 @@ impl NotesPanel {
                 if title_rect.w > 10.0 {
                     self.title.draw(
                         painter,
-                        theme,
+                        &field_theme,
                         TITLE,
                         title_rect,
                         self.focus == Some(NotesFocus::Title),
@@ -536,11 +740,11 @@ impl NotesPanel {
                 } else {
                     theme.glass_strong
                 };
-                painter.rounded_rect(pin_rect, 10.0, pin_fill)?;
+                painter.rounded_rect(pin_rect, btn_radius, pin_fill)?;
                 painter.icon(
                     ICON_PIN,
                     pin_rect,
-                    14.0,
+                    icon_size,
                     if note.pinned {
                         theme.accent
                     } else {
@@ -560,11 +764,11 @@ impl NotesPanel {
                 } else {
                     theme.glass_strong
                 };
-                painter.rounded_rect(delete_rect, 10.0, delete_fill)?;
+                painter.rounded_rect(delete_rect, btn_radius, delete_fill)?;
                 painter.icon(
                     ICON_DELETE,
                     delete_rect,
-                    14.0,
+                    icon_size,
                     if confirming {
                         theme.on_accent
                     } else {
@@ -579,7 +783,7 @@ impl NotesPanel {
                 });
                 painter.region(DELETE, delete_rect);
 
-                let body_top = row_y + row_h + 12.0;
+                let body_top = row_y + row_h + if embedded { 10.0 } else { 12.0 };
                 let body_rect = Rect::new(
                     inner_x,
                     body_top,
@@ -590,7 +794,7 @@ impl NotesPanel {
                     let body_placeholder = i18n::t("notes.body.placeholder");
                     self.body.draw(
                         painter,
-                        theme,
+                        &field_theme,
                         BODY,
                         body_rect,
                         self.focus == Some(NotesFocus::Body),
@@ -611,36 +815,40 @@ impl NotesPanel {
                         (card.w - 32.0).max(0.0),
                         24.0,
                     ),
-                    TextStyle::new(12.5, 400, theme.muted, Align::Center),
+                    TextStyle::new(
+                        if embedded { 12.0 } else { 12.5 },
+                        400,
+                        theme.muted,
+                        Align::Center,
+                    ),
                 )?;
             }
         }
 
         // Pie: confirmacion de borrado, error de guardado o aviso de autoguardado.
-        let status_x = if editor_w >= 100.0 { editor_x } else { PAD };
-        let status_w = if editor_w >= 100.0 {
-            editor_w
-        } else {
-            content_w
-        };
-        let status_rect = Rect::new(status_x, height - 28.0, status_w, 18.0);
+        let status_size = if embedded { 11.0 } else { 11.5 };
         if self.confirm_delete.is_some() {
             painter.text(
                 &i18n::t("notes.delete.confirm"),
-                status_rect,
-                TextStyle::new(12.0, 600, theme.danger, Align::Left),
+                footer_rect,
+                TextStyle::new(
+                    if embedded { 11.0 } else { 12.0 },
+                    600,
+                    theme.danger,
+                    Align::Left,
+                ),
             )?;
         } else if let Some(error) = &self.error {
             painter.text(
                 error,
-                status_rect,
-                TextStyle::new(11.5, 500, theme.danger, Align::Left),
+                footer_rect,
+                TextStyle::new(status_size, 500, theme.danger, Align::Left),
             )?;
         } else {
             painter.text(
                 &i18n::t("notes.autosave_hint"),
-                status_rect,
-                TextStyle::new(11.5, 400, theme.muted, Align::Left),
+                footer_rect,
+                TextStyle::new(status_size, 400, theme.muted, Align::Left),
             )?;
         }
         Ok(())
@@ -1140,5 +1348,21 @@ mod tests {
         assert_eq!(panel.selected_id(), None);
         assert_eq!(panel.store().len(), 0);
         assert!(!panel.paste(""));
+    }
+
+    #[test]
+    fn is_typing_y_lista_embebida() {
+        let (_dir, store) = store_with(&["A"]);
+        let mut panel = NotesPanel::new(store);
+        // Los tres campos (busqueda, titulo, cuerpo) son de texto: con foco siempre escribe.
+        assert!(panel.is_typing());
+        assert!(panel.key(VK_TAB, false, false));
+        assert!(panel.is_typing());
+        assert!(panel.key(VK_TAB, false, false));
+        assert!(panel.is_typing());
+        // La lista embebida se oculta por debajo de 480 DIP.
+        assert!(embed_shows_list(596.0));
+        assert!(embed_shows_list(480.0));
+        assert!(!embed_shows_list(479.0));
     }
 }

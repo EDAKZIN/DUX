@@ -13,6 +13,26 @@ performance.metrics_hint = Elige qué métricas mostrar | Choose which metrics t
 performance.no_metrics = Sin métricas visibles | No visible metrics
 performance.save_error = No se pudieron guardar los ajustes | Could not save settings
 
+## Rediseño y superposición tipo Afterburner
+
+performance.overlay = Superposición | Overlay
+performance.overlay.nodata = Sin datos | No data
+performance.overlay.anchor.top_center = Arriba centro | Top center
+performance.overlay.anchor.top_right = Arriba derecha | Top right
+performance.overlay.anchor.bottom_right = Abajo derecha | Bottom right
+performance.overlay.anchor.bottom_left = Abajo izquierda | Bottom left
+performance.hidden_metrics = Sin datos en este equipo: {list} | No data on this device: {list}
+performance.no_data = Sin datos disponibles en este equipo | No data available on this device
+
 Notas:
 - `performance.save_error` se concatena con el error de `PerformanceSettings::save`.
 - El selector usa `performance.extended` / `performance.compact` como etiquetas del segmentado.
+- `performance.overlay` es la etiqueta del interruptor que alterna `PerformanceSettings.overlay`.
+- `performance.overlay.nodata` se pinta centrado en la píldora cuando ninguna métrica visible tiene dato.
+- `performance.overlay.anchor.*` son etiquetas para que la app muestre el selector de `OverlayAnchor`
+  (`top_center` por defecto; el valor JSON se guarda como `top_center`, `top_right`, `bottom_right`,
+  `bottom_left` y un valor desconocido cae en `top_center`).
+- `performance.hidden_metrics` lleva `{list}` sustituido por los nombres traducidos de las métricas
+  visibles sin sensor separados por comas; solo se pinta si queda alguna tarjeta con dato.
+- `performance.no_data` sustituye a la rejilla cuando todas las métricas visibles carecen de dato.
+- Los rótulos cortos de la píldora (`CPU`, `GPU`, `FPS`, `RAM`, `VRAM`) no usan claves i18n.

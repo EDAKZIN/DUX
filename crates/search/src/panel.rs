@@ -13,6 +13,20 @@ use dux_ui::{Align, Painter, Rect, Result, TextStyle, Theme};
 use crate::search::SearchService;
 use crate::text::t_or;
 
+/// Vidrio de campo opaco que tapa el borde de foco pintado debajo.
+fn opaque_glass(theme: &Theme) -> dux_ui::Rgba {
+    let base = theme.window;
+    let top = theme.glass_strong;
+    let a = u32::from(top.3);
+    let inv = 255 - a;
+    dux_ui::Rgba(
+        ((u32::from(top.0) * a + u32::from(base.0) * inv) / 255) as u8,
+        ((u32::from(top.1) * a + u32::from(base.1) * inv) / 255) as u8,
+        ((u32::from(top.2) * a + u32::from(base.2) * inv) / 255) as u8,
+        255,
+    )
+}
+
 /// Región de la caja de búsqueda.
 pub const INPUT_ID: &str = "search.input";
 /// Región de cada fila de resultados; `extra` es el índice en la lista.
@@ -35,6 +49,16 @@ const CARD_RADIUS: f32 = 16.0;
 const LIST_PAD: f32 = 8.0;
 const ROW_H: f32 = 58.0;
 const BOTTOM_PAD: f32 = 24.0;
+
+// Modo embebido dentro de la isla: sin cabecera, margen lateral 14 y filas de 52.
+const EMBED_PAD: f32 = 14.0;
+const EMBED_TOP: f32 = 6.0;
+const EMBED_FIELD_H: f32 = 42.0;
+const EMBED_GAP: f32 = 8.0;
+const EMBED_LIST_PAD: f32 = 6.0;
+const EMBED_ROW_H: f32 = 52.0;
+const EMBED_BOTTOM: f32 = 6.0;
+const EMBED_RADIUS: f32 = 14.0;
 
 // Teclas virtuales de Win32 usadas por el panel.
 const VK_RETURN: u32 = 0x0D;
@@ -69,6 +93,8 @@ pub struct SearchPanel {
     input_rect: Rect,
     list_rect: Rect,
     viewport_h: f32,
+    /// Alto de fila de la última vista dibujada (58 en ventana, 52 embebido).
+    row_h: f32,
     pending: Option<PanelAction>,
 }
 
@@ -86,8 +112,14 @@ impl SearchPanel {
             input_rect: Rect::default(),
             list_rect: Rect::default(),
             viewport_h: 0.0,
+            row_h: ROW_H,
             pending: None,
         }
+    }
+
+    /// Verdadero si la caja de búsqueda tiene el foco (siempre en este panel).
+    pub fn is_typing(&self) -> bool {
+        true
     }
 
     /// Texto actual de la caja de búsqueda.
@@ -134,7 +166,7 @@ impl SearchPanel {
         self.list.selected = Some(next);
         self.pending = None;
         self.list
-            .scroll_to(next, ROW_H, self.results.len(), self.viewport_h);
+            .scroll_to(next, self.row_h, self.results.len(), self.viewport_h);
         changed
     }
 
@@ -152,8 +184,29 @@ impl SearchPanel {
         theme: &Theme,
         size: (f32, f32),
     ) -> Result<()> {
-        let (width, height) = (size.0.max(0.0), size.1.max(0.0));
         painter.clear(theme.window);
+        self.draw_view(painter, theme, size, false)
+    }
+
+    /// Dibuja la vista embebida en la isla: sin `clear` ni cabecera, tarjetas de vidrio y
+    /// contenido desde (0, 0) ocupando `size`. Registra las mismas regiones que `draw`.
+    pub fn draw_embedded(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+    ) -> Result<()> {
+        self.draw_view(painter, theme, size, true)
+    }
+
+    fn draw_view(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+        embedded: bool,
+    ) -> Result<()> {
+        let (width, height) = (size.0.max(0.0), size.1.max(0.0));
         self.input_rect = Rect::default();
         self.list_rect = Rect::default();
         self.viewport_h = 0.0;
@@ -162,22 +215,45 @@ impl SearchPanel {
         }
         self.field.blink_on = true;
 
-        let title = t_or("search.title", "Buscar");
-        let subtitle = t_or(
-            "search.subtitle",
-            "Encuentra apps, archivos, ajustes y herramientas",
-        );
-        draw_header(painter, theme, width, &title, &subtitle, GLYPH_SEARCH)?;
+        if !embedded {
+            let title = t_or("search.title", "Buscar");
+            let subtitle = t_or(
+                "search.subtitle",
+                "Encuentra apps, archivos, ajustes y herramientas",
+            );
+            draw_header(painter, theme, width, &title, &subtitle, GLYPH_SEARCH)?;
+        }
 
-        let field_rect = Rect::new(PAD, FIELD_Y, (width - PAD * 2.0).max(0.0), FIELD_H);
+        let (pad, field_y, field_h, list_y, list_pad, row_h, bottom_pad) = if embedded {
+            (
+                EMBED_PAD,
+                EMBED_TOP,
+                EMBED_FIELD_H,
+                EMBED_TOP + EMBED_FIELD_H + EMBED_GAP,
+                EMBED_LIST_PAD,
+                EMBED_ROW_H,
+                EMBED_BOTTOM,
+            )
+        } else {
+            (PAD, FIELD_Y, FIELD_H, LIST_Y, LIST_PAD, ROW_H, BOTTOM_PAD)
+        };
+        self.row_h = row_h;
+
+        let field_rect = Rect::new(pad, field_y, (width - pad * 2.0).max(0.0), field_h);
         self.input_rect = field_rect;
         let placeholder = t_or(
             "search.placeholder",
             "Busca apps, archivos, ajustes o escribe una operación",
         );
+        // En la isla la caja usa vidrio en vez de la tarjeta opaca del campo; el relleno
+        // debe ser opaco para tapar el borde de foco pintado debajo.
+        let mut field_theme = *theme;
+        if embedded {
+            field_theme.card = opaque_glass(theme);
+        }
         self.field.draw(
             painter,
-            theme,
+            &field_theme,
             INPUT_ID,
             field_rect,
             true,
@@ -185,31 +261,35 @@ impl SearchPanel {
         )?;
 
         let card = Rect::new(
-            PAD,
-            LIST_Y,
-            (width - PAD * 2.0).max(0.0),
-            (height - LIST_Y - BOTTOM_PAD).max(0.0),
+            pad,
+            list_y,
+            (width - pad * 2.0).max(0.0),
+            (height - list_y - bottom_pad).max(0.0),
         );
         if card.w <= 0.0 || card.h <= 0.0 {
             return Ok(());
         }
-        painter.rounded_rect(card, CARD_RADIUS, theme.card)?;
+        if embedded {
+            glass_card(painter, theme, card, EMBED_RADIUS)?;
+        } else {
+            painter.rounded_rect(card, CARD_RADIUS, theme.card)?;
+        }
 
         let list_rect = Rect::new(
-            card.x + LIST_PAD,
-            card.y + LIST_PAD,
-            (card.w - LIST_PAD * 2.0).max(0.0),
-            (card.h - LIST_PAD * 2.0).max(0.0),
+            card.x + list_pad,
+            card.y + list_pad,
+            (card.w - list_pad * 2.0).max(0.0),
+            (card.h - list_pad * 2.0).max(0.0),
         );
         self.list_rect = list_rect;
         self.viewport_h = list_rect.h.max(0.0);
 
         if self.field.edit.text().trim().is_empty() {
-            draw_hint(painter, theme, list_rect)?;
+            draw_hint(painter, theme, list_rect, embedded)?;
             return Ok(());
         }
         if self.results.is_empty() {
-            draw_empty(painter, theme, list_rect)?;
+            draw_empty(painter, theme, list_rect, embedded)?;
             return Ok(());
         }
         let list = &mut self.list;
@@ -221,7 +301,7 @@ impl SearchPanel {
             RESULT_ID,
             list_rect,
             results.len(),
-            ROW_H,
+            row_h,
             |painter, row, index, selected| match results.get(index) {
                 Some(result) => draw_result_row(painter, theme, row, result, selected),
                 None => Ok(()),
@@ -239,7 +319,7 @@ impl SearchPanel {
         if offset < 0.0 || self.results.is_empty() {
             return None;
         }
-        let index = (offset / ROW_H).floor() as usize;
+        let index = (offset / self.row_h).floor() as usize;
         let launch = self.results.get(index)?.launch.clone();
         self.list.selected = Some(index);
         self.pending = None;
@@ -289,7 +369,7 @@ impl SearchPanel {
         }
         let before = self.list.scroll;
         self.list
-            .wheel(delta, ROW_H, self.results.len(), self.viewport_h);
+            .wheel(delta, self.row_h, self.results.len(), self.viewport_h);
         self.list.scroll != before
     }
 
@@ -372,6 +452,26 @@ fn draw_header(
     )
 }
 
+/// Tarjeta de vidrio: borde exterior de 1 DIP (`line`) y relleno interior (`glass`).
+fn glass_card(painter: &mut Painter<'_>, theme: &Theme, rect: Rect, radius: f32) -> Result<()> {
+    painter.rounded_rect(rect, radius, theme.line)?;
+    let inset = 1.0_f32.min(rect.w / 2.0).min(rect.h / 2.0);
+    if inset > 0.0 {
+        painter.rounded_rect(
+            Rect::new(
+                rect.x + inset,
+                rect.y + inset,
+                rect.w - inset * 2.0,
+                rect.h - inset * 2.0,
+            ),
+            (radius - inset).max(0.0),
+            theme.glass,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_centered_block(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -379,51 +479,83 @@ fn draw_centered_block(
     glyph: &str,
     heading: &str,
     hint: &str,
+    embedded: bool,
 ) -> Result<()> {
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return Ok(());
     }
-    let circle = 76.0;
-    let block_h = circle + 16.0 + 24.0 + 8.0 + 20.0;
-    let top = rect.y + ((rect.h - block_h) / 2.0).max(12.0);
+    let circle = if embedded { 56.0 } else { 76.0 };
+    let gap = if embedded { 12.0 } else { 16.0 };
+    let heading_h = if embedded { 22.0 } else { 24.0 };
+    let hint_h = 20.0;
+    let block_h = circle + gap + heading_h + 6.0 + hint_h;
+    let top = rect.y + ((rect.h - block_h) / 2.0).max(8.0);
     let cx = rect.x + rect.w / 2.0;
     let icon_rect = Rect::new(cx - circle / 2.0, top, circle, circle);
     painter.rounded_rect(icon_rect, circle / 2.0, theme.accent_soft)?;
-    painter.icon(glyph, icon_rect, 32.0, theme.accent, Align::Center)?;
+    painter.icon(
+        glyph,
+        icon_rect,
+        if embedded { 24.0 } else { 32.0 },
+        theme.accent,
+        Align::Center,
+    )?;
     let text_w = (rect.w - 24.0).max(0.0);
+    let heading_size = if embedded { 14.5 } else { 17.0 };
     painter.text(
         heading,
-        Rect::new(rect.x + 12.0, top + circle + 16.0, text_w, 24.0),
-        TextStyle::new(17.0, 600, theme.text, Align::Center),
+        Rect::new(rect.x + 12.0, top + circle + gap, text_w, heading_h),
+        TextStyle::new(heading_size, 600, theme.text, Align::Center),
     )?;
     if !hint.is_empty() {
         painter.text(
             hint,
             Rect::new(
                 rect.x + 12.0,
-                top + circle + 16.0 + 24.0 + 8.0,
+                top + circle + gap + heading_h + 6.0,
                 text_w,
-                20.0,
+                hint_h,
             ),
-            TextStyle::new(12.5, 400, theme.muted, Align::Center),
+            TextStyle::new(
+                if embedded { 11.5 } else { 12.5 },
+                400,
+                theme.muted,
+                Align::Center,
+            ),
         )?;
     }
     Ok(())
 }
 
-fn draw_hint(painter: &mut Painter<'_>, theme: &Theme, rect: Rect) -> Result<()> {
+fn draw_hint(painter: &mut Painter<'_>, theme: &Theme, rect: Rect, embedded: bool) -> Result<()> {
     let heading = t_or("search.hint", "Escribe para buscar");
     let suggestions = t_or("search.suggestions", "2+2 · 15% de 200 · nombre de una app");
-    draw_centered_block(painter, theme, rect, GLYPH_SEARCH, &heading, &suggestions)
+    draw_centered_block(
+        painter,
+        theme,
+        rect,
+        GLYPH_SEARCH,
+        &heading,
+        &suggestions,
+        embedded,
+    )
 }
 
-fn draw_empty(painter: &mut Painter<'_>, theme: &Theme, rect: Rect) -> Result<()> {
+fn draw_empty(painter: &mut Painter<'_>, theme: &Theme, rect: Rect, embedded: bool) -> Result<()> {
     let heading = t_or("search.empty", "Sin resultados");
     let hint = t_or(
         "search.empty_hint",
         "Prueba con otra palabra o escribe una operación",
     );
-    draw_centered_block(painter, theme, rect, GLYPH_SEARCH, &heading, &hint)
+    draw_centered_block(
+        painter,
+        theme,
+        rect,
+        GLYPH_SEARCH,
+        &heading,
+        &hint,
+        embedded,
+    )
 }
 
 /// Glifo del icono según el tipo de resultado.
@@ -471,7 +603,13 @@ fn draw_result_row(
             theme.glass_strong,
         )?;
     }
-    let icon = Rect::new(row.x + 10.0, row.y + (row.h - 36.0) / 2.0, 36.0, 36.0);
+    let icon_side = if row.h < 54.0 { 32.0 } else { 36.0 };
+    let icon = Rect::new(
+        row.x + 10.0,
+        row.y + (row.h - icon_side) / 2.0,
+        icon_side,
+        icon_side,
+    );
     painter.rounded_rect(icon, 10.0, theme.accent_soft)?;
     painter.icon(
         kind_glyph(result.kind),
@@ -485,9 +623,10 @@ fn draw_result_row(
     if text_w <= 0.0 {
         return Ok(());
     }
+    let mid = row.y + row.h / 2.0;
     painter.text(
         &result.title,
-        Rect::new(text_x, row.y + 8.0, text_w, 20.0),
+        Rect::new(text_x, mid - 21.0, text_w, 20.0),
         TextStyle::new(13.5, 600, theme.text, Align::Left),
     )?;
     let subtitle = if result.subtitle.trim().is_empty() {
@@ -497,7 +636,7 @@ fn draw_result_row(
     };
     painter.text(
         &subtitle,
-        Rect::new(text_x, row.y + 29.0, text_w, 18.0),
+        Rect::new(text_x, mid + 1.0, text_w, 18.0),
         TextStyle::new(11.5, 400, theme.muted, Align::Left),
     )
 }
@@ -665,6 +804,12 @@ mod tests {
         assert!(panel.char_input('l'));
         assert_eq!(panel.query(), "al");
         assert_eq!(panel.selected(), Some(0));
+    }
+
+    #[test]
+    fn la_caja_siempre_tiene_foco() {
+        let panel = panel();
+        assert!(panel.is_typing());
     }
 
     #[test]

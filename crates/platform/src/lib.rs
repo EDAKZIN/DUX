@@ -5,6 +5,7 @@ pub mod clipboard;
 pub mod dialog;
 pub mod foreground;
 pub mod gfx;
+pub mod hud;
 pub mod overlay;
 pub mod shell;
 pub mod startup;
@@ -12,5 +13,6 @@ pub mod tray;
 pub mod window;
 pub mod winver;
 
+pub use hud::{Anchor, Hud};
 pub use overlay::{Event, Overlay, Waker};
 pub use window::{Panel, PanelEvent};

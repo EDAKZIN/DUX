@@ -1,8 +1,16 @@
 //! Monitor de rendimiento: ajustes persistentes, lógica de muestreo y formato de valores.
 
+pub mod history;
+pub mod overlay;
+pub mod palette;
 pub mod panel;
+pub use history::{HISTORY_LEN, History};
+pub use overlay::{
+    OVERLAY_HEIGHT, OverlayField, draw_overlay, overlay_fields, overlay_label, overlay_size,
+};
 pub use panel::{
-    METRIC_TOGGLE, METRICS_BUTTON, PanelAction, PerformancePanel, VIEW_COMPACT, VIEW_EXTENDED,
+    METRIC_TOGGLE, METRICS_BUTTON, OVERLAY_TOGGLE, PanelAction, PerformancePanel, VIEW_COMPACT,
+    VIEW_EXTENDED,
 };
 
 use std::path::Path;
@@ -112,6 +120,38 @@ fn deserialize_visible<'de, D: Deserializer<'de>>(
     ))
 }
 
+/// Anclaje de la superposición en pantalla.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayAnchor {
+    #[default]
+    TopCenter,
+    TopRight,
+    BottomRight,
+    BottomLeft,
+}
+
+/// Acepta las variantes en mayúsculas/minúsculas y con guiones bajos; un valor
+/// desconocido cae en `TopCenter` para no invalidar el resto del JSON.
+impl<'de> Deserialize<'de> for OverlayAnchor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer).unwrap_or_default();
+        Ok(
+            match raw
+                .trim()
+                .to_ascii_lowercase()
+                .replace(['-', ' '], "_")
+                .as_str()
+            {
+                "top_right" | "topright" => Self::TopRight,
+                "bottom_right" | "bottomright" => Self::BottomRight,
+                "bottom_left" | "bottomleft" => Self::BottomLeft,
+                _ => Self::TopCenter,
+            },
+        )
+    }
+}
+
 /// Ajustes del monitor, persistidos en su propio JSON (`data/performance.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -130,6 +170,10 @@ pub struct PerformanceSettings {
     pub position: Option<(i32, i32)>,
     /// Tamaño opcional `(ancho, alto)` en píxeles.
     pub size: Option<(u32, u32)>,
+    /// `true` muestra la superposición tipo Afterburner para juegos.
+    pub overlay: bool,
+    /// Anclaje de la superposición en pantalla.
+    pub overlay_anchor: OverlayAnchor,
 }
 
 impl Default for PerformanceSettings {
@@ -141,6 +185,8 @@ impl Default for PerformanceSettings {
             refresh_ms: Self::DEFAULT_REFRESH_MS,
             position: None,
             size: None,
+            overlay: false,
+            overlay_anchor: OverlayAnchor::TopCenter,
         }
     }
 }
@@ -205,6 +251,14 @@ impl PerformanceSettings {
 
     pub fn set_size(&mut self, size: Option<(u32, u32)>) {
         self.size = size;
+    }
+
+    pub fn set_overlay(&mut self, overlay: bool) {
+        self.overlay = overlay;
+    }
+
+    pub fn set_overlay_anchor(&mut self, anchor: OverlayAnchor) {
+        self.overlay_anchor = anchor;
     }
 }
 
@@ -301,7 +355,7 @@ pub fn display_value(sample: &MetricSample) -> String {
     }
 }
 
-fn trim_number(value: f32, decimals: usize) -> String {
+pub(crate) fn trim_number(value: f32, decimals: usize) -> String {
     let mut text = format!("{value:.decimals$}");
     if text.contains('.') {
         while text.ends_with('0') {
@@ -380,6 +434,57 @@ mod tests {
         assert_eq!(settings.refresh_ms, 1000);
         assert_eq!(settings.position, None);
         assert_eq!(settings.size, None);
+        assert!(!settings.overlay);
+        assert_eq!(settings.overlay_anchor, OverlayAnchor::TopCenter);
+    }
+
+    #[test]
+    fn anclaje_y_superposicion_serde_y_defaults() {
+        assert_eq!(OverlayAnchor::default(), OverlayAnchor::TopCenter);
+        let text = serde_json::to_string(&OverlayAnchor::BottomRight).unwrap();
+        assert_eq!(text, "\"bottom_right\"");
+        for (raw, expected) in [
+            ("\"top_center\"", OverlayAnchor::TopCenter),
+            ("\"TopRight\"", OverlayAnchor::TopRight),
+            ("\"bottom-left\"", OverlayAnchor::BottomLeft),
+            ("\"desconocido\"", OverlayAnchor::TopCenter),
+        ] {
+            let parsed: OverlayAnchor = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, expected, "valor {raw}");
+        }
+
+        let path = temp_file("overlay-json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"overlay": true, "overlay_anchor": "bottom-left"}"#,
+        )
+        .unwrap();
+        let loaded = PerformanceSettings::load(&path);
+        assert!(loaded.overlay);
+        assert_eq!(loaded.overlay_anchor, OverlayAnchor::BottomLeft);
+        assert_eq!(loaded.visible, METRIC_ORDER.to_vec());
+        assert!(!loaded.compact);
+
+        // JSON antiguo sin los campos nuevos: defaults tolerantes.
+        fs::write(&path, r#"{"compact": true}"#).unwrap();
+        let loaded = PerformanceSettings::load(&path);
+        assert!(loaded.compact);
+        assert!(!loaded.overlay);
+        assert_eq!(loaded.overlay_anchor, OverlayAnchor::TopCenter);
+
+        // Anclaje inválido no invalida el archivo.
+        fs::write(&path, r#"{"overlay": true, "overlay_anchor": 42}"#).unwrap();
+        let loaded = PerformanceSettings::load(&path);
+        assert!(loaded.overlay);
+        assert_eq!(loaded.overlay_anchor, OverlayAnchor::TopCenter);
+        assert!(!path.with_file_name("performance.json.bad").exists());
+
+        let mut settings = PerformanceSettings::default();
+        settings.set_overlay(true);
+        settings.set_overlay_anchor(OverlayAnchor::BottomLeft);
+        settings.save(&path).unwrap();
+        assert_eq!(PerformanceSettings::load(&path), settings);
     }
 
     #[test]
@@ -647,8 +752,7 @@ mod tests {
             visible: vec![MetricKind::RamUsage],
             compact: true,
             refresh_ms: 1,
-            position: None,
-            size: None,
+            ..PerformanceSettings::default()
         };
         monitor.set_settings(settings.clone());
         assert_eq!(monitor.settings().refresh_ms, MIN_REFRESH_MS);

@@ -84,7 +84,7 @@ const HEADER_H: f32 = 76.0;
 const MARGIN_X: f32 = 24.0;
 const MARGIN_BOTTOM: f32 = 14.0;
 const GAP: f32 = 20.0;
-const WIDE_MIN: f32 = 700.0;
+const WIDE_MIN: f32 = 650.0;
 const WIDE_LEFT_FRACTION: f32 = 0.56;
 const QUICK_H: f32 = 34.0;
 const QUICK_HINT_H: f32 = 16.0;
@@ -101,9 +101,52 @@ const EDIT_HEAD: f32 = 28.0;
 const EDIT_GAP: f32 = 7.0;
 const EDIT_LABEL: f32 = 16.0;
 const EDIT_FIELD_H: f32 = 32.0;
-const EDIT_ROW: f32 = EDIT_LABEL + EDIT_FIELD_H;
 const EDIT_BTN_H: f32 = 34.0;
 const EDIT_ERROR_H: f32 = 18.0;
+
+// Modo embebido: sin cabecera, margenes reducidos y celdas/filas compactas.
+const EMBED_PAD_X: f32 = 14.0;
+const EMBED_TOP: f32 = 6.0;
+const EMBED_BOTTOM: f32 = 8.0;
+const EMBED_COL_GAP: f32 = 14.0;
+const EMBED_QUICK_H: f32 = 30.0;
+const EMBED_QUICK_HINT_H: f32 = 14.0;
+const EMBED_QUICK_BLOCK: f32 = EMBED_QUICK_H + 2.0 + EMBED_QUICK_HINT_H;
+const EMBED_ROW_H: f32 = 38.0;
+const EMBED_LIST_HEAD_H: f32 = 30.0;
+const EMBED_NAV_H: f32 = 26.0;
+const EMBED_WEEKDAY_H: f32 = 16.0;
+
+/// Color opaco que aproxima `glass_strong` sobre el fondo de la isla. Los campos y la
+/// tarjeta de edicion dibujan su borde bajo el relleno, asi que el relleno debe taparlo.
+fn glass_fill(theme: &Theme) -> Rgba {
+    let base = theme.window;
+    let top = theme.glass_strong;
+    let a = u32::from(top.3);
+    let inv = 255 - a;
+    Rgba(
+        ((u32::from(top.0) * a + u32::from(base.0) * inv) / 255) as u8,
+        ((u32::from(top.1) * a + u32::from(base.1) * inv) / 255) as u8,
+        ((u32::from(top.2) * a + u32::from(base.2) * inv) / 255) as u8,
+        255,
+    )
+}
+
+/// Tarjeta: opaca en ventana y de vidrio con borde interior en modo embebido.
+fn draw_card(painter: &mut Painter<'_>, theme: &Theme, rect: Rect, embedded: bool) -> Result<()> {
+    if embedded {
+        painter.rounded_rect(rect, 14.0, theme.line)?;
+        let inner = Rect::new(
+            rect.x + 1.0,
+            rect.y + 1.0,
+            (rect.w - 2.0).max(0.0),
+            (rect.h - 2.0).max(0.0),
+        );
+        painter.rounded_rect(inner, 13.0, theme.glass)
+    } else {
+        painter.rounded_rect(rect, 16.0, theme.card)
+    }
+}
 
 /// Día de la cuadrícula mensual.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,6 +299,7 @@ pub struct CalendarPanel {
     quick_error: Option<&'static str>,
     list: ListState,
     list_view_h: f32,
+    list_row_h: f32,
     edit: Option<EditState>,
     focus: Option<Focus>,
     grid: Vec<GridDay>,
@@ -277,6 +321,7 @@ impl CalendarPanel {
             quick_error: None,
             list: ListState::new(),
             list_view_h: 0.0,
+            list_row_h: ROW_H,
             edit: None,
             focus: None,
             grid: Vec::new(),
@@ -484,17 +529,54 @@ impl CalendarPanel {
         theme: &Theme,
         size: (f32, f32),
     ) -> Result<()> {
+        painter.clear(theme.window);
+        self.draw_body(painter, theme, size, false)
+    }
+
+    /// Dibuja solo el contenido dentro de la isla (sin fondo ni cabecera) en modo compacto.
+    pub fn draw_embedded(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+    ) -> Result<()> {
+        self.draw_body(painter, theme, size, true)
+    }
+
+    /// Verdadero si hay un campo de texto enfocado (caja rapida o edicion abierta).
+    pub fn is_typing(&self) -> bool {
+        self.focus.is_some()
+    }
+
+    fn draw_body(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+        embedded: bool,
+    ) -> Result<()> {
         let width = size.0.max(0.0);
         let height = size.1.max(0.0);
-        painter.clear(theme.window);
         self.regions.clear();
         self.today = Local::now().date_naive();
         self.list_view_h = 0.0;
+        self.list_row_h = if embedded { EMBED_ROW_H } else { ROW_H };
+        // En modo embebido los campos usan un vidrio oscuro en vez de tarjeta opaca.
+        let field_theme = if embedded {
+            Theme {
+                card: glass_fill(theme),
+                ..*theme
+            }
+        } else {
+            *theme
+        };
 
         let grid = month_grid(self.view_year, self.view_month);
         let first = grid.first().map(|day| day.date);
         let last = grid.last().map(|day| day.date);
-        draw_header(painter, theme, width)?;
+        if !embedded {
+            draw_header(painter, theme, width)?;
+        }
         let (Some(first), Some(last)) = (first, last) else {
             self.grid.clear();
             self.day_items.clear();
@@ -517,10 +599,24 @@ impl CalendarPanel {
         self.day_items = self.occurrences_on_day(self.selected_day);
         self.grid = grid;
 
-        let body_top = HEADER_H;
-        let body_bottom = (height - MARGIN_BOTTOM).max(body_top + 1.0);
-        let available_w = (width - MARGIN_X * 2.0).max(0.0);
+        let margin_x = if embedded { EMBED_PAD_X } else { MARGIN_X };
+        let body_top = if embedded { EMBED_TOP } else { HEADER_H };
+        let body_bottom = (height
+            - if embedded {
+                EMBED_BOTTOM
+            } else {
+                MARGIN_BOTTOM
+            })
+        .max(body_top + 1.0);
+        let available_w = (width - margin_x * 2.0).max(0.0);
         let available_h = (body_bottom - body_top).max(0.0);
+        let gap = if embedded { EMBED_COL_GAP } else { GAP };
+        let quick_block = if embedded {
+            EMBED_QUICK_BLOCK
+        } else {
+            QUICK_BLOCK
+        };
+        let list_gap = if embedded { 8.0 } else { 10.0 };
         let selected = self.selected_day;
         let today = self.today;
         let year = self.view_year;
@@ -528,9 +624,9 @@ impl CalendarPanel {
 
         if available_w > 0.0 && available_h > 0.0 {
             if width >= WIDE_MIN {
-                let left_w = ((available_w - GAP) * WIDE_LEFT_FRACTION).floor();
-                let right_w = (available_w - GAP - left_w).max(0.0);
-                let month_area = Rect::new(MARGIN_X, body_top, left_w, available_h);
+                let left_w = ((available_w - gap) * WIDE_LEFT_FRACTION).floor();
+                let right_w = (available_w - gap - left_w).max(0.0);
+                let month_area = Rect::new(margin_x, body_top, left_w, available_h);
                 draw_month(
                     painter,
                     theme,
@@ -542,9 +638,10 @@ impl CalendarPanel {
                     selected,
                     today,
                     month_area,
+                    embedded,
                 )?;
-                let list_h = (available_h - QUICK_BLOCK - 10.0).max(0.0);
-                let right_x = MARGIN_X + left_w + GAP;
+                let list_h = (available_h - quick_block - list_gap).max(0.0);
+                let right_x = margin_x + left_w + gap;
                 let list_rect = Rect::new(right_x, body_top, right_w, list_h);
                 self.list_view_h = draw_day_list(
                     painter,
@@ -555,20 +652,24 @@ impl CalendarPanel {
                     &events,
                     selected,
                     list_rect,
+                    embedded,
                 )?;
-                let quick_rect = Rect::new(right_x, body_top + list_h + 10.0, right_w, QUICK_BLOCK);
+                let quick_rect =
+                    Rect::new(right_x, body_top + list_h + list_gap, right_w, quick_block);
                 draw_quick(
                     painter,
-                    theme,
+                    &field_theme,
                     &mut self.regions,
                     &mut self.quick,
                     self.focus == Some(Focus::Quick),
                     self.quick_error,
                     quick_rect,
+                    embedded,
                 )?;
             } else {
-                let grid_h = (available_h - QUICK_BLOCK - 8.0 - LIST_MIN_H - 8.0).max(120.0);
-                let month_area = Rect::new(MARGIN_X, body_top, available_w, grid_h);
+                let list_min_h = if embedded { 72.0 } else { LIST_MIN_H };
+                let grid_h = (available_h - quick_block - 8.0 - list_min_h - 8.0).max(120.0);
+                let month_area = Rect::new(margin_x, body_top, available_w, grid_h);
                 draw_month(
                     painter,
                     theme,
@@ -580,21 +681,23 @@ impl CalendarPanel {
                     selected,
                     today,
                     month_area,
+                    embedded,
                 )?;
                 let quick_rect =
-                    Rect::new(MARGIN_X, body_top + grid_h + 8.0, available_w, QUICK_BLOCK);
+                    Rect::new(margin_x, body_top + grid_h + 8.0, available_w, quick_block);
                 draw_quick(
                     painter,
-                    theme,
+                    &field_theme,
                     &mut self.regions,
                     &mut self.quick,
                     self.focus == Some(Focus::Quick),
                     self.quick_error,
                     quick_rect,
+                    embedded,
                 )?;
-                let list_y = quick_rect.y + QUICK_BLOCK + 4.0;
+                let list_y = quick_rect.y + quick_block + 4.0;
                 let list_rect = Rect::new(
-                    MARGIN_X,
+                    margin_x,
                     list_y,
                     available_w,
                     (body_bottom - list_y).max(0.0),
@@ -608,10 +711,11 @@ impl CalendarPanel {
                     &events,
                     selected,
                     list_rect,
+                    embedded,
                 )?;
             }
         }
-        self.draw_edit_layer(painter, theme, width, height)
+        self.draw_edit_layer(painter, &field_theme, width, height, embedded)
     }
 
     /// Atiende un clic con las regiones de la última vista dibujada.
@@ -767,8 +871,12 @@ impl CalendarPanel {
             return false;
         }
         let before = self.list.scroll;
-        self.list
-            .wheel(delta, ROW_H, self.day_items.len(), self.list_view_h);
+        self.list.wheel(
+            delta,
+            self.list_row_h,
+            self.day_items.len(),
+            self.list_view_h,
+        );
         self.list.scroll != before
     }
 
@@ -778,6 +886,7 @@ impl CalendarPanel {
         theme: &Theme,
         width: f32,
         height: f32,
+        embedded: bool,
     ) -> Result<()> {
         let Some(edit) = self.edit.as_mut() else {
             return Ok(());
@@ -794,6 +903,7 @@ impl CalendarPanel {
             focus,
             width,
             height,
+            embedded,
         )
     }
 
@@ -1227,23 +1337,37 @@ fn draw_month(
     selected: NaiveDate,
     today: NaiveDate,
     area: Rect,
+    embedded: bool,
 ) -> Result<()> {
-    // Navegación: mes anterior, mes siguiente y vuelta a hoy.
-    let prev = Rect::new(area.x, area.y, NAV_H, NAV_H);
-    let next = Rect::new(area.x + NAV_H + 6.0, area.y, NAV_H, NAV_H);
+    let nav_h = if embedded { EMBED_NAV_H } else { NAV_H };
+    let nav_radius = if embedded { 9.0 } else { 10.0 };
+    // Navegacion: mes anterior, mes siguiente y vuelta a hoy.
+    let prev = Rect::new(area.x, area.y, nav_h, nav_h);
+    let next = Rect::new(area.x + nav_h + 6.0, area.y, nav_h, nav_h);
     for (rect, glyph, id) in [(prev, GLYPH_PREV, PREV), (next, GLYPH_NEXT, NEXT)] {
-        painter.rounded_rect(rect, 10.0, theme.glass_strong)?;
-        painter.icon(glyph, rect, 11.0, theme.text, Align::Center)?;
+        painter.rounded_rect(rect, nav_radius, theme.glass_strong)?;
+        painter.icon(
+            glyph,
+            rect,
+            if embedded { 10.5 } else { 11.0 },
+            theme.text,
+            Align::Center,
+        )?;
         reg(painter, regions, id, rect, 0);
     }
     let today_label = i18n::t("calendar.today");
-    let today_w = 68.0;
-    let today_rect = Rect::new(area.x + area.w - today_w, area.y, today_w, NAV_H);
-    painter.rounded_rect(today_rect, 10.0, theme.glass_strong)?;
+    let today_w = if embedded { 58.0 } else { 68.0 };
+    let today_rect = Rect::new(area.x + area.w - today_w, area.y, today_w, nav_h);
+    painter.rounded_rect(today_rect, nav_radius, theme.glass_strong)?;
     painter.text(
         &today_label,
         today_rect,
-        TextStyle::new(12.5, 600, theme.text, Align::Center),
+        TextStyle::new(
+            if embedded { 11.5 } else { 12.5 },
+            600,
+            theme.text,
+            Align::Center,
+        ),
     )?;
     reg(painter, regions, TODAY, today_rect, 0);
 
@@ -1252,24 +1376,42 @@ fn draw_month(
     let title = format!("{} {}", i18n::t(&format!("calendar.month.{month}")), year);
     painter.text(
         &title,
-        Rect::new(title_x, area.y, title_w, NAV_H),
-        TextStyle::new(18.0, 700, theme.text, Align::Left),
+        Rect::new(title_x, area.y, title_w, nav_h),
+        TextStyle::new(
+            if embedded { 15.5 } else { 18.0 },
+            700,
+            theme.text,
+            Align::Left,
+        ),
     )?;
 
-    // Encabezado de días de la semana y cuadrícula.
+    // Encabezado de dias de la semana y cuadricula.
     let cell_w = area.w / 7.0;
-    let weekday_y = area.y + NAV_H + 4.0;
+    let weekday_y = area.y + nav_h + 4.0;
+    let weekday_h = if embedded { EMBED_WEEKDAY_H } else { WEEKDAY_H };
+    let weekday_size = if embedded { 11.0 } else { 11.5 };
     for col in 0..7 {
         let label = i18n::t(&format!("calendar.weekday.{col}"));
         painter.text(
             &label,
-            Rect::new(area.x + col as f32 * cell_w, weekday_y, cell_w, WEEKDAY_H),
-            TextStyle::new(11.5, 600, theme.muted, Align::Center),
+            Rect::new(area.x + col as f32 * cell_w, weekday_y, cell_w, weekday_h),
+            TextStyle::new(weekday_size, 600, theme.muted, Align::Center),
         )?;
     }
-    let grid_top = weekday_y + WEEKDAY_H + 2.0;
+    let mut grid_top = weekday_y + weekday_h + 2.0;
     let rows = (days.len() / 7).max(1) as f32;
-    let row_h = ((area.y + area.h - grid_top) / rows).clamp(18.0, 56.0);
+    let row_h = if embedded {
+        ((area.y + area.h - grid_top) / rows).clamp(18.0, 38.0)
+    } else {
+        ((area.y + area.h - grid_top) / rows).clamp(18.0, 56.0)
+    };
+    if embedded {
+        // Centra la cuadricula en el alto sobrante para no dejar un hueco inferior.
+        let extra = area.y + area.h - (grid_top + rows * row_h);
+        grid_top += (extra / 2.0).max(0.0);
+    }
+    let num_size = if embedded { 12.0 } else { 13.0 };
+    let num_h = if embedded { 18.0 } else { 20.0 };
     for (index, day) in days.iter().enumerate() {
         let row = index / 7;
         let col = index % 7;
@@ -1280,8 +1422,12 @@ fn draw_month(
             row_h,
         );
         let cx = cell.x + cell_w / 2.0;
-        let cy = cell.y + row_h * 0.40;
-        let radius = (row_h * 0.32).clamp(7.0, 15.0).min(cell_w * 0.3);
+        let cy = cell.y + row_h * if embedded { 0.36 } else { 0.40 };
+        let radius = if embedded {
+            (row_h * 0.32).clamp(6.0, 12.0).min(cell_w * 0.3)
+        } else {
+            (row_h * 0.32).clamp(7.0, 15.0).min(cell_w * 0.3)
+        };
         let is_today = day.date == today;
         let is_selected = day.date == selected;
         if is_today || is_selected {
@@ -1309,8 +1455,8 @@ fn draw_month(
         let weight = if is_today || is_selected { 600 } else { 500 };
         painter.text(
             &day.date.day().to_string(),
-            Rect::new(cell.x, cy - 10.0, cell_w, 20.0),
-            TextStyle::new(13.0, weight, color, Align::Center),
+            Rect::new(cell.x, cy - num_h / 2.0, cell_w, num_h),
+            TextStyle::new(num_size, weight, color, Align::Center),
         )?;
         if marks.get(index).copied().unwrap_or(false) {
             let dot_y = (cy + radius + 4.0).min(cell.y + row_h - 3.5);
@@ -1345,39 +1491,51 @@ fn draw_day_list(
     events: &[CalendarEvent],
     day: NaiveDate,
     area: Rect,
+    embedded: bool,
 ) -> Result<f32> {
     if area.w <= 2.0 || area.h <= 2.0 {
         return Ok(0.0);
     }
-    painter.rounded_rect(area, 16.0, theme.card)?;
-    let inset = 16.0;
+    draw_card(painter, theme, area, embedded)?;
+    let row_h = if embedded { EMBED_ROW_H } else { ROW_H };
+    let head_h = if embedded {
+        EMBED_LIST_HEAD_H
+    } else {
+        LIST_HEAD_H
+    };
+    let inset = if embedded { 12.0 } else { 16.0 };
     painter.text(
         &format_day_label(day),
         Rect::new(
             area.x + inset,
-            area.y + 10.0,
+            area.y + if embedded { 7.0 } else { 10.0 },
             (area.w - inset * 2.0).max(0.0),
-            20.0,
+            if embedded { 18.0 } else { 20.0 },
         ),
-        TextStyle::new(13.0, 600, theme.text, Align::Left),
+        TextStyle::new(
+            if embedded { 12.5 } else { 13.0 },
+            600,
+            theme.text,
+            Align::Left,
+        ),
     )?;
     painter.hline(
         area.x + inset,
-        area.y + LIST_HEAD_H - 1.0,
+        area.y + head_h - 1.0,
         (area.w - inset * 2.0).max(0.0),
         1.0,
         theme.line,
     )?;
     let view = Rect::new(
         area.x + 6.0,
-        area.y + LIST_HEAD_H,
+        area.y + head_h,
         (area.w - 12.0).max(0.0),
-        (area.h - LIST_HEAD_H - 6.0).max(0.0),
+        (area.h - head_h - 6.0).max(0.0),
     );
     if view.w <= 0.0 || view.h <= 0.0 {
         return Ok(0.0);
     }
-    let max_scroll = ListState::max_scroll(ROW_H, items.len(), view.h);
+    let max_scroll = ListState::max_scroll(row_h, items.len(), view.h);
     list.scroll = if list.scroll.is_finite() {
         list.scroll.clamp(0.0, max_scroll)
     } else {
@@ -1386,21 +1544,35 @@ fn draw_day_list(
     if items.is_empty() {
         painter.text(
             &i18n::t("calendar.no_events"),
-            Rect::new(view.x + 10.0, view.y + 8.0, (view.w - 20.0).max(0.0), 24.0),
-            TextStyle::new(12.5, 400, theme.muted, Align::Left),
+            Rect::new(
+                view.x + 10.0,
+                view.y + if embedded { 6.0 } else { 8.0 },
+                (view.w - 20.0).max(0.0),
+                24.0,
+            ),
+            TextStyle::new(
+                if embedded { 12.0 } else { 12.5 },
+                400,
+                theme.muted,
+                Align::Left,
+            ),
         )?;
         return Ok(view.h);
     }
 
     let scroll = list.scroll;
-    let (first, last) = visible_range(scroll, ROW_H, view.h, items.len());
+    let (first, last) = visible_range(scroll, row_h, view.h, items.len());
     let all_day_label = i18n::t("calendar.all_day");
-    let copy_rect_x = view.x + view.w - 48.0;
-    let remove_rect_x = view.x + view.w - 25.0;
+    let copy_rect_x = view.x + view.w - if embedded { 42.0 } else { 48.0 };
+    let remove_rect_x = view.x + view.w - if embedded { 21.0 } else { 25.0 };
+    let row_inset = if embedded { 10.0 } else { 12.0 };
+    let when_w = if embedded { 60.0 } else { 68.0 };
+    let title_offset = if embedded { 70.0 } else { 84.0 };
+    let button_w = if embedded { 20.0 } else { 22.0 };
     painter.push_clip(view);
     for index in first..last {
-        let top = view.y - scroll + index as f32 * ROW_H;
-        let row = Rect::new(view.x, top, view.w, ROW_H);
+        let top = view.y - scroll + index as f32 * row_h;
+        let row = Rect::new(view.x, top, view.w, row_h);
         let Some(occurrence) = items.get(index) else {
             continue;
         };
@@ -1411,49 +1583,79 @@ fn draw_day_list(
         };
         painter.text(
             &when,
-            Rect::new(row.x + 12.0, top + 4.0, 68.0, 18.0),
-            TextStyle::new(11.5, 600, theme.accent, Align::Left),
+            Rect::new(row.x + row_inset, top + 4.0, when_w, 18.0),
+            TextStyle::new(
+                if embedded { 11.0 } else { 11.5 },
+                600,
+                theme.accent,
+                Align::Left,
+            ),
         )?;
         let event = events.iter().find(|event| event.id == occurrence.event_id);
         let title = event.map(|event| event.title.as_str()).unwrap_or("");
-        let title_x = row.x + 84.0;
-        let title_w = (row.w - 84.0 - 52.0).max(0.0);
+        let title_x = row.x + title_offset;
+        let title_w = (row.w - title_offset - if embedded { 44.0 } else { 52.0 }).max(0.0);
+        let (title_y, title_h) = if embedded { (3.0, 17.0) } else { (4.0, 18.0) };
         if !title.is_empty() {
             painter.text(
                 title,
-                Rect::new(title_x, top + 4.0, title_w, 18.0),
-                TextStyle::new(13.0, 600, theme.text, Align::Left),
+                Rect::new(title_x, top + title_y, title_w, title_h),
+                TextStyle::new(
+                    if embedded { 12.5 } else { 13.0 },
+                    600,
+                    theme.text,
+                    Align::Left,
+                ),
             )?;
         }
         if let Some(location) = event.map(|event| event.location.as_str())
             && !location.is_empty()
         {
+            let (loc_y, loc_h) = if embedded { (20.0, 14.0) } else { (21.0, 16.0) };
             painter.text(
                 location,
-                Rect::new(title_x, top + 21.0, title_w, 16.0),
-                TextStyle::new(11.5, 400, theme.muted, Align::Left),
+                Rect::new(title_x, top + loc_y, title_w, loc_h),
+                TextStyle::new(
+                    if embedded { 11.0 } else { 11.5 },
+                    400,
+                    theme.muted,
+                    Align::Left,
+                ),
             )?;
         }
         if index + 1 < items.len() {
+            let divider_inset = if embedded { 8.0 } else { 10.0 };
             painter.hline(
-                row.x + 10.0,
-                top + ROW_H - 0.5,
-                (row.w - 20.0).max(0.0),
+                row.x + divider_inset,
+                top + row_h - 0.5,
+                (row.w - divider_inset * 2.0).max(0.0),
                 1.0,
                 theme.line,
             )?;
         }
-        let copy_rect = Rect::new(copy_rect_x, top + 11.0, 22.0, 22.0);
-        let remove_rect = Rect::new(remove_rect_x, top + 11.0, 22.0, 22.0);
-        painter.icon(GLYPH_COPY, copy_rect, 11.0, theme.muted, Align::Center)?;
+        let button_y = top + if embedded { 9.0 } else { 11.0 };
+        let copy_rect = Rect::new(copy_rect_x, button_y, button_w, button_w);
+        let remove_rect = Rect::new(remove_rect_x, button_y, button_w, button_w);
+        painter.icon(
+            GLYPH_COPY,
+            copy_rect,
+            if embedded { 10.5 } else { 11.0 },
+            theme.muted,
+            Align::Center,
+        )?;
         painter.text(
             "×",
             remove_rect,
-            TextStyle::new(15.0, 500, theme.muted, Align::Center),
+            TextStyle::new(
+                if embedded { 14.0 } else { 15.0 },
+                500,
+                theme.muted,
+                Align::Center,
+            ),
         )?;
 
         let visible_top = top.max(view.y);
-        let visible_bottom = (top + ROW_H).min(view.y + view.h);
+        let visible_bottom = (top + row_h).min(view.y + view.h);
         if visible_bottom > visible_top {
             reg(
                 painter,
@@ -1464,7 +1666,7 @@ fn draw_day_list(
             );
         }
         // Los botones solo responden si la fila está completa dentro de la vista.
-        if top >= view.y - 0.01 && top + ROW_H <= view.y + view.h + 0.01 {
+        if top >= view.y - 0.01 && top + row_h <= view.y + view.h + 0.01 {
             reg(painter, regions, EVENT_COPY, copy_rect, index as u64);
             reg(painter, regions, EVENT_REMOVE, remove_rect, index as u64);
         }
@@ -1473,7 +1675,7 @@ fn draw_day_list(
 
     if max_scroll > 0.0 {
         let track = view.h;
-        let content = items.len() as f32 * ROW_H;
+        let content = items.len() as f32 * row_h;
         let thumb = (track * track / content).clamp(24.0_f32.min(track), track);
         let y = view.y + (track - thumb) * (scroll / max_scroll);
         painter.rounded_rect(
@@ -1494,10 +1696,13 @@ fn draw_quick(
     focused: bool,
     error_key: Option<&'static str>,
     area: Rect,
+    embedded: bool,
 ) -> Result<()> {
-    let field_w = (area.w - QUICK_BTN_W - 8.0).max(0.0);
-    let field_rect = Rect::new(area.x, area.y, field_w, QUICK_H);
-    let add_rect = Rect::new(area.x + area.w - QUICK_BTN_W, area.y, QUICK_BTN_W, QUICK_H);
+    let quick_h = if embedded { EMBED_QUICK_H } else { QUICK_H };
+    let button_w = if embedded { 32.0 } else { QUICK_BTN_W };
+    let field_w = (area.w - button_w - 8.0).max(0.0);
+    let field_rect = Rect::new(area.x, area.y, field_w, quick_h);
+    let add_rect = Rect::new(area.x + area.w - button_w, area.y, button_w, quick_h);
     let placeholder = i18n::t("calendar.new_event");
     quick.draw(
         painter,
@@ -1509,29 +1714,40 @@ fn draw_quick(
     )?;
     reg(painter, regions, QUICK, field_rect, 0);
 
-    painter.rounded_rect(add_rect, 10.0, theme.accent)?;
+    painter.rounded_rect(add_rect, if embedded { 9.0 } else { 10.0 }, theme.accent)?;
     painter.text(
         "+",
         add_rect,
-        TextStyle::new(20.0, 500, theme.on_accent, Align::Center),
+        TextStyle::new(
+            if embedded { 18.0 } else { 20.0 },
+            500,
+            theme.on_accent,
+            Align::Center,
+        ),
     )?;
     reg(painter, regions, QUICK_ADD, add_rect, 0);
 
-    let hint_y = area.y + QUICK_H + 2.0;
-    let hint_rect = Rect::new(area.x + 2.0, hint_y, (area.w - 4.0).max(0.0), QUICK_HINT_H);
+    let hint_y = area.y + quick_h + 2.0;
+    let hint_h = if embedded {
+        EMBED_QUICK_HINT_H
+    } else {
+        QUICK_HINT_H
+    };
+    let hint_size = if embedded { 11.0 } else { 11.5 };
+    let hint_rect = Rect::new(area.x + 2.0, hint_y, (area.w - 4.0).max(0.0), hint_h);
     match error_key {
         Some(key) => {
             painter.text(
                 &i18n::t(key),
                 hint_rect,
-                TextStyle::new(11.5, 500, theme.danger, Align::Left),
+                TextStyle::new(hint_size, 500, theme.danger, Align::Left),
             )?;
         }
         None => {
             painter.text(
                 &i18n::t("calendar.quick_hint"),
                 hint_rect,
-                TextStyle::new(11.5, 400, theme.muted, Align::Left),
+                TextStyle::new(hint_size, 400, theme.muted, Align::Left),
             )?;
         }
     }
@@ -1552,14 +1768,122 @@ fn draw_edit_field(
     Ok(())
 }
 
-fn draw_label(painter: &mut Painter<'_>, theme: &Theme, rect: Rect, key: &str) -> Result<()> {
+fn draw_label(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    key: &str,
+    size: f32,
+) -> Result<()> {
     painter.text(
         &i18n::t(key),
         rect,
-        TextStyle::new(11.5, 600, theme.muted, Align::Left),
+        TextStyle::new(size, 600, theme.muted, Align::Left),
     )
 }
 
+/// Medidas de la tarjeta de edicion; en modo embebido se compactan y se reducen
+/// un poco mas si el alto disponible no alcanza.
+struct EditMetrics {
+    pad: f32,
+    head: f32,
+    gap: f32,
+    label_h: f32,
+    field_h: f32,
+    btn_h: f32,
+    error_h: f32,
+    extra_gap: f32,
+    title_size: f32,
+    label_size: f32,
+    button_size: f32,
+    close_size: f32,
+    delete_w: f32,
+    save_w: f32,
+    open_w: f32,
+}
+
+impl EditMetrics {
+    fn full() -> Self {
+        Self {
+            pad: EDIT_PAD,
+            head: EDIT_HEAD,
+            gap: EDIT_GAP,
+            label_h: EDIT_LABEL,
+            field_h: EDIT_FIELD_H,
+            btn_h: EDIT_BTN_H,
+            error_h: EDIT_ERROR_H,
+            extra_gap: 6.0,
+            title_size: 16.0,
+            label_size: 11.5,
+            button_size: 13.0,
+            close_size: 26.0,
+            delete_w: 126.0,
+            save_w: 116.0,
+            open_w: 32.0,
+        }
+    }
+
+    fn compact() -> Self {
+        Self {
+            pad: 10.0,
+            head: 22.0,
+            gap: 4.0,
+            label_h: 12.0,
+            field_h: 25.0,
+            btn_h: 26.0,
+            error_h: 14.0,
+            extra_gap: 4.0,
+            title_size: 14.5,
+            label_size: 11.0,
+            button_size: 12.5,
+            close_size: 22.0,
+            delete_w: 108.0,
+            save_w: 100.0,
+            open_w: 28.0,
+        }
+    }
+
+    fn card_height(&self, has_error: bool) -> f32 {
+        let row = self.label_h + self.field_h;
+        self.pad * 2.0
+            + self.head
+            + self.gap
+            + 5.0 * row
+            + 4.0 * self.gap
+            + self.extra_gap
+            + if has_error { self.error_h } else { 0.0 }
+            + self.extra_gap
+            + self.btn_h
+    }
+
+    fn for_height(embedded: bool, height: f32, has_error: bool) -> Self {
+        if !embedded {
+            return Self::full();
+        }
+        let mut metrics = Self::compact();
+        let max_h = (height - 8.0).max(120.0);
+        while metrics.card_height(has_error) > max_h {
+            if metrics.field_h > 20.0 {
+                metrics.field_h -= 1.0;
+            } else if metrics.gap > 2.0 {
+                metrics.gap -= 0.5;
+            } else if metrics.pad > 6.0 {
+                metrics.pad -= 0.5;
+            } else if metrics.head > 18.0 {
+                metrics.head -= 1.0;
+            } else if metrics.btn_h > 22.0 {
+                metrics.btn_h -= 1.0;
+            } else if metrics.error_h > 12.0 {
+                metrics.error_h -= 1.0;
+            } else {
+                break;
+            }
+        }
+        metrics
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_edit(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -1568,6 +1892,7 @@ fn draw_edit(
     focus: Option<EditField>,
     width: f32,
     height: f32,
+    embedded: bool,
 ) -> Result<()> {
     // Fondo atenuado y tarjeta centrada.
     painter.rounded_rect(
@@ -1575,25 +1900,19 @@ fn draw_edit(
         0.0,
         Rgba::BLACK.with_alpha(96),
     )?;
-    let card_w = (width - 32.0).clamp(280.0, 620.0);
-    let card_x = ((width - card_w) / 2.0).max(0.0);
-    let error_h = if edit.error.is_some() {
-        EDIT_ERROR_H
+    let m = EditMetrics::for_height(embedded, height, edit.error.is_some());
+    let card_radius = if embedded { 14.0 } else { 16.0 };
+    let inner_pad = if embedded { 14.0 } else { 16.0 };
+    let card_w = if embedded {
+        (width - 24.0).clamp(280.0, 600.0)
     } else {
-        0.0
+        (width - 32.0).clamp(280.0, 620.0)
     };
-    let card_h = EDIT_PAD * 2.0
-        + EDIT_HEAD
-        + EDIT_GAP
-        + 5.0 * EDIT_ROW
-        + 4.0 * EDIT_GAP
-        + 6.0
-        + error_h
-        + 6.0
-        + EDIT_BTN_H;
+    let card_x = ((width - card_w) / 2.0).max(0.0);
+    let card_h = m.card_height(edit.error.is_some());
     let card_y = ((height - card_h) / 2.0).max(2.0);
     let card = Rect::new(card_x, card_y, card_w, card_h);
-    painter.rounded_rect(card, 16.0, theme.line)?;
+    painter.rounded_rect(card, card_radius, theme.line)?;
     painter.rounded_rect(
         Rect::new(
             card.x + 1.0,
@@ -1601,13 +1920,13 @@ fn draw_edit(
             (card.w - 2.0).max(0.0),
             (card.h - 2.0).max(0.0),
         ),
-        15.0,
+        card_radius - 1.0,
         theme.card,
     )?;
     reg(painter, regions, EDIT_CARD, card, 0);
 
-    let inner_x = card.x + 16.0;
-    let inner_w = (card.w - 32.0).max(0.0);
+    let inner_x = card.x + inner_pad;
+    let inner_w = (card.w - inner_pad * 2.0).max(0.0);
     let half_w = ((inner_w - 12.0) / 2.0).floor();
 
     // Cabecera con cierre.
@@ -1615,33 +1934,44 @@ fn draw_edit(
         &i18n::t("calendar.edit"),
         Rect::new(
             inner_x,
-            card.y + EDIT_PAD,
-            (inner_w - 36.0).max(0.0),
-            EDIT_HEAD,
+            card.y + m.pad,
+            (inner_w - m.close_size - 10.0).max(0.0),
+            m.head,
         ),
-        TextStyle::new(16.0, 700, theme.text, Align::Left),
+        TextStyle::new(m.title_size, 700, theme.text, Align::Left),
     )?;
     let close_rect = Rect::new(
-        card.x + card.w - 16.0 - 26.0,
-        card.y + EDIT_PAD + 1.0,
-        26.0,
-        26.0,
+        card.x + card.w - inner_pad - m.close_size,
+        card.y + m.pad + ((m.head - m.close_size) / 2.0).max(0.0),
+        m.close_size,
+        m.close_size,
     );
-    painter.rounded_rect(close_rect, 8.0, theme.glass_strong)?;
+    painter.rounded_rect(
+        close_rect,
+        if embedded { 7.0 } else { 8.0 },
+        theme.glass_strong,
+    )?;
     painter.text(
         "×",
         close_rect,
-        TextStyle::new(15.0, 500, theme.text, Align::Center),
+        TextStyle::new(
+            if embedded { 13.0 } else { 15.0 },
+            500,
+            theme.text,
+            Align::Center,
+        ),
     )?;
     reg(painter, regions, EDIT_CLOSE, close_rect, 0);
 
-    let mut y = card.y + EDIT_PAD + EDIT_HEAD + EDIT_GAP;
+    let mut y = card.y + m.pad + m.head + m.gap;
+    let row_step = m.label_h + m.field_h + m.gap;
     // Título.
     draw_label(
         painter,
         theme,
-        Rect::new(inner_x, y, inner_w, EDIT_LABEL),
+        Rect::new(inner_x, y, inner_w, m.label_h),
         "calendar.field_title",
+        m.label_size,
     )?;
     draw_edit_field(
         painter,
@@ -1650,22 +1980,24 @@ fn draw_edit(
         &mut edit.title,
         EditField::Title,
         focus,
-        Rect::new(inner_x, y + EDIT_LABEL, inner_w, EDIT_FIELD_H),
+        Rect::new(inner_x, y + m.label_h, inner_w, m.field_h),
     )?;
-    y += EDIT_ROW + EDIT_GAP;
+    y += row_step;
 
     // Inicio y fin.
     draw_label(
         painter,
         theme,
-        Rect::new(inner_x, y, half_w, EDIT_LABEL),
+        Rect::new(inner_x, y, half_w, m.label_h),
         "calendar.start",
+        m.label_size,
     )?;
     draw_label(
         painter,
         theme,
-        Rect::new(inner_x + half_w + 12.0, y, half_w, EDIT_LABEL),
+        Rect::new(inner_x + half_w + 12.0, y, half_w, m.label_h),
         "calendar.end",
+        m.label_size,
     )?;
     draw_edit_field(
         painter,
@@ -1674,7 +2006,7 @@ fn draw_edit(
         &mut edit.start,
         EditField::Start,
         focus,
-        Rect::new(inner_x, y + EDIT_LABEL, half_w, EDIT_FIELD_H),
+        Rect::new(inner_x, y + m.label_h, half_w, m.field_h),
     )?;
     draw_edit_field(
         painter,
@@ -1683,21 +2015,17 @@ fn draw_edit(
         &mut edit.end,
         EditField::End,
         focus,
-        Rect::new(
-            inner_x + half_w + 12.0,
-            y + EDIT_LABEL,
-            half_w,
-            EDIT_FIELD_H,
-        ),
+        Rect::new(inner_x + half_w + 12.0, y + m.label_h, half_w, m.field_h),
     )?;
-    y += EDIT_ROW + EDIT_GAP;
+    y += row_step;
 
     // Recordatorio y todo el día.
     draw_label(
         painter,
         theme,
-        Rect::new(inner_x, y, half_w, EDIT_LABEL),
+        Rect::new(inner_x, y, half_w, m.label_h),
         "calendar.reminder",
+        m.label_size,
     )?;
     draw_edit_field(
         painter,
@@ -1706,32 +2034,44 @@ fn draw_edit(
         &mut edit.reminder,
         EditField::Reminder,
         focus,
-        Rect::new(inner_x, y + EDIT_LABEL, half_w, EDIT_FIELD_H),
+        Rect::new(inner_x, y + m.label_h, half_w, m.field_h),
     )?;
     let second_x = inner_x + half_w + 12.0;
-    let switch_rect = Rect::new(second_x, y + EDIT_LABEL + 4.0, 44.0, 24.0);
+    let control_offset = m.label_h + ((m.field_h - 24.0) / 2.0).max(0.0);
+    let switch_rect = Rect::new(second_x, y + control_offset, 44.0, 24.0);
     widgets::switch(painter, theme, EDIT_ALLDAY, switch_rect, edit.all_day)?;
     reg(painter, regions, EDIT_ALLDAY, switch_rect, 0);
     painter.text(
         &i18n::t("calendar.all_day"),
         Rect::new(
             second_x + 52.0,
-            y + EDIT_LABEL + 4.0,
+            y + control_offset,
             (half_w - 52.0).max(0.0),
             24.0,
         ),
-        TextStyle::new(13.0, 500, theme.text, Align::Left),
+        TextStyle::new(
+            if embedded { 12.5 } else { 13.0 },
+            500,
+            theme.text,
+            Align::Left,
+        ),
     )?;
-    y += EDIT_ROW + EDIT_GAP;
+    y += row_step;
 
     // Ubicación con botón para abrirla.
     draw_label(
         painter,
         theme,
-        Rect::new(inner_x, y, inner_w, EDIT_LABEL),
+        Rect::new(inner_x, y, inner_w, m.label_h),
         "calendar.location",
+        m.label_size,
     )?;
-    let open_rect = Rect::new(inner_x + inner_w - 32.0, y + EDIT_LABEL, 32.0, EDIT_FIELD_H);
+    let open_rect = Rect::new(
+        inner_x + inner_w - m.open_w,
+        y + m.label_h,
+        m.open_w,
+        m.field_h,
+    );
     draw_edit_field(
         painter,
         theme,
@@ -1741,22 +2081,33 @@ fn draw_edit(
         focus,
         Rect::new(
             inner_x,
-            y + EDIT_LABEL,
-            (inner_w - 38.0).max(0.0),
-            EDIT_FIELD_H,
+            y + m.label_h,
+            (inner_w - m.open_w - 6.0).max(0.0),
+            m.field_h,
         ),
     )?;
-    painter.rounded_rect(open_rect, 10.0, theme.glass_strong)?;
-    painter.icon(GLYPH_OPEN, open_rect, 13.0, theme.text, Align::Center)?;
+    painter.rounded_rect(
+        open_rect,
+        if embedded { 8.0 } else { 10.0 },
+        theme.glass_strong,
+    )?;
+    painter.icon(
+        GLYPH_OPEN,
+        open_rect,
+        if embedded { 12.0 } else { 13.0 },
+        theme.text,
+        Align::Center,
+    )?;
     reg(painter, regions, EDIT_OPEN, open_rect, 0);
-    y += EDIT_ROW + EDIT_GAP;
+    y += row_step;
 
     // Descripción.
     draw_label(
         painter,
         theme,
-        Rect::new(inner_x, y, inner_w, EDIT_LABEL),
+        Rect::new(inner_x, y, inner_w, m.label_h),
         "calendar.description",
+        m.label_size,
     )?;
     draw_edit_field(
         painter,
@@ -1765,21 +2116,27 @@ fn draw_edit(
         &mut edit.description,
         EditField::Description,
         focus,
-        Rect::new(inner_x, y + EDIT_LABEL, inner_w, EDIT_FIELD_H),
+        Rect::new(inner_x, y + m.label_h, inner_w, m.field_h),
     )?;
-    y += EDIT_ROW + 6.0;
+    y += m.label_h + m.field_h + m.extra_gap;
 
     if let Some(message) = edit.error.as_deref() {
         painter.text(
             message,
-            Rect::new(inner_x, y, inner_w, EDIT_ERROR_H),
-            TextStyle::new(12.0, 500, theme.danger, Align::Left),
+            Rect::new(inner_x, y, inner_w, m.error_h),
+            TextStyle::new(
+                if embedded { 11.0 } else { 12.0 },
+                500,
+                theme.danger,
+                Align::Left,
+            ),
         )?;
-        y += EDIT_ERROR_H + 6.0;
+        y += m.error_h + m.extra_gap;
     }
 
     // Botones: eliminar (con confirmación en el mismo botón) y guardar.
-    let delete_rect = Rect::new(inner_x, y, 126.0, EDIT_BTN_H);
+    let btn_radius = if embedded { 8.0 } else { 10.0 };
+    let delete_rect = Rect::new(inner_x, y, m.delete_w, m.btn_h);
     let (delete_fill, delete_color, delete_label) = if edit.confirm_delete {
         (
             theme.danger,
@@ -1789,20 +2146,20 @@ fn draw_edit(
     } else {
         (theme.glass_strong, theme.danger, i18n::t("calendar.delete"))
     };
-    painter.rounded_rect(delete_rect, 10.0, delete_fill)?;
+    painter.rounded_rect(delete_rect, btn_radius, delete_fill)?;
     painter.text(
         &delete_label,
         delete_rect,
-        TextStyle::new(13.0, 600, delete_color, Align::Center),
+        TextStyle::new(m.button_size, 600, delete_color, Align::Center),
     )?;
     reg(painter, regions, EDIT_DELETE, delete_rect, 0);
 
-    let save_rect = Rect::new(inner_x + inner_w - 116.0, y, 116.0, EDIT_BTN_H);
-    painter.rounded_rect(save_rect, 10.0, theme.accent)?;
+    let save_rect = Rect::new(inner_x + inner_w - m.save_w, y, m.save_w, m.btn_h);
+    painter.rounded_rect(save_rect, btn_radius, theme.accent)?;
     painter.text(
         &i18n::t("calendar.save"),
         save_rect,
-        TextStyle::new(13.0, 600, theme.on_accent, Align::Center),
+        TextStyle::new(m.button_size, 600, theme.on_accent, Align::Center),
     )?;
     reg(painter, regions, EDIT_SAVE, save_rect, 0);
     Ok(())
@@ -2516,5 +2873,39 @@ mod tests {
             panel.event_summary(&all_day_occ),
             format!("2026-12-25 {} - Festivo", i18n::t("calendar.all_day"))
         );
+    }
+
+    #[test]
+    fn is_typing_y_editor_cabe_en_la_isla() {
+        let (mut panel, _dir) = panel("typing");
+        // Sin foco no hay campo de texto activo.
+        assert!(!panel.is_typing());
+        assert!(panel.focus_quick());
+        assert!(panel.is_typing());
+        assert!(panel.key(VK_ESCAPE, false, false));
+        assert!(!panel.is_typing());
+
+        // La tarjeta de edicion compacta cabe en el area de la isla (676x318).
+        for has_error in [false, true] {
+            let metrics = EditMetrics::for_height(true, 318.0, has_error);
+            assert!(metrics.card_height(has_error) <= 318.0 - 8.0);
+        }
+        // En ventana se conservan las medidas originales.
+        assert_eq!(EditMetrics::full().card_height(false), 377.0);
+        assert_eq!(EditMetrics::full().card_height(true), 395.0);
+
+        // Abrir la edicion enfoca un campo de texto; Escape cierra y suelta el foco.
+        let event = panel
+            .store
+            .add(CalendarEvent::new(
+                "Cita",
+                ms(dt(2026, 12, 24, 10, 0)),
+                ms(dt(2026, 12, 24, 11, 0)),
+            ))
+            .unwrap();
+        assert!(panel.edit_event(&event.id));
+        assert!(panel.is_typing());
+        assert!(panel.key(VK_ESCAPE, false, false));
+        assert!(!panel.is_typing());
     }
 }

@@ -15,9 +15,9 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
-    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, OBJID_WINDOW, PostMessageW,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_CAPTION, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_THICKFRAME,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+    OBJID_WINDOW, PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_CAPTION,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME,
 };
 
 /// Aviso a la ventana de la isla cuando puede haber cambiado lo que tapa el monitor.
@@ -74,19 +74,21 @@ fn covers_top_band(window: RECT, monitor: RECT, band_half_px: i32) -> bool {
     // Solo una ventana ancha (tres cuartos del monitor) cuenta como que tapa la isla;
     // una ventana normal que toque el borde superior no debe reducirla.
     window.top <= monitor.top + TOP_SLACK
+        && window.bottom > monitor.top
         && window_w * 4 >= monitor_w * 3
         && window.left < center + band_half_px
         && window.right > center - band_half_px
 }
 
-/// Clasifica la ventana que está en primer plano.
+/// Clasifica la ventana que está en primer plano del monitor de la isla.
 pub fn classify(info: &WindowInfo, monitor: RECT, band_half_px: i32) -> ForegroundState {
     if info.shell {
         return ForegroundState::default();
     }
     let fills = fills_monitor(info.rect, monitor);
-    // Una maximizada con marco no es pantalla completa; una sin marco que llena el monitor, sí.
-    if fills && (!info.zoomed || !info.framed) {
+    // Sin marco que llene el monitor es pantalla completa; una maximizada con
+    // marco nunca lo es, aunque IsZoomed sea verdadero.
+    if fills && !info.framed {
         return ForegroundState {
             fullscreen: true,
             covered: true,
@@ -96,13 +98,16 @@ pub fn classify(info: &WindowInfo, monitor: RECT, band_half_px: i32) -> Foregrou
     if info.tool || info.topmost {
         return ForegroundState::default();
     }
+    // Maximizada real con marco en este monitor, o ancha y ajustada arriba.
+    let maximized = info.zoomed && info.framed && fills;
     ForegroundState {
         fullscreen: false,
-        covered: info.zoomed || covers_top_band(info.rect, monitor, band_half_px),
+        covered: maximized || covers_top_band(info.rect, monitor, band_half_px),
     }
 }
 
-fn primary_monitor() -> Option<RECT> {
+/// Rectángulo del monitor primario en píxeles físicos.
+pub fn primary_monitor_rect() -> Option<RECT> {
     unsafe {
         let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO {
@@ -115,6 +120,11 @@ fn primary_monitor() -> Option<RECT> {
     }
 }
 
+/// `true` si la ventana está visible y no minimizada.
+pub fn is_visible_window(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
 fn class_name(hwnd: HWND) -> String {
     let mut buffer = [0u16; 128];
     let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
@@ -124,12 +134,12 @@ fn class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buffer[..len as usize])
 }
 
-/// Evalúa la ventana en primer plano del monitor primario. `band_half_px` es la mitad
-/// del ancho que ocupa la isla, en píxeles físicos.
-pub fn probe(band_half_px: i32) -> ForegroundState {
+/// Evalúa la ventana en primer plano contra `monitor` (píxeles físicos).
+/// `band_half_px` es la mitad del ancho que ocupa la isla, en píxeles físicos.
+pub fn probe_on(band_half_px: i32, monitor: RECT) -> ForegroundState {
     unsafe {
         let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
+        if hwnd.0.is_null() || !is_visible_window(hwnd) {
             return ForegroundState::default();
         }
         let mut pid = 0u32;
@@ -137,9 +147,6 @@ pub fn probe(band_half_px: i32) -> ForegroundState {
         if pid == GetCurrentProcessId() {
             return ForegroundState::default();
         }
-        let Some(monitor) = primary_monitor() else {
-            return ForegroundState::default();
-        };
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_err() {
             return ForegroundState::default();
@@ -156,6 +163,15 @@ pub fn probe(band_half_px: i32) -> ForegroundState {
             shell: SHELL_CLASSES.contains(&class.as_str()),
         };
         classify(&info, monitor, band_half_px)
+    }
+}
+
+/// Evalúa la ventana en primer plano del monitor primario (el de la isla).
+/// `band_half_px` es la mitad del ancho que ocupa la isla, en píxeles físicos.
+pub fn probe(band_half_px: i32) -> ForegroundState {
+    match primary_monitor_rect() {
+        Some(monitor) => probe_on(band_half_px, monitor),
+        None => ForegroundState::default(),
     }
 }
 
@@ -436,5 +452,79 @@ mod tests {
             Some(look)
         });
         assert_eq!(looks.filter(|look| *look).count(), 10);
+    }
+
+    #[test]
+    fn maximizada_con_marco_no_es_pantalla_completa() {
+        let maximized = info(rect(-8, -8, 1928, 1088), true, true);
+        let state = classify(&maximized, MONITOR, BAND);
+        assert!(!state.fullscreen);
+        assert!(state.covered);
+    }
+
+    #[test]
+    fn maximizada_de_otro_monitor_no_reduce_la_isla() {
+        let left = info(rect(-1928, -8, -8, 1088), true, true);
+        assert_eq!(classify(&left, MONITOR, BAND), ForegroundState::default());
+        let right = info(rect(1928, -8, 3848, 1088), true, true);
+        assert_eq!(classify(&right, MONITOR, BAND), ForegroundState::default());
+        let above = info(rect(0, -1088, 1920, -8), true, true);
+        assert_eq!(classify(&above, MONITOR, BAND), ForegroundState::default());
+        let below = info(rect(0, 1080, 1920, 2160), true, true);
+        assert_eq!(classify(&below, MONITOR, BAND), ForegroundState::default());
+    }
+
+    #[test]
+    fn ancha_pegada_arriba_con_marco_reduce_sin_ocultar() {
+        let wide = info(rect(100, 0, 1800, 900), false, true);
+        assert_eq!(
+            classify(&wide, MONITOR, BAND),
+            ForegroundState {
+                fullscreen: false,
+                covered: true
+            }
+        );
+    }
+
+    #[test]
+    fn ventana_normal_pegada_arriba_no_tapa_la_isla() {
+        // Más estrecha de tres cuartos del monitor.
+        let narrow = info(rect(500, 0, 1400, 800), false, true);
+        assert_eq!(classify(&narrow, MONITOR, BAND), ForegroundState::default());
+        // Ancha pero separada del borde superior.
+        let lowered = info(rect(100, 40, 1800, 900), false, true);
+        assert_eq!(
+            classify(&lowered, MONITOR, BAND),
+            ForegroundState::default()
+        );
+        // Ancha pegada arriba pero fuera de la franja central.
+        let side = info(rect(1920, 0, 3840, 900), false, true);
+        assert_eq!(classify(&side, MONITOR, BAND), ForegroundState::default());
+    }
+
+    #[test]
+    fn ventanas_flotantes_no_tapan_la_isla_aunque_estan_maximizadas() {
+        let topmost = WindowInfo {
+            topmost: true,
+            ..info(rect(-8, -8, 1928, 1088), true, true)
+        };
+        assert_eq!(
+            classify(&topmost, MONITOR, BAND),
+            ForegroundState::default()
+        );
+        let tool = WindowInfo {
+            tool: true,
+            ..info(rect(-8, -8, 1928, 1088), true, true)
+        };
+        assert_eq!(classify(&tool, MONITOR, BAND), ForegroundState::default());
+    }
+
+    #[test]
+    fn maximizada_sin_marco_que_no_llena_no_se_oculta() {
+        let partial = info(rect(100, 0, 900, 700), true, false);
+        assert_eq!(
+            classify(&partial, MONITOR, BAND),
+            ForegroundState::default()
+        );
     }
 }

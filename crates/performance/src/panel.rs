@@ -1,23 +1,39 @@
-//! Panel de Rendimiento: tarjetas de métricas del sistema y selector de métricas visibles.
+//! Panel de Rendimiento: tarjetas de métricas con color propio y mini gráficas,
+//! selector de métricas visibles y conmutador de la superposición tipo Afterburner.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dux_contracts::metrics::{MetricKind, MetricSample};
 use dux_ui::painter::{Align, Painter, Rect, Region, TextStyle};
+use dux_ui::theme::Rgba;
 use dux_ui::widgets;
 use dux_ui::{Result, Theme};
 
+use crate::history::History;
+use crate::palette::metric_rgba;
 use crate::{
-    METRIC_ORDER, Monitor, PerformanceSettings, default_unit, display_value, metric_label_key,
+    METRIC_ORDER, Monitor, OverlayAnchor, PerformanceSettings, default_unit, display_value,
+    metric_label_key, trim_number,
 };
 
 /// Ids de región del panel.
 pub const VIEW_EXTENDED: &str = "performance.view.extended";
 pub const VIEW_COMPACT: &str = "performance.view.compact";
 pub const METRICS_BUTTON: &str = "performance.metrics";
+/// Interruptor de la superposición tipo Afterburner.
+pub const OVERLAY_TOGGLE: &str = "performance.overlay";
 /// `extra` es el índice en [`METRIC_ORDER`].
 pub const METRIC_TOGGLE: &str = "performance.metric";
+
+// Geometría de las tarjetas y la rejilla.
+const CARD_GAP: f32 = 10.0;
+const CARD_H_EXTENDED: f32 = 112.0;
+const CARD_H_COMPACT: f32 = 64.0;
+const SPARK_H: f32 = 22.0;
+const BAR_W: f32 = 3.0;
+const BAR_GAP: f32 = 3.0;
 
 /// Acciones que el panel delega en la aplicación.
 #[derive(Clone, Debug, PartialEq)]
@@ -130,6 +146,25 @@ fn draw_header(
     Ok(())
 }
 
+/// Tarjeta de vidrio: borde exterior de 1 DIP (`line`) y relleno interior (`glass`).
+fn glass_card(painter: &mut Painter<'_>, theme: &Theme, rect: Rect, radius: f32) -> Result<()> {
+    painter.rounded_rect(rect, radius, theme.line)?;
+    let inset = 1.0_f32.min(rect.w / 2.0).min(rect.h / 2.0);
+    if inset > 0.0 {
+        painter.rounded_rect(
+            Rect::new(
+                rect.x + inset,
+                rect.y + inset,
+                rect.w - inset * 2.0,
+                rect.h - inset * 2.0,
+            ),
+            (radius - inset).max(0.0),
+            theme.glass,
+        )?;
+    }
+    Ok(())
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -146,90 +181,216 @@ pub fn sample_text(sample: &MetricSample) -> String {
     }
 }
 
-fn draw_metric_card(
-    painter: &mut Painter<'_>,
-    theme: &Theme,
-    rect: Rect,
-    sample: &MetricSample,
-    extended: bool,
-) -> Result<()> {
-    painter.rounded_rect(rect, 16.0, theme.card)?;
-    let label = metric_label(sample.kind);
+/// Separa el número de la unidad de una muestra con valor finito para darles estilos
+/// distintos en la tarjeta. `None` si no hay dato.
+fn value_parts(sample: &MetricSample) -> Option<(String, &'static str)> {
+    let value = sample.value.filter(|value| value.is_finite())?;
     let unit = if sample.unit.is_empty() {
         default_unit(sample.kind)
     } else {
         sample.unit
     };
-    let available = sample.value.is_some_and(f32::is_finite);
-    let text = sample_text(sample);
-    let value_color = if available { theme.text } else { theme.muted };
+    let parts = match unit {
+        "FPS" | "fps" => (format!("{:.0}", value.max(0.0)), "FPS"),
+        "%" | "°C" | "W" | "GB" | "MB" => (trim_number(value, 1), unit),
+        other => (trim_number(value, 1), other),
+    };
+    Some(parts)
+}
 
-    if extended {
-        let header_y = rect.y + 14.0;
-        let unit_w = 56.0_f32.min(rect.w * 0.3);
-        let label_w = (rect.w - 36.0 - unit_w - 8.0).max(0.0);
-        let label = ellipsize(painter, &label, 13.0, 600, label_w);
-        painter.text(
-            &label,
-            Rect::new(rect.x + 18.0, header_y, label_w, 20.0),
-            TextStyle::new(13.0, 600, theme.text, Align::Left),
-        )?;
-        let unit = ellipsize(painter, unit, 11.5, 600, unit_w);
-        painter.text(
-            &unit,
-            Rect::new(rect.x + rect.w - 18.0 - unit_w, header_y, unit_w, 20.0),
-            TextStyle::new(11.5, 600, theme.muted, Align::Right),
-        )?;
-        let value_w = (rect.w - 36.0).max(0.0);
-        let value_text = ellipsize(painter, &text, 32.0, 700, value_w);
-        painter.text(
-            &value_text,
-            Rect::new(rect.x + 18.0, rect.y + 42.0, value_w, 42.0),
-            TextStyle::new(32.0, 700, value_color, Align::Left),
-        )?;
-        if let Some(detail) = sample.detail.as_deref()
-            && !detail.is_empty()
-        {
-            let detail = ellipsize(painter, detail, 11.5, 400, value_w);
-            painter.text(
-                &detail,
-                Rect::new(rect.x + 18.0, rect.y + 92.0, value_w, 20.0),
-                TextStyle::new(11.5, 400, theme.muted, Align::Left),
-            )?;
-        }
-    } else {
-        let header_y = rect.y + 9.0;
-        let unit_w = 42.0_f32.min(rect.w * 0.3);
-        let label_w = (rect.w - 28.0 - unit_w - 6.0).max(0.0);
-        let label = ellipsize(painter, &label, 11.5, 600, label_w);
-        painter.text(
-            &label,
-            Rect::new(rect.x + 14.0, header_y, label_w, 17.0),
-            TextStyle::new(11.5, 600, theme.text, Align::Left),
-        )?;
-        let unit = ellipsize(painter, unit, 10.5, 600, unit_w);
-        painter.text(
-            &unit,
-            Rect::new(rect.x + rect.w - 14.0 - unit_w, header_y, unit_w, 17.0),
-            TextStyle::new(10.5, 600, theme.muted, Align::Right),
-        )?;
-        let value_w = (rect.w - 28.0).max(0.0);
-        let value_text = ellipsize(painter, &text, 21.0, 700, value_w);
-        painter.text(
-            &value_text,
-            Rect::new(rect.x + 14.0, rect.y + 30.0, value_w, 36.0),
-            TextStyle::new(21.0, 700, value_color, Align::Left),
+/// Mini gráfica de barras redondeadas en el color de la métrica (80 % de alfa).
+/// Las muestras más recientes quedan a la derecha; las que no caben se descartan.
+fn draw_sparkline(
+    painter: &mut Painter<'_>,
+    rect: Rect,
+    kind: MetricKind,
+    color: Rgba,
+    values: &VecDeque<f32>,
+) -> Result<()> {
+    if rect.w <= 6.0 || rect.h <= 2.0 {
+        return Ok(());
+    }
+    // Línea base tenue para que una serie vacía no desaparezca.
+    painter.rounded_rect(
+        Rect::new(rect.x, rect.y + rect.h - 1.0, rect.w, 1.0),
+        0.5,
+        color.with_alpha(34),
+    )?;
+    if values.is_empty() {
+        return Ok(());
+    }
+    let max_value = values.iter().copied().fold(0.0_f32, f32::max);
+    let scale = match kind {
+        MetricKind::Fps => max_value.max(60.0),
+        MetricKind::CpuTemperature | MetricKind::GpuTemperature => max_value.max(100.0),
+        _ => max_value.max(100.0),
+    }
+    .max(1.0);
+    let slot = BAR_W + BAR_GAP;
+    let capacity = ((rect.w + BAR_GAP) / slot).floor() as usize;
+    if capacity == 0 {
+        return Ok(());
+    }
+    let skip = values.len().saturating_sub(capacity);
+    let shown = values.len() - skip;
+    let start_x = rect.x + rect.w - shown as f32 * slot + BAR_GAP;
+    for (index, value) in values.iter().skip(skip).enumerate() {
+        let fraction = (value.clamp(0.0, scale) / scale).clamp(0.0, 1.0);
+        let bar_h = (fraction * (rect.h - 2.0)).max(2.0).min(rect.h);
+        let x = start_x + index as f32 * slot;
+        painter.rounded_rect(
+            Rect::new(x, rect.y + rect.h - bar_h, BAR_W, bar_h),
+            (BAR_W / 2.0).min(bar_h / 2.0),
+            color.with_alpha(204),
         )?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_metric_card(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    sample: &MetricSample,
+    color: Rgba,
+    history: &History,
+    extended: bool,
+    embedded: bool,
+) -> Result<()> {
+    glass_card(painter, theme, rect, if embedded { 14.0 } else { 16.0 })?;
+    let pad = if extended { 14.0 } else { 12.0 };
+    let label = metric_label(sample.kind);
+    let unit_color = theme.muted.with_alpha(150);
+
+    if extended {
+        // Fila superior: punto y etiqueta en el color de la métrica; detalle a la derecha.
+        let top = rect.y + 10.0;
+        painter.rounded_rect(Rect::new(rect.x + pad, top + 5.0, 6.0, 6.0), 3.0, color)?;
+        let label_x = rect.x + pad + 12.0;
+        let detail = sample
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|detail| !detail.is_empty());
+        let detail_w = if let Some(detail) = detail {
+            let width = (painter.measure_text(detail, 10.0, 400) + 4.0).min(rect.w * 0.45);
+            let text = ellipsize(painter, detail, 10.0, 400, width);
+            painter.text(
+                &text,
+                Rect::new(rect.x + rect.w - pad - width, top - 1.0, width, 18.0),
+                TextStyle::new(10.0, 400, theme.muted, Align::Right),
+            )?;
+            width + 6.0
+        } else {
+            0.0
+        };
+        let label_w = (rect.x + rect.w - pad - detail_w - label_x).max(0.0);
+        let label = ellipsize(painter, &label, 11.0, 700, label_w);
+        painter.text(
+            &label,
+            Rect::new(label_x, top, label_w, 16.0),
+            TextStyle::new(11.0, 700, color, Align::Left),
+        )?;
+
+        // Valor grande en `text` y unidad atenuada al lado.
+        let value_y = rect.y + 28.0;
+        if let Some((number, unit)) = value_parts(sample) {
+            let max_w = (rect.w - pad * 2.0).max(0.0);
+            let number = ellipsize(painter, &number, 23.0, 700, max_w);
+            let number_w = painter.measure_text(&number, 23.0, 700);
+            painter.text(
+                &number,
+                Rect::new(rect.x + pad, value_y, max_w, 34.0),
+                TextStyle::new(23.0, 700, theme.text, Align::Left),
+            )?;
+            let unit_x = rect.x + pad + number_w + 3.0;
+            let unit_w = (rect.x + rect.w - pad - unit_x).max(0.0);
+            if unit_w > 4.0 {
+                let unit = ellipsize(painter, unit, 10.5, 600, unit_w);
+                painter.text(
+                    &unit,
+                    Rect::new(unit_x, value_y + 15.0, unit_w, 18.0),
+                    TextStyle::new(10.5, 600, unit_color, Align::Left),
+                )?;
+            }
+        }
+
+        let spark = Rect::new(
+            rect.x + pad,
+            rect.y + rect.h - 12.0 - SPARK_H,
+            (rect.w - pad * 2.0).max(0.0),
+            SPARK_H,
+        );
+        draw_sparkline(
+            painter,
+            spark,
+            sample.kind,
+            color,
+            history.values(sample.kind),
+        )?;
+    } else {
+        // Vista compacta: etiqueta y valor a la izquierda; mini gráfica a la derecha.
+        let top = rect.y + 8.0;
+        let max_inner = (rect.w - pad * 2.0).max(0.0);
+        let spark_w = (rect.w * 0.42).clamp(40.0, 150.0).min(max_inner);
+        let text_w = (max_inner - spark_w - 8.0).max(0.0);
+        painter.rounded_rect(Rect::new(rect.x + pad, top + 5.0, 6.0, 6.0), 3.0, color)?;
+        let label_x = rect.x + pad + 12.0;
+        let label_w = (rect.x + pad + text_w - label_x).max(0.0);
+        let label = ellipsize(painter, &label, 10.5, 700, label_w);
+        painter.text(
+            &label,
+            Rect::new(label_x, top, label_w, 16.0),
+            TextStyle::new(10.5, 700, color, Align::Left),
+        )?;
+        let value_y = top + 18.0;
+        if let Some((number, unit)) = value_parts(sample) {
+            let number = ellipsize(painter, &number, 20.0, 700, text_w);
+            let number_w = painter.measure_text(&number, 20.0, 700);
+            painter.text(
+                &number,
+                Rect::new(rect.x + pad, value_y, text_w, 30.0),
+                TextStyle::new(20.0, 700, theme.text, Align::Left),
+            )?;
+            let unit_x = rect.x + pad + number_w + 3.0;
+            let unit_w = (rect.x + pad + text_w - unit_x).max(0.0);
+            if unit_w > 4.0 {
+                let unit = ellipsize(painter, unit, 10.0, 600, unit_w);
+                painter.text(
+                    &unit,
+                    Rect::new(unit_x, value_y + 12.0, unit_w, 18.0),
+                    TextStyle::new(10.0, 600, unit_color, Align::Left),
+                )?;
+            }
+        }
+        if spark_w > 12.0 {
+            let spark = Rect::new(
+                rect.x + rect.w - pad - spark_w,
+                rect.y + ((rect.h - SPARK_H) / 2.0).max(0.0),
+                spark_w,
+                SPARK_H,
+            );
+            draw_sparkline(
+                painter,
+                spark,
+                sample.kind,
+                color,
+                history.values(sample.kind),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Panel de Rendimiento. Recibe un [`Monitor`] ya construido (el panel no conoce sensores) y,
-/// opcionalmente, la ruta del JSON de ajustes para persistir los cambios de vista y métricas.
+/// opcionalmente, la ruta del JSON de ajustes para persistir los cambios de vista, métricas
+/// y superposición.
 pub struct PerformancePanel {
     monitor: Monitor,
     settings_path: Option<PathBuf>,
     samples: Vec<MetricSample>,
+    history: History,
     show_metrics: bool,
     notice: Option<String>,
     scroll: f32,
@@ -246,6 +407,7 @@ impl PerformancePanel {
             monitor,
             settings_path,
             samples: Vec::new(),
+            history: History::default(),
             show_metrics: false,
             notice: None,
             scroll: 0.0,
@@ -256,6 +418,7 @@ impl PerformancePanel {
         panel.advance(now_ms());
         if panel.samples.is_empty() {
             panel.samples = panel.monitor.sample();
+            panel.history.push_samples(&panel.samples);
         }
         panel
     }
@@ -263,6 +426,7 @@ impl PerformancePanel {
     fn advance(&mut self, now_ms: u64) {
         if self.monitor.tick(now_ms) {
             self.samples = self.monitor.sample();
+            self.history.push_samples(&self.samples);
         }
     }
 
@@ -276,9 +440,29 @@ impl PerformancePanel {
         &self.samples
     }
 
+    /// Historial de las últimas muestras con dato de cada métrica.
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    /// Verdadero si la superposición tipo Afterburner está activada en los ajustes.
+    pub fn overlay_enabled(&self) -> bool {
+        self.monitor.settings().overlay
+    }
+
+    /// Anclaje configurado para la superposición.
+    pub fn overlay_anchor(&self) -> OverlayAnchor {
+        self.monitor.settings().overlay_anchor
+    }
+
     /// Verdadero si el selector de métricas está desplegado.
     pub fn show_metrics(&self) -> bool {
         self.show_metrics
+    }
+
+    /// Sin campos de texto enfocados.
+    pub fn is_typing(&self) -> bool {
+        false
     }
 
     fn apply_settings(&mut self, settings: PerformanceSettings) {
@@ -298,6 +482,7 @@ impl PerformancePanel {
             }
         }
         self.samples = self.monitor.sample();
+        self.history.push_samples(&self.samples);
         let max = (self.grid_content_h - self.grid_view_h).max(0.0);
         self.scroll = self.scroll.clamp(0.0, max);
     }
@@ -316,6 +501,26 @@ impl PerformancePanel {
     pub fn toggle_metric(&mut self, kind: MetricKind) {
         let mut settings = self.monitor.settings().clone();
         settings.toggle_metric(kind);
+        self.apply_settings(settings);
+    }
+
+    /// Activa o desactiva la superposición, persiste y conserva el resto de ajustes.
+    pub fn set_overlay(&mut self, overlay: bool) {
+        if self.monitor.settings().overlay == overlay {
+            return;
+        }
+        let mut settings = self.monitor.settings().clone();
+        settings.set_overlay(overlay);
+        self.apply_settings(settings);
+    }
+
+    /// Cambia el anclaje de la superposición y persiste.
+    pub fn set_overlay_anchor(&mut self, anchor: OverlayAnchor) {
+        if self.monitor.settings().overlay_anchor == anchor {
+            return;
+        }
+        let mut settings = self.monitor.settings().clone();
+        settings.set_overlay_anchor(anchor);
         self.apply_settings(settings);
     }
 
@@ -346,6 +551,10 @@ impl PerformancePanel {
                 self.set_compact(true);
             }
             METRICS_BUTTON => self.show_metrics = !self.show_metrics,
+            OVERLAY_TOGGLE => {
+                let overlay = self.monitor.settings().overlay;
+                self.set_overlay(!overlay);
+            }
             METRIC_TOGGLE => {
                 if let Some(kind) = METRIC_ORDER.get(hit.extra as usize) {
                     self.toggle_metric(*kind);
@@ -407,33 +616,61 @@ impl PerformancePanel {
         theme: &Theme,
         size: (f32, f32),
     ) -> Result<()> {
-        let (width, height) = size;
         painter.clear(theme.window);
+        self.draw_view(painter, theme, size, false)
+    }
+
+    /// Dibuja la vista embebida en la isla: sin `clear` ni cabecera, desde (0, 0) y con
+    /// tarjetas de vidrio. Registra las mismas regiones que `draw`.
+    pub fn draw_embedded(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+    ) -> Result<()> {
+        self.draw_view(painter, theme, size, true)
+    }
+
+    fn draw_view(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+        embedded: bool,
+    ) -> Result<()> {
+        let (width, height) = size;
         self.hits.clear();
 
-        draw_header(
-            painter,
-            theme,
-            "\u{E9D9}",
-            &tr("performance.title", "Rendimiento"),
-            &tr(
-                "performance.subtitle",
-                "Métricas del sistema en tiempo real",
-            ),
-            width,
-        )?;
+        if !embedded {
+            draw_header(
+                painter,
+                theme,
+                "\u{E9D9}",
+                &tr("performance.title", "Rendimiento"),
+                &tr(
+                    "performance.subtitle",
+                    "Métricas del sistema en tiempo real",
+                ),
+                width,
+            )?;
+        }
 
-        let margin = 24.0;
+        let margin = if embedded { 14.0 } else { 24.0 };
         let inner_w = (width - margin * 2.0).max(0.0);
-        if inner_w < 240.0 || height < 260.0 {
+        if inner_w < 200.0 || height < if embedded { 110.0 } else { 260.0 } {
             return Ok(());
         }
 
         let compact = self.monitor.settings().compact;
+        let overlay_on = self.monitor.settings().overlay;
+        let bar_y = if embedded { 4.0 } else { 82.0 };
 
-        // Barra superior: vista y botón de métricas visibles.
-        let bar_y = 82.0;
-        let seg_w = 220.0_f32.min(inner_w * 0.5);
+        // Segmentado Extendido/Compacto a la izquierda.
+        let seg_w = if embedded {
+            150.0_f32.min(inner_w * 0.5)
+        } else {
+            220.0_f32.min(inner_w * 0.5)
+        };
         let seg_rect = Rect::new(margin, bar_y, seg_w, 32.0);
         let extended_label = tr("performance.extended", "Extendido");
         let compact_label = tr("performance.compact", "Compacto");
@@ -458,17 +695,24 @@ impl PerformancePanel {
             0,
         );
 
-        let button_w = 132.0_f32.min(inner_w * 0.4);
+        // Botón Métricas a la derecha.
+        let button_w = if embedded {
+            100.0_f32.min(inner_w * 0.35)
+        } else {
+            132.0_f32.min(inner_w * 0.4)
+        };
         let button_rect = Rect::new(margin + inner_w - button_w, bar_y, button_w, 32.0);
         let (fill, color) = if self.show_metrics {
             (theme.accent, theme.on_accent)
+        } else if embedded {
+            (theme.glass_strong, theme.text)
         } else {
             (theme.card, theme.text)
         };
         painter.rounded_rect(button_rect, 16.0, fill)?;
         painter.icon(
             "\u{E713}",
-            Rect::new(button_rect.x + 10.0, button_rect.y, 18.0, button_rect.h),
+            Rect::new(button_rect.x + 8.0, button_rect.y, 16.0, button_rect.h),
             13.0,
             color,
             Align::Center,
@@ -476,38 +720,94 @@ impl PerformancePanel {
         painter.text(
             &tr("performance.metrics_button", "Métricas"),
             Rect::new(
-                button_rect.x + 28.0,
+                button_rect.x + 24.0,
                 button_rect.y,
-                (button_rect.w - 36.0).max(0.0),
+                (button_rect.w - 32.0).max(0.0),
                 button_rect.h,
             ),
-            TextStyle::new(12.5, 600, color, Align::Center),
+            TextStyle::new(
+                if embedded { 11.5 } else { 12.5 },
+                600,
+                color,
+                Align::Center,
+            ),
         )?;
         self.hits
             .add_painted(painter, METRICS_BUTTON, button_rect, 0);
 
-        // Aviso de error al guardar (entre el segmentado y el botón).
+        // Interruptor "Superposición" justo a la izquierda del botón Métricas.
+        let overlay_label = tr("performance.overlay", "Superposición");
+        let sw_w = if embedded { 36.0 } else { 40.0 };
+        let sw_h = if embedded { 20.0 } else { 22.0 };
+        let overlay_label_w = painter.measure_text(&overlay_label, 11.5, 600);
+        let toggle_w = overlay_label_w + 8.0 + sw_w;
+        let toggle_rect = Rect::new(button_rect.x - 8.0 - toggle_w, bar_y, toggle_w, 32.0);
+        let toggle_color = if overlay_on { theme.text } else { theme.muted };
+        let toggle_text = ellipsize(painter, &overlay_label, 11.5, 600, overlay_label_w + 2.0);
+        painter.text(
+            &toggle_text,
+            Rect::new(toggle_rect.x, bar_y, overlay_label_w + 2.0, 32.0),
+            TextStyle::new(11.5, 600, toggle_color, Align::Left),
+        )?;
+        let switch_rect = Rect::new(
+            toggle_rect.x + toggle_w - sw_w,
+            bar_y + (32.0 - sw_h) / 2.0,
+            sw_w,
+            sw_h,
+        );
+        widgets::switch(painter, theme, OVERLAY_TOGGLE, switch_rect, overlay_on)?;
+        self.hits
+            .add_painted(painter, OVERLAY_TOGGLE, toggle_rect, 0);
+
+        // Centro de la barra: aviso de guardado o título compacto en modo embebido.
+        let mid_x = seg_rect.x + seg_rect.w + 10.0;
+        let mid_w = (toggle_rect.x - 8.0 - mid_x).max(0.0);
         if let Some(notice) = &self.notice {
-            let notice_x = seg_rect.x + seg_rect.w + 12.0;
-            let notice_w = (button_rect.x - 12.0 - notice_x).max(0.0);
-            if notice_w > 40.0 {
-                let text = ellipsize(painter, notice, 11.5, 500, notice_w);
+            if mid_w > 30.0 {
+                let text = ellipsize(painter, notice, 11.0, 500, mid_w);
                 painter.text(
                     &text,
-                    Rect::new(notice_x, bar_y, notice_w, 32.0),
-                    TextStyle::new(11.5, 500, theme.danger, Align::Left),
+                    Rect::new(mid_x, bar_y, mid_w, 32.0),
+                    TextStyle::new(11.0, 500, theme.danger, Align::Left),
                 )?;
             }
+        } else if embedded && mid_w > 40.0 {
+            let title = ellipsize(
+                painter,
+                &tr("performance.title", "Rendimiento"),
+                14.5,
+                600,
+                mid_w,
+            );
+            painter.text(
+                &title,
+                Rect::new(mid_x, bar_y, mid_w, 32.0),
+                TextStyle::new(14.5, 600, theme.text, Align::Left),
+            )?;
         }
 
-        // Rejilla de tarjetas por métrica visible.
-        let grid_top = 126.0;
+        // Solo se dibujan las métricas con dato; las demás se listan en el pie.
+        let mut shown: Vec<&MetricSample> = Vec::new();
+        let mut hidden: Vec<MetricKind> = Vec::new();
+        for sample in &self.samples {
+            if sample.value.is_some_and(f32::is_finite) {
+                shown.push(sample);
+            } else {
+                hidden.push(sample.kind);
+            }
+        }
+        let count = shown.len();
+        let show_footer = count > 0 && !hidden.is_empty();
+        let grid_top = if embedded { bar_y + 32.0 + 8.0 } else { 126.0 };
+        let bottom_margin = if embedded { 6.0 } else { 22.0 };
+        let footer_h = if show_footer { 18.0 } else { 0.0 };
         let grid_rect = Rect::new(
             margin,
             grid_top,
             inner_w,
-            (height - grid_top - 20.0).max(0.0),
+            (height - grid_top - bottom_margin - footer_h).max(0.0),
         );
+
         let cols: usize = if !compact {
             if inner_w >= 660.0 { 3 } else { 2 }
         } else if inner_w >= 680.0 {
@@ -515,15 +815,17 @@ impl PerformancePanel {
         } else {
             3
         };
-        let gap = 12.0;
-        let card_h = if compact { 76.0 } else { 128.0 };
-        let card_w = ((inner_w - gap * (cols as f32 - 1.0)) / cols as f32).max(0.0);
-        let count = self.samples.len();
+        let card_h = if compact {
+            CARD_H_COMPACT
+        } else {
+            CARD_H_EXTENDED
+        };
+        let card_w = ((inner_w - CARD_GAP * (cols as f32 - 1.0)) / cols as f32).max(0.0);
         let rows = count.div_ceil(cols);
         let content_h = if count == 0 {
             0.0
         } else {
-            rows as f32 * card_h + rows.saturating_sub(1) as f32 * gap
+            rows as f32 * card_h + rows.saturating_sub(1) as f32 * CARD_GAP
         };
         self.grid_view_h = grid_rect.h;
         self.grid_content_h = content_h;
@@ -535,26 +837,44 @@ impl PerformancePanel {
         };
 
         if count == 0 {
+            let message = if hidden.is_empty() {
+                tr("performance.no_metrics", "Sin métricas visibles")
+            } else {
+                tr(
+                    "performance.no_data",
+                    "Sin datos disponibles en este equipo",
+                )
+            };
             painter.text(
-                &tr("performance.no_metrics", "Sin métricas visibles"),
+                &ellipsize(painter, &message, 12.5, 400, (grid_rect.w - 16.0).max(0.0)),
                 grid_rect,
-                TextStyle::new(13.0, 400, theme.muted, Align::Center),
+                TextStyle::new(12.5, 400, theme.muted, Align::Center),
             )?;
-        } else {
+        } else if grid_rect.h > 8.0 {
             painter.push_clip(grid_rect);
-            for index in 0..count {
+            for (index, sample) in shown.iter().enumerate() {
                 let row = index / cols;
                 let col = index % cols;
                 let rect = Rect::new(
-                    grid_rect.x + col as f32 * (card_w + gap),
-                    grid_rect.y - self.scroll + row as f32 * (card_h + gap),
+                    grid_rect.x + col as f32 * (card_w + CARD_GAP),
+                    grid_rect.y - self.scroll + row as f32 * (card_h + CARD_GAP),
                     card_w,
                     card_h,
                 );
                 if rect.y + rect.h < grid_rect.y || rect.y > grid_rect.y + grid_rect.h {
                     continue;
                 }
-                draw_metric_card(painter, theme, rect, &self.samples[index], !compact)?;
+                let color = metric_rgba(sample.kind, theme);
+                draw_metric_card(
+                    painter,
+                    theme,
+                    rect,
+                    sample,
+                    color,
+                    &self.history,
+                    !compact,
+                    embedded,
+                )?;
             }
             painter.pop_clip();
             if max_scroll > 0.0 {
@@ -569,57 +889,111 @@ impl PerformancePanel {
             }
         }
 
+        // Pie con las métricas visibles que este equipo no sabe medir.
+        if show_footer {
+            let names: Vec<String> = hidden.iter().copied().map(metric_label).collect();
+            let line = tr(
+                "performance.hidden_metrics",
+                "Sin datos en este equipo: {list}",
+            )
+            .replace("{list}", &names.join(", "));
+            let footer_y = height - bottom_margin - 16.0;
+            let text = ellipsize(painter, &line, 11.0, 500, inner_w);
+            painter.text(
+                &text,
+                Rect::new(margin, footer_y, inner_w, 16.0),
+                TextStyle::new(11.0, 500, theme.muted.with_alpha(190), Align::Left),
+            )?;
+        }
+
         // Selector flotante de métricas visibles (se dibuja encima de la rejilla).
         if self.show_metrics {
             let panel_w = 420.0_f32.min(inner_w);
             let panel_x = margin + inner_w - panel_w;
-            let panel_y = 122.0;
-            let header_h = 56.0;
-            let cell_h = 36.0;
+            let panel_y = bar_y + 38.0;
+            let header_h = if embedded { 40.0 } else { 56.0 };
+            let cell_h = if embedded { 27.0 } else { 36.0 };
+            let bottom_pad = if embedded { 8.0 } else { 12.0 };
             let cols = 2usize;
             let rows = METRIC_ORDER.len().div_ceil(cols);
-            let panel_h = header_h + rows as f32 * cell_h + 12.0;
+            let panel_h = header_h + rows as f32 * cell_h + bottom_pad;
             let rect = Rect::new(panel_x, panel_y, panel_w, panel_h);
-            painter.rounded_rect(
-                Rect::new(rect.x - 1.0, rect.y - 1.0, rect.w + 2.0, rect.h + 2.0),
-                17.0,
-                theme.track,
-            )?;
-            painter.rounded_rect(rect, 16.0, theme.card)?;
+            if embedded {
+                painter.rounded_rect(rect, 14.0, theme.line)?;
+                let inner = Rect::new(
+                    rect.x + 1.0,
+                    rect.y + 1.0,
+                    (rect.w - 2.0).max(0.0),
+                    (rect.h - 2.0).max(0.0),
+                );
+                painter.rounded_rect(inner, 13.0, theme.window.with_alpha(238))?;
+            } else {
+                painter.rounded_rect(
+                    Rect::new(rect.x - 1.0, rect.y - 1.0, rect.w + 2.0, rect.h + 2.0),
+                    17.0,
+                    theme.track,
+                )?;
+                painter.rounded_rect(rect, 16.0, theme.card)?;
+            }
             painter.text(
                 &tr("performance.metrics_title", "Métricas visibles"),
-                Rect::new(rect.x + 18.0, rect.y + 10.0, rect.w - 36.0, 22.0),
-                TextStyle::new(14.0, 600, theme.text, Align::Left),
+                Rect::new(
+                    rect.x + 16.0,
+                    rect.y + if embedded { 5.0 } else { 10.0 },
+                    (rect.w - 32.0).max(0.0),
+                    22.0,
+                ),
+                TextStyle::new(
+                    if embedded { 12.5 } else { 14.0 },
+                    600,
+                    theme.text,
+                    Align::Left,
+                ),
             )?;
-            painter.text(
-                &tr("performance.metrics_hint", "Elige qué métricas mostrar"),
-                Rect::new(rect.x + 18.0, rect.y + 31.0, rect.w - 36.0, 16.0),
-                TextStyle::new(11.5, 400, theme.muted, Align::Left),
-            )?;
-            let cell_w = (rect.w - 24.0) / cols as f32;
+            if !embedded {
+                painter.text(
+                    &tr("performance.metrics_hint", "Elige qué métricas mostrar"),
+                    Rect::new(rect.x + 16.0, rect.y + 31.0, (rect.w - 32.0).max(0.0), 16.0),
+                    TextStyle::new(11.5, 400, theme.muted, Align::Left),
+                )?;
+            }
+            let cell_w = (rect.w - 20.0) / cols as f32;
             for (index, kind) in METRIC_ORDER.iter().enumerate() {
                 let row = index / cols;
                 let col = index % cols;
                 let cell = Rect::new(
-                    rect.x + 12.0 + col as f32 * cell_w,
+                    rect.x + 10.0 + col as f32 * cell_w,
                     rect.y + header_h + row as f32 * cell_h,
                     cell_w,
                     cell_h,
                 );
                 let on = self.monitor.settings().is_visible(*kind);
-                let label_w = (cell.w - 62.0).max(0.0);
-                let label = ellipsize(painter, &metric_label(*kind), 12.5, 500, label_w);
+                let sw_cell_w = if embedded { 34.0 } else { 40.0 };
+                let label_w = (cell.w - sw_cell_w - 24.0).max(0.0);
+                let label = ellipsize(
+                    painter,
+                    &metric_label(*kind),
+                    if embedded { 11.5 } else { 12.5 },
+                    500,
+                    label_w,
+                );
                 let label_color = if on { theme.text } else { theme.muted };
                 painter.text(
                     &label,
-                    Rect::new(cell.x + 8.0, cell.y, label_w, cell.h),
-                    TextStyle::new(12.5, 500, label_color, Align::Left),
+                    Rect::new(cell.x + 4.0, cell.y, label_w, cell.h),
+                    TextStyle::new(
+                        if embedded { 11.5 } else { 12.5 },
+                        500,
+                        label_color,
+                        Align::Left,
+                    ),
                 )?;
+                let sw_h = if embedded { 18.0 } else { 22.0 };
                 let switch_rect = Rect::new(
-                    cell.x + cell.w - 46.0,
-                    cell.y + (cell.h - 22.0) / 2.0,
-                    40.0,
-                    22.0,
+                    cell.x + cell.w - sw_cell_w - 8.0,
+                    cell.y + (cell.h - sw_h) / 2.0,
+                    sw_cell_w,
+                    sw_h,
                 );
                 widgets::switch(painter, theme, METRIC_TOGGLE, switch_rect, on)?;
                 self.hits
@@ -640,7 +1014,7 @@ mod tests {
 
     use dux_contracts::metrics::MetricsProvider;
 
-    use crate::MAX_REFRESH_MS;
+    use crate::{HISTORY_LEN, MAX_REFRESH_MS};
     use dux_core::config::MIN_REFRESH_MS;
 
     struct FakeProvider {
@@ -699,6 +1073,10 @@ mod tests {
             "el panel no rellena ni cambia unidades"
         );
         assert!(!panel.show_metrics());
+        assert!(!panel.overlay_enabled());
+        assert_eq!(panel.overlay_anchor(), OverlayAnchor::TopCenter);
+        assert!(!panel.is_typing());
+        assert_eq!(panel.history().len(MetricKind::CpuUsage), 1);
 
         // Ocultar una métrica actualiza monitor, muestras y archivo.
         panel.toggle_metric(MetricKind::GpuUsage);
@@ -733,7 +1111,46 @@ mod tests {
         assert!(!panel.settings().compact);
         assert!(!PerformanceSettings::load(&path).compact);
         assert_eq!(PerformanceSettings::load(&path).refresh_ms, MAX_REFRESH_MS);
+
+        // Superposición y anclaje se guardan igual que el resto.
+        panel.set_overlay(true);
+        assert!(panel.overlay_enabled());
+        assert!(PerformanceSettings::load(&path).overlay);
+        panel.set_overlay(true);
+        panel.set_overlay_anchor(OverlayAnchor::BottomRight);
+        assert_eq!(panel.overlay_anchor(), OverlayAnchor::BottomRight);
+        assert_eq!(
+            PerformanceSettings::load(&path).overlay_anchor,
+            OverlayAnchor::BottomRight
+        );
+        panel.set_overlay_anchor(OverlayAnchor::BottomRight);
+        panel.set_overlay(false);
+        assert!(!panel.overlay_enabled());
+        assert!(!PerformanceSettings::load(&path).overlay);
         assert!(panel.notice.is_none());
+    }
+
+    #[test]
+    fn clic_en_superposicion_alterna_y_guarda() {
+        let path = temp_file("clic-overlay");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
+        let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
+        panel
+            .hits
+            .add(OVERLAY_TOGGLE, Rect::new(10.0, 10.0, 100.0, 30.0), 0);
+        assert_eq!(panel.click(20.0, 20.0), None);
+        assert!(panel.overlay_enabled());
+        assert!(PerformanceSettings::load(&path).overlay);
+        // Un clic fuera de las regiones cierra el selector y no cambia la superposición.
+        assert_eq!(panel.click(500.0, 500.0), None);
+        assert!(panel.overlay_enabled());
+        panel
+            .hits
+            .add(OVERLAY_TOGGLE, Rect::new(10.0, 10.0, 100.0, 30.0), 0);
+        panel.click(20.0, 20.0);
+        assert!(!panel.overlay_enabled());
+        assert!(!PerformanceSettings::load(&path).overlay);
     }
 
     #[test]
@@ -746,6 +1163,8 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), initial + 1);
         panel.set_compact(true);
         assert!(panel.settings().compact);
+        panel.set_overlay(true);
+        assert!(panel.overlay_enabled());
         assert_eq!(panel.click(1.0, 1.0), None);
         assert!(!panel.key(0x41, false, false));
         assert!(!panel.char_input('a'));
@@ -770,6 +1189,25 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), initial + 1);
         panel.advance(last + MAX_REFRESH_MS as u64 + 10);
         assert_eq!(calls.load(Ordering::SeqCst), initial + 1);
+    }
+
+    #[test]
+    fn historial_crece_con_cada_muestra_y_se_acota() {
+        let (_, monitor) = fake_monitor(MIN_REFRESH_MS);
+        let mut panel = PerformancePanel::new(monitor, None);
+        assert_eq!(panel.history().len(MetricKind::CpuUsage), 1);
+        let mut now = panel.monitor.last_sample_ms().unwrap();
+        for _ in 0..(HISTORY_LEN + 10) {
+            now += u64::from(MIN_REFRESH_MS);
+            panel.advance(now);
+        }
+        assert_eq!(panel.history().len(MetricKind::CpuUsage), HISTORY_LEN);
+        assert_eq!(
+            panel.history().values(MetricKind::CpuUsage).back(),
+            Some(&42.0)
+        );
+        // La métrica sin dato no acumula historial.
+        assert!(panel.history().is_empty(MetricKind::CpuTemperature));
     }
 
     #[test]
@@ -813,6 +1251,16 @@ mod tests {
                 "W"
             )),
             na
+        );
+
+        // Separación número/unidad para las tarjetas; sin dato no hay partes.
+        assert_eq!(value_parts(&percent), Some(("42".into(), "%")));
+        assert_eq!(value_parts(&power), Some(("35.3".into(), "W")));
+        assert_eq!(value_parts(&temp), Some(("45".into(), "°C")));
+        assert_eq!(value_parts(&fps), Some(("144".into(), "FPS")));
+        assert_eq!(
+            value_parts(&MetricSample::new(MetricKind::CpuTemperature, None, "°C")),
+            None
         );
     }
 }

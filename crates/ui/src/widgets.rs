@@ -1,4 +1,5 @@
 //! Widgets sin estado: dibujan su forma y registran su región de hit-test.
+//! Incluye helpers de vidrio compartidos por la isla y los paneles.
 
 use windows::core::Result;
 
@@ -9,8 +10,52 @@ use crate::theme::{Rgba, Theme};
 const LABEL_SIZE: f32 = 13.0;
 const LABEL_WEIGHT: u16 = 600;
 
+/// Sin brillo de vidrio: se mantiene la firma para no tocar a quien la llama, pero el
+/// estilo es de transparencia plana.
+pub fn sheen(_painter: &mut Painter<'_>, _rect: Rect, _radius: f32) -> Result<()> {
+    Ok(())
+}
+
+/// Tarjeta translúcida plana: relleno uniforme y borde fino de 1 DIP.
+pub fn glass_card(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    radius: f32,
+    _accent: Option<Rgba>,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 || !rect.w.is_finite() || !rect.h.is_finite() {
+        return Ok(());
+    }
+    let radius = radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
+    painter.rounded_rect(rect, radius, theme.glass)?;
+    painter.round_rect_stroke(rect, radius, 1.0, theme.border)
+}
+
+/// Ficha redondeada de icono: radio 8–11, fondo del color al 18 % e icono centrado.
+pub fn icon_badge(
+    painter: &mut Painter<'_>,
+    rect: Rect,
+    glyph: &str,
+    color: Rgba,
+    size: f32,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Ok(());
+    }
+    let side = rect.w.min(rect.h);
+    let radius = (side * 0.32).clamp(8.0, 11.0).min(side / 2.0);
+    painter.rounded_rect(rect, radius, color.with_alpha(46))?;
+    let size = if size > 0.0 {
+        size
+    } else {
+        (side * 0.46).clamp(10.0, 20.0)
+    };
+    painter.icon(glyph, rect, size, color, Align::Center)
+}
+
 /// Botón de texto en forma de pill. El primario usa el color de acento; el secundario,
-/// un fondo translúcido resaltado.
+/// vidrio con brillo superior y borde de 1 DIP.
 pub fn button(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -19,12 +64,39 @@ pub fn button(
     label: &str,
     primary: bool,
 ) -> Result<()> {
+    button_hovered(painter, theme, id, rect, label, primary, false)
+}
+
+/// Igual que [`button`], con estado de hover (`glass_hover` en los secundarios).
+#[allow(clippy::too_many_arguments)]
+pub fn button_hovered(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    id: &'static str,
+    rect: Rect,
+    label: &str,
+    primary: bool,
+    hovered: bool,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        painter.region(id, rect);
+        return Ok(());
+    }
+    let radius = rect.h / 2.0;
     let (fill, color) = if primary {
         (theme.accent, theme.on_accent)
+    } else if hovered {
+        (theme.glass_hover, theme.text)
     } else {
         (theme.glass_strong, theme.text)
     };
-    painter.rounded_rect(rect, (rect.h / 2.0).min(12.0), fill)?;
+    painter.rounded_rect(rect, radius, fill)?;
+    if !primary || hovered {
+        sheen(painter, rect, radius)?;
+    }
+    if !primary {
+        painter.round_rect_stroke(rect, radius, 1.0, theme.border)?;
+    }
     painter.text(
         label,
         rect,
@@ -42,10 +114,31 @@ pub fn switch(
     rect: Rect,
     on: bool,
 ) -> Result<()> {
+    switch_hovered(painter, theme, id, rect, on, false)
+}
+
+/// Igual que [`switch`], con estado de hover (borde más marcado).
+pub fn switch_hovered(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    id: &'static str,
+    rect: Rect,
+    on: bool,
+    hovered: bool,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        painter.region(id, rect);
+        return Ok(());
+    }
     let radius = rect.h / 2.0;
     let track = if on { theme.accent } else { theme.track };
     painter.rounded_rect(rect, radius, track)?;
-    let knob = (rect.h - 6.0).max(2.0);
+    if hovered {
+        painter.round_rect_stroke(rect, radius, 1.0, theme.border)?;
+    } else if !on {
+        painter.round_rect_stroke(rect, radius, 1.0, theme.line)?;
+    }
+    let knob = (rect.h - 6.0).max(2.0).min(rect.w);
     let x = if on {
         rect.x + rect.w - 3.0 - knob
     } else {
@@ -58,7 +151,9 @@ pub fn switch(
         knob / 2.0,
         Rgba::BLACK.with_alpha(48),
     )?;
-    painter.rounded_rect(Rect::new(x, y, knob, knob), knob / 2.0, Rgba::WHITE)?;
+    // Sobre pista clara (encendido) la perilla va oscura; sobre la pista apagada, clara.
+    let knob_color = if on { theme.on_accent } else { theme.text };
+    painter.rounded_rect(Rect::new(x, y, knob, knob), knob / 2.0, knob_color)?;
     painter.region(id, rect);
     Ok(())
 }
@@ -78,7 +173,9 @@ pub fn segmented(
     if count == 0 || rect.w <= 0.0 || rect.h <= 0.0 {
         return Ok(());
     }
-    painter.rounded_rect(rect, rect.h / 2.0, theme.track)?;
+    let radius = rect.h / 2.0;
+    painter.rounded_rect(rect, radius, theme.track)?;
+    painter.round_rect_stroke(rect, radius, 1.0, theme.border)?;
     let cell_w = rect.w / count as f32;
     let inset = 2.0;
     for (index, label) in labels.iter().enumerate() {
@@ -91,7 +188,9 @@ pub fn segmented(
                 (cell.w - inset * 2.0).max(0.0),
                 (cell.h - inset * 2.0).max(0.0),
             );
-            painter.rounded_rect(inner, inner.h / 2.0, theme.accent)?;
+            let inner_radius = inner.h / 2.0;
+            painter.rounded_rect(inner, inner_radius, theme.accent)?;
+            sheen(painter, inner, inner_radius)?;
         }
         let (color, weight) = if active {
             (theme.on_accent, LABEL_WEIGHT)
@@ -120,13 +219,15 @@ pub fn tab(
 ) -> Result<()> {
     if active {
         painter.rounded_rect(rect, 10.0, theme.accent)?;
+        sheen(painter, rect, 10.0)?;
         painter.text(
             label,
             rect,
             TextStyle::new(LABEL_SIZE, LABEL_WEIGHT, theme.on_accent, Align::Center),
         )?;
     } else {
-        painter.rounded_rect(rect, 10.0, theme.track)?;
+        painter.rounded_rect(rect, 10.0, theme.glass_strong)?;
+        painter.round_rect_stroke(rect, 10.0, 1.0, theme.border)?;
         painter.text(
             label,
             rect,
@@ -146,11 +247,23 @@ pub fn progress(
     fraction: Option<f32>,
     phase: f32,
 ) -> Result<()> {
+    progress_colored(painter, rect, fraction, phase, theme.track, theme.load)
+}
+
+/// Barra de progreso con colores explícitos de pista y relleno (métricas, tareas).
+pub fn progress_colored(
+    painter: &mut Painter<'_>,
+    rect: Rect,
+    fraction: Option<f32>,
+    phase: f32,
+    track: Rgba,
+    fill: Rgba,
+) -> Result<()> {
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return Ok(());
     }
     let radius = rect.h / 2.0;
-    painter.rounded_rect(rect, radius, theme.track)?;
+    painter.rounded_rect(rect, radius, track)?;
     match fraction {
         Some(fraction) => {
             let fraction = if fraction.is_finite() {
@@ -160,11 +273,7 @@ pub fn progress(
             };
             let width = rect.w * fraction;
             if width > 0.5 {
-                painter.rounded_rect(
-                    Rect::new(rect.x, rect.y, width, rect.h),
-                    radius,
-                    theme.accent,
-                )?;
+                painter.rounded_rect(Rect::new(rect.x, rect.y, width, rect.h), radius, fill)?;
             }
         }
         None => {
@@ -175,7 +284,7 @@ pub fn progress(
             };
             let width = (rect.w * 0.35).max(rect.h).min(rect.w);
             let x = rect.x + (rect.w - width) * phase;
-            painter.rounded_rect(Rect::new(x, rect.y, width, rect.h), radius, theme.accent)?;
+            painter.rounded_rect(Rect::new(x, rect.y, width, rect.h), radius, fill)?;
         }
     }
     Ok(())

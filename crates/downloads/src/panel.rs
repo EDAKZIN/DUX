@@ -55,6 +55,12 @@ const FORMAT_MAX_ROWS: usize = 4;
 const ROW_H: f32 = 86.0;
 const DIVIDER_H: f32 = 16.0;
 
+// Modo embebido dentro de la isla: sin cabecera, margen lateral 14 y filas más bajas.
+const EMBED_PAD: f32 = 14.0;
+const EMBED_TOP: f32 = 6.0;
+const EMBED_BOTTOM: f32 = 6.0;
+const EMBED_URL_H: f32 = 34.0;
+
 /// Regiones de la última vista dibujada; la última registrada tiene prioridad.
 #[derive(Default)]
 struct Hits {
@@ -141,6 +147,25 @@ fn draw_header(
         Rect::new(74.0, 48.0, text_w, 18.0),
         TextStyle::new(12.5, 400, theme.muted, Align::Left),
     )?;
+    Ok(())
+}
+
+/// Tarjeta de vidrio: borde exterior de 1 DIP (`line`) y relleno interior (`glass`).
+fn glass_card(painter: &mut Painter<'_>, theme: &Theme, rect: Rect, radius: f32) -> Result<()> {
+    painter.rounded_rect(rect, radius, theme.line)?;
+    let inset = 1.0_f32.min(rect.w / 2.0).min(rect.h / 2.0);
+    if inset > 0.0 {
+        painter.rounded_rect(
+            Rect::new(
+                rect.x + inset,
+                rect.y + inset,
+                rect.w - inset * 2.0,
+                rect.h - inset * 2.0,
+            ),
+            (radius - inset).max(0.0),
+            theme.glass,
+        )?;
+    }
     Ok(())
 }
 
@@ -373,44 +398,61 @@ fn draw_entry(
     hits: &mut Hits,
     rect: Rect,
     entry: &DownloadEntry,
+    compact: bool,
 ) -> Result<()> {
-    let pad = 14.0;
+    let pad = if compact { 12.0 } else { 14.0 };
     let id = entry.id.0;
 
     // Título y chip de estado.
     let chip_text = state_label(entry.state);
-    let chip_w = (painter.measure_text(&chip_text, 11.0, 600) + 18.0).max(54.0);
-    let chip_rect = Rect::new(rect.x + rect.w - pad - chip_w, rect.y + 11.0, chip_w, 20.0);
+    let chip_size = if compact { 10.0 } else { 11.0 };
+    let chip_h = if compact { 18.0 } else { 20.0 };
+    let chip_w = (painter.measure_text(&chip_text, chip_size, 600)
+        + if compact { 14.0 } else { 18.0 })
+    .max(if compact { 48.0 } else { 54.0 });
+    let chip_rect = Rect::new(
+        rect.x + rect.w - pad - chip_w,
+        rect.y + if compact { 7.0 } else { 11.0 },
+        chip_w,
+        chip_h,
+    );
     let title_w = (rect.w - pad * 2.0 - chip_w - 10.0).max(20.0);
     let title = if entry.title.trim().is_empty() {
         tr("downloads.untitled", "Descarga")
     } else {
         entry.title.clone()
     };
-    let title = ellipsize(painter, &title, 13.5, 600, title_w);
+    let title_size = if compact { 13.0 } else { 13.5 };
+    let title = ellipsize(painter, &title, title_size, 600, title_w);
+    let title_rect = if compact {
+        Rect::new(rect.x + pad, rect.y + 3.0, title_w, 24.0)
+    } else {
+        Rect::new(rect.x + pad, rect.y + 7.0, title_w, 28.0)
+    };
     painter.text(
         &title,
-        Rect::new(rect.x + pad, rect.y + 7.0, title_w, 28.0),
-        TextStyle::new(13.5, 600, theme.text, Align::Left),
+        title_rect,
+        TextStyle::new(title_size, 600, theme.text, Align::Left),
     )?;
     let (chip_fill, chip_color) = match entry.state {
         DownloadState::Running | DownloadState::Completed => (theme.accent_soft, theme.accent),
         DownloadState::Failed => (theme.danger.with_alpha(32), theme.danger),
         _ => (theme.track, theme.muted),
     };
-    painter.rounded_rect(chip_rect, 10.0, chip_fill)?;
+    painter.rounded_rect(chip_rect, chip_h / 2.0, chip_fill)?;
     painter.text(
         &chip_text,
         chip_rect,
-        TextStyle::new(11.0, 600, chip_color, Align::Center),
+        TextStyle::new(chip_size, 600, chip_color, Align::Center),
     )?;
 
     // Barra de progreso: fracción si se conoce, animada mientras descarga sin fracción.
+    let bar_h = if compact { 5.0 } else { 6.0 };
     let bar = Rect::new(
         rect.x + pad,
-        rect.y + 38.0,
+        rect.y + if compact { 29.0 } else { 38.0 },
         (rect.w - pad * 2.0).max(0.0),
-        6.0,
+        bar_h,
     );
     let phase = (now_ms() % 1600) as f32 / 1600.0;
     match entry.state {
@@ -423,29 +465,36 @@ fn draw_entry(
             0.0,
         )?,
         DownloadState::Completed => widgets::progress(painter, theme, bar, Some(1.0), 0.0)?,
-        _ => painter.rounded_rect(bar, 3.0, theme.track)?,
+        _ => painter.rounded_rect(bar, bar_h / 2.0, theme.track)?,
     }
 
     // Fila inferior: texto informativo a la izquierda y botones a la derecha.
     let actions = actions_for(entry);
-    let action_y = rect.y + 52.0;
+    let action_y = rect.y + if compact { 37.0 } else { 52.0 };
+    let action_h = if compact { 22.0 } else { 26.0 };
+    let action_size = if compact { 10.5 } else { 11.5 };
+    let action_gap = if compact { 6.0 } else { 8.0 };
     let mut buttons: Vec<(RowAction, Rect)> = Vec::new();
     let mut x = rect.x + rect.w - pad;
     for action in actions.iter().rev() {
         let label = action.label();
-        let width = (painter.measure_text(&label, 11.5, 600) + 24.0).max(62.0);
-        let button = Rect::new(x - width, action_y, width, 26.0);
-        x -= width + 8.0;
+        let width = (painter.measure_text(&label, action_size, 600)
+            + if compact { 18.0 } else { 24.0 })
+        .max(if compact { 54.0 } else { 62.0 });
+        let button = Rect::new(x - width, action_y, width, action_h);
+        x -= width + action_gap;
         buttons.push((*action, button));
     }
     buttons.reverse();
     let buttons_left = buttons
         .first()
         .map_or(rect.x + rect.w - pad, |(_, button)| button.x);
-    let meta_w = (buttons_left - 10.0 - (rect.x + pad)).max(0.0);
+    let meta_gap = if compact { 8.0 } else { 10.0 };
+    let meta_w = (buttons_left - meta_gap - (rect.x + pad)).max(0.0);
     let meta = entry_meta(entry);
+    let meta_size = if compact { 11.0 } else { 12.0 };
     if meta_w > 10.0 && !meta.is_empty() {
-        let meta_text = ellipsize(painter, &meta, 12.0, 400, meta_w);
+        let meta_text = ellipsize(painter, &meta, meta_size, 400, meta_w);
         let meta_color = if entry.state == DownloadState::Failed {
             theme.danger
         } else {
@@ -453,8 +502,8 @@ fn draw_entry(
         };
         painter.text(
             &meta_text,
-            Rect::new(rect.x + pad, action_y, meta_w, 26.0),
-            TextStyle::new(12.0, 400, meta_color, Align::Left),
+            Rect::new(rect.x + pad, action_y, meta_w, action_h),
+            TextStyle::new(meta_size, 400, meta_color, Align::Left),
         )?;
     }
     for (action, button) in &buttons {
@@ -465,12 +514,12 @@ fn draw_entry(
         } else {
             (theme.track, theme.text)
         };
-        painter.rounded_rect(*button, 13.0, fill)?;
+        painter.rounded_rect(*button, action_h / 2.0, fill)?;
         let label = action.label();
         painter.text(
             &label,
             *button,
-            TextStyle::new(11.5, 600, color, Align::Center),
+            TextStyle::new(action_size, 600, color, Align::Center),
         )?;
         hits.add_painted(painter, action.region_id(), *button, id);
     }
@@ -502,6 +551,8 @@ pub struct DownloadsPanel {
     formats_view_h: f32,
     formats_content_h: f32,
     formats_rows: usize,
+    /// Alto de fila de formatos de la última vista (30 en ventana, 28 embebido).
+    format_row_h: f32,
     error: Option<String>,
     list_scroll: f32,
     list_view_h: f32,
@@ -529,6 +580,7 @@ impl DownloadsPanel {
             formats_view_h: 0.0,
             formats_content_h: 0.0,
             formats_rows: FORMAT_MAX_ROWS,
+            format_row_h: FORMAT_ROW_H,
             error: None,
             list_scroll: 0.0,
             list_view_h: 0.0,
@@ -703,9 +755,9 @@ impl DownloadsPanel {
         }
         self.selected_format = Some(next);
         // Mantiene visible la fila seleccionada dentro de la lista de formatos.
-        let visible_h = self.formats_rows.max(1) as f32 * FORMAT_ROW_H;
-        let top = next as f32 * FORMAT_ROW_H;
-        let bottom = top + FORMAT_ROW_H;
+        let visible_h = self.formats_rows.max(1) as f32 * self.format_row_h;
+        let top = next as f32 * self.format_row_h;
+        let bottom = top + self.format_row_h;
         if top < self.formats_scroll {
             self.formats_scroll = top;
         } else if bottom > self.formats_scroll + visible_h {
@@ -902,6 +954,11 @@ impl DownloadsPanel {
         self.url.edit.copy()
     }
 
+    /// Verdadero si la caja de URL está enfocada (siempre en este panel).
+    pub fn is_typing(&self) -> bool {
+        true
+    }
+
     /// Dibuja la vista completa en `size` DIPs.
     pub fn draw(
         &mut self,
@@ -909,41 +966,99 @@ impl DownloadsPanel {
         theme: &Theme,
         size: (f32, f32),
     ) -> Result<()> {
+        painter.clear(theme.window);
+        self.draw_view(painter, theme, size, false)
+    }
+
+    /// Dibuja la vista embebida en la isla: sin `clear` ni cabecera, control desde (0, 0),
+    /// tarjetas de vidrio y filas/acciones compactas. Registra las mismas regiones.
+    pub fn draw_embedded(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+    ) -> Result<()> {
+        self.draw_view(painter, theme, size, true)
+    }
+
+    fn draw_view(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+        embedded: bool,
+    ) -> Result<()> {
         // Los eventos solo avisan a la aplicación; la lista se lee del motor en cada dibujo.
         while self.events.try_recv().is_ok() {}
 
         let (width, height) = size;
-        painter.clear(theme.window);
         self.hits.clear();
 
-        draw_header(
-            painter,
-            theme,
-            "\u{E896}",
-            &tr("downloads.title", "Descargas"),
-            &tr(
-                "downloads.subtitle",
-                "Analiza enlaces y gestiona tus descargas",
-            ),
-            width,
-        )?;
+        if !embedded {
+            draw_header(
+                painter,
+                theme,
+                "\u{E896}",
+                &tr("downloads.title", "Descargas"),
+                &tr(
+                    "downloads.subtitle",
+                    "Analiza enlaces y gestiona tus descargas",
+                ),
+                width,
+            )?;
+        }
 
-        let margin = 24.0;
+        let margin = if embedded { EMBED_PAD } else { 24.0 };
         let inner_w = (width - margin * 2.0).max(0.0);
-        if inner_w < 240.0 || height < 300.0 {
+        if inner_w < 200.0 || height < if embedded { 120.0 } else { 300.0 } {
             return Ok(());
         }
 
+        let url_y = if embedded { EMBED_TOP } else { URL_Y };
+        let url_h = if embedded { EMBED_URL_H } else { URL_H };
+        let msg_y = if embedded { url_y + url_h + 4.0 } else { MSG_Y };
+        let msg_h = if embedded { 16.0 } else { MSG_H };
+        let content_top = if embedded {
+            msg_y + msg_h + 4.0
+        } else {
+            CONTENT_Y
+        };
+
         // Fila superior: caja de URL y botón Analizar.
-        let analyze_w = 118.0_f32.min(inner_w * 0.35);
-        let url_w = (inner_w - analyze_w - 10.0).max(60.0);
-        let url_rect = Rect::new(margin, URL_Y, url_w, URL_H);
+        let analyze_w = if embedded {
+            104.0_f32.min(inner_w * 0.35)
+        } else {
+            118.0_f32.min(inner_w * 0.35)
+        };
+        let url_w = (inner_w - analyze_w - if embedded { 8.0 } else { 10.0 }).max(60.0);
+        let url_rect = Rect::new(margin, url_y, url_w, url_h);
         let placeholder = tr("downloads.url_hint", "Pega o escribe una URL (https://...)");
-        self.url
-            .draw(painter, theme, URL, url_rect, true, Some(&placeholder))?;
+        // En la isla la caja usa vidrio en vez de la tarjeta opaca del campo; el relleno
+        // debe ser opaco para tapar el borde de foco pintado debajo.
+        let mut field_theme = *theme;
+        if embedded {
+            let base = theme.window;
+            let top = theme.glass_strong;
+            let a = u32::from(top.3);
+            let inv = 255 - a;
+            field_theme.card = dux_ui::Rgba(
+                ((u32::from(top.0) * a + u32::from(base.0) * inv) / 255) as u8,
+                ((u32::from(top.1) * a + u32::from(base.1) * inv) / 255) as u8,
+                ((u32::from(top.2) * a + u32::from(base.2) * inv) / 255) as u8,
+                255,
+            );
+        }
+        self.url.draw(
+            painter,
+            &field_theme,
+            URL,
+            url_rect,
+            true,
+            Some(&placeholder),
+        )?;
         self.hits.add(URL, url_rect, 0);
 
-        let analyze_rect = Rect::new(margin + inner_w - analyze_w, URL_Y, analyze_w, URL_H);
+        let analyze_rect = Rect::new(margin + inner_w - analyze_w, url_y, analyze_w, url_h);
         let probing_label = tr("downloads.probing", "Analizando…");
         let analyze_label = tr("downloads.analyze", "Analizar");
         let (fill, color, label) = if self.probing {
@@ -951,29 +1066,31 @@ impl DownloadsPanel {
         } else {
             (theme.accent, theme.on_accent, analyze_label.as_str())
         };
-        painter.rounded_rect(analyze_rect, 18.0, fill)?;
-        let label_owned = ellipsize(painter, label, 13.0, 600, analyze_w - 16.0);
+        painter.rounded_rect(analyze_rect, url_h / 2.0, fill)?;
+        let analyze_size = if embedded { 12.0 } else { 13.0 };
+        let label_owned = ellipsize(painter, label, analyze_size, 600, analyze_w - 16.0);
         painter.text(
             &label_owned,
             analyze_rect,
-            TextStyle::new(13.0, 600, color, Align::Center),
+            TextStyle::new(analyze_size, 600, color, Align::Center),
         )?;
         self.hits.add_painted(painter, ANALYZE, analyze_rect, 0);
 
         // Línea de estado: error, análisis en curso o formatos encontrados.
-        let message_rect = Rect::new(margin + 4.0, MSG_Y, (inner_w - 8.0).max(0.0), MSG_H);
+        let message_rect = Rect::new(margin + 4.0, msg_y, (inner_w - 8.0).max(0.0), msg_h);
+        let message_size = if embedded { 11.5 } else { 12.5 };
         if let Some(error) = &self.error {
-            let text = ellipsize(painter, error, 12.5, 500, message_rect.w);
+            let text = ellipsize(painter, error, message_size, 500, message_rect.w);
             painter.text(
                 &text,
                 message_rect,
-                TextStyle::new(12.5, 500, theme.danger, Align::Left),
+                TextStyle::new(message_size, 500, theme.danger, Align::Left),
             )?;
         } else if self.probing {
             painter.text(
                 &probing_label,
                 message_rect,
-                TextStyle::new(12.5, 500, theme.accent, Align::Left),
+                TextStyle::new(message_size, 500, theme.accent, Align::Left),
             )?;
         } else if !self.formats.is_empty() {
             let text = format!(
@@ -984,32 +1101,74 @@ impl DownloadsPanel {
             painter.text(
                 &text,
                 message_rect,
-                TextStyle::new(12.0, 400, theme.muted, Align::Left),
+                TextStyle::new(
+                    if embedded { 11.0 } else { 12.0 },
+                    400,
+                    theme.muted,
+                    Align::Left,
+                ),
             )?;
         }
 
+        // Alturas compactas o de ventana según el modo.
+        let format_header_h = if embedded {
+            FORMAT_HEADER_H - 4.0
+        } else {
+            FORMAT_HEADER_H
+        };
+        let format_row_h = if embedded {
+            FORMAT_ROW_H - 2.0
+        } else {
+            FORMAT_ROW_H
+        };
+        let row_h = if embedded { ROW_H - 22.0 } else { ROW_H };
+        let divider_h = if embedded { DIVIDER_H - 2.0 } else { DIVIDER_H };
+        self.format_row_h = format_row_h;
+
         // Tarjeta de formatos encontrados (si los hay).
-        let mut content_y = CONTENT_Y;
+        let mut content_y = content_top;
         if !self.formats.is_empty() {
-            let downloads_min = 46.0 + 10.0 + ROW_H + 10.0;
+            let downloads_min = if embedded {
+                34.0 + 6.0 + row_h + 6.0
+            } else {
+                46.0 + 10.0 + ROW_H + 10.0
+            };
+            let gap_after_formats = if embedded { 8.0 } else { 12.0 };
+            let bottom_margin = if embedded { EMBED_BOTTOM } else { 20.0 };
             let max_formats_h =
-                (height - CONTENT_Y - 12.0 - downloads_min - 20.0).max(42.0 + FORMAT_ROW_H);
-            let rows_fit =
-                ((max_formats_h - FORMAT_HEADER_H - 6.0) / FORMAT_ROW_H).floor() as usize;
+                (height - content_top - gap_after_formats - downloads_min - bottom_margin).max(
+                    if embedded {
+                        26.0 + format_row_h
+                    } else {
+                        42.0 + FORMAT_ROW_H
+                    },
+                );
+            let rows_fit = ((max_formats_h - format_header_h - if embedded { 4.0 } else { 6.0 })
+                / format_row_h)
+                .floor() as usize;
             let rows = rows_fit.clamp(1, FORMAT_MAX_ROWS).min(self.formats.len());
             self.formats_rows = rows;
-            let list_h = rows as f32 * FORMAT_ROW_H + 4.0;
-            let card_h = FORMAT_HEADER_H + list_h + 2.0;
-            let card = Rect::new(margin, CONTENT_Y, inner_w, card_h);
-            painter.rounded_rect(card, 16.0, theme.card)?;
+            let list_h = rows as f32 * format_row_h + 4.0;
+            let card_h = format_header_h + list_h + 2.0;
+            let card = Rect::new(margin, content_top, inner_w, card_h);
+            if embedded {
+                glass_card(painter, theme, card, 14.0)?;
+            } else {
+                painter.rounded_rect(card, 16.0, theme.card)?;
+            }
 
             // Cabecera: título y botón Descargar.
-            let download_w = 112.0_f32.min(card.w * 0.4);
+            let download_w = if embedded {
+                96.0_f32.min(card.w * 0.4)
+            } else {
+                112.0_f32.min(card.w * 0.4)
+            };
+            let download_h = if embedded { 24.0 } else { 28.0 };
             let download_rect = Rect::new(
-                card.x + card.w - 14.0 - download_w,
-                card.y + 5.0,
+                card.x + card.w - if embedded { 10.0 } else { 14.0 } - download_w,
+                card.y + if embedded { 4.0 } else { 5.0 },
                 download_w,
-                28.0,
+                download_h,
             );
             let can_download = self
                 .selected_format
@@ -1021,52 +1180,71 @@ impl DownloadsPanel {
             } else {
                 (theme.track, theme.muted)
             };
-            painter.rounded_rect(download_rect, 14.0, btn_fill)?;
+            painter.rounded_rect(download_rect, download_h / 2.0, btn_fill)?;
             let download_label = tr("downloads.download", "Descargar");
             painter.text(
                 &download_label,
                 download_rect,
-                TextStyle::new(12.5, 600, btn_color, Align::Center),
+                TextStyle::new(
+                    if embedded { 11.5 } else { 12.5 },
+                    600,
+                    btn_color,
+                    Align::Center,
+                ),
             )?;
             self.hits.add_painted(painter, DOWNLOAD, download_rect, 0);
-            let title_w = (download_rect.x - 12.0 - (card.x + 18.0)).max(0.0);
+            let title_x = card.x + if embedded { 14.0 } else { 18.0 };
+            let title_w = (download_rect.x - 10.0 - title_x).max(0.0);
+            let title_size = if embedded { 12.5 } else { 13.5 };
             let title = ellipsize(
                 painter,
                 &tr("downloads.formats_title", "Formatos"),
-                13.5,
+                title_size,
                 600,
                 title_w,
             );
             painter.text(
                 &title,
-                Rect::new(card.x + 18.0, card.y + 4.0, title_w, 30.0),
-                TextStyle::new(13.5, 600, theme.text, Align::Left),
+                Rect::new(
+                    title_x,
+                    card.y + if embedded { 2.0 } else { 4.0 },
+                    title_w,
+                    if embedded { 26.0 } else { 30.0 },
+                ),
+                TextStyle::new(title_size, 600, theme.text, Align::Left),
             )?;
 
             let list_rect = Rect::new(
                 card.x + 10.0,
-                card.y + FORMAT_HEADER_H,
+                card.y + format_header_h,
                 card.w - 20.0,
                 list_h,
             );
             self.formats_view_h = list_rect.h;
-            self.formats_content_h = self.formats.len() as f32 * FORMAT_ROW_H;
+            self.formats_content_h = self.formats.len() as f32 * format_row_h;
             let max_scroll = (self.formats_content_h - list_rect.h).max(0.0);
             self.formats_scroll = if self.formats_scroll.is_finite() {
                 self.formats_scroll.clamp(0.0, max_scroll)
             } else {
                 0.0
             };
+            let row_label_size = if embedded { 11.5 } else { 12.5 };
+            let row_meta_size = if embedded { 10.5 } else { 11.5 };
             painter.push_clip(list_rect);
             for index in 0..self.formats.len() {
-                let row_y = list_rect.y + index as f32 * FORMAT_ROW_H - self.formats_scroll;
-                if row_y + FORMAT_ROW_H <= list_rect.y || row_y >= list_rect.y + list_rect.h {
+                let row_y = list_rect.y + index as f32 * format_row_h - self.formats_scroll;
+                if row_y + format_row_h <= list_rect.y || row_y >= list_rect.y + list_rect.h {
                     continue;
                 }
-                let row = Rect::new(list_rect.x, row_y, list_rect.w, FORMAT_ROW_H);
+                let row = Rect::new(list_rect.x, row_y, list_rect.w, format_row_h);
                 if self.selected_format == Some(index) {
                     painter.rounded_rect(
-                        Rect::new(row.x + 2.0, row.y + 1.0, row.w - 4.0, row.h - 2.0),
+                        Rect::new(
+                            row.x + 2.0,
+                            row.y + 1.0,
+                            row.w - 4.0,
+                            (row.h - 2.0).max(0.0),
+                        ),
                         8.0,
                         theme.accent_soft,
                     )?;
@@ -1075,30 +1253,30 @@ impl DownloadsPanel {
                 let meta_w = if meta.is_empty() {
                     0.0
                 } else {
-                    (painter.measure_text(&meta, 11.5, 500) + 4.0).min(180.0)
+                    (painter.measure_text(&meta, row_meta_size, 500) + 4.0).min(180.0)
                 };
                 if !meta.is_empty() {
                     painter.text(
                         &meta,
                         Rect::new(row.x + row.w - 10.0 - meta_w, row.y, meta_w, row.h),
-                        TextStyle::new(11.5, 500, theme.muted, Align::Right),
+                        TextStyle::new(row_meta_size, 500, theme.muted, Align::Right),
                     )?;
                 }
                 let label_w = (row.w - 24.0 - meta_w).max(0.0);
                 let label = ellipsize(
                     painter,
                     &format_label(&self.formats[index]),
-                    12.5,
+                    row_label_size,
                     500,
                     label_w,
                 );
                 painter.text(
                     &label,
                     Rect::new(row.x + 12.0, row.y, label_w, row.h),
-                    TextStyle::new(12.5, 500, theme.text, Align::Left),
+                    TextStyle::new(row_label_size, 500, theme.text, Align::Left),
                 )?;
                 let top = row_y.max(list_rect.y);
-                let bottom = (row_y + FORMAT_ROW_H).min(list_rect.y + list_rect.h);
+                let bottom = (row_y + format_row_h).min(list_rect.y + list_rect.h);
                 self.hits.add_painted(
                     painter,
                     FORMAT,
@@ -1118,7 +1296,7 @@ impl DownloadsPanel {
                     theme.muted.with_alpha(110),
                 )?;
             }
-            content_y = CONTENT_Y + card_h + 12.0;
+            content_y = content_top + card_h + gap_after_formats;
         } else {
             self.formats_view_h = 0.0;
             self.formats_content_h = 0.0;
@@ -1127,12 +1305,17 @@ impl DownloadsPanel {
         }
 
         // Tarjeta de descargas: activas primero, después el historial.
-        let card_h = (height - content_y - 20.0).max(0.0);
-        if card_h < 60.0 {
+        let bottom_margin = if embedded { EMBED_BOTTOM } else { 20.0 };
+        let card_h = (height - content_y - bottom_margin).max(0.0);
+        if card_h < if embedded { 44.0 } else { 60.0 } {
             return Ok(());
         }
         let card = Rect::new(margin, content_y, inner_w, card_h);
-        painter.rounded_rect(card, 16.0, theme.card)?;
+        if embedded {
+            glass_card(painter, theme, card, 14.0)?;
+        } else {
+            painter.rounded_rect(card, 16.0, theme.card)?;
+        }
 
         let entries = self.engine.list();
         self.has_active = entries
@@ -1144,47 +1327,59 @@ impl DownloadsPanel {
             .count();
         let terminal_count = entries.len() - active_count;
 
+        let list_header_h = if embedded { 34.0 } else { 44.0 };
+        let card_pad = if embedded { 14.0 } else { 18.0 };
         let clear_label = tr("downloads.clear_history", "Limpiar historial");
-        let clear_w = (painter.measure_text(&clear_label, 11.5, 600) + 26.0).max(90.0);
+        let clear_size = if embedded { 11.0 } else { 11.5 };
+        let clear_h = if embedded { 24.0 } else { 28.0 };
+        let clear_w = (painter.measure_text(&clear_label, clear_size, 600)
+            + if embedded { 20.0 } else { 26.0 })
+        .max(if embedded { 80.0 } else { 90.0 });
         let clear_rect = Rect::new(
-            card.x + card.w - 14.0 - clear_w,
-            card.y + 9.0,
+            card.x + card.w - if embedded { 10.0 } else { 14.0 } - clear_w,
+            card.y + if embedded { 5.0 } else { 9.0 },
             clear_w,
-            28.0,
+            clear_h,
         );
         let (clear_fill, clear_color) = if terminal_count > 0 {
             (theme.track, theme.text)
         } else {
             (theme.track.with_alpha(70), theme.muted)
         };
-        painter.rounded_rect(clear_rect, 14.0, clear_fill)?;
+        painter.rounded_rect(clear_rect, clear_h / 2.0, clear_fill)?;
         painter.text(
             &clear_label,
             clear_rect,
-            TextStyle::new(11.5, 600, clear_color, Align::Center),
+            TextStyle::new(clear_size, 600, clear_color, Align::Center),
         )?;
         if terminal_count > 0 {
             self.hits.add_painted(painter, CLEAR_HISTORY, clear_rect, 0);
         }
-        let title_w = (clear_rect.x - 12.0 - (card.x + 18.0)).max(0.0);
+        let title_size = if embedded { 12.5 } else { 13.5 };
+        let title_w = (clear_rect.x - 10.0 - (card.x + card_pad)).max(0.0);
         let list_title = ellipsize(
             painter,
             &tr("downloads.list_title", "Descargas e historial"),
-            13.5,
+            title_size,
             600,
             title_w,
         );
         painter.text(
             &list_title,
-            Rect::new(card.x + 18.0, card.y + 8.0, title_w, 30.0),
-            TextStyle::new(13.5, 600, theme.text, Align::Left),
+            Rect::new(
+                card.x + card_pad,
+                card.y + if embedded { 2.0 } else { 8.0 },
+                title_w,
+                if embedded { 26.0 } else { 30.0 },
+            ),
+            TextStyle::new(title_size, 600, theme.text, Align::Left),
         )?;
 
         let list_rect = Rect::new(
             card.x + 8.0,
-            card.y + 44.0,
+            card.y + list_header_h,
             card.w - 16.0,
-            (card.h - 52.0).max(0.0),
+            (card.h - list_header_h - 8.0).max(0.0),
         );
         self.list_view_h = list_rect.h;
 
@@ -1199,13 +1394,18 @@ impl DownloadsPanel {
             painter.text(
                 &tr("downloads.empty", "Sin descargas todavía"),
                 list_rect,
-                TextStyle::new(13.0, 400, theme.muted, Align::Center),
+                TextStyle::new(
+                    if embedded { 12.0 } else { 13.0 },
+                    400,
+                    theme.muted,
+                    Align::Center,
+                ),
             )?;
             return Ok(());
         }
 
         let divider = active_count > 0 && terminal_count > 0;
-        let content_h = ordered.len() as f32 * ROW_H + if divider { DIVIDER_H } else { 0.0 };
+        let content_h = ordered.len() as f32 * row_h + if divider { divider_h } else { 0.0 };
         self.list_content_h = content_h;
         let max_scroll = (content_h - list_rect.h).max(0.0);
         self.list_scroll = if self.list_scroll.is_finite() {
@@ -1221,18 +1421,32 @@ impl DownloadsPanel {
         let mut divider_drawn = false;
         for entry in ordered.iter().copied() {
             if divider && !divider_drawn && entry.state.is_terminal() {
-                if y + DIVIDER_H > list_rect.y && y < list_rect.y + list_rect.h {
+                if y + divider_h > list_rect.y && y < list_rect.y + list_rect.h {
                     painter.hline(
                         list_rect.x + 14.0,
-                        y + DIVIDER_H / 2.0,
+                        y + divider_h / 2.0,
                         list_rect.w - 28.0,
                         1.0,
                         theme.line,
                     )?;
                     let caption = tr("downloads.section.history", "Historial");
-                    let cap_w = painter.measure_text(&caption, 11.0, 600) + 16.0;
-                    let cap_rect = Rect::new(list_rect.x + 12.0, y + 1.0, cap_w, DIVIDER_H - 2.0);
-                    painter.rounded_rect(cap_rect, 6.0, theme.card)?;
+                    let caption_size = if embedded { 10.0 } else { 11.0 };
+                    let cap_w = painter.measure_text(&caption, caption_size, 600) + 16.0;
+                    let cap_rect = Rect::new(
+                        list_rect.x + 12.0,
+                        y + 1.0,
+                        cap_w,
+                        (divider_h - 2.0).max(0.0),
+                    );
+                    painter.rounded_rect(
+                        cap_rect,
+                        6.0,
+                        if embedded {
+                            theme.glass_strong
+                        } else {
+                            theme.card
+                        },
+                    )?;
                     painter.text(
                         &caption,
                         Rect::new(
@@ -1241,21 +1455,21 @@ impl DownloadsPanel {
                             (cap_w - 12.0).max(0.0),
                             cap_rect.h,
                         ),
-                        TextStyle::new(11.0, 600, theme.muted, Align::Left),
+                        TextStyle::new(caption_size, 600, theme.muted, Align::Left),
                     )?;
                 }
-                y += DIVIDER_H;
+                y += divider_h;
                 divider_drawn = true;
             }
-            if y + ROW_H > list_rect.y && y < list_rect.y + list_rect.h {
-                let row = Rect::new(list_rect.x, y, row_w, ROW_H);
+            if y + row_h > list_rect.y && y < list_rect.y + list_rect.h {
+                let row = Rect::new(list_rect.x, y, row_w, row_h);
                 let top = y.max(list_rect.y);
-                let bottom = (y + ROW_H).min(list_rect.y + list_rect.h);
+                let bottom = (y + row_h).min(list_rect.y + list_rect.h);
                 self.hits
                     .add(ROW, Rect::new(row.x, top, row.w, bottom - top), entry.id.0);
-                draw_entry(painter, theme, &mut self.hits, row, entry)?;
+                draw_entry(painter, theme, &mut self.hits, row, entry, embedded)?;
             }
-            y += ROW_H;
+            y += row_h;
         }
         painter.pop_clip();
         if has_scroll {
@@ -1566,6 +1780,7 @@ mod tests {
     #[test]
     fn edicion_de_texto_y_limites() {
         let (mut panel, dir) = idle_panel("texto");
+        assert!(panel.is_typing());
         assert!(panel.char_input('a'));
         assert!(panel.char_input('b'));
         assert!(!panel.char_input('\n'));

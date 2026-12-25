@@ -2,6 +2,8 @@
 //!
 //! El estado de la ventana vive en `GWLP_USERDATA`; el WNDPROC solo encola
 //! eventos y el bucle de mensajes los entrega al manejador fuera del WNDPROC.
+//! Los clics no activan la ventana (`MA_NOACTIVATE`); el foco de teclado se
+//! toma bajo demanda con `take_focus` y se devuelve con `give_back`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -18,18 +20,25 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IsWindow,
-    IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GWL_EXSTYLE, GWLP_USERDATA, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsWindow, IsWindowVisible, KillTimer,
+    LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, Result, w};
 
@@ -53,10 +62,20 @@ pub enum Event {
     Paint,
     /// Clic izquierdo dentro de la ventana, en DIPs relativos a su esquina.
     Click { x: f32, y: f32 },
+    /// Pulsación de teclado (incluida `VK_ESCAPE`, 0x1B); `vk` es la clave virtual Win32.
+    Key { vk: u32, ctrl: bool, shift: bool },
+    /// Carácter traducido por Windows (`WM_CHAR`), incluido el retroceso 0x08.
+    Char(char),
+    /// Rueda del ratón con signo; 120 por muesca.
+    Wheel { delta: i32 },
+    /// Movimiento del puntero dentro de la ventana, en DIPs.
+    MouseMove { x: f32, y: f32 },
+    /// El puntero salió de la ventana.
+    MouseLeave,
+    /// La ventana perdió el foco de teclado.
+    FocusLost,
     /// Venció un temporizador creado con `Overlay::set_timer`.
     Timer(usize),
-    /// Se pulsó Escape con el foco en la ventana.
-    Escape,
     /// Cambió el DPI del monitor; hay que redimensionar y redibujar.
     DpiChanged,
     /// Cambió la ventana en primer plano o se movió; hay que reevaluar la presencia.
@@ -83,16 +102,37 @@ pub struct Waker(isize);
 unsafe impl Send for Waker {}
 
 impl Waker {
-    /// Pide al hilo de UI que revise las tareas (`Event::Tasks`).
-    pub fn wake_tasks(&self) {
+    fn post(&self, message: u32) {
         unsafe {
             let _ = PostMessageW(
                 Some(HWND(self.0 as *mut core::ffi::c_void)),
-                WM_APP_TASKS,
+                message,
                 WPARAM(0),
                 LPARAM(0),
             );
         }
+    }
+
+    /// Pide al hilo de UI que revise las tareas (`Event::Tasks`).
+    pub fn wake_tasks(&self) {
+        self.post(WM_APP_TASKS);
+    }
+
+    /// Pide al hilo de UI que revise los paneles flotantes (`Event::Panel`).
+    pub fn wake_panel(&self) {
+        self.post(WM_APP_PANEL);
+    }
+}
+
+/// Carácter que se entrega a la app a partir de `WM_CHAR`: texto y retroceso.
+fn char_from_wparam(code: u32) -> Option<char> {
+    if code == 0x08 {
+        return Some('\u{8}');
+    }
+    if code >= 0x20 && code != 0x7F {
+        char::from_u32(code)
+    } else {
+        None
     }
 }
 
@@ -101,6 +141,8 @@ struct WindowState {
     hwnd: HWND,
     events: RefCell<VecDeque<Event>>,
     scale: Cell<f32>,
+    /// Ventana que tenía el foco antes de `take_focus` (0 si no hay).
+    prev: Cell<isize>,
 }
 
 impl WindowState {
@@ -197,6 +239,7 @@ impl Overlay {
                 hwnd,
                 events: RefCell::new(VecDeque::new()),
                 scale: Cell::new(scale),
+                prev: Cell::new(0),
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*state as *const WindowState as isize);
 
@@ -239,6 +282,93 @@ impl Overlay {
     /// Permite despertar la ventana desde hilos de trabajo.
     pub fn waker(&self) -> Waker {
         Waker(self.state.hwnd.0 as isize)
+    }
+
+    /// Toma el foco de teclado para escribir en un campo, guardando la ventana
+    /// que lo tenía para `give_back`. No debe usarse para activar por clic.
+    pub fn take_focus(&self) {
+        let hwnd = self.state.hwnd;
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg == hwnd {
+                return;
+            }
+            self.state.prev.set(fg.0 as isize);
+            if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+                return;
+            }
+            // Si Windows deniega el cambio, compartir la cola de entrada con la
+            // ventana en primer plano lo permite.
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return;
+            }
+            let ui_tid = GetCurrentThreadId();
+            let fg_tid = GetWindowThreadProcessId(fg, None);
+            if fg_tid == 0 {
+                return;
+            }
+            if fg_tid == ui_tid {
+                let _ = SetForegroundWindow(hwnd);
+                return;
+            }
+            if AttachThreadInput(ui_tid, fg_tid, true).as_bool() {
+                let _ = SetForegroundWindow(hwnd);
+                let _ = AttachThreadInput(ui_tid, fg_tid, false);
+            }
+        }
+    }
+
+    /// `true` si la ventana es la que tiene el foco de teclado.
+    pub fn owns_focus(&self) -> bool {
+        unsafe { GetForegroundWindow() == self.state.hwnd }
+    }
+
+    /// Devuelve el foco a la ventana anterior si la isla aún lo conserva.
+    pub fn give_back(&self) {
+        let prev = self.state.prev.replace(0);
+        if prev != 0 && self.owns_focus() {
+            unsafe {
+                let target = HWND(prev as *mut core::ffi::c_void);
+                if SetForegroundWindow(target).as_bool() {
+                    return;
+                }
+                // Windows puede denegar el cambio directo: compartir la cola de entrada
+                // con el hilo de la ventana anterior lo permite.
+                let ui_tid = GetCurrentThreadId();
+                let target_tid = GetWindowThreadProcessId(target, None);
+                if target_tid != 0
+                    && target_tid != ui_tid
+                    && AttachThreadInput(ui_tid, target_tid, true).as_bool()
+                {
+                    let _ = SetForegroundWindow(target);
+                    let _ = AttachThreadInput(ui_tid, target_tid, false);
+                }
+            }
+        }
+    }
+
+    /// Activa o desactiva el paso de clics a las ventanas de debajo (`WS_EX_TRANSPARENT`).
+    pub fn set_click_through(&self, enabled: bool) {
+        unsafe {
+            let hwnd = self.state.hwnd;
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let flag = WS_EX_TRANSPARENT.0 as isize;
+            let new = if enabled { ex | flag } else { ex & !flag };
+            if new == ex {
+                return;
+            }
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
     }
 
     /// Ajusta ventana y superficie al tamaño lógico (DIPs) y recentra arriba del monitor principal.
@@ -429,7 +559,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let scale = state.scale.get();
+            let scale = state.scale.get().max(0.01);
             let x = (lparam.0 & 0xFFFF) as u16 as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32 / scale;
             state.push(Event::Click { x, y });
@@ -439,8 +569,53 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             state.push(Event::ContextMenu);
             LRESULT(0)
         }
-        WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
-            state.push(Event::Escape);
+        WM_MOUSEMOVE => {
+            let scale = state.scale.get().max(0.01);
+            let x = (lparam.0 & 0xFFFF) as u16 as i16 as f32 / scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32 / scale;
+            state.push(Event::MouseMove { x, y });
+            // Necesario para recibir WM_MOUSELEAVE al salir el puntero.
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: HOVER_DEFAULT,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut track);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            state.push(Event::MouseLeave);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            state.push(Event::Wheel { delta });
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(ch) = char_from_wparam(wparam.0 as u32) {
+                state.push(Event::Char(ch));
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = (wparam.0 & 0xFFFF) as u32;
+            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            state.push(Event::Key { vk, ctrl, shift });
+            LRESULT(0)
+        }
+        // Evita el menú de sistema y los caracteres de Alt+...
+        WM_SYSKEYDOWN | WM_SYSCHAR | WM_SYSKEYUP => LRESULT(0),
+        WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
+            state.push(Event::FocusLost);
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            state.push(Event::FocusLost);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -464,5 +639,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wm_char_admite_texto_y_retroceso() {
+        assert_eq!(char_from_wparam(b'a' as u32), Some('a'));
+        assert_eq!(char_from_wparam('ñ' as u32), Some('ñ'));
+        assert_eq!(char_from_wparam('😀' as u32), Some('😀'));
+        assert_eq!(char_from_wparam(0x08), Some('\u{8}'));
+        assert_eq!(char_from_wparam(0x07), None);
+        assert_eq!(char_from_wparam(0x09), None);
+        assert_eq!(char_from_wparam(0x1B), None);
+        assert_eq!(char_from_wparam(0x7F), None);
+        assert_eq!(char_from_wparam(0xD800), None);
+        assert_eq!(char_from_wparam(0x110000), None);
     }
 }

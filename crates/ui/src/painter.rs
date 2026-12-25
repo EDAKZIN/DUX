@@ -124,6 +124,8 @@ pub struct Painter<'a> {
     dwrite: &'a IDWriteFactory,
     brush: ID2D1SolidColorBrush,
     regions: Vec<Region>,
+    /// Desplazamiento acumulado de `with_translate`, aplicado al registrar regiones.
+    region_offset: (f32, f32),
 }
 
 fn d2d_color(color: Rgba) -> D2D1_COLOR_F {
@@ -166,6 +168,7 @@ impl<'a> Painter<'a> {
                 dwrite,
                 brush,
                 regions: Vec::new(),
+                region_offset: (0.0, 0.0),
             })
         }
     }
@@ -190,6 +193,49 @@ impl<'a> Painter<'a> {
         Ok(())
     }
 
+    /// Borde real de `width` DIP justo dentro de `rect` con esquinas redondeadas.
+    pub fn round_rect_stroke(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        width: f32,
+        color: Rgba,
+    ) -> Result<()> {
+        let width = if width.is_finite() {
+            width.max(0.0)
+        } else {
+            0.0
+        };
+        if width <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return Ok(());
+        }
+        let half = width / 2.0;
+        let inner = Rect::new(
+            rect.x + half,
+            rect.y + half,
+            (rect.w - width).max(0.0),
+            (rect.h - width).max(0.0),
+        );
+        if inner.w <= 0.0 || inner.h <= 0.0 {
+            return Ok(());
+        }
+        let radius = (radius - half)
+            .max(0.0)
+            .min(inner.w / 2.0)
+            .min(inner.h / 2.0);
+        let rounded = D2D1_ROUNDED_RECT {
+            rect: inner.to_d2d(),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.brush.SetColor(&d2d_color(color));
+            self.target
+                .DrawRoundedRectangle(&rounded, &self.brush, width, None);
+        }
+        Ok(())
+    }
+
     /// Empuja un recorte rectangular en DIPs; debe compensarse con `pop_clip`.
     pub fn push_clip(&mut self, rect: Rect) {
         let area = rect.to_d2d();
@@ -204,6 +250,69 @@ impl<'a> Painter<'a> {
         unsafe {
             self.target.PopAxisAlignedClip();
         }
+    }
+
+    /// Ejecuta `draw` con el sistema de coordenadas trasladado `(dx, dy)` DIPs y lo
+    /// restaura al terminar, también si `draw` devuelve error. Las regiones registradas
+    /// dentro se acumulan en coordenadas del destino raíz.
+    pub fn with_translate<T>(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        draw: impl FnOnce(&mut Painter<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let (dx, dy) = (
+            if dx.is_finite() { dx } else { 0.0 },
+            if dy.is_finite() { dy } else { 0.0 },
+        );
+        let mut previous = Matrix3x2::default();
+        unsafe {
+            self.target.GetTransform(&mut previous);
+            let mut shifted = previous;
+            shifted.m31 += dx * previous.m11;
+            shifted.m32 += dy * previous.m22;
+            self.target.SetTransform(&shifted);
+        }
+        let saved = self.region_offset;
+        self.region_offset = (saved.0 + dx, saved.1 + dy);
+        let result = draw(self);
+        self.region_offset = saved;
+        unsafe {
+            self.target.SetTransform(&previous);
+        }
+        result
+    }
+
+    /// Barras verticales redondeadas de 3 DIP (separación 2) normalizadas desde 0 o el
+    /// mínimo hasta el máximo; las muestras más recientes van a la derecha.
+    pub fn sparkline(&mut self, rect: Rect, values: &[f32], color: Rgba) -> Result<()> {
+        if rect.w <= 0.0
+            || rect.h <= 0.0
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+            || values.is_empty()
+        {
+            return Ok(());
+        }
+        let bar_w = 3.0_f32.min(rect.w);
+        let gap = 2.0_f32.min((rect.w - bar_w).max(0.0));
+        let stride = bar_w + gap;
+        let max_bars = (((rect.w + gap) / stride).floor() as usize).max(1);
+        let heights = sparkline_heights(values, max_bars, rect.h);
+        if heights.is_empty() {
+            return Ok(());
+        }
+        let total_w = heights.len() as f32 * stride - gap;
+        let mut x = rect.x + (rect.w - total_w).max(0.0);
+        let base = rect.y + rect.h;
+        for height in heights {
+            let h = height.clamp(0.0, rect.h);
+            if h > 0.0 {
+                self.rounded_rect(Rect::new(x, base - h, bar_w, h), bar_w / 2.0, color)?;
+            }
+            x += stride;
+        }
+        Ok(())
     }
 
     /// Línea horizontal fina con extremos redondeados, centrada verticalmente en `y`.
@@ -367,12 +476,89 @@ impl<'a> Painter<'a> {
         self.region_with(id, rect, 0);
     }
 
-    /// Registra una región de hit-test con un dato asociado.
+    /// Registra una región de hit-test con un dato asociado (en coordenadas raíz).
     pub fn region_with(&mut self, id: &'static str, rect: Rect, extra: u64) {
+        let (ox, oy) = self.region_offset;
+        let rect = Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h);
         self.regions.push(Region { id, rect, extra });
     }
 
     pub(crate) fn into_regions(self) -> Vec<Region> {
         self.regions
+    }
+}
+
+/// Alturas normalizadas de la sparkline: las últimas `max_bars` muestras finitas,
+/// entre el mínimo (o 0) y el máximo, con una altura mínima de 2 DIP.
+fn sparkline_heights(values: &[f32], max_bars: usize, height: f32) -> Vec<f32> {
+    if max_bars == 0 || height <= 0.0 || !height.is_finite() {
+        return Vec::new();
+    }
+    let finite: Vec<f32> = values
+        .iter()
+        .copied()
+        .filter(|value| value.is_finite())
+        .collect();
+    if finite.is_empty() {
+        return Vec::new();
+    }
+    let start = finite.len().saturating_sub(max_bars);
+    let slice = &finite[start..];
+    let low = slice.iter().copied().fold(f32::INFINITY, f32::min).min(0.0);
+    let high = slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let span = high - low;
+    let min_bar = 2.0_f32.min(height);
+    if span <= f32::EPSILON {
+        return vec![min_bar; slice.len()];
+    }
+    slice
+        .iter()
+        .map(|value| {
+            let norm = ((value - low) / span).clamp(0.0, 1.0);
+            (norm * height).max(min_bar).min(height)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparkline_normaliza_entre_cero_y_maximo() {
+        let heights = sparkline_heights(&[0.0, 5.0, 10.0], 10, 20.0);
+        assert_eq!(heights, vec![2.0, 10.0, 20.0]);
+    }
+
+    #[test]
+    fn sparkline_usa_minimo_y_maximo_y_recorta_lo_antiguo() {
+        // Con valores negativos el mínimo es el mínimo real.
+        let heights = sparkline_heights(&[-10.0, 0.0, 10.0], 10, 20.0);
+        assert_eq!(heights, vec![2.0, 10.0, 20.0]);
+        // Solo caben dos barras: se quedan las muestras más recientes.
+        let heights = sparkline_heights(&[10.0, 0.0, 5.0], 2, 20.0);
+        assert_eq!(heights, vec![2.0, 20.0]);
+    }
+
+    #[test]
+    fn sparkline_constante_invalida_y_vacia() {
+        assert!(sparkline_heights(&[], 4, 20.0).is_empty());
+        assert!(sparkline_heights(&[f32::NAN, f32::INFINITY], 4, 20.0).is_empty());
+        assert!(sparkline_heights(&[1.0], 0, 20.0).is_empty());
+        // Un valor constante positivo se normaliza contra 0 (barra llena).
+        assert_eq!(sparkline_heights(&[3.0, 3.0], 4, 20.0), vec![20.0, 20.0]);
+        // Todo ceros no divide por cero: altura mínima.
+        assert_eq!(sparkline_heights(&[0.0, 0.0], 4, 20.0), vec![2.0, 2.0]);
+        // Altura menor que 2 DIP: nunca se sale del rectángulo.
+        assert_eq!(sparkline_heights(&[0.0, 1.0], 4, 1.0), vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn rect_contiene_solo_su_interior() {
+        let rect = Rect::new(10.0, 20.0, 30.0, 40.0);
+        assert!(rect.contains(10.0, 20.0));
+        assert!(rect.contains(39.9, 59.9));
+        assert!(!rect.contains(40.0, 30.0));
+        assert!(!rect.contains(15.0, 60.0));
     }
 }

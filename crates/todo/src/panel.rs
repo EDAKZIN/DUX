@@ -27,7 +27,7 @@ use dux_ui::input::{Key, TextArea, TextEdit, TextField};
 use dux_ui::list::{ListState, draw_list};
 use dux_ui::painter::{Align, Painter, Rect, Region, TextStyle};
 use dux_ui::widgets;
-use dux_ui::{Result, Theme};
+use dux_ui::{Result, Rgba, Theme};
 
 use crate::{Priority, TodoItem, TodoStore};
 
@@ -71,8 +71,48 @@ const VK_Z: u32 = 0x5A;
 const PAD: f32 = 24.0;
 const CONTENT_TOP: f32 = 82.0;
 const ROW_H: f32 = 56.0;
+const EMBED_PAD: f32 = 14.0;
+const EMBED_TOP: f32 = 6.0;
+const EMBED_ROW_H: f32 = 46.0;
+/// Ancho util embebido a partir del cual lista y detalle van en dos columnas.
+const EMBED_TWO_COL_MIN: f32 = 432.0;
 const ICON_TASKS: &str = "\u{E8FD}";
 const ICON_CHECK: &str = "\u{E73E}";
+
+fn embed_two_columns(content_w: f32) -> bool {
+    content_w >= EMBED_TWO_COL_MIN
+}
+
+/// Color opaco que aproxima `glass_strong` sobre el fondo de la isla. Los campos dibujan
+/// su borde bajo el relleno, asi que el relleno debe taparlo (no puede ser translucido).
+fn glass_fill(theme: &Theme) -> Rgba {
+    let base = theme.window;
+    let top = theme.glass_strong;
+    let a = u32::from(top.3);
+    let inv = 255 - a;
+    Rgba(
+        ((u32::from(top.0) * a + u32::from(base.0) * inv) / 255) as u8,
+        ((u32::from(top.1) * a + u32::from(base.1) * inv) / 255) as u8,
+        ((u32::from(top.2) * a + u32::from(base.2) * inv) / 255) as u8,
+        255,
+    )
+}
+
+/// Tarjeta: opaca en ventana y de vidrio con borde interior en modo embebido.
+fn draw_card(painter: &mut Painter<'_>, theme: &Theme, rect: Rect, embedded: bool) -> Result<()> {
+    if embedded {
+        painter.rounded_rect(rect, 14.0, theme.line)?;
+        let inner = Rect::new(
+            rect.x + 1.0,
+            rect.y + 1.0,
+            (rect.w - 2.0).max(0.0),
+            (rect.h - 2.0).max(0.0),
+        );
+        painter.rounded_rect(inner, 13.0, theme.glass)
+    } else {
+        painter.rounded_rect(rect, 16.0, theme.card)
+    }
+}
 
 /// Accion que la app debe ejecutar tras un clic del panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -294,6 +334,65 @@ fn detail_layout(card: Rect, compact: bool) -> Option<DetailRects> {
             hint,
         })
     }
+}
+
+/// Detalle embebido en dos columnas: titulo, notas (si caben), prioridad y vencimiento
+/// apilados para que los controles no se aprieten en un ancho menor.
+fn detail_layout_embedded(card: Rect) -> Option<DetailRects> {
+    let pad = 10.0;
+    let inner_x = card.x + pad;
+    let inner_y = card.y + pad;
+    let inner_w = (card.w - pad * 2.0).max(0.0);
+    let inner_h = (card.h - pad * 2.0).max(0.0);
+    if inner_w < 140.0 || inner_h < 80.0 {
+        return None;
+    }
+    let title_h = 28.0;
+    let row_h = 26.0;
+    let gap = 6.0;
+    let row_gap = 6.0;
+    let small_gap = 4.0;
+    let hint_h = 14.0;
+    let apply_w = 64.0;
+    let min_without_notes = title_h + gap + row_h + row_gap + row_h;
+    if inner_h < min_without_notes {
+        return None;
+    }
+    // Aviso de vencimiento solo si ademas cabe al menos una linea de notas.
+    let min_notes = 34.0;
+    let has_hint = inner_h >= min_without_notes + min_notes + gap + small_gap + hint_h;
+    let bottom = inner_y + inner_h;
+    let (hint, rows_bottom) = if has_hint {
+        (
+            Some(Rect::new(inner_x, bottom - hint_h, inner_w, hint_h)),
+            bottom - hint_h - small_gap,
+        )
+    } else {
+        (None, bottom)
+    };
+    let due_y = rows_bottom - row_h;
+    let priority_y = due_y - row_gap - row_h;
+    let notes_top = inner_y + title_h + gap;
+    let notes_bottom = priority_y - gap;
+    let notes = (notes_bottom - notes_top >= min_notes)
+        .then(|| Rect::new(inner_x, notes_top, inner_w, notes_bottom - notes_top));
+    let label_w = 68.0;
+    let priority_label = Some(Rect::new(inner_x, priority_y, label_w, row_h));
+    let priority_x = inner_x + label_w + 8.0;
+    let seg_w = (inner_w - label_w - 8.0).clamp(120.0, 210.0);
+    let priority = Rect::new(priority_x, priority_y, seg_w, row_h);
+    let due_w = (inner_w - apply_w - 6.0).max(40.0);
+    let due = Rect::new(inner_x, due_y, due_w, row_h);
+    let apply = Rect::new(inner_x + inner_w - apply_w, due_y, apply_w, row_h);
+    Some(DetailRects {
+        title: Rect::new(inner_x, inner_y, inner_w, title_h),
+        notes,
+        priority_label,
+        priority,
+        due,
+        apply,
+        hint,
+    })
 }
 
 /// Panel de Tareas con su almacen abierto.
@@ -597,46 +696,88 @@ impl TodoPanel {
         theme: &Theme,
         size: (f32, f32),
     ) -> Result<()> {
-        let (width, height) = size;
         painter.clear(theme.window);
+        self.draw_body(painter, theme, size, false)
+    }
+
+    /// Dibuja solo el contenido dentro de la isla (sin fondo ni cabecera) en modo compacto.
+    pub fn draw_embedded(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+    ) -> Result<()> {
+        self.draw_body(painter, theme, size, true)
+    }
+
+    /// Verdadero si hay un campo de texto enfocado.
+    pub fn is_typing(&self) -> bool {
+        self.focus.is_some()
+    }
+
+    fn draw_body(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+        embedded: bool,
+    ) -> Result<()> {
+        let (width, height) = size;
         self.regions.clear();
         self.list_state.selected = self.selected_index();
         let now = now_ms();
+        // En modo embebido los campos usan un vidrio oscuro en vez de tarjeta opaca.
+        let field_theme = if embedded {
+            Theme {
+                card: glass_fill(theme),
+                ..*theme
+            }
+        } else {
+            *theme
+        };
+        let pad = if embedded { EMBED_PAD } else { PAD };
 
-        // Cabecera.
-        let icon_rect = Rect::new(PAD, 20.0, 30.0, 30.0);
-        painter.rounded_rect(icon_rect, 9.0, theme.accent_soft)?;
-        painter.icon(ICON_TASKS, icon_rect, 15.0, theme.accent, Align::Center)?;
-        let title_w = (width - PAD * 2.0 - 44.0).max(0.0);
-        painter.text(
-            &i18n::t("todo.title"),
-            Rect::new(PAD + 42.0, 14.0, title_w, 36.0),
-            TextStyle::new(26.0, 700, theme.text, Align::Left),
-        )?;
-        painter.text(
-            &i18n::t("todo.subtitle"),
-            Rect::new(PAD + 42.0, 50.0, title_w, 18.0),
-            TextStyle::new(12.5, 400, theme.muted, Align::Left),
-        )?;
+        if !embedded {
+            // Cabecera.
+            let icon_rect = Rect::new(PAD, 20.0, 30.0, 30.0);
+            painter.rounded_rect(icon_rect, 9.0, theme.accent_soft)?;
+            painter.icon(ICON_TASKS, icon_rect, 15.0, theme.accent, Align::Center)?;
+            let title_w = (width - PAD * 2.0 - 44.0).max(0.0);
+            painter.text(
+                &i18n::t("todo.title"),
+                Rect::new(PAD + 42.0, 14.0, title_w, 36.0),
+                TextStyle::new(26.0, 700, theme.text, Align::Left),
+            )?;
+            painter.text(
+                &i18n::t("todo.subtitle"),
+                Rect::new(PAD + 42.0, 50.0, title_w, 18.0),
+                TextStyle::new(12.5, 400, theme.muted, Align::Left),
+            )?;
+        }
 
-        let content_w = (width - PAD * 2.0).max(0.0);
+        let content_w = (width - pad * 2.0).max(0.0);
         if content_w < 160.0 {
             return Ok(());
         }
 
         // Fila de nueva tarea.
-        let new_y = CONTENT_TOP;
-        let new_h = 34.0;
+        let new_y = if embedded { EMBED_TOP } else { CONTENT_TOP };
+        let new_h = if embedded { 32.0 } else { 34.0 };
         let add_label = i18n::t("todo.add");
-        let add_w = (painter.measure_text(&add_label, 13.0, 600) + 32.0).clamp(96.0, 170.0);
-        let add_rect = Rect::new(PAD + content_w - add_w, new_y, add_w, new_h);
+        let add_w = (painter.measure_text(&add_label, if embedded { 12.5 } else { 13.0 }, 600)
+            + if embedded { 28.0 } else { 32.0 })
+        .clamp(
+            if embedded { 84.0 } else { 96.0 },
+            if embedded { 150.0 } else { 170.0 },
+        );
+        let add_rect = Rect::new(pad + content_w - add_w, new_y, add_w, new_h);
         let field_w = (content_w - add_w - 8.0).max(0.0);
         if field_w > 30.0 {
-            let field_rect = Rect::new(PAD, new_y, field_w, new_h);
+            let field_rect = Rect::new(pad, new_y, field_w, new_h);
             let placeholder = i18n::t("todo.new.placeholder");
             self.new_task.draw(
                 painter,
-                theme,
+                &field_theme,
                 NEW_TASK,
                 field_rect,
                 self.focus == Some(TodoFocus::NewTask),
@@ -656,10 +797,12 @@ impl TodoPanel {
         });
 
         // Filtros segmentados.
-        let filter_y = new_y + new_h + 8.0;
-        let filter_h = 28.0;
-        let filter_w = (content_w * 0.45).clamp(200.0, 300.0).min(content_w);
-        let filter_rect = Rect::new(PAD, filter_y, filter_w, filter_h);
+        let filter_y = new_y + new_h + if embedded { 6.0 } else { 8.0 };
+        let filter_h = if embedded { 26.0 } else { 28.0 };
+        let filter_w = (content_w * if embedded { 0.62 } else { 0.45 })
+            .clamp(200.0, 300.0)
+            .min(content_w);
+        let filter_rect = Rect::new(pad, filter_y, filter_w, filter_h);
         let filter_labels = [
             i18n::t("todo.filter.all"),
             i18n::t("todo.filter.pending"),
@@ -700,48 +843,68 @@ impl TodoPanel {
             }
         }
 
-        let main_top = filter_y + filter_h + 12.0;
-        let footer_y = height - 34.0;
-        let main_bottom = (footer_y - 8.0).max(main_top);
+        let main_top = filter_y + filter_h + if embedded { 8.0 } else { 12.0 };
+        let (footer_y, footer_h) = if embedded {
+            (height - 8.0 - 24.0, 24.0)
+        } else {
+            (height - 34.0, 26.0)
+        };
+        let main_bottom = (footer_y - if embedded { 6.0 } else { 8.0 }).max(main_top);
         let main_h = main_bottom - main_top;
         if main_h < 24.0 {
             return Ok(());
         }
 
-        let two_columns = width >= 720.0;
+        let two_columns = if embedded {
+            embed_two_columns(content_w)
+        } else {
+            width >= 720.0
+        };
         let (list_card, detail_card) = if two_columns {
-            let gap = 18.0;
-            let list_w = ((content_w - gap) * 0.46).clamp(260.0, 430.0);
+            let gap = if embedded { 12.0 } else { 18.0 };
+            let list_w = if embedded {
+                (content_w * 0.42).clamp(196.0, 250.0).min(content_w)
+            } else {
+                ((content_w - gap) * 0.46).clamp(260.0, 430.0)
+            };
             let detail_w = (content_w - list_w - gap).max(0.0);
             (
-                Rect::new(PAD, main_top, list_w, main_h),
-                Rect::new(PAD + list_w + gap, main_top, detail_w, main_h),
+                Rect::new(pad, main_top, list_w, main_h),
+                Rect::new(pad + list_w + gap, main_top, detail_w, main_h),
             )
         } else {
-            let gap = 10.0;
-            let list_h = (main_h * 0.4)
-                .clamp(80.0, 200.0)
-                .min((main_h - gap - 40.0).max(80.0));
+            let gap = if embedded { 8.0 } else { 10.0 };
+            let list_h = if embedded {
+                (main_h * 0.45)
+                    .clamp(64.0, 110.0)
+                    .min((main_h - gap - 80.0).max(64.0))
+            } else {
+                (main_h * 0.4)
+                    .clamp(80.0, 200.0)
+                    .min((main_h - gap - 40.0).max(80.0))
+            };
             let detail_y = main_top + list_h + gap;
             let detail_h = (main_bottom - detail_y).max(0.0);
             (
-                Rect::new(PAD, main_top, content_w, list_h),
-                Rect::new(PAD, detail_y, content_w, detail_h),
+                Rect::new(pad, main_top, content_w, list_h),
+                Rect::new(pad, detail_y, content_w, detail_h),
             )
         };
 
         // Lista.
         if list_card.w > 20.0 && list_card.h > 12.0 {
-            painter.rounded_rect(list_card, 16.0, theme.card)?;
+            draw_card(painter, theme, list_card, embedded)?;
+            let inset = if embedded { 5.0 } else { 6.0 };
             let list_inner = Rect::new(
-                list_card.x + 6.0,
-                list_card.y + 6.0,
-                (list_card.w - 12.0).max(0.0),
-                (list_card.h - 12.0).max(0.0),
+                list_card.x + inset,
+                list_card.y + inset,
+                (list_card.w - inset * 2.0).max(0.0),
+                (list_card.h - inset * 2.0).max(0.0),
             );
             if list_inner.w > 0.0 && list_inner.h > 0.0 {
                 self.list_rect = list_inner;
-                self.list_row_h = ROW_H;
+                let list_row_h = if embedded { EMBED_ROW_H } else { ROW_H };
+                self.list_row_h = list_row_h;
                 let untitled = i18n::t("todo.untitled");
                 let rows: Vec<RowInfo> = self
                     .visible_ids
@@ -772,7 +935,12 @@ impl TodoPanel {
                             list_inner.w,
                             24.0,
                         ),
-                        TextStyle::new(12.5, 400, theme.muted, Align::Center),
+                        TextStyle::new(
+                            if embedded { 12.0 } else { 12.5 },
+                            400,
+                            theme.muted,
+                            Align::Center,
+                        ),
                     )?;
                 } else {
                     let list_state = &mut self.list_state;
@@ -785,40 +953,42 @@ impl TodoPanel {
                         ITEM,
                         list_inner,
                         rows.len(),
-                        ROW_H,
+                        list_row_h,
                         |painter, row, index, selected| {
                             let info = &rows[index];
                             if selected {
+                                let inset_y = if embedded { 2.0 } else { 3.0 };
                                 painter.rounded_rect(
                                     Rect::new(
                                         row.x + 2.0,
-                                        row.y + 3.0,
+                                        row.y + inset_y,
                                         (row.w - 4.0).max(0.0),
-                                        (row.h - 6.0).max(0.0),
+                                        (row.h - inset_y * 2.0).max(0.0),
                                     ),
-                                    10.0,
+                                    if embedded { 9.0 } else { 10.0 },
                                     theme.accent_soft,
                                 )?;
                             }
                             // Casilla.
-                            let box_size = 18.0;
+                            let box_size = if embedded { 16.0 } else { 18.0 };
+                            let box_radius = if embedded { 4.5 } else { 5.0 };
                             let check = Rect::new(
-                                row.x + 12.0,
+                                row.x + if embedded { 10.0 } else { 12.0 },
                                 row.y + (row.h - box_size) / 2.0,
                                 box_size,
                                 box_size,
                             );
                             if info.done {
-                                painter.rounded_rect(check, 5.0, theme.accent)?;
+                                painter.rounded_rect(check, box_radius, theme.accent)?;
                                 painter.icon(
                                     ICON_CHECK,
                                     check,
-                                    10.0,
+                                    if embedded { 9.0 } else { 10.0 },
                                     theme.on_accent,
                                     Align::Center,
                                 )?;
                             } else {
-                                painter.rounded_rect(check, 5.0, theme.line)?;
+                                painter.rounded_rect(check, box_radius, theme.line)?;
                                 painter.rounded_rect(
                                     Rect::new(
                                         check.x + 1.5,
@@ -826,32 +996,37 @@ impl TodoPanel {
                                         check.w - 3.0,
                                         check.h - 3.0,
                                     ),
-                                    4.0,
-                                    theme.card,
+                                    (box_radius - 1.0).max(1.0),
+                                    field_theme.card,
                                 )?;
                             }
                             // Textos.
-                            let text_x = row.x + 44.0;
-                            let text_w = (row.w - 44.0 - 42.0).max(0.0);
+                            let text_x = row.x + if embedded { 34.0 } else { 44.0 };
+                            let text_w =
+                                (row.w - (text_x - row.x) - if embedded { 34.0 } else { 42.0 })
+                                    .max(0.0);
                             let sub = row_subline(info, now);
+                            let title_size = if embedded { 13.0 } else { 13.5 };
+                            let title_h = if embedded { 18.0 } else { 20.0 };
                             let title_y = if sub.is_some() {
-                                row.y + 8.0
+                                row.y + if embedded { 5.0 } else { 8.0 }
                             } else {
-                                row.y + (row.h - 20.0) / 2.0
+                                row.y + (row.h - title_h) / 2.0
                             };
                             let title_color = if info.done { theme.muted } else { theme.text };
                             painter.text(
                                 &info.title,
-                                Rect::new(text_x, title_y, text_w, 20.0),
-                                TextStyle::new(13.5, 600, title_color, Align::Left),
+                                Rect::new(text_x, title_y, text_w, title_h),
+                                TextStyle::new(title_size, 600, title_color, Align::Left),
                             )?;
                             if info.done {
-                                let width =
-                                    painter.measure_text(&info.title, 13.5, 600).min(text_w);
+                                let width = painter
+                                    .measure_text(&info.title, title_size, 600)
+                                    .min(text_w);
                                 if width > 1.0 {
                                     painter.hline(
                                         text_x,
-                                        title_y + 10.0,
+                                        title_y + if embedded { 9.0 } else { 10.0 },
                                         width,
                                         1.0,
                                         theme.muted,
@@ -860,27 +1035,46 @@ impl TodoPanel {
                             }
                             if let Some((sub_text, overdue)) = sub {
                                 let color = if overdue { theme.danger } else { theme.muted };
+                                let sub_rect = if embedded {
+                                    Rect::new(text_x, row.y + 23.0, text_w, 14.0)
+                                } else {
+                                    Rect::new(text_x, row.y + 29.0, text_w, 16.0)
+                                };
                                 painter.text(
                                     &sub_text,
-                                    Rect::new(text_x, row.y + 29.0, text_w, 16.0),
-                                    TextStyle::new(11.5, 400, color, Align::Left),
+                                    sub_rect,
+                                    TextStyle::new(
+                                        if embedded { 11.0 } else { 11.5 },
+                                        400,
+                                        color,
+                                        Align::Left,
+                                    ),
                                 )?;
                             }
                             // Boton eliminar.
+                            let del_size = if embedded { 26.0 } else { 28.0 };
                             let delete_rect = Rect::new(
-                                row.x + row.w - 36.0,
-                                row.y + (row.h - 28.0) / 2.0,
-                                28.0,
-                                28.0,
+                                row.x + row.w - if embedded { 32.0 } else { 36.0 },
+                                row.y + (row.h - del_size) / 2.0,
+                                del_size,
+                                del_size,
                             );
                             painter.text(
                                 "\u{00D7}",
                                 delete_rect,
-                                TextStyle::new(16.0, 600, theme.muted, Align::Center),
+                                TextStyle::new(
+                                    if embedded { 15.0 } else { 16.0 },
+                                    600,
+                                    theme.muted,
+                                    Align::Center,
+                                ),
                             )?;
                             // Zona de la casilla (mas grande que el dibujo).
-                            let toggle_rect =
-                                Rect::new(row.x + 4.0, row.y + (row.h - 30.0) / 2.0, 34.0, 30.0);
+                            let toggle_rect = if embedded {
+                                Rect::new(row.x + 2.0, row.y + (row.h - 32.0) / 2.0, 32.0, 32.0)
+                            } else {
+                                Rect::new(row.x + 4.0, row.y + (row.h - 30.0) / 2.0, 34.0, 30.0)
+                            };
                             let visible_top = row.y.max(list_inner.y);
                             let visible_bottom = (row.y + row.h).min(list_inner.y + list_inner.h);
                             if visible_bottom > visible_top {
@@ -925,7 +1119,7 @@ impl TodoPanel {
 
         // Detalle.
         if detail_card.w > 40.0 && detail_card.h > 20.0 {
-            painter.rounded_rect(detail_card, 16.0, theme.card)?;
+            draw_card(painter, theme, detail_card, embedded)?;
             let selected: Option<TodoItem> = self
                 .selected_id
                 .as_ref()
@@ -933,12 +1127,18 @@ impl TodoPanel {
                 .cloned();
             match selected {
                 Some(item) => {
-                    let compact = !two_columns;
-                    if let Some(layout) = detail_layout(detail_card, compact) {
+                    let layout = if embedded && two_columns {
+                        detail_layout_embedded(detail_card)
+                            .or_else(|| detail_layout(detail_card, true))
+                    } else {
+                        detail_layout(detail_card, embedded || !two_columns)
+                    };
+                    if let Some(layout) = layout {
+                        let label_size = if embedded { 11.0 } else { 11.5 };
                         let title_ph = i18n::t("todo.field.title.placeholder");
                         self.detail_title.draw(
                             painter,
-                            theme,
+                            &field_theme,
                             TITLE,
                             layout.title,
                             self.focus == Some(TodoFocus::Title),
@@ -954,7 +1154,7 @@ impl TodoPanel {
                             let notes_ph = i18n::t("todo.field.notes.placeholder");
                             self.detail_notes.draw(
                                 painter,
-                                theme,
+                                &field_theme,
                                 NOTES,
                                 notes_rect,
                                 self.focus == Some(TodoFocus::Notes),
@@ -971,7 +1171,7 @@ impl TodoPanel {
                             painter.text(
                                 &i18n::t("todo.priority.label"),
                                 label_rect,
-                                TextStyle::new(11.5, 600, theme.muted, Align::Left),
+                                TextStyle::new(label_size, 600, theme.muted, Align::Left),
                             )?;
                         }
                         let prio_labels = [
@@ -1012,7 +1212,7 @@ impl TodoPanel {
                         let due_ph = i18n::t("todo.field.due.placeholder");
                         self.detail_due.draw(
                             painter,
-                            theme,
+                            &field_theme,
                             DUE,
                             layout.due,
                             self.focus == Some(TodoFocus::Due),
@@ -1050,7 +1250,12 @@ impl TodoPanel {
                             painter.text(
                                 &text,
                                 hint_rect,
-                                TextStyle::new(11.5, 400, color, Align::Left),
+                                TextStyle::new(
+                                    if embedded { 11.0 } else { 11.5 },
+                                    400,
+                                    color,
+                                    Align::Left,
+                                ),
                             )?;
                         }
                     }
@@ -1064,7 +1269,12 @@ impl TodoPanel {
                             (detail_card.w - 24.0).max(0.0),
                             24.0,
                         ),
-                        TextStyle::new(12.5, 400, theme.muted, Align::Center),
+                        TextStyle::new(
+                            if embedded { 12.0 } else { 12.5 },
+                            400,
+                            theme.muted,
+                            Align::Center,
+                        ),
                     )?;
                 }
             }
@@ -1078,34 +1288,56 @@ impl TodoPanel {
             .filter(|item| !item.done)
             .count();
         let completed = self.store.len() - pending;
-        let mut left = PAD;
+        let mut left = pad;
         if completed > 0 && content_w > 200.0 {
             let label = i18n::t("todo.clear_completed");
-            let clear_w = (painter.measure_text(&label, 13.0, 600) + 30.0).clamp(130.0, 220.0);
-            let clear_rect = Rect::new(PAD, height - 34.0, clear_w, 26.0);
+            let clear_w = (painter.measure_text(&label, 13.0, 600)
+                + if embedded { 26.0 } else { 30.0 })
+            .clamp(120.0, 220.0);
+            let clear_rect = Rect::new(pad, footer_y, clear_w, footer_h);
             widgets::button(painter, theme, CLEAR_COMPLETED, clear_rect, &label, false)?;
             self.regions.push(Region {
                 id: CLEAR_COMPLETED,
                 rect: clear_rect,
                 extra: 0,
             });
-            left = PAD + clear_w + 12.0;
+            left = pad + clear_w + 12.0;
         }
         let counter = i18n::t("todo.pending_count").replace("{n}", &pending.to_string());
         let counter_w = 150.0_f32.min((content_w * 0.45).max(0.0));
-        let counter_x = (width - PAD - counter_w).max(PAD);
+        let counter_x = (width - pad - counter_w).max(pad);
+        let counter_rect = if embedded {
+            Rect::new(counter_x, footer_y, counter_w, footer_h)
+        } else {
+            Rect::new(counter_x, height - 32.0, counter_w, 22.0)
+        };
         painter.text(
             &counter,
-            Rect::new(counter_x, height - 32.0, counter_w, 22.0),
-            TextStyle::new(12.0, 500, theme.muted, Align::Right),
+            counter_rect,
+            TextStyle::new(
+                if embedded { 11.5 } else { 12.0 },
+                500,
+                theme.muted,
+                Align::Right,
+            ),
         )?;
         if let Some(error) = &self.error {
             let right = counter_x - 10.0;
             if right - left > 40.0 {
+                let error_rect = if embedded {
+                    Rect::new(left, footer_y, right - left, footer_h)
+                } else {
+                    Rect::new(left, height - 32.0, right - left, 22.0)
+                };
                 painter.text(
                     error,
-                    Rect::new(left, height - 32.0, right - left, 22.0),
-                    TextStyle::new(11.5, 500, theme.danger, Align::Left),
+                    error_rect,
+                    TextStyle::new(
+                        if embedded { 11.0 } else { 11.5 },
+                        500,
+                        theme.danger,
+                        Align::Left,
+                    ),
                 )?;
             }
         }
@@ -1731,5 +1963,19 @@ mod tests {
         assert!(!empty.set_priority(Priority::High));
         assert!(!empty.set_due_text("manana"));
         assert!(!empty.apply_due());
+    }
+
+    #[test]
+    fn is_typing_y_columnas_embebidas() {
+        let (_dir, store) = store_with(&["A"]);
+        let mut panel = TodoPanel::new(store);
+        // Todos los campos enfocables (nueva tarea, titulo, notas, vencimiento) son de texto.
+        assert!(panel.is_typing());
+        assert!(panel.key(VK_TAB, false, false));
+        assert_eq!(panel.focus(), Some(TodoFocus::Title));
+        assert!(panel.is_typing());
+        // A 576 DIP de ancho (548 utiles) el detalle va en dos columnas.
+        assert!(embed_two_columns(576.0 - 2.0 * EMBED_PAD));
+        assert!(!embed_two_columns(459.0 - 2.0 * EMBED_PAD));
     }
 }

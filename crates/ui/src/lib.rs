@@ -9,7 +9,8 @@ pub mod theme;
 pub mod widgets;
 
 pub use painter::{Align, HitMap, Painter, Rect, Region, TextStyle};
-pub use theme::{Rgba, Theme};
+pub use theme::{Rgba, Theme, accents};
+pub use widgets::{glass_card, icon_badge, sheen};
 
 use dux_platform::gfx::Surface;
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;

@@ -127,14 +127,7 @@ impl SettingsView {
         painter.clear(theme.window);
 
         let sidebar_w = SIDEBAR_W.min(width.max(0.0));
-        painter.linear_gradient(
-            Rect::new(0.0, 0.0, sidebar_w, height),
-            0.0,
-            &[
-                (0.0, theme.card),
-                (1.0, theme.card.with_alpha(theme.card.3.saturating_sub(18))),
-            ],
-        )?;
+        painter.rounded_rect(Rect::new(0.0, 0.0, sidebar_w, height), 0.0, theme.card)?;
         painter.rounded_rect(
             Rect::new(sidebar_w - 1.0, 0.0, 1.0, height),
             0.0,

@@ -115,6 +115,7 @@ pub struct ToolsPanel {
     list_rect: Rect,
     form_area: Rect,
     pointer: (f32, f32),
+    row_h: f32,
 }
 
 impl ToolsPanel {
@@ -161,6 +162,7 @@ impl ToolsPanel {
             list_rect: Rect::default(),
             form_area: Rect::default(),
             pointer: (0.0, 0.0),
+            row_h: ROW_H,
         };
         panel.refresh_filtered();
         panel
@@ -228,6 +230,15 @@ impl ToolsPanel {
         self.status = RunStatus::Done { tool_id, result };
         self.result_scroll = 0.0;
         self.result_max_scroll = 0.0;
+    }
+
+    /// Verdadero si hay un campo del formulario o la busqueda con foco de texto.
+    pub fn is_typing(&self) -> bool {
+        self.search_focused
+            || self
+                .form
+                .as_ref()
+                .is_some_and(|form| form.focused().is_some())
     }
 
     pub fn wants_ticks(&self) -> bool {
@@ -342,7 +353,7 @@ impl ToolsPanel {
             self.list.selected = Some(index);
             if self.list_rect.h > 0.0 {
                 self.list
-                    .scroll_to(index, ROW_H, self.filtered.len(), self.list_rect.h);
+                    .scroll_to(index, self.row_h, self.filtered.len(), self.list_rect.h);
             }
         } else {
             self.list.selected = None;
@@ -388,14 +399,25 @@ impl ToolsPanel {
         Ok(())
     }
 
-    pub fn draw(
+    /// Dibuja el panel embebido en la isla: sin fondo opaco ni cabecera, con tarjetas de
+    /// vidrio y medidas compactas para caber en el area de la pestana.
+    pub fn draw_embedded(
         &mut self,
         painter: &mut Painter<'_>,
         theme: &Theme,
         size: (f32, f32),
     ) -> Result<()> {
+        self.draw_view(painter, theme, size, true)
+    }
+
+    fn draw_view(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        size: (f32, f32),
+        embedded: bool,
+    ) -> Result<()> {
         let (width, height) = (size.0.max(0.0), size.1.max(0.0));
-        painter.clear(theme.window);
         self.regions.clear();
         self.link_targets.clear();
         self.list_rect = Rect::default();
@@ -403,36 +425,74 @@ impl ToolsPanel {
         if width <= 0.0 || height <= 0.0 {
             return Ok(());
         }
+        let pad = if embedded { 12.0 } else { PAD };
+        let left_w = if embedded { 206.0 } else { LEFT_W };
+        let col_gap = if embedded { 12.0 } else { COL_GAP };
+        let content_top = if embedded { 10.0 } else { CONTENT_TOP };
+        let search_h = if embedded { 30.0 } else { SEARCH_H };
+        let chip_h = if embedded { 20.0 } else { CHIP_H };
+        let chip_gap = if embedded { 4.0 } else { CHIP_GAP };
+        let chip_font = if embedded { 10.5 } else { 11.5 };
+        let chip_pad = if embedded { 12.0 } else { 20.0 };
+        let row_h = if embedded { 38.0 } else { ROW_H };
+        let right_top = if embedded { 0.0 } else { RIGHT_TOP };
+        let card_top = if embedded { 42.0 } else { CARD_TOP };
+        let button_h = if embedded { 28.0 } else { BUTTON_H };
+        let bottom_pad = if embedded { 12.0 } else { BOTTOM_PAD };
+        let card_radius = if embedded { 14.0 } else { 16.0 };
+        self.row_h = row_h;
+        // Campos y busqueda usan vidrio derivado cuando la isla ya aporta fondo. El relleno
+        // debe ser opaco para tapar el borde de foco que se pinta debajo.
+        let field_theme = if embedded {
+            let base = theme.window;
+            let top = theme.glass_strong;
+            let a = u32::from(top.3);
+            let inv = 255 - a;
+            let opaque = dux_ui::Rgba(
+                ((u32::from(top.0) * a + u32::from(base.0) * inv) / 255) as u8,
+                ((u32::from(top.1) * a + u32::from(base.1) * inv) / 255) as u8,
+                ((u32::from(top.2) * a + u32::from(base.2) * inv) / 255) as u8,
+                255,
+            );
+            let mut derived = *theme;
+            derived.card = opaque;
+            derived.track = theme.glass;
+            derived
+        } else {
+            *theme
+        };
 
-        // Cabecera.
-        let icon_rect = Rect::new(PAD, 20.0, 36.0, 36.0);
-        painter.rounded_rect(icon_rect, 10.0, theme.accent_soft)?;
-        painter.icon(ICON_TOOLS, icon_rect, 18.0, theme.accent, Align::Center)?;
-        let title = i18n::t("tools.panel.title");
-        let subtitle = i18n::t("tools.panel.subtitle");
-        let text_x = PAD + 36.0 + 12.0;
-        let text_w = (width - text_x - PAD).max(0.0);
-        let fitted_title = fit_text(painter, &title, 24.0, 700, text_w);
-        painter.text(
-            &fitted_title,
-            Rect::new(text_x, 14.0, text_w, 34.0),
-            TextStyle::new(24.0, 700, theme.text, Align::Left),
-        )?;
-        let fitted_subtitle = fit_text(painter, &subtitle, 12.0, 400, text_w);
-        painter.text(
-            &fitted_subtitle,
-            Rect::new(text_x, 46.0, text_w, 18.0),
-            TextStyle::new(12.0, 400, theme.muted, Align::Left),
-        )?;
+        if !embedded {
+            // Cabecera.
+            let icon_rect = Rect::new(PAD, 20.0, 36.0, 36.0);
+            painter.rounded_rect(icon_rect, 10.0, theme.accent_soft)?;
+            painter.icon(ICON_TOOLS, icon_rect, 18.0, theme.accent, Align::Center)?;
+            let title = i18n::t("tools.panel.title");
+            let subtitle = i18n::t("tools.panel.subtitle");
+            let text_x = PAD + 36.0 + 12.0;
+            let text_w = (width - text_x - PAD).max(0.0);
+            let fitted_title = fit_text(painter, &title, 24.0, 700, text_w);
+            painter.text(
+                &fitted_title,
+                Rect::new(text_x, 14.0, text_w, 34.0),
+                TextStyle::new(24.0, 700, theme.text, Align::Left),
+            )?;
+            let fitted_subtitle = fit_text(painter, &subtitle, 12.0, 400, text_w);
+            painter.text(
+                &fitted_subtitle,
+                Rect::new(text_x, 46.0, text_w, 18.0),
+                TextStyle::new(12.0, 400, theme.muted, Align::Left),
+            )?;
+        }
 
         // Columna izquierda: buscador, chips y catalogo.
-        let left_x = PAD;
-        let search_rect = Rect::new(left_x, CONTENT_TOP, LEFT_W, SEARCH_H);
+        let left_x = pad;
+        let search_rect = Rect::new(left_x, content_top, left_w, search_h);
         let placeholder = i18n::t("tools.panel.search_placeholder");
         self.search.blink_on = true;
         self.search.draw(
             painter,
-            theme,
+            &field_theme,
             SEARCH_ID,
             search_rect,
             self.search_focused,
@@ -446,39 +506,50 @@ impl ToolsPanel {
             chip_labels.push((Some(*category), i18n::t(category.key())));
         }
         let mut chip_x = left_x;
-        let mut chip_y = CONTENT_TOP + SEARCH_H + 8.0;
+        let mut chip_y = content_top + search_h + if embedded { 6.0 } else { 8.0 };
         for (index, (category, label)) in chip_labels.iter().enumerate() {
-            let chip_w = painter.measure_text(label, 11.5, 600) + 20.0;
-            if chip_x + chip_w > left_x + LEFT_W && chip_x > left_x {
+            let chip_w = painter.measure_text(label, chip_font, 600) + chip_pad;
+            if chip_x + chip_w > left_x + left_w && chip_x > left_x {
                 chip_x = left_x;
-                chip_y += CHIP_H + CHIP_GAP;
+                chip_y += chip_h + chip_gap;
             }
-            let chip = Rect::new(chip_x, chip_y, chip_w, CHIP_H);
+            let chip = Rect::new(chip_x, chip_y, chip_w, chip_h);
             let active = *category == self.category_filter;
             let (fill, color) = if active {
                 (theme.accent, theme.on_accent)
+            } else if embedded {
+                (theme.glass, theme.muted)
             } else {
                 (theme.track, theme.muted)
             };
-            painter.rounded_rect(chip, CHIP_H / 2.0, fill)?;
-            painter.text(label, chip, TextStyle::new(11.5, 600, color, Align::Center))?;
+            painter.rounded_rect(chip, chip_h / 2.0, fill)?;
+            painter.text(
+                label,
+                chip,
+                TextStyle::new(chip_font, 600, color, Align::Center),
+            )?;
             self.register(CHIP_ID, chip, index as u64);
-            chip_x += chip_w + CHIP_GAP;
+            chip_x += chip_w + chip_gap;
         }
-        let list_y = chip_y + CHIP_H + 8.0;
+        let list_y = chip_y + chip_h + if embedded { 6.0 } else { 8.0 };
         let list_card = Rect::new(
             left_x,
             list_y,
-            LEFT_W,
-            (height - BOTTOM_PAD - list_y).max(0.0),
+            left_w,
+            (height - bottom_pad - list_y).max(0.0),
         );
         if list_card.h > 24.0 {
-            painter.rounded_rect(list_card, 16.0, theme.card)?;
+            if embedded {
+                widgets::glass_card(painter, theme, list_card, card_radius, None)?;
+            } else {
+                painter.rounded_rect(list_card, 16.0, theme.card)?;
+            }
+            let inset = if embedded { 5.0 } else { 6.0 };
             let list_rect = Rect::new(
-                list_card.x + 6.0,
-                list_card.y + 6.0,
-                (list_card.w - 12.0).max(0.0),
-                (list_card.h - 12.0).max(0.0),
+                list_card.x + inset,
+                list_card.y + inset,
+                (list_card.w - inset * 2.0).max(0.0),
+                (list_card.h - inset * 2.0).max(0.0),
             );
             self.list_rect = list_rect;
             if self.filtered.is_empty() {
@@ -511,7 +582,7 @@ impl ToolsPanel {
                     ITEM_ID,
                     list_rect,
                     filtered.len(),
-                    ROW_H,
+                    row_h,
                     |painter, row, index, selected| {
                         let Some(id) = filtered.get(index).copied() else {
                             return Ok(());
@@ -521,31 +592,44 @@ impl ToolsPanel {
                         else {
                             return Ok(());
                         };
+                        let inset = if embedded { 1.0 } else { 2.0 };
                         let background =
-                            Rect::new(row.x, row.y + 2.0, row.w, (row.h - 4.0).max(0.0));
+                            Rect::new(row.x, row.y + inset, row.w, (row.h - inset * 2.0).max(0.0));
                         painter.rounded_rect(
                             background,
-                            10.0,
+                            if embedded { 8.0 } else { 10.0 },
                             if selected {
                                 theme.accent_soft
                             } else {
                                 theme.glass
                             },
                         )?;
-                        let text_w = (row.w - 40.0).max(0.0);
+                        let text_w = (row.w - if embedded { 36.0 } else { 40.0 }).max(0.0);
                         let name = i18n::t(descriptor.name_key);
-                        let name = fit_text(painter, &name, 12.5, 600, text_w);
+                        let name_size = if embedded { 11.5 } else { 12.5 };
+                        let name = fit_text(painter, &name, name_size, 600, text_w);
                         painter.text(
                             &name,
-                            Rect::new(row.x + 12.0, row.y + 8.0, text_w, 18.0),
-                            TextStyle::new(12.5, 600, theme.text, Align::Left),
+                            Rect::new(
+                                row.x + 12.0,
+                                row.y + if embedded { 4.0 } else { 8.0 },
+                                text_w,
+                                if embedded { 16.0 } else { 18.0 },
+                            ),
+                            TextStyle::new(name_size, 600, theme.text, Align::Left),
                         )?;
                         let description = i18n::t(descriptor.description_key);
-                        let description = fit_text(painter, &description, 10.5, 400, text_w);
+                        let desc_size = if embedded { 9.5 } else { 10.5 };
+                        let description = fit_text(painter, &description, desc_size, 400, text_w);
                         painter.text(
                             &description,
-                            Rect::new(row.x + 12.0, row.y + 29.0, text_w, 16.0),
-                            TextStyle::new(10.5, 400, theme.muted, Align::Left),
+                            Rect::new(
+                                row.x + 12.0,
+                                row.y + if embedded { 20.0 } else { 29.0 },
+                                text_w,
+                                if embedded { 14.0 } else { 16.0 },
+                            ),
+                            TextStyle::new(desc_size, 400, theme.muted, Align::Left),
                         )?;
                         let is_favorite = favorites.iter().any(|item| item == id);
                         painter.icon(
@@ -554,8 +638,13 @@ impl ToolsPanel {
                             } else {
                                 ICON_STAR
                             },
-                            Rect::new(row.x + row.w - 28.0, row.y, 20.0, row.h),
-                            14.0,
+                            Rect::new(
+                                row.x + row.w - if embedded { 26.0 } else { 28.0 },
+                                row.y,
+                                if embedded { 18.0 } else { 20.0 },
+                                row.h,
+                            ),
+                            if embedded { 13.0 } else { 14.0 },
                             if is_favorite {
                                 theme.accent
                             } else {
@@ -570,17 +659,21 @@ impl ToolsPanel {
         }
 
         // Columna derecha.
-        let right_x = left_x + LEFT_W + COL_GAP;
-        let right_w = (width - right_x - PAD).max(0.0);
-        let buttons_y = height - BOTTOM_PAD - BUTTON_H;
-        let content_h = (buttons_y - 12.0 - CARD_TOP).max(0.0);
-        let content_rect = Rect::new(right_x, CARD_TOP, right_w, content_h);
+        let right_x = left_x + left_w + col_gap;
+        let right_w = (width - right_x - pad).max(0.0);
+        let buttons_y = height - bottom_pad - button_h;
+        let content_h = (buttons_y - 12.0 - card_top).max(0.0);
+        let content_rect = Rect::new(right_x, card_top, right_w, content_h);
         if right_w <= 40.0 {
             return Ok(());
         }
 
         let Some(descriptor) = self.selected_descriptor() else {
-            painter.rounded_rect(content_rect, 16.0, theme.card)?;
+            if embedded {
+                widgets::glass_card(painter, theme, content_rect, card_radius, None)?;
+            } else {
+                painter.rounded_rect(content_rect, 16.0, theme.card)?;
+            }
             let hint = i18n::t("tools.panel.no_selection");
             painter.text(
                 &hint,
@@ -593,21 +686,31 @@ impl ToolsPanel {
         let name = i18n::t(descriptor.name_key);
         let description = i18n::t(descriptor.description_key);
         let is_favorite = self.favorites.iter().any(|item| item == descriptor.id);
-        let star_rect = Rect::new(right_x + right_w - 34.0, RIGHT_TOP, 32.0, 32.0);
-        let name_w = (right_w - 44.0).max(0.0);
-        let name_fit = fit_text(painter, &name, 21.0, 700, name_w);
+        let star_side = if embedded { 26.0 } else { 32.0 };
+        let star_rect = Rect::new(
+            right_x + right_w - star_side - 2.0,
+            right_top,
+            star_side,
+            star_side,
+        );
+        let name_w = (right_w - star_side - 12.0).max(0.0);
+        let name_size = if embedded { 15.5 } else { 21.0 };
+        let name_fit = fit_text(painter, &name, name_size, 700, name_w);
+        let title_h = if embedded { 22.0 } else { 30.0 };
         painter.text(
             &name_fit,
-            Rect::new(right_x, RIGHT_TOP, name_w, 30.0),
-            TextStyle::new(21.0, 700, theme.text, Align::Left),
+            Rect::new(right_x, right_top, name_w, title_h),
+            TextStyle::new(name_size, 700, theme.text, Align::Left),
         )?;
-        let desc_fit = fit_text(painter, &description, 12.0, 400, right_w);
+        let desc_size = if embedded { 11.0 } else { 12.0 };
+        let desc_h = if embedded { 14.0 } else { 18.0 };
+        let desc_fit = fit_text(painter, &description, desc_size, 400, right_w);
         painter.text(
             &desc_fit,
-            Rect::new(right_x, RIGHT_TOP + 30.0, right_w, 18.0),
-            TextStyle::new(12.0, 400, theme.muted, Align::Left),
+            Rect::new(right_x, right_top + title_h, right_w, desc_h),
+            TextStyle::new(desc_size, 400, theme.muted, Align::Left),
         )?;
-        painter.rounded_rect(star_rect, 10.0, theme.glass)?;
+        painter.rounded_rect(star_rect, if embedded { 8.0 } else { 10.0 }, theme.glass)?;
         painter.icon(
             if is_favorite {
                 ICON_STAR_FILLED
@@ -615,7 +718,7 @@ impl ToolsPanel {
                 ICON_STAR
             },
             star_rect,
-            15.0,
+            if embedded { 13.0 } else { 15.0 },
             if is_favorite {
                 theme.accent
             } else {
@@ -642,10 +745,17 @@ impl ToolsPanel {
 
         match view {
             RightView::Running { fraction, message } => {
-                self.draw_running(painter, theme, content_rect, fraction, message.as_deref())?;
+                self.draw_running(
+                    painter,
+                    theme,
+                    content_rect,
+                    fraction,
+                    message.as_deref(),
+                    embedded,
+                )?;
             }
             RightView::Done(result) => {
-                self.draw_result(painter, theme, content_rect, &result)?;
+                self.draw_result(painter, theme, content_rect, &result, embedded)?;
                 let copy_label = i18n::t("tools.panel.copy");
                 let save_label = i18n::t("tools.panel.save");
                 let clear_label = i18n::t("tools.panel.clear");
@@ -654,26 +764,36 @@ impl ToolsPanel {
                     &result,
                     Ok(output) if output.text.as_deref().is_some_and(|text| !text.is_empty())
                 );
+                let button_font = if embedded { 12.0 } else { 13.0 };
+                let button_pad = if embedded { 24.0 } else { 32.0 };
                 let mut left_x_cursor = right_x;
                 if has_text {
-                    let copy_w = (painter.measure_text(&copy_label, 13.0, 600) + 32.0).max(82.0);
-                    let copy_rect = Rect::new(left_x_cursor, buttons_y, copy_w, BUTTON_H);
+                    let copy_w = (painter.measure_text(&copy_label, button_font, 600) + button_pad)
+                        .max(if embedded { 72.0 } else { 82.0 });
+                    let copy_rect = Rect::new(left_x_cursor, buttons_y, copy_w, button_h);
                     self.draw_button(painter, theme, COPY_ID, copy_rect, &copy_label, true)?;
                     left_x_cursor += copy_w + 8.0;
-                    let save_w = (painter.measure_text(&save_label, 13.0, 600) + 32.0).max(118.0);
-                    let save_rect = Rect::new(left_x_cursor, buttons_y, save_w, BUTTON_H);
+                    let save_w = (painter.measure_text(&save_label, button_font, 600) + button_pad)
+                        .max(if embedded { 104.0 } else { 118.0 });
+                    let save_rect = Rect::new(left_x_cursor, buttons_y, save_w, button_h);
                     self.draw_button(painter, theme, SAVE_ID, save_rect, &save_label, false)?;
                 }
-                let back_w = (painter.measure_text(&back_label, 13.0, 600) + 32.0).max(88.0);
-                let back_rect = Rect::new(right_x + right_w - back_w, buttons_y, back_w, BUTTON_H);
+                let back_w = (painter.measure_text(&back_label, button_font, 600) + button_pad)
+                    .max(if embedded { 74.0 } else { 88.0 });
+                let back_rect = Rect::new(right_x + right_w - back_w, buttons_y, back_w, button_h);
                 self.draw_button(painter, theme, BACK_ID, back_rect, &back_label, false)?;
-                let clear_w = (painter.measure_text(&clear_label, 13.0, 600) + 32.0).max(88.0);
+                let clear_w = (painter.measure_text(&clear_label, button_font, 600) + button_pad)
+                    .max(if embedded { 74.0 } else { 88.0 });
                 let clear_rect =
-                    Rect::new(back_rect.x - 8.0 - clear_w, buttons_y, clear_w, BUTTON_H);
+                    Rect::new(back_rect.x - 8.0 - clear_w, buttons_y, clear_w, button_h);
                 self.draw_button(painter, theme, CLEAR_ID, clear_rect, &clear_label, false)?;
             }
             RightView::Form => {
-                painter.rounded_rect(content_rect, 16.0, theme.card)?;
+                if embedded {
+                    widgets::glass_card(painter, theme, content_rect, card_radius, None)?;
+                } else {
+                    painter.rounded_rect(content_rect, 16.0, theme.card)?;
+                }
                 let inner = Rect::new(
                     content_rect.x + 10.0,
                     content_rect.y + 8.0,
@@ -690,27 +810,34 @@ impl ToolsPanel {
                     )?;
                 } else if let Some(form) = &mut self.form {
                     form.set_blink(true);
-                    form.draw(painter, theme, &descriptor, inner, &|key| i18n::t(key))?;
+                    form.draw(painter, &field_theme, &descriptor, inner, &|key| {
+                        i18n::t(key)
+                    })?;
                 }
                 let execute_label = i18n::t("tools.panel.execute");
                 let clear_label = i18n::t("tools.panel.clear");
                 let running = matches!(self.status, RunStatus::Running { .. });
-                let execute_w = (painter.measure_text(&execute_label, 13.0, 600) + 36.0).max(100.0);
-                let clear_w = (painter.measure_text(&clear_label, 13.0, 600) + 36.0).max(88.0);
+                let button_font = if embedded { 12.0 } else { 13.0 };
+                let button_pad = if embedded { 26.0 } else { 36.0 };
+                let execute_w = (painter.measure_text(&execute_label, button_font, 600)
+                    + button_pad)
+                    .max(if embedded { 84.0 } else { 100.0 });
+                let clear_w = (painter.measure_text(&clear_label, button_font, 600) + button_pad)
+                    .max(if embedded { 74.0 } else { 88.0 });
                 let execute_rect = Rect::new(
                     right_x + right_w - execute_w,
                     buttons_y,
                     execute_w,
-                    BUTTON_H,
+                    button_h,
                 );
                 let clear_rect =
-                    Rect::new(execute_rect.x - 8.0 - clear_w, buttons_y, clear_w, BUTTON_H);
+                    Rect::new(execute_rect.x - 8.0 - clear_w, buttons_y, clear_w, button_h);
                 if running {
                     painter.rounded_rect(execute_rect, 12.0, theme.track)?;
                     painter.text(
                         &execute_label,
                         execute_rect,
-                        TextStyle::new(13.0, 600, theme.muted, Align::Center),
+                        TextStyle::new(button_font, 600, theme.muted, Align::Center),
                     )?;
                 } else {
                     self.draw_button(
@@ -735,8 +862,13 @@ impl ToolsPanel {
         rect: Rect,
         fraction: Option<f32>,
         message: Option<&str>,
+        embedded: bool,
     ) -> Result<()> {
-        painter.rounded_rect(rect, 16.0, theme.card)?;
+        if embedded {
+            widgets::glass_card(painter, theme, rect, 14.0, None)?;
+        } else {
+            painter.rounded_rect(rect, 16.0, theme.card)?;
+        }
         let label = i18n::t("tools.panel.running");
         painter.text(
             &label,
@@ -770,8 +902,13 @@ impl ToolsPanel {
         theme: &Theme,
         rect: Rect,
         result: &std::result::Result<ToolOutput, String>,
+        embedded: bool,
     ) -> Result<()> {
-        painter.rounded_rect(rect, 16.0, theme.card)?;
+        if embedded {
+            widgets::glass_card(painter, theme, rect, 14.0, None)?;
+        } else {
+            painter.rounded_rect(rect, 16.0, theme.card)?;
+        }
         let is_error = result.is_err();
         let heading = i18n::t(if is_error {
             "tools.panel.error"
@@ -1076,7 +1213,7 @@ impl ToolsPanel {
         if list_rect.contains(x, y) && !self.filtered.is_empty() {
             let offset = y - list_rect.y + self.list.scroll;
             if offset >= 0.0 {
-                let index = (offset / ROW_H).floor() as usize;
+                let index = (offset / self.row_h).floor() as usize;
                 if index < self.filtered.len() {
                     let id = self.filtered[index];
                     if x >= list_rect.x + list_rect.w - 30.0 {
@@ -1196,7 +1333,7 @@ impl ToolsPanel {
         if self.list_rect.contains(px, py) {
             let before = self.list.scroll;
             self.list
-                .wheel(delta, ROW_H, self.filtered.len(), self.list_rect.h);
+                .wheel(delta, self.row_h, self.filtered.len(), self.list_rect.h);
             return (self.list.scroll - before).abs() > f32::EPSILON;
         }
         if self.form_area.contains(px, py)
