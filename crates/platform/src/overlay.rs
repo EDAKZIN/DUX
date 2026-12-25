@@ -5,6 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use windows::Foundation::Numerics::Vector2;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
@@ -23,11 +24,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IsWindow,
-    IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassExW,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, Result, w};
 
@@ -37,6 +39,10 @@ use crate::tray::{self, WM_APP_TRAY};
 
 const CLASS_NAME: PCWSTR = w!("DUX.Overlay");
 const WINDOW_TITLE: PCWSTR = w!("DUX");
+/// Aviso de la ventana overlay: hay eventos pendientes en algún panel flotante.
+pub const WM_APP_PANEL: u32 = WM_APP + 3;
+/// Aviso desde hilos de trabajo: hay tareas que revisar.
+pub const WM_APP_TASKS: u32 = WM_APP + 4;
 /// Margen entre el borde superior del área de trabajo y la ventana, en DIPs.
 const TOP_MARGIN: f32 = 8.0;
 
@@ -61,6 +67,33 @@ pub enum Event {
     TrayMenu,
     /// Explorer se reinició; hay que reañadir el icono de bandeja.
     TaskbarCreated,
+    /// Algún panel flotante tiene eventos pendientes (`Panel::drain_events`).
+    Panel,
+    /// Un hilo de trabajo avisa de cambios en las tareas.
+    Tasks,
+    /// Cambió la apariencia del sistema (tema claro/oscuro).
+    ThemeChanged,
+}
+
+/// Despierta la ventana overlay desde cualquier hilo.
+#[derive(Clone, Copy, Debug)]
+pub struct Waker(isize);
+
+// El identificador de ventana solo se usa con PostMessageW, segura entre hilos.
+unsafe impl Send for Waker {}
+
+impl Waker {
+    /// Pide al hilo de UI que revise las tareas (`Event::Tasks`).
+    pub fn wake_tasks(&self) {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(self.0 as *mut core::ffi::c_void)),
+                WM_APP_TASKS,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
 }
 
 /// Datos que el WNDPROC necesita; se apunta aquí desde `GWLP_USERDATA`.
@@ -88,7 +121,7 @@ pub struct Overlay {
     _visual: SpriteVisual,
     _brush: CompositionSurfaceBrush,
     surface: Surface,
-    device: Device,
+    device: Arc<Device>,
     state: Box<WindowState>,
     size_px: (u32, u32),
     size_dip: (f32, f32),
@@ -125,7 +158,8 @@ impl Overlay {
                 Some(instance.into()),
                 None,
             )?;
-            let overlay = match Self::attach(hwnd) {
+            let device = Arc::new(Device::new()?);
+            let overlay = match Self::attach(hwnd, device) {
                 Ok(overlay) => overlay,
                 Err(error) => {
                     let _ = DestroyWindow(hwnd);
@@ -137,9 +171,8 @@ impl Overlay {
         }
     }
 
-    unsafe fn attach(hwnd: HWND) -> Result<Self> {
+    unsafe fn attach(hwnd: HWND, device: Arc<Device>) -> Result<Self> {
         unsafe {
-            let device = Device::new()?;
             let compositor = device.compositor();
             let interop: ICompositorDesktopInterop = compositor.cast()?;
             let target = interop.CreateDesktopWindowTarget(hwnd, true)?;
@@ -196,6 +229,16 @@ impl Overlay {
 
     pub fn dwrite(&self) -> &IDWriteFactory {
         self.device.dwrite()
+    }
+
+    /// Dispositivo gráfico compartido para paneles y pintura.
+    pub fn device(&self) -> Arc<Device> {
+        Arc::clone(&self.device)
+    }
+
+    /// Permite despertar la ventana desde hilos de trabajo.
+    pub fn waker(&self) -> Waker {
+        Waker(self.state.hwnd.0 as isize)
     }
 
     /// Ajusta ventana y superficie al tamaño lógico (DIPs) y recentra arriba del monitor principal.
@@ -349,6 +392,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     let state = unsafe { &*state };
     if msg == WM_APP_FOREGROUND {
         state.push(Event::ForegroundChanged);
+        return LRESULT(0);
+    }
+    if msg == WM_APP_PANEL {
+        state.push(Event::Panel);
+        return LRESULT(0);
+    }
+    if msg == WM_APP_TASKS {
+        state.push(Event::Tasks);
+        return LRESULT(0);
+    }
+    if msg == WM_SETTINGCHANGE {
+        state.push(Event::ThemeChanged);
         return LRESULT(0);
     }
     if msg == WM_APP_TRAY {

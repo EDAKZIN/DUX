@@ -1,10 +1,13 @@
 //! Plataforma Windows: ventanas, composición, entrada, DPI y ciclo de vida de la interfaz.
 
+pub mod appearance;
 pub mod foreground;
 pub mod gfx;
 pub mod overlay;
 pub mod startup;
 pub mod tray;
+pub mod window;
 pub mod winver;
 
-pub use overlay::{Event, Overlay};
+pub use overlay::{Event, Overlay, Waker};
+pub use window::{Panel, PanelEvent};

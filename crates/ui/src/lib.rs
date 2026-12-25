@@ -3,6 +3,7 @@
 pub mod painter;
 pub mod pill;
 pub mod theme;
+pub mod widgets;
 
 pub use painter::{Align, HitMap, Painter, Rect, Region, TextStyle};
 pub use theme::{Rgba, Theme};
@@ -10,7 +11,7 @@ pub use theme::{Rgba, Theme};
 use dux_platform::gfx::Surface;
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
-use windows::core::Result;
+pub use windows::core::{Error, Result};
 
 /// Dibuja sobre la superficie de la plataforma en DIPs y devuelve las regiones registradas.
 pub fn paint<F>(surface: &Surface, dwrite: &IDWriteFactory, scale: f32, draw: F) -> Result<HitMap>
