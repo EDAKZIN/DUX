@@ -101,13 +101,16 @@ enum PerfSection {
 }
 
 /// Decide si la isla abierta debe colapsarse al pasar el primer plano a otra app.
+/// `foreground_changed` distingue un cambio real de primer plano de la app que ya
+/// estaba delante al abrir la isla (en ese caso no hay que colapsar).
 fn should_auto_collapse(
     expanded: bool,
     typing: bool,
     owns_focus: bool,
     foreground_is_ours: bool,
+    foreground_changed: bool,
 ) -> bool {
-    expanded && !typing && !owns_focus && !foreground_is_ours
+    expanded && !typing && !owns_focus && !foreground_is_ours && foreground_changed
 }
 
 /// Progreso 0..=1 de la animacion del titulo con ease-out cubico.
@@ -509,6 +512,8 @@ struct App {
     perf_section: PerfSection,
     title_anim: f32,
     title_anim_start: Option<Instant>,
+    /// Ventana en primer plano al abrir la isla; colapsar solo si cambia a otra ajena.
+    fg_at_expand: isize,
     blink_on: bool,
     blink_armed: bool,
     module_timer: Option<u32>,
@@ -563,6 +568,7 @@ impl App {
             perf_section: PerfSection::Overview,
             title_anim: 1.0,
             title_anim_start: None,
+            fg_at_expand: 0,
             blink_on: true,
             blink_armed: false,
             module_timer: None,
@@ -921,11 +927,13 @@ impl App {
 
     /// Colapsa la isla si el primer plano paso a otra app y no se esta escribiendo.
     fn auto_collapse_if_needed(&mut self, overlay: &mut Overlay) -> AnyResult<bool> {
+        let current = foreground::foreground_window();
         if !should_auto_collapse(
             self.expanded,
             self.active_is_typing(),
             overlay.owns_focus(),
             foreground::foreground_is_ours(),
+            current != self.fg_at_expand,
         ) {
             return Ok(false);
         }
@@ -942,6 +950,7 @@ impl App {
         }
         self.expanded = true;
         self.hover_tab = None;
+        self.fg_at_expand = foreground::foreground_window();
         self.shape = Shape::for_tab(self.active);
         self.render(overlay)?;
         self.sync_island_focus(overlay);
@@ -2690,16 +2699,18 @@ mod tests {
 
     #[test]
     fn auto_colapso_solo_con_otra_app_y_sin_escritura() {
-        // isla abierta, sin escribir, sin foco y con otra app delante.
-        assert!(should_auto_collapse(true, false, false, false));
+        // isla abierta, sin escribir, sin foco y el primer plano paso a otra app.
+        assert!(should_auto_collapse(true, false, false, false, true));
+        // la misma app que ya estaba delante al abrir la isla no la colapsa.
+        assert!(!should_auto_collapse(true, false, false, false, false));
         // colapsada no hace nada.
-        assert!(!should_auto_collapse(false, false, false, false));
+        assert!(!should_auto_collapse(false, false, false, false, true));
         // escribiendo no se colapsa.
-        assert!(!should_auto_collapse(true, true, false, false));
+        assert!(!should_auto_collapse(true, true, false, false, true));
         // el overlay conserva el foco (teclado).
-        assert!(!should_auto_collapse(true, false, true, false));
+        assert!(!should_auto_collapse(true, false, true, false, true));
         // el primer plano es una ventana nuestra (Ajustes u otra).
-        assert!(!should_auto_collapse(true, false, false, true));
+        assert!(!should_auto_collapse(true, false, false, true, true));
     }
 
     #[test]

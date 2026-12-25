@@ -126,6 +126,11 @@ pub fn is_visible_window(hwnd: HWND) -> bool {
 }
 
 /// `true` si la ventana en primer plano pertenece a DUX o no hay ninguna.
+/// Ventana en primer plano (0 si no hay). Sirve para detectar cambios de primer plano.
+pub fn foreground_window() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
 pub fn foreground_is_ours() -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
