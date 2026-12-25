@@ -50,6 +50,14 @@ pub struct IslandConfig {
     /// Acompaña a la hora con la fecha corta en la pill cerrada.
     pub show_date: bool,
     pub hide_in_fullscreen: bool,
+    /// Un clic en la muesca (ventana maximizada o pantalla completa) abre la isla.
+    #[serde(default = "default_true")]
+    pub expand_from_notch: bool,
+}
+
+/// Valor por defecto de las opciones que nacen activas.
+fn default_true() -> bool {
+    true
 }
 
 impl Default for IslandConfig {
@@ -58,6 +66,7 @@ impl Default for IslandConfig {
             show_clock: true,
             show_date: true,
             hide_in_fullscreen: true,
+            expand_from_notch: true,
         }
     }
 }
@@ -185,6 +194,7 @@ pub fn save(path: &Path, config: &AppConfig) -> Result<(), ConfigError> {
          # general.clock_format: \"24h\" o \"12h\".\n\
          # island.show_date: mostrar la fecha junto a la hora en la isla.\n\
          # island.hide_in_fullscreen: en pantalla completa, dejar la isla como una muesca en el borde superior.\n\
+         # island.expand_from_notch: un clic en la muesca abre la isla.\n\
          # screentime.enabled: registrar el tiempo de uso por aplicación.\n\n{body}"
     );
     if let Some(parent) = path.parent() {
@@ -282,8 +292,36 @@ mod tests {
         assert_eq!(config.general.clock_format, ClockFormat::H24);
         assert!(config.island.hide_in_fullscreen);
         assert!(config.island.show_date);
+        assert!(config.island.expand_from_notch);
         assert!(config.screentime.enabled);
         assert_eq!(config.downloads.concurrency, 2);
+    }
+
+    #[test]
+    fn muesca_clicable_se_lee_guarda_y_por_defecto_es_activa() {
+        let path = temp_file("muesca");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Sin la clave se usa el valor por defecto (activo).
+        fs::write(&path, "[island]\nshow_date = true\n").unwrap();
+        assert!(load(&path).unwrap().island.expand_from_notch);
+
+        fs::write(&path, "[island]\nexpand_from_notch = false\n").unwrap();
+        let disabled = load(&path).unwrap();
+        assert!(!disabled.island.expand_from_notch);
+        // El resto de la sección conserva sus valores por defecto.
+        assert!(disabled.island.show_clock);
+        assert!(disabled.island.hide_in_fullscreen);
+
+        fs::write(&path, "[island]\nexpand_from_notch = true\n").unwrap();
+        assert!(load(&path).unwrap().island.expand_from_notch);
+
+        let mut store = ConfigStore::open(&path);
+        store.set(disabled.clone()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("island.expand_from_notch"));
+        assert!(text.contains("[island]"));
+        assert!(text.contains("expand_from_notch = false"));
+        assert_eq!(load(&path).unwrap(), disabled);
     }
 
     #[test]

@@ -218,7 +218,6 @@ impl Shape {
         height: 10.0,
         radius: 6.0,
     };
-
     /// Tamaño de la isla para la pestaña: ancho y alto de la tabla, radio 28,
     /// con mínimo 460×278.
     pub fn for_tab(tab: TabId) -> Self {
@@ -319,6 +318,9 @@ pub struct View<'a> {
     pub toast: Option<&'a str>,
     /// Fase 0..=1 para las barras indeterminadas.
     pub phase: f32,
+    /// Fracción suavizada 0..=1 de la primera tarea para la barra cerrada; `None`
+    /// usa la fracción cruda de la tarea (indeterminada si tampoco la tiene).
+    pub bar_progress: Option<f32>,
     pub texts: Texts<'a>,
 }
 
@@ -688,6 +690,11 @@ fn bottom_bar_rect(shape: Shape, thickness: f32) -> Rect {
     )
 }
 
+/// Fracción de la barra inferior: la suavizada por la app si la hay; si no, la cruda.
+fn bar_fraction(view: &View<'_>, task: &TaskItem) -> Option<f32> {
+    view.bar_progress.or(task.fraction)
+}
+
 /// Barra de progreso translúcida de la pill: rellena o deslizante sin fracción.
 fn bar(
     painter: &mut Painter<'_>,
@@ -792,7 +799,7 @@ fn draw_collapsed(
             painter,
             theme,
             bottom_bar_rect(shape, 2.0),
-            task.fraction,
+            bar_fraction(view, task),
             view.phase,
             accent,
         )?;
@@ -841,7 +848,7 @@ fn draw_notch(
             painter,
             theme,
             bottom_bar_rect(shape, 2.0),
-            task.fraction,
+            bar_fraction(view, task),
             view.phase,
             theme.load,
         )?;
@@ -927,7 +934,7 @@ fn draw_slim(
             painter,
             theme,
             bottom_bar_rect(shape, 2.0),
-            task.fraction,
+            bar_fraction(view, task),
             view.phase,
             accent,
         )?;
@@ -1444,5 +1451,44 @@ mod tests {
         assert!(!is_slim(Shape::COLLAPSED));
         assert!(!is_slim(Shape::EXPANDED));
         assert!(!is_slim(Shape::for_tab(TabId::Home)));
+    }
+
+    #[test]
+    fn la_barra_cerrada_usa_el_progreso_suavizado_si_lo_hay() {
+        let task = TaskItem {
+            id: 7,
+            title: "Tarea".into(),
+            fraction: Some(0.2),
+            message: None,
+        };
+        let texts = Texts {
+            home: "Inicio",
+            tasks: "Tareas",
+            no_tasks: "Sin tareas",
+            empty_hint: "Nada",
+            view_tasks: "Ver tareas",
+            cancel_all: "Cancelar todas",
+            active_tasks: "1 tarea activa",
+        };
+        let mut view = View {
+            clock: "12:00",
+            date: "",
+            tab: Tab::Home,
+            tasks: std::slice::from_ref(&task),
+            toast: None,
+            phase: 0.0,
+            bar_progress: Some(0.55),
+            texts,
+        };
+        assert_eq!(bar_fraction(&view, &task), Some(0.55));
+        view.bar_progress = None;
+        assert_eq!(bar_fraction(&view, &task), Some(0.2));
+        let unknown = TaskItem {
+            id: 8,
+            title: "Sin avance".into(),
+            fraction: None,
+            message: None,
+        };
+        assert_eq!(bar_fraction(&view, &unknown), None);
     }
 }

@@ -3,6 +3,7 @@
 pub mod appearance;
 pub mod clipboard;
 pub mod dialog;
+pub mod drop;
 pub mod foreground;
 pub mod gfx;
 pub mod hud;

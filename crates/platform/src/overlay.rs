@@ -5,7 +5,7 @@
 //! Los clics no activan la ventana (`MA_NOACTIVATE`); el foco de teclado se
 //! toma bajo demanda con `take_focus` y se devuelve con `give_back`.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{IDropTarget, OleInitialize, OleUninitialize, RevokeDragDrop};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
@@ -27,7 +28,6 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_SHIFT,
 };
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWL_EXSTYLE, GWLP_USERDATA, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
@@ -35,14 +35,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, Result, w};
 
+use crate::drop::{self, DropSink, EventQueue};
 use crate::foreground::{self, WM_APP_FOREGROUND};
 use crate::gfx::{Device, Surface};
 use crate::tray::{self, WM_APP_TRAY};
@@ -95,6 +96,12 @@ pub enum Event {
     ThemeChanged,
     /// El usuario soltó archivos sobre la ventana; rutas en orden de arrastre.
     DropFiles(Vec<String>),
+    /// Un arrastre de archivos acaba de entrar en la ventana (OLE `IDropTarget`).
+    DragEnter,
+    /// El arrastre sigue dentro de la ventana; posición en DIPs relativos a ella.
+    DragOver { x: f32, y: f32 },
+    /// El arrastre salió de la ventana o se canceló.
+    DragLeave,
 }
 
 /// Despierta la ventana overlay desde cualquier hilo.
@@ -139,31 +146,11 @@ fn char_from_wparam(code: u32) -> Option<char> {
     }
 }
 
-/// Lee las rutas de un `HDROP` (lista terminada en doble nulo, UTF-16) sin liberarlo.
-unsafe fn dropped_paths(hdrop: HDROP) -> Vec<String> {
-    // Con 0xFFFFFFFF devuelve el número de archivos, sin tocar el búfer.
-    let count = unsafe { DragQueryFileW(hdrop, 0xFFFF_FFFF, None) };
-    let mut paths = Vec::with_capacity(count as usize);
-    for index in 0..count {
-        let len = unsafe { DragQueryFileW(hdrop, index, None) };
-        if len == 0 {
-            continue;
-        }
-        let mut buffer = vec![0u16; len as usize + 1];
-        // Con tamaño de búfer, DragQueryFileW copia la ruta y devuelve su longitud.
-        let written = unsafe { DragQueryFileW(hdrop, index, Some(&mut buffer)) };
-        if written > 0 {
-            buffer.truncate(written as usize);
-            paths.push(String::from_utf16_lossy(&buffer));
-        }
-    }
-    paths
-}
-
 /// Datos que el WNDPROC necesita; se apunta aquí desde `GWLP_USERDATA`.
 struct WindowState {
     hwnd: HWND,
-    events: RefCell<VecDeque<Event>>,
+    /// Cola compartida con el destino OLE (`DropSink`).
+    events: EventQueue,
     scale: Cell<f32>,
     /// Ventana que tenía el foco antes de `take_focus` (0 si no hay).
     prev: Cell<isize>,
@@ -171,11 +158,17 @@ struct WindowState {
 
 impl WindowState {
     fn push(&self, event: Event) {
-        self.events.borrow_mut().push_back(event);
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push_back(event);
     }
 
     fn take(&self) -> Option<Event> {
-        self.events.borrow_mut().pop_front()
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
     }
 }
 
@@ -193,6 +186,10 @@ pub struct Overlay {
     size_dip: (f32, f32),
     /// Separación superior respecto al área de trabajo del monitor primario, en DIPs.
     top_margin: f32,
+    /// Referencia viva del destino OLE registrado con `RegisterDragDrop`.
+    drop_target: Option<IDropTarget>,
+    /// `OleInitialize` se llamó con éxito en el hilo de UI y toca `OleUninitialize`.
+    ole_initialized: bool,
 }
 
 impl Overlay {
@@ -212,6 +209,8 @@ impl Overlay {
             // Un segundo registro de la misma clase falla con ERROR_CLASS_ALREADY_EXISTS; es inocuo.
             RegisterClassExW(&class);
 
+            // OLE en el hilo de UI para registrar el destino de arrastrar y soltar.
+            let ole_initialized = OleInitialize(None).is_ok();
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
                 CLASS_NAME,
@@ -226,12 +225,13 @@ impl Overlay {
                 Some(instance.into()),
                 None,
             )?;
-            // Acepta archivos arrastrados desde Explorer aunque la ventana no se active.
-            DragAcceptFiles(hwnd, true);
             let device = Arc::new(Device::new()?);
-            let overlay = match Self::attach(hwnd, device) {
+            let overlay = match Self::attach(hwnd, device, ole_initialized) {
                 Ok(overlay) => overlay,
                 Err(error) => {
+                    if ole_initialized {
+                        OleUninitialize();
+                    }
                     let _ = DestroyWindow(hwnd);
                     return Err(error);
                 }
@@ -241,7 +241,7 @@ impl Overlay {
         }
     }
 
-    unsafe fn attach(hwnd: HWND, device: Arc<Device>) -> Result<Self> {
+    unsafe fn attach(hwnd: HWND, device: Arc<Device>, ole_initialized: bool) -> Result<Self> {
         unsafe {
             let compositor = device.compositor();
             let interop: ICompositorDesktopInterop = compositor.cast()?;
@@ -263,13 +263,15 @@ impl Overlay {
 
             let dpi = GetDpiForWindow(hwnd);
             let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+            let events: EventQueue = Arc::new(std::sync::Mutex::new(VecDeque::new()));
             let state = Box::new(WindowState {
                 hwnd,
-                events: RefCell::new(VecDeque::new()),
+                events: Arc::clone(&events),
                 scale: Cell::new(scale),
                 prev: Cell::new(0),
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*state as *const WindowState as isize);
+            let drop_target = drop::register(hwnd, DropSink::new(events), ole_initialized);
 
             Ok(Self {
                 _target: target,
@@ -282,6 +284,8 @@ impl Overlay {
                 size_px: (1, 1),
                 size_dip: (0.0, 0.0),
                 top_margin: TOP_MARGIN,
+                drop_target,
+                ole_initialized,
             })
         }
     }
@@ -502,11 +506,21 @@ impl Overlay {
         unsafe { IsWindowVisible(self.state.hwnd).as_bool() }
     }
 
-    /// Cierra la ventana y termina el bucle de mensajes.
+    /// Deja de recibir arrastres OLE y cierra la ventana terminando el bucle de mensajes.
     pub fn close(&mut self) {
         if self.alive() {
+            self.unregister_drop();
             unsafe {
                 let _ = DestroyWindow(self.state.hwnd);
+            }
+        }
+    }
+
+    /// Quita el destino OLE de la ventana antes de destruirla.
+    fn unregister_drop(&mut self) {
+        if self.drop_target.take().is_some() {
+            unsafe {
+                let _ = RevokeDragDrop(self.state.hwnd);
             }
         }
     }
@@ -550,11 +564,19 @@ impl Overlay {
 impl Drop for Overlay {
     fn drop(&mut self) {
         if self.alive() {
+            self.unregister_drop();
             unsafe {
                 let _ = DestroyWindow(self.state.hwnd);
             }
         }
+        self.drop_target = None;
         foreground::stop();
+        if self.ole_initialized {
+            self.ole_initialized = false;
+            unsafe {
+                OleUninitialize();
+            }
+        }
     }
 }
 
@@ -611,17 +633,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_RBUTTONUP => {
             state.push(Event::ContextMenu);
-            LRESULT(0)
-        }
-        WM_DROPFILES => {
-            let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
-            let paths = unsafe { dropped_paths(hdrop) };
-            unsafe {
-                DragFinish(hdrop);
-            }
-            if !paths.is_empty() {
-                state.push(Event::DropFiles(paths));
-            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {

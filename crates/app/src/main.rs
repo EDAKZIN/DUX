@@ -71,8 +71,13 @@ const TIMER_BLINK: usize = 11;
 const TIMER_REMIND: usize = 12;
 /// Vigila clics fuera de la isla abierta para colapsarla.
 const TIMER_OUTSIDE: usize = 13;
+/// Suaviza la barra de progreso de la isla cerrada mientras hay tareas activas.
+const TIMER_PROGRESS: usize = 15;
 /// Cadencia de la vigilancia de clics fuera de la isla.
 const OUTSIDE_POLL_MS: u32 = 80;
+/// Cadencia de la barra suavizada y constante de tiempo de la interpolacion.
+const PROGRESS_TICK_MS: u32 = 33;
+const PROGRESS_TAU_MS: f32 = 90.0;
 const SMOKE_MS: u32 = 1000;
 /// Cadencia de la revisión de recordatorios de Calendario.
 const REMIND_POLL_MS: u32 = 30_000;
@@ -121,6 +126,151 @@ enum PerfSection {
     Processes,
 }
 
+/// Margen superior de destino al expandir: normal desde la pill.
+fn expand_margin() -> f32 {
+    TOP_MARGIN_DIP
+}
+
+/// Margen con el que se abre la isla al entrar un arrastre: desde la muesca (y=0..10)
+/// se abre pegada al borde superior para que el puntero siga dentro de la ventana
+/// mientras crece; desde la pill conserva el margen normal.
+fn drag_open_margin(presence: Presence) -> f32 {
+    if presence == Presence::Notch {
+        0.0
+    } else {
+        TOP_MARGIN_DIP
+    }
+}
+
+/// `true` si un clic en la isla cerrada debe expandirla: la pill compacta siempre y
+/// la muesca solo con `expand_from_notch`. Oculta o ya abierta, nunca.
+fn can_expand(presence: Presence, expanded: bool, expand_from_notch: bool) -> bool {
+    if expanded {
+        return false;
+    }
+    match presence {
+        Presence::Compact => true,
+        Presence::Notch => expand_from_notch,
+        Presence::Hidden => false,
+    }
+}
+
+/// Una isla abierta se cierra si la presencia confirmada cambia a otra que no es la
+/// pill compacta (ocultar o entrar en muesca). Si ya estaba abierta desde la muesca,
+/// la presencia no cambia y sigue abierta hasta que el usuario la cierre.
+fn closes_expanded_on_presence(expanded: bool, current: Presence, next: Presence) -> bool {
+    expanded && next != current && next != Presence::Compact
+}
+
+/// Progreso suavizado: persigue `target` con interpolacion exponencial de constante
+/// `PROGRESS_TAU_MS`, de modo que la barra no da tirones entre eventos de avance.
+/// Nunca se pasa del objetivo y tolera valores no finitos o fuera de 0..=1.
+fn smooth_progress(current: f32, target: f32, dt_ms: f32) -> f32 {
+    let target = if target.is_finite() {
+        target.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let current = if current.is_finite() {
+        current.clamp(0.0, 1.0)
+    } else {
+        target
+    };
+    if !dt_ms.is_finite() || dt_ms <= 0.0 {
+        return current;
+    }
+    let alpha = 1.0 - (-dt_ms / PROGRESS_TAU_MS).exp();
+    (current + (target - current) * alpha).clamp(0.0, 1.0)
+}
+
+/// Efecto que la app aplica a una transicion de la recepcion de archivos.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropAction {
+    None,
+    /// El arrastre entra con la isla cerrada: abrirla como un clic, en la pestana activa.
+    Open,
+    /// El arrastre sale de una isla que abrimos nosotros: colapsarla a su forma de reposo.
+    Close,
+    /// El usuario suelta archivos: entregarlos en Herramientas (abriendo o cambiando
+    /// de pestana si hace falta); nunca cierra la isla.
+    Deliver,
+}
+
+/// Maquina pura de recepcion de archivos por arrastre sobre la isla. No hay tarjeta ni
+/// vista previa: arrastrar sobre la isla cerrada la abre como un clic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DropMachine {
+    /// Hay un arrastre aceptado encima de la isla.
+    hovering: bool,
+    /// La isla estaba cerrada al entrar el arrastre y la abrimos nosotros.
+    opened_by_drag: bool,
+    /// El arrastre empezo con la isla oculta: se ignora hasta que salga o suelte.
+    ignored: bool,
+}
+
+impl DropMachine {
+    const fn new() -> Self {
+        Self {
+            hovering: false,
+            opened_by_drag: false,
+            ignored: false,
+        }
+    }
+
+    /// El arrastre entra en la ventana. Cerrada (pill o muesca) la abre como un clic;
+    /// abierta se queda tal cual; oculta se ignora. Una entrada repetida no hace nada.
+    fn on_enter(&mut self, presence: Presence, expanded: bool) -> DropAction {
+        if self.hovering || self.ignored {
+            return DropAction::None;
+        }
+        if presence == Presence::Hidden {
+            self.ignored = true;
+            return DropAction::None;
+        }
+        self.hovering = true;
+        self.opened_by_drag = !expanded;
+        if expanded {
+            DropAction::None
+        } else {
+            DropAction::Open
+        }
+    }
+
+    /// El arrastre sale de la ventana (o se cancela): solo cierra si la abrimos nosotros.
+    fn on_leave(&mut self) -> DropAction {
+        if self.ignored {
+            self.ignored = false;
+            return DropAction::None;
+        }
+        if !self.hovering {
+            return DropAction::None;
+        }
+        self.hovering = false;
+        if std::mem::take(&mut self.opened_by_drag) {
+            DropAction::Close
+        } else {
+            DropAction::None
+        }
+    }
+
+    /// El usuario suelta los archivos: se entregan en Herramientas y la isla queda abierta.
+    /// Una suelta sin entrada previa tambien entrega (la app abre la isla si estaba cerrada).
+    fn on_drop(&mut self) -> DropAction {
+        if self.ignored {
+            self.ignored = false;
+            return DropAction::None;
+        }
+        self.hovering = false;
+        self.opened_by_drag = false;
+        DropAction::Deliver
+    }
+
+    /// Cancela el estado de arrastre (colapso manual, ocultar o cierre de la app).
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+}
+
 /// Colapsar la isla abierta cuando empieza una pulsacion (flanco de bajada) fuera de ella.
 fn should_collapse_on_click(expanded: bool, was_down: bool, down: bool, inside: bool) -> bool {
     expanded && !was_down && down && !inside
@@ -153,6 +303,20 @@ fn ease_out_cubic(t: f32) -> f32 {
 /// Interpolacion lineal entre dos valores con progreso 0..=1.
 fn lerp_f32(from: f32, to: f32, t: f32) -> f32 {
     from + (to - from) * t.clamp(0.0, 1.0)
+}
+
+/// Desplazamiento con el que se dibuja el contenido destino durante el morph: se ubica
+/// a su tamano final pero con el centro horizontal en el de la ventana actual y pegado
+/// a su borde superior. Asi el ancho se recorta o revela por ambos lados y el alto se
+/// revela de arriba hacia abajo al abrir y se recoge de abajo hacia arriba al cerrar,
+/// sin que el contenido parezca entrar o salir de un costado.
+fn morph_offset(current_width: f32, to_width: f32) -> (f32, f32) {
+    let dx = if current_width.is_finite() && to_width.is_finite() {
+        (current_width - to_width) / 2.0
+    } else {
+        0.0
+    };
+    (dx, 0.0)
 }
 
 /// Forma en reposo (isla cerrada) según la presencia.
@@ -624,6 +788,15 @@ struct App {
     left_was_down: bool,
     /// Si `TIMER_OUTSIDE` esta armado.
     outside_armed: bool,
+    /// Recepcion de archivos por arrastre: si la abrimos nosotros y estado a ignorar.
+    drop: DropMachine,
+    /// Progreso suavizado 0..=1 de la primera tarea para la barra de la isla cerrada.
+    bar_progress: f32,
+    /// Id de la tarea cuya barra se esta suavizando.
+    bar_task: Option<u64>,
+    /// Si `TIMER_PROGRESS` esta armado.
+    progress_armed: bool,
+    progress_last: Instant,
     started: bool,
     smoke: bool,
 }
@@ -684,6 +857,11 @@ impl App {
             reminded: HashSet::new(),
             left_was_down: false,
             outside_armed: false,
+            drop: DropMachine::new(),
+            bar_progress: 0.0,
+            bar_task: None,
+            progress_armed: false,
+            progress_last: Instant::now(),
             started: false,
             smoke,
         };
@@ -866,6 +1044,10 @@ impl App {
                 self.outside_armed = false;
                 self.poll_outside_click(overlay)?;
             }
+            Event::Timer(TIMER_PROGRESS) => self.tick_progress(overlay)?,
+            Event::DragEnter => self.drag_enter(overlay)?,
+            Event::DragOver { .. } => {}
+            Event::DragLeave => self.drag_leave(overlay)?,
             Event::DropFiles(paths) => self.drop_files(overlay, paths)?,
             Event::Timer(TIMER_MODULE) => {
                 let ticked = self.tick_active_module();
@@ -1089,21 +1271,34 @@ impl App {
         }
         self.expanded = false;
         self.hover_tab = None;
+        self.drop.reset();
         let shape = rest_shape(self.presence);
         let margin = target_margin(self.presence);
         self.animate_to(overlay, shape, margin)?;
         Ok(true)
     }
 
+    /// Abre la isla en la pestana activa: desde la pill compacta o, si el ajuste lo
+    /// permite, desde la muesca. Mientras esta abierta la presencia no cambia.
     fn expand(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
-        if self.presence != Presence::Compact || self.expanded {
+        let expand_from_notch = self.config.current().island.expand_from_notch;
+        if !can_expand(self.presence, self.expanded, expand_from_notch) {
+            return Ok(());
+        }
+        self.open_island(overlay, expand_margin())
+    }
+
+    /// Abre la isla en la pestana activa con el morph de apertura hasta `margin`, sin
+    /// consultar el ajuste de la muesca: lo usan el clic (ya filtrado) y el arrastre.
+    fn open_island(&mut self, overlay: &mut Overlay, margin: f32) -> AnyResult<()> {
+        if self.expanded || self.presence == Presence::Hidden {
             return Ok(());
         }
         self.expanded = true;
         self.hover_tab = None;
         self.fg_at_expand = foreground::foreground_window();
         self.left_was_down = input::left_button_down();
-        self.animate_to(overlay, Shape::for_tab(self.active), TOP_MARGIN_DIP)?;
+        self.animate_to(overlay, Shape::for_tab(self.active), margin)?;
         self.sync_island_focus(overlay);
         Ok(())
     }
@@ -1118,6 +1313,7 @@ impl App {
             overlay.give_back();
         }
         // Al colapsar se reevalua la presencia con el historial limpio.
+        self.drop.reset();
         overlay.set_timer(TIMER_FOREGROUND, FOREGROUND_SETTLE_MS);
         let shape = rest_shape(self.presence);
         let margin = target_margin(self.presence);
@@ -1153,10 +1349,12 @@ impl App {
         self.pointer = Some((x, y));
         let hit = self.hits.hit_region(x, y);
         if !self.expanded {
-            // Solo la pill compacta expande; la muesca no registra regiones.
-            if self.presence == Presence::Compact
-                && let Some(region) = hit
-                && region.id == pill::TOGGLE
+            // La pill compacta expande por su region TOGGLE; la muesca no registra
+            // regiones, asi que todo su rectangulo (84x10) vale si el ajuste lo permite.
+            let expand_from_notch = self.config.current().island.expand_from_notch;
+            if can_expand(self.presence, self.expanded, expand_from_notch)
+                && (self.presence == Presence::Notch
+                    || hit.is_some_and(|region| region.id == pill::TOGGLE))
             {
                 self.expand(overlay)?;
             }
@@ -1403,9 +1601,11 @@ impl App {
         Ok(())
     }
 
-    /// Arma o quita el pulso de 250 ms según haya tareas activas o un aviso visible.
-    fn sync_pulse(&mut self, overlay: &Overlay) {
-        let need = !self.tasks.active().is_empty() || self.toast.is_some();
+    /// Arma o quita el pulso lento (250 ms): avisos visibles para caducarlos y, con la
+    /// isla abierta, tareas activas para animar sus barras. Con la isla cerrada la barra
+    /// la anima `TIMER_PROGRESS` a 33 ms, así que aquí no hace falta.
+    fn sync_pulse(&mut self, overlay: &Overlay, has_tasks: bool) {
+        let need = self.toast.is_some() || (self.expanded && has_tasks);
         if need != self.pulse_on {
             self.pulse_on = need;
             if need {
@@ -1416,9 +1616,10 @@ impl App {
         }
     }
 
-    /// Arma o desarma la vigilancia de clics fuera mientras la isla compacta está abierta.
+    /// Arma o desarma la vigilancia de clics fuera mientras la isla está abierta
+    /// (también si se abrió desde la muesca, con una ventana maximizada delante).
     fn sync_outside_timer(&mut self, overlay: &Overlay) {
-        let need = self.expanded && self.presence == Presence::Compact;
+        let need = self.expanded && self.presence != Presence::Hidden;
         if need == self.outside_armed {
             return;
         }
@@ -1445,20 +1646,70 @@ impl App {
             self.collapse(overlay)?;
         }
         self.left_was_down = down;
-        if self.expanded && self.presence == Presence::Compact {
+        if self.expanded && self.presence != Presence::Hidden {
             overlay.set_timer(TIMER_OUTSIDE, OUTSIDE_POLL_MS);
             self.outside_armed = true;
         }
         Ok(())
     }
 
+    /// Arma el suavizado de la barra solo si hay tareas y la isla está cerrada y visible.
+    /// Al dejar de hacer falta (isla abierta, oculta o sin tareas) lo desarma.
+    fn sync_progress_timer(&mut self, overlay: &Overlay, has_tasks: bool) {
+        let need = has_tasks && !self.expanded && self.presence != Presence::Hidden;
+        if need == self.progress_armed {
+            return;
+        }
+        self.progress_armed = need;
+        if need {
+            self.progress_last = Instant::now();
+            overlay.set_timer(TIMER_PROGRESS, PROGRESS_TICK_MS);
+        } else {
+            overlay.clear_timer(TIMER_PROGRESS);
+        }
+    }
+
+    /// Avance de la barra: persigue la fracción de la primera tarea activa.
+    fn update_bar_progress(&mut self, dt_ms: f32) {
+        let items = task_items(&self.tasks);
+        let front = items.first();
+        let front_id = front.map(|task| task.id);
+        let target = front.and_then(|task| task.fraction);
+        if front_id != self.bar_task {
+            // Otra tarea al frente: la barra arranca en su avance actual, sin saltos.
+            self.bar_task = front_id;
+            self.bar_progress = target
+                .filter(|value| value.is_finite())
+                .map(|value| value.clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+        } else if let Some(target) = target {
+            self.bar_progress = smooth_progress(self.bar_progress, target, dt_ms);
+        }
+    }
+
+    /// Tick de 33 ms de la barra suavizada de la isla cerrada.
+    fn tick_progress(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
+        if !self.progress_armed {
+            overlay.clear_timer(TIMER_PROGRESS);
+            return Ok(());
+        }
+        let dt = self.progress_last.elapsed().as_millis() as f32;
+        self.progress_last = Instant::now();
+        self.update_bar_progress(dt);
+        self.render(overlay)
+    }
+
     fn render(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
-        self.sync_pulse(overlay);
+        let items = task_items(&self.tasks);
+        let has_tasks = !items.is_empty();
+        self.sync_pulse(overlay, has_tasks);
         self.sync_outside_timer(overlay);
+        self.sync_progress_timer(overlay, has_tasks);
         // En pantalla completa exclusiva no se dibuja ni se muestra la ventana.
         if self.presence == Presence::Hidden {
             self.morph = None;
             overlay.clear_timer(TIMER_ANIM);
+            self.drop.reset();
             self.hits = HitMap::default();
             self.arm_module_timer(overlay);
             // La superposicion de Rendimiento es una ventana aparte: sigue visible aunque la isla se oculte.
@@ -1498,7 +1749,6 @@ impl App {
         } else {
             String::new()
         };
-        let items = task_items(&self.tasks);
         let home = i18n::t("island.tabs.home");
         let tasks_tab = i18n::t("island.tasks.title");
         let no_tasks = i18n::t("island.tasks.empty");
@@ -1520,6 +1770,11 @@ impl App {
             active_tasks: &active_tasks,
         };
         let toast_text = self.toast.as_ref().map(|toast| toast.text.clone());
+        // La barra cerrada usa el progreso suavizado solo si la tarea es determinada;
+        // si es indeterminada se deja `None` para que la barra deslice con `phase`.
+        let bar_progress = items
+            .first()
+            .and_then(|task| task.fraction.map(|_| self.bar_progress));
         let home_view = View {
             clock: &clock,
             date: &date,
@@ -1527,6 +1782,7 @@ impl App {
             tasks: &items,
             toast: toast_text.as_deref(),
             phase: phase_now(),
+            bar_progress,
             texts,
         };
         let running_view = View {
@@ -1539,6 +1795,12 @@ impl App {
         // Durante el morph se dibuja al tamaño destino y la ventana (interpolada) recorta:
         // el contenido no se recoloca en cada fotograma.
         let shape = self.morph.as_ref().map(|m| m.to).unwrap_or(self.shape);
+        // Con morph activo el contenido destino se centra en la ventana actual y se
+        // ancla arriba; el desplazamiento es 0 el resto del tiempo.
+        let morph_shift = self
+            .morph
+            .as_ref()
+            .map(|m| morph_offset(self.shape.width, m.to.width));
         let content = pill_content(self.presence, expanded);
         let hover = if expanded { self.hover_tab } else { None };
         let title_text = tab_title(active);
@@ -1563,61 +1825,76 @@ impl App {
             overlay.dwrite(),
             overlay.scale(),
             |painter| {
-                if !expanded {
-                    return pill::draw(painter, &theme, shape, content, &home_view);
-                }
-                let shell = ShellView {
-                    active,
-                    hover,
-                    title: &title_text,
-                    title_anim,
-                };
-                let area = pill::draw_shell(painter, &theme, shape, &shell)?;
-                if area.w <= 0.0 || area.h <= 0.0 {
-                    return Ok(());
-                }
-                painter.push_clip(area);
-                let result = painter.with_translate(area.x, area.y, |painter| match active {
-                    TabId::Home => pill::draw_home(painter, &theme, (area.w, area.h), &home_view),
-                    TabId::Running => {
-                        pill::draw_running(painter, &theme, (area.w, area.h), &running_view)
+                let draw_content = |painter: &mut dux_ui::Painter<'_>| -> dux_ui::Result<()> {
+                    if !expanded {
+                        return pill::draw(painter, &theme, shape, content, &home_view);
                     }
-                    TabId::Performance => {
-                        let seg = perf_segmented_rect(area.w);
-                        widgets::segmented(
-                            painter,
-                            &theme,
-                            PERF_SUB_OVERVIEW,
-                            &[PERF_SUB_OVERVIEW, PERF_SUB_PROCESSES],
-                            seg,
-                            &[overview_label.as_str(), processes_label.as_str()],
-                            usize::from(perf_section == PerfSection::Processes),
-                        )?;
-                        let sub_size = (area.w, (area.h - PERF_CONTENT_Y).max(0.0));
-                        painter.with_translate(0.0, PERF_CONTENT_Y, |painter| match perf_section {
-                            PerfSection::Overview => match module {
-                                Some(Module::Performance(panel)) => {
-                                    panel.draw_embedded(painter, &content_theme, sub_size)
-                                }
-                                _ => Ok(()),
-                            },
-                            PerfSection::Processes => match taskmanager {
-                                Some(panel) => {
-                                    panel.draw_embedded(painter, &content_theme, sub_size)
-                                }
-                                None => Ok(()),
-                            },
-                        })
+                    let shell = ShellView {
+                        active,
+                        hover,
+                        title: &title_text,
+                        title_anim,
+                    };
+                    let area = pill::draw_shell(painter, &theme, shape, &shell)?;
+                    if area.w <= 0.0 || area.h <= 0.0 {
+                        return Ok(());
                     }
-                    _ => match module {
-                        Some(module) => {
-                            module.draw_embedded(painter, &content_theme, (area.w, area.h))
+                    painter.push_clip(area);
+                    let result = painter.with_translate(area.x, area.y, |painter| match active {
+                        TabId::Home => {
+                            pill::draw_home(painter, &theme, (area.w, area.h), &home_view)
                         }
-                        None => Ok(()),
-                    },
-                });
-                painter.pop_clip();
-                result
+                        TabId::Running => {
+                            pill::draw_running(painter, &theme, (area.w, area.h), &running_view)
+                        }
+                        TabId::Performance => {
+                            let seg = perf_segmented_rect(area.w);
+                            widgets::segmented(
+                                painter,
+                                &theme,
+                                PERF_SUB_OVERVIEW,
+                                &[PERF_SUB_OVERVIEW, PERF_SUB_PROCESSES],
+                                seg,
+                                &[overview_label.as_str(), processes_label.as_str()],
+                                usize::from(perf_section == PerfSection::Processes),
+                            )?;
+                            let sub_size = (area.w, (area.h - PERF_CONTENT_Y).max(0.0));
+                            painter.with_translate(
+                                0.0,
+                                PERF_CONTENT_Y,
+                                |painter| match perf_section {
+                                    PerfSection::Overview => match module {
+                                        Some(Module::Performance(panel)) => {
+                                            panel.draw_embedded(painter, &content_theme, sub_size)
+                                        }
+                                        _ => Ok(()),
+                                    },
+                                    PerfSection::Processes => match taskmanager {
+                                        Some(panel) => {
+                                            panel.draw_embedded(painter, &content_theme, sub_size)
+                                        }
+                                        None => Ok(()),
+                                    },
+                                },
+                            )
+                        }
+                        _ => match module {
+                            Some(module) => {
+                                module.draw_embedded(painter, &content_theme, (area.w, area.h))
+                            }
+                            None => Ok(()),
+                        },
+                    });
+                    painter.pop_clip();
+                    result
+                };
+                // Durante el morph el contenido destino se traslada para quedar centrado
+                // en la ventana actual y pegado a su borde superior: el recorte es
+                // simetrico en horizontal y de arriba hacia abajo en vertical.
+                match morph_shift {
+                    Some((dx, dy)) => painter.with_translate(dx, dy, draw_content),
+                    None => draw_content(painter),
+                }
             },
         )
         .map_err(|error| format!("dibujo: {error}"))?;
@@ -1717,8 +1994,14 @@ impl App {
             return Ok(());
         }
         let was_hidden = self.presence == Presence::Hidden;
-        // La muesca no se abre y lo oculto no puede quedar abierto.
-        if next != Presence::Compact && self.expanded {
+        // Una isla abierta desde la pill se cierra al confirmarse muesca u ocultar;
+        // la abierta desde la muesca no pasa por aqui (su presencia no cambia) y sigue
+        // abierta hasta que el usuario la cierre; al colapsar se reevalua.
+        let collapse = closes_expanded_on_presence(self.expanded, self.presence, next);
+        if next == Presence::Hidden || collapse {
+            self.drop.reset();
+        }
+        if collapse {
             self.expanded = false;
             self.hover_tab = None;
             self.title_anim = 1.0;
@@ -1829,6 +2112,8 @@ impl App {
                 overlay.clear_timer(TIMER_ANIM);
                 overlay.clear_timer(TIMER_REMIND);
                 overlay.clear_timer(TIMER_OUTSIDE);
+                overlay.clear_timer(TIMER_PROGRESS);
+                self.drop.reset();
                 self.tasks.cancel_all();
                 overlay.close();
             }
@@ -2018,39 +2303,65 @@ impl App {
         Ok(())
     }
 
-    /// Recibe archivos soltados sobre la isla: expande en Herramientas si hace falta
-    /// y los entrega a la herramienta abierta si acepta la ruta.
-    fn drop_files(&mut self, overlay: &mut Overlay, paths: Vec<String>) -> AnyResult<()> {
-        if self.presence != Presence::Compact || paths.is_empty() {
-            return Ok(());
+    /// Empieza el arrastre de archivos sobre la isla: si esta cerrada (pill o muesca)
+    /// la abre como un clic, en la pestana activa y con el morph de apertura. Si ya
+    /// estaba abierta la deja tal cual y si esta oculta lo ignora.
+    fn drag_enter(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
+        if self.drop.on_enter(self.presence, self.expanded) == DropAction::Open {
+            // Si venimos de la muesca, se abre pegada al borde para no soltar el
+            // puntero (que esta en y=0..10) al crecer la ventana hacia abajo.
+            self.open_island(overlay, drag_open_margin(self.presence))?;
         }
-        if !self.expanded {
+        Ok(())
+    }
+
+    /// El arrastre salio de la isla: si la habiamos abierto nosotros al entrar, se
+    /// colapsa con el morph normal hasta la pill o la muesca; si ya estaba abierta
+    /// antes del arrastre, no se cierra.
+    fn drag_leave(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
+        if self.drop.on_leave() == DropAction::Close {
+            self.collapse(overlay)?;
+        }
+        Ok(())
+    }
+
+    /// Cambia a Herramientas si hace falta y entrega las rutas a la herramienta abierta.
+    fn deliver_to_tools(&mut self, overlay: &mut Overlay, paths: &[String]) -> AnyResult<()> {
+        if self.active != TabId::Tools {
             if !self.ensure_module(overlay, TabId::Tools) {
                 return Ok(());
             }
-            let tab_changed = self.active != TabId::Tools;
             self.active = TabId::Tools;
             self.hover_tab = None;
-            self.expanded = true;
-            self.fg_at_expand = foreground::foreground_window();
-            self.left_was_down = input::left_button_down();
-            if tab_changed {
-                self.animate_title(overlay);
-            }
+            self.animate_title(overlay);
             self.snap_to_tab(overlay, TabId::Tools)?;
             self.sync_island_focus(overlay);
         }
-        if self.active != TabId::Tools || !self.ensure_module(overlay, TabId::Tools) {
-            return Ok(());
-        }
+        // Si no hay herramienta abierta o no tiene campo de archivo, `accept_dropped_paths`
+        // devuelve false y se queda el catalogo de Herramientas visible.
         let accepted = self
             .module_mut(TabId::Tools)
-            .is_some_and(|module| module.take_dropped_paths(&paths));
+            .is_some_and(|module| module.take_dropped_paths(paths));
         if accepted {
             self.sync_island_focus(overlay);
-            self.render(overlay)?;
         }
-        Ok(())
+        self.render(overlay)
+    }
+
+    /// Recibe archivos soltados sobre la isla: los entrega en Herramientas. Si la isla
+    /// estaba cerrada (suelta sin entrada previa) la abre; en Hidden se ignora.
+    fn drop_files(&mut self, overlay: &mut Overlay, paths: Vec<String>) -> AnyResult<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let action = self.drop.on_drop();
+        if action != DropAction::Deliver || self.presence == Presence::Hidden {
+            return Ok(());
+        }
+        if !self.expanded {
+            self.open_island(overlay, drag_open_margin(self.presence))?;
+        }
+        self.deliver_to_tools(overlay, &paths)
     }
 
     /// Abre la isla en Rendimiento con la subvista indicada, expandiendola si hace falta.
@@ -2889,6 +3200,7 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
         tasks: &sample,
         toast: Some("Tarea completada: Convertir vídeo"),
         phase: 0.4,
+        bar_progress: None,
         texts,
     };
     let tasks_view = View {
@@ -3153,6 +3465,42 @@ mod tests {
     }
 
     #[test]
+    fn morph_centra_el_contenido_y_lo_ancla_arriba() {
+        // Abriendo de pill 96 a Home 460: el contenido se corre a la izquierda para que su
+        // centro caiga en el centro de la ventana actual.
+        let (dx, dy) = morph_offset(96.0, 460.0);
+        assert_eq!(dy, 0.0);
+        assert!((dx + 182.0).abs() < 0.001);
+        assert!((dx + 460.0 / 2.0 - 96.0 / 2.0).abs() < 0.001);
+        // En un intermedio el centro sigue coincidiendo y nunca hay desplazamiento vertical.
+        let (dx, dy) = morph_offset(200.0, 460.0);
+        assert!((dx + 460.0 / 2.0 - 200.0 / 2.0).abs() < 0.001);
+        assert_eq!(dy, 0.0);
+        // Cerrando de Home 460 a pill 96: el contenido final (pill) queda centrado.
+        let (dx, dy) = morph_offset(300.0, 96.0);
+        assert!((dx - 102.0).abs() < 0.001);
+        assert!((dx + 96.0 / 2.0 - 300.0 / 2.0).abs() < 0.001);
+        assert_eq!(dy, 0.0);
+        // En los extremos el desplazamiento es 0 (sin morph).
+        assert_eq!(morph_offset(460.0, 460.0), (0.0, 0.0));
+        assert_eq!(morph_offset(96.0, 96.0), (0.0, 0.0));
+        // Trayectoria congruente: el mismo ancho intermedio mantiene el centro en ambos sentidos.
+        for step in 0..=10 {
+            let t = step as f32 / 10.0;
+            let width = 96.0 + (460.0 - 96.0) * t;
+            let (open, open_y) = morph_offset(width, 460.0);
+            let (close, close_y) = morph_offset(width, 96.0);
+            assert!((open + 230.0 - width / 2.0).abs() < 0.001);
+            assert!((close + 48.0 - width / 2.0).abs() < 0.001);
+            assert_eq!(open_y, 0.0);
+            assert_eq!(close_y, 0.0);
+        }
+        // Valores no finitos no desplazan.
+        assert_eq!(morph_offset(f32::NAN, 460.0), (0.0, 0.0));
+        assert_eq!(morph_offset(300.0, f32::INFINITY), (0.0, 0.0));
+    }
+
+    #[test]
     fn ease_out_cubico_es_monotono_y_termina_en_uno() {
         assert_eq!(ease_out_cubic(0.0), 0.0);
         assert!((ease_out_cubic(0.5) - 0.875).abs() < 0.001);
@@ -3241,5 +3589,169 @@ mod tests {
             gate.on_reading(Presence::Compact, false),
             GateAction::Apply(Presence::Compact)
         );
+    }
+
+    #[test]
+    fn la_muesca_solo_expande_si_el_ajuste_esta_activo() {
+        // Pill compacta: siempre expande.
+        assert!(can_expand(Presence::Compact, false, true));
+        assert!(can_expand(Presence::Compact, false, false));
+        // Muesca: solo con el ajuste activo.
+        assert!(can_expand(Presence::Notch, false, true));
+        assert!(!can_expand(Presence::Notch, false, false));
+        // Oculta o ya abierta: nunca.
+        assert!(!can_expand(Presence::Hidden, false, true));
+        assert!(!can_expand(Presence::Compact, true, true));
+        assert!(!can_expand(Presence::Notch, true, true));
+    }
+
+    #[test]
+    fn una_isla_abierta_solo_se_cierra_al_cambiar_a_muesca_u_ocultar() {
+        // Abierta desde la pill: la muesca confirmada la cierra y ocultar también.
+        assert!(closes_expanded_on_presence(
+            true,
+            Presence::Compact,
+            Presence::Notch
+        ));
+        assert!(closes_expanded_on_presence(
+            true,
+            Presence::Compact,
+            Presence::Hidden
+        ));
+        // Compacta a compacta no cierra (lo bloquea el gate, pero la regla lo respeta).
+        assert!(!closes_expanded_on_presence(
+            true,
+            Presence::Compact,
+            Presence::Compact
+        ));
+        // Abierta desde la muesca: mientras siga en muesca no se cierra.
+        assert!(!closes_expanded_on_presence(
+            true,
+            Presence::Notch,
+            Presence::Notch
+        ));
+        // Si saliera de la muesca a compacta tampoco se cierra por presencia.
+        assert!(!closes_expanded_on_presence(
+            true,
+            Presence::Notch,
+            Presence::Compact
+        ));
+        // Hacia muesca u ocultar desde muesca (ocultar) sí.
+        assert!(closes_expanded_on_presence(
+            true,
+            Presence::Notch,
+            Presence::Hidden
+        ));
+        // Cerrada nunca.
+        assert!(!closes_expanded_on_presence(
+            false,
+            Presence::Compact,
+            Presence::Notch
+        ));
+        assert!(!closes_expanded_on_presence(
+            false,
+            Presence::Compact,
+            Presence::Hidden
+        ));
+    }
+
+    #[test]
+    fn progreso_suavizado_persigue_el_objetivo_sin_pasarse() {
+        // Sin tiempo no cambia; valores no finitos quedan en el objetivo.
+        assert_eq!(smooth_progress(0.2, 0.8, 0.0), 0.2);
+        assert_eq!(smooth_progress(0.2, 0.8, -5.0), 0.2);
+        assert_eq!(smooth_progress(0.2, 0.8, f32::NAN), 0.2);
+        // Un objetivo no finito se trata como 0 y uno actual no finito salta al objetivo.
+        assert_eq!(smooth_progress(f32::NAN, 0.4, 33.0), 0.4);
+        assert_eq!(
+            smooth_progress(0.5, f32::NAN, 33.0),
+            smooth_progress(0.5, 0.0, 33.0)
+        );
+        // Fuera de 0..=1 se limita antes de interpolar.
+        assert_eq!(
+            smooth_progress(2.0, 0.5, 33.0),
+            smooth_progress(1.0, 0.5, 33.0)
+        );
+        // Un paso de 90 ms cubre ~63 % de la distancia (constante de tiempo).
+        let next = smooth_progress(0.0, 1.0, PROGRESS_TAU_MS);
+        assert!((next - 0.632).abs() < 0.01, "paso inesperado: {next}");
+        // Pasos de 33 ms: monótono, sin sobrepasar y converge al objetivo.
+        let mut value = 0.0;
+        let mut prev = value;
+        for _ in 0..120 {
+            value = smooth_progress(value, 0.75, PROGRESS_TICK_MS as f32);
+            assert!(value >= prev);
+            assert!(value <= 0.75);
+            prev = value;
+        }
+        assert!((value - 0.75).abs() < 0.001, "no converge: {value}");
+        // También converge hacia abajo.
+        let down = smooth_progress(0.7, 0.1, 120.0);
+        assert!((0.1..0.7).contains(&down));
+    }
+
+    #[test]
+    fn arrastre_desde_cerrada_abre_y_al_salir_cierra() {
+        let mut drop = DropMachine::new();
+        // Pill compacta: el arrastre abre la isla como un clic.
+        assert_eq!(drop.on_enter(Presence::Compact, false), DropAction::Open);
+        assert!(drop.hovering);
+        // Entrada repetida sin salida: no reinicia nada.
+        assert_eq!(drop.on_enter(Presence::Notch, false), DropAction::None);
+        // Salir cierra porque la abrimos nosotros.
+        assert_eq!(drop.on_leave(), DropAction::Close);
+        assert!(!drop.hovering);
+        // Salir otra vez no hace nada.
+        assert_eq!(drop.on_leave(), DropAction::None);
+        // Muesca cerrada: tambien abre (el arrastre no depende del ajuste de clic).
+        assert_eq!(drop.on_enter(Presence::Notch, false), DropAction::Open);
+        // Soltar entrega las rutas y la isla queda abierta: salir despues no la cierra.
+        assert_eq!(drop.on_drop(), DropAction::Deliver);
+        assert!(!drop.hovering);
+        assert_eq!(drop.on_leave(), DropAction::None);
+    }
+
+    #[test]
+    fn arrastre_con_isla_abierta_no_la_cierra_al_salir() {
+        let mut drop = DropMachine::new();
+        // Ya abierta antes del arrastre: entrar no pide abrir ni cambiar de pestana.
+        assert_eq!(drop.on_enter(Presence::Compact, true), DropAction::None);
+        assert!(drop.hovering);
+        // Salir no la cierra.
+        assert_eq!(drop.on_leave(), DropAction::None);
+        assert!(!drop.hovering);
+        // Con la isla abierta (p. ej. abierta por el arrastre), soltar entrega.
+        assert_eq!(drop.on_enter(Presence::Compact, true), DropAction::None);
+        assert_eq!(drop.on_drop(), DropAction::Deliver);
+        assert_eq!(drop.on_leave(), DropAction::None);
+    }
+
+    #[test]
+    fn arrastre_oculto_se_ignora_hasta_salir() {
+        let mut drop = DropMachine::new();
+        // Oculta: ni abre ni entrega; se ignora hasta que el arrastre salga.
+        assert_eq!(drop.on_enter(Presence::Hidden, false), DropAction::None);
+        assert!(!drop.hovering);
+        assert_eq!(drop.on_enter(Presence::Compact, false), DropAction::None);
+        assert_eq!(drop.on_drop(), DropAction::None);
+        // Tras salir de oculto, una entrada nueva vuelve a funcionar.
+        assert_eq!(drop.on_enter(Presence::Hidden, false), DropAction::None);
+        assert_eq!(drop.on_leave(), DropAction::None);
+        assert_eq!(drop.on_enter(Presence::Compact, false), DropAction::Open);
+        drop.reset();
+        assert!(!drop.hovering);
+        // Una suelta sin entrada previa (o tras reset) entrega igualmente.
+        assert_eq!(drop.on_drop(), DropAction::Deliver);
+    }
+
+    #[test]
+    fn margen_al_abrir_por_arrastre() {
+        // Desde la muesca se abre pegada al borde para no perder el puntero; desde la
+        // pill, con el margen normal; un clic siempre usa el margen normal.
+        assert_eq!(drag_open_margin(Presence::Notch), 0.0);
+        assert_eq!(drag_open_margin(Presence::Compact), TOP_MARGIN_DIP);
+        assert_eq!(drag_open_margin(Presence::Hidden), TOP_MARGIN_DIP);
+        assert_eq!(expand_margin(), TOP_MARGIN_DIP);
+        assert_eq!(target_margin(Presence::Notch), 0.0);
     }
 }

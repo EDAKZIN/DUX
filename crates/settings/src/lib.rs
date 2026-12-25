@@ -33,6 +33,7 @@ pub const TOGGLE_TRAY_ICON: &str = "toggle.tray_icon";
 pub const TOGGLE_SHOW_CLOCK: &str = "toggle.show_clock";
 pub const TOGGLE_SHOW_DATE: &str = "toggle.show_date";
 pub const TOGGLE_HIDE_FULLSCREEN: &str = "toggle.hide_fullscreen";
+pub const TOGGLE_EXPAND_FROM_NOTCH: &str = "toggle.expand_from_notch";
 pub const TOGGLE_SCREENTIME: &str = "toggle.screentime";
 
 /// Icono redondo de la aplicación empaquetado en el binario.
@@ -137,6 +138,10 @@ impl SettingsView {
             }
             TOGGLE_HIDE_FULLSCREEN => {
                 self.config.island.hide_in_fullscreen = !self.config.island.hide_in_fullscreen;
+                Some(self.config.clone())
+            }
+            TOGGLE_EXPAND_FROM_NOTCH => {
+                self.config.island.expand_from_notch = !self.config.island.expand_from_notch;
                 Some(self.config.clone())
             }
             TOGGLE_SCREENTIME => {
@@ -447,7 +452,7 @@ impl SettingsView {
             self.config.island.show_date,
         )?;
 
-        // COMPORTAMIENTO: ocultar en pantalla completa.
+        // COMPORTAMIENTO: muesca clicable y ocultar en pantalla completa.
         let top = self.draw_group_label(
             painter,
             theme,
@@ -456,13 +461,25 @@ impl SettingsView {
             card.y + card.h + GROUP_GAP,
             "settings.group.behavior",
         )?;
-        let card = Rect::new(x, top, width, ROW_H);
+        let card = Rect::new(x, top, width, ROW_H * 2.0);
         draw_card(painter, theme, card)?;
         self.draw_toggle_row(
             painter,
             theme,
             x,
             card.y,
+            width,
+            TOGGLE_EXPAND_FROM_NOTCH,
+            &i18n::t("settings.expand_notch"),
+            &i18n::t("settings.expand_notch.hint"),
+            self.config.island.expand_from_notch,
+        )?;
+        draw_separator(painter, theme, x, card.y + ROW_H, width)?;
+        self.draw_toggle_row(
+            painter,
+            theme,
+            x,
+            card.y + ROW_H,
             width,
             TOGGLE_HIDE_FULLSCREEN,
             &i18n::t("settings.hide_fullscreen"),
@@ -920,6 +937,7 @@ mod tests {
             TOGGLE_SHOW_CLOCK => config.island.show_clock,
             TOGGLE_SHOW_DATE => config.island.show_date,
             TOGGLE_HIDE_FULLSCREEN => config.island.hide_in_fullscreen,
+            TOGGLE_EXPAND_FROM_NOTCH => config.island.expand_from_notch,
             TOGGLE_SCREENTIME => config.screentime.enabled,
             otro => panic!("toggle inesperado: {otro}"),
         }
@@ -983,6 +1001,7 @@ mod tests {
             TOGGLE_SHOW_CLOCK,
             TOGGLE_SHOW_DATE,
             TOGGLE_HIDE_FULLSCREEN,
+            TOGGLE_EXPAND_FROM_NOTCH,
             TOGGLE_SCREENTIME,
         ];
         for hit in hits {

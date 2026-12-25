@@ -33,7 +33,9 @@ use crate::gfx::{Device, Surface};
 const CLASS_NAME: PCWSTR = w!("DUX.Hud");
 const WINDOW_TITLE: PCWSTR = w!("DUX.Hud");
 /// Márgenes de cada anclaje respecto al borde del monitor, en DIPs.
-const TOP_CENTER_MARGIN: f32 = 10.0;
+/// Arriba-centro deja el HUD (34 DIP de alto) justo debajo de la pill compacta de la isla
+/// (y≈8..32), a 44 DIP del borde superior.
+const TOP_CENTER_MARGIN: f32 = 44.0;
 const TOP_RIGHT_MARGIN: f32 = 16.0;
 const BOTTOM_MARGIN: f32 = 24.0;
 
@@ -314,7 +316,7 @@ mod tests {
     fn cada_anclaje_respeta_su_margen_en_el_monitor() {
         assert_eq!(
             anchor_origin(Anchor::TopCenter, MONITOR, 300, 34, 1.0),
-            (810, 10)
+            (810, 44)
         );
         assert_eq!(
             anchor_origin(Anchor::TopRight, MONITOR, 300, 34, 1.0),
