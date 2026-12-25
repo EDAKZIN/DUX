@@ -29,7 +29,9 @@ use dux_core::tasks::TaskManager;
 use dux_downloads::{DownloadsPanel, Engine};
 use dux_music::{MusicPanel, SystemMedia};
 use dux_notes::{NoteStore, NotesPanel};
-use dux_performance::{Monitor, OverlayAnchor, PerformancePanel, PerformanceSettings};
+use dux_performance::{
+    Monitor, OverlayAnchor, PerformancePanel, PerformanceSettings, StoragePanel,
+};
 use dux_platform::gfx::{BitmapTarget, Device, dwrite_factory};
 use dux_platform::hud::{Anchor, Hud};
 use dux_platform::tray::{self, MenuEntry, Tray};
@@ -106,11 +108,13 @@ const BLINK_MS: u32 = 530;
 /// Cadencia fluida de Musica y cadencia normal del resto de paneles.
 const MUSIC_TICK_MS: u32 = 55;
 const MODULE_TICK_MS: u32 = 1000;
-/// Conmutador Resumen/Procesos dentro de la pestana Rendimiento.
+/// Conmutador Resumen/Almacenamiento/Procesos dentro de la pestana Rendimiento.
 const PERF_SUB_OVERVIEW: &str = "perf.sub.overview";
+const PERF_SUB_STORAGE: &str = "perf.sub.storage";
 const PERF_SUB_PROCESSES: &str = "perf.sub.processes";
 const PERF_SEG_H: f32 = 26.0;
-const PERF_SEG_W: f32 = 210.0;
+/// Ancho del conmutador de 3 opciones (120 DIP por celda): "Almacenamiento" cabe holgado.
+const PERF_SEG_W: f32 = 360.0;
 const PERF_CONTENT_Y: f32 = 30.0;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_C: u32 = 0x43;
@@ -122,6 +126,7 @@ const HUD_REFRESH_MS: u32 = 1000;
 enum PerfSection {
     #[default]
     Overview,
+    Storage,
     Processes,
 }
 
@@ -350,15 +355,35 @@ fn pill_content(presence: Presence, expanded: bool) -> Content {
 fn perf_section_for(id: &str) -> Option<PerfSection> {
     match id {
         PERF_SUB_OVERVIEW => Some(PerfSection::Overview),
+        PERF_SUB_STORAGE => Some(PerfSection::Storage),
         PERF_SUB_PROCESSES => Some(PerfSection::Processes),
         _ => None,
     }
 }
 
-/// Rect del conmutador Resumen/Procesos en coordenadas del area de contenido.
+/// Rect del conmutador Resumen/Almacenamiento/Procesos en coordenadas del area de contenido.
 fn perf_segmented_rect(width: f32) -> Rect {
     let w = PERF_SEG_W.min((width - 28.0).max(0.0));
     Rect::new(14.0, 0.0, w, PERF_SEG_H)
+}
+
+/// Indice marcado del conmutador de sub-pestanas de Rendimiento.
+fn perf_section_index(section: PerfSection) -> usize {
+    match section {
+        PerfSection::Overview => 0,
+        PerfSection::Storage => 1,
+        PerfSection::Processes => 2,
+    }
+}
+
+/// Texto traducido de una clave con respaldo en espanol si aun no esta en los locales.
+fn text_or(key: &str, fallback: &str) -> String {
+    let value = i18n::t(key);
+    if value == key {
+        fallback.to_string()
+    } else {
+        value
+    }
 }
 
 /// Comandos del menú contextual.
@@ -769,6 +794,7 @@ struct App {
     pulse_on: bool,
     settings: Option<SettingsWindow>,
     taskmanager: Option<TaskManagerPanel>,
+    storage: Option<StoragePanel>,
     perf_section: PerfSection,
     title_anim: f32,
     title_anim_start: Option<Instant>,
@@ -842,6 +868,7 @@ impl App {
             pulse_on: false,
             settings: None,
             taskmanager: None,
+            storage: None,
             perf_section: PerfSection::Overview,
             title_anim: 1.0,
             title_anim_start: None,
@@ -1210,6 +1237,12 @@ impl App {
         }
     }
 
+    fn ensure_storage(&mut self) {
+        if self.storage.is_none() {
+            self.storage = Some(StoragePanel::new());
+        }
+    }
+
     /// Ajusta el foco de teclado del overlay al campo activo de la pestana.
     fn sync_island_focus(&self, overlay: &Overlay) {
         let typing = self.expanded && self.active_is_typing();
@@ -1397,8 +1430,15 @@ impl App {
             return Ok(());
         }
         self.perf_section = section;
-        if section == PerfSection::Processes {
-            self.ensure_processes();
+        match section {
+            PerfSection::Processes => self.ensure_processes(),
+            PerfSection::Storage => {
+                self.ensure_storage();
+                if let Some(panel) = self.storage.as_mut() {
+                    panel.refresh();
+                }
+            }
+            PerfSection::Overview => {}
         }
         self.render(overlay)?;
         self.sync_island_focus(overlay);
@@ -1422,6 +1462,12 @@ impl App {
                     .as_mut()
                     .and_then(|panel| panel.click(rel_x, sub_y))
                     .map(taskmanager_action),
+                PerfSection::Storage => {
+                    if let Some(panel) = self.storage.as_mut() {
+                        let _ = panel.click(rel_x, sub_y);
+                    }
+                    None
+                }
             }
         } else {
             self.module_mut(self.active)
@@ -1455,8 +1501,12 @@ impl App {
         }
         let processes =
             self.active == TabId::Performance && self.perf_section == PerfSection::Processes;
+        let storage =
+            self.active == TabId::Performance && self.perf_section == PerfSection::Storage;
         if ctrl && vk == VK_C {
-            let text = if processes {
+            let text = if storage {
+                None
+            } else if processes {
                 self.taskmanager.as_ref().and_then(|panel| panel.copy())
             } else {
                 self.active_module().and_then(|module| module.copy())
@@ -1468,7 +1518,9 @@ impl App {
         }
         if ctrl && vk == VK_V {
             if let Some(text) = clipboard::get_text() {
-                let changed = if processes {
+                let changed = if storage {
+                    false
+                } else if processes {
                     self.taskmanager
                         .as_mut()
                         .is_some_and(|panel| panel.paste(&text))
@@ -1482,7 +1534,11 @@ impl App {
             }
             return Ok(());
         }
-        let consumed = if processes {
+        let consumed = if storage {
+            self.storage
+                .as_mut()
+                .is_some_and(|panel| panel.key(vk, ctrl, shift))
+        } else if processes {
             self.taskmanager
                 .as_mut()
                 .is_some_and(|panel| panel.key(vk, ctrl, shift))
@@ -1521,6 +1577,9 @@ impl App {
             self.render(overlay)?;
             return Ok(());
         }
+        if self.active == TabId::Performance && self.perf_section == PerfSection::Storage {
+            return Ok(());
+        }
         if let Some(module) = self.module_mut(self.active) {
             module.char_input(ch);
         }
@@ -1551,15 +1610,24 @@ impl App {
             self.select_tab(overlay, next)?;
             return Ok(());
         }
-        let changed =
-            if self.active == TabId::Performance && self.perf_section == PerfSection::Processes {
-                self.taskmanager
+        let changed = if self.active == TabId::Performance {
+            match self.perf_section {
+                PerfSection::Overview => self
+                    .module_mut(TabId::Performance)
+                    .is_some_and(|module| module.wheel(delta)),
+                PerfSection::Processes => self
+                    .taskmanager
                     .as_mut()
-                    .is_some_and(|panel| panel.wheel(delta))
-            } else {
-                self.module_mut(self.active)
-                    .is_some_and(|module| module.wheel(delta))
-            };
+                    .is_some_and(|panel| panel.wheel(delta)),
+                PerfSection::Storage => self
+                    .storage
+                    .as_mut()
+                    .is_some_and(|panel| panel.wheel(delta)),
+            }
+        } else {
+            self.module_mut(self.active)
+                .is_some_and(|module| module.wheel(delta))
+        };
         if changed {
             self.render(overlay)?;
         }
@@ -1583,10 +1651,22 @@ impl App {
         if !matches!(self.active, TabId::Home | TabId::Running) {
             let (rel_x, rel_y) = (x - pill::CONTENT_X, y - pill::CONTENT_Y);
             if self.active == TabId::Performance {
-                if self.perf_section == PerfSection::Processes
-                    && let Some(panel) = self.taskmanager.as_mut()
-                {
-                    panel.mouse_move(rel_x, rel_y - PERF_CONTENT_Y);
+                match self.perf_section {
+                    PerfSection::Processes => {
+                        if let Some(panel) = self.taskmanager.as_mut() {
+                            panel.mouse_move(rel_x, rel_y - PERF_CONTENT_Y);
+                        }
+                    }
+                    PerfSection::Storage => {
+                        let changed = self
+                            .storage
+                            .as_mut()
+                            .is_some_and(|panel| panel.mouse_move(rel_x, rel_y - PERF_CONTENT_Y));
+                        if changed {
+                            self.render(overlay)?;
+                        }
+                    }
+                    PerfSection::Overview => {}
                 }
             } else if let Some(module) = self.module_mut(self.active) {
                 module.mouse_move(rel_x, rel_y);
@@ -1730,6 +1810,12 @@ impl App {
         {
             self.ensure_processes();
         }
+        if self.expanded
+            && self.active == TabId::Performance
+            && self.perf_section == PerfSection::Storage
+        {
+            self.ensure_storage();
+        }
         // La ventana está visible en muesca y pill compacta; solo se oculta en pantalla completa.
         overlay.set_top_margin(self.margin);
         overlay
@@ -1808,8 +1894,9 @@ impl App {
         let title_text = tab_title(active);
         let title_anim = self.title_anim;
         let perf_section = self.perf_section;
-        let overview_label = i18n::t("performance.section.overview");
-        let processes_label = i18n::t("performance.section.processes");
+        let overview_label = text_or("performance.section.overview", "Resumen");
+        let storage_label = text_or("performance.section.storage", "Almacenamiento");
+        let processes_label = text_or("performance.section.processes", "Procesos");
         let content_theme = theme.with_accent(active.accent(theme.is_light));
         let module = if expanded && !matches!(active, TabId::Home | TabId::Running) {
             tab_index(active).and_then(|index| self.tabs[index].as_mut())
@@ -1819,6 +1906,12 @@ impl App {
         let taskmanager =
             if expanded && active == TabId::Performance && perf_section == PerfSection::Processes {
                 self.taskmanager.as_mut()
+            } else {
+                None
+            };
+        let storage =
+            if expanded && active == TabId::Performance && perf_section == PerfSection::Storage {
+                self.storage.as_mut()
             } else {
                 None
             };
@@ -1855,10 +1948,14 @@ impl App {
                                 painter,
                                 &theme,
                                 PERF_SUB_OVERVIEW,
-                                &[PERF_SUB_OVERVIEW, PERF_SUB_PROCESSES],
+                                &[PERF_SUB_OVERVIEW, PERF_SUB_STORAGE, PERF_SUB_PROCESSES],
                                 seg,
-                                &[overview_label.as_str(), processes_label.as_str()],
-                                usize::from(perf_section == PerfSection::Processes),
+                                &[
+                                    overview_label.as_str(),
+                                    storage_label.as_str(),
+                                    processes_label.as_str(),
+                                ],
+                                perf_section_index(perf_section),
                             )?;
                             let sub_size = (area.w, (area.h - PERF_CONTENT_Y).max(0.0));
                             painter.with_translate(
@@ -1870,6 +1967,12 @@ impl App {
                                             panel.draw_embedded(painter, &content_theme, sub_size)
                                         }
                                         _ => Ok(()),
+                                    },
+                                    PerfSection::Storage => match storage {
+                                        Some(panel) => {
+                                            panel.draw_embedded(painter, &content_theme, sub_size)
+                                        }
+                                        None => Ok(()),
                                     },
                                     PerfSection::Processes => match taskmanager {
                                         Some(panel) => {
@@ -2372,8 +2475,15 @@ impl App {
             return Ok(());
         }
         self.perf_section = section;
-        if section == PerfSection::Processes {
-            self.ensure_processes();
+        match section {
+            PerfSection::Processes => self.ensure_processes(),
+            PerfSection::Storage => {
+                self.ensure_storage();
+                if let Some(panel) = self.storage.as_mut() {
+                    panel.refresh();
+                }
+            }
+            PerfSection::Overview => {}
         }
         let tab_changed = self.active != TabId::Performance;
         let was_expanded = self.expanded;
@@ -2690,6 +2800,11 @@ impl App {
                     .active_module()
                     .is_some_and(|module| module.wants_ticks())
                     .then_some(MODULE_TICK_MS),
+                PerfSection::Storage => self
+                    .storage
+                    .as_ref()
+                    .is_some_and(|panel| panel.wants_ticks())
+                    .then_some(MODULE_TICK_MS),
                 PerfSection::Processes => self
                     .taskmanager
                     .as_ref()
@@ -2738,6 +2853,14 @@ impl App {
                         }
                     })
                 }
+                PerfSection::Storage => self.storage.as_mut().is_some_and(|panel| {
+                    if panel.wants_ticks() {
+                        panel.tick();
+                        true
+                    } else {
+                        false
+                    }
+                }),
                 PerfSection::Processes => self.taskmanager.as_mut().is_some_and(|panel| {
                     if panel.wants_ticks() {
                         panel.tick();
@@ -3462,12 +3585,48 @@ mod tests {
             perf_section_for(PERF_SUB_PROCESSES),
             Some(PerfSection::Processes)
         );
+        assert_eq!(
+            perf_section_for(PERF_SUB_STORAGE),
+            Some(PerfSection::Storage)
+        );
         assert_eq!(perf_section_for("otra"), None);
+        assert_eq!(perf_section_index(PerfSection::Overview), 0);
+        assert_eq!(perf_section_index(PerfSection::Storage), 1);
+        assert_eq!(perf_section_index(PerfSection::Processes), 2);
         let rect = perf_segmented_rect(628.0);
         assert_eq!(rect, Rect::new(14.0, 0.0, PERF_SEG_W, PERF_SEG_H));
         assert!(rect.x + rect.w <= 628.0 - 14.0);
         let narrow = perf_segmented_rect(160.0);
         assert!(narrow.w > 0.0 && narrow.x + narrow.w <= 160.0 - 14.0);
+
+        // Las tres etiquetas más largas caben en su celda del conmutador embebido (628 DIP).
+        let cell = rect.w / 3.0;
+        assert!(cell >= 118.0, "celda demasiado estrecha: {cell}");
+        use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let Ok(target) = BitmapTarget::new(628, 26) else {
+            return;
+        };
+        let Ok(dwrite) = dwrite_factory() else {
+            return;
+        };
+        let mut widths = Vec::new();
+        let _ = target.draw(|rt| {
+            dux_ui::paint_target(rt, &dwrite, 1.0, |painter| {
+                for label in ["Resumen", "Almacenamiento", "Procesos"] {
+                    widths.push((label, painter.measure_text(label, 12.5, 600)));
+                }
+                Ok(())
+            })
+        });
+        assert_eq!(widths.len(), 3);
+        for (label, width) in widths {
+            assert!(
+                width <= cell - 8.0,
+                "la etiqueta {label} ({width} DIP) no cabe en la celda de {cell} DIP"
+            );
+        }
     }
 
     #[test]

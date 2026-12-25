@@ -631,9 +631,11 @@ version = "1.0.0"
 dependencies = [
  "dux-contracts",
  "dux-core",
+ "dux-platform",
  "dux-ui",
  "serde",
  "serde_json",
+ "windows 0.101.0",
 ]
 
 [[package]]

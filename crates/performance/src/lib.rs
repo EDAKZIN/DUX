@@ -4,6 +4,7 @@ pub mod history;
 pub mod overlay;
 pub mod palette;
 pub mod panel;
+pub mod storage;
 pub use history::{HISTORY_LEN, History};
 pub use overlay::{
     OVERLAY_HEIGHT, OverlayField, draw_overlay, draws_pill_background, overlay_bg_alpha,
@@ -15,12 +16,18 @@ pub use panel::{
     OVERLAY_TOGGLE, OVERLAY_TRANSPARENCIES, OVERLAY_TRANSPARENCY, PanelAction, PerformancePanel,
     VIEW_COMPACT, VIEW_EXTENDED, metric_alert, metric_group,
 };
+pub use storage::{
+    STORAGE_ALERT_PERCENT, STORAGE_REFRESH, STORAGE_REFRESH_INTERVAL, STORAGE_ROW, StorageDrive,
+    StorageKind, StoragePanel, StorageSummary, bar_color, collect_drives, format_percent,
+    format_storage_bytes, format_storage_bytes_localized, summarize, summary_line, used_fraction,
+    used_percent,
+};
 
 use std::path::Path;
 
 use dux_contracts::metrics::{MetricKind, MetricSample, MetricsProvider};
 use dux_core::config::MIN_REFRESH_MS;
-use dux_core::{logging, storage};
+use dux_core::{logging, storage as core_storage};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -289,7 +296,7 @@ impl PerformanceSettings {
     /// Carga los ajustes; si el archivo no existe, está corrupto o tiene valores fuera de
     /// rango, devuelve unos ajustes válidos (el archivo corrupto se aparta a `.bad`).
     pub fn load(path: &Path) -> Self {
-        let result = storage::load_or_recover::<Self>(path);
+        let result = core_storage::load_or_recover::<Self>(path);
         if let Some(error) = result.error() {
             logging::warn(&format!(
                 "performance: ajustes no validos en {}: {error}",
@@ -301,7 +308,7 @@ impl PerformanceSettings {
 
     /// Guarda los ajustes de forma atómica (`.tmp` + renombrado).
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        storage::save(path, &self.clone().normalized()).map_err(|error| error.to_string())
+        core_storage::save(path, &self.clone().normalized()).map_err(|error| error.to_string())
     }
 
     /// Corrige los valores fuera de rango o fuera de orden.
