@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 dux-contracts = { path = "../contracts" }
+dux-core = { path = "../core" }
+dux-ui = { path = "../ui" }
 windows = { workspace = true, features = [
     "Foundation",
     "Foundation_Collections",
