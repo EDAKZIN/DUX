@@ -5,8 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-dux-contracts = { version = "0.1.0", path = "../contracts" }
-dux-core = { version = "0.1.0", path = "../core" }
+dux-contracts = { version = "1.0.0", path = "../contracts" }
+dux-core = { version = "1.0.0", path = "../core" }
+dux-ui = { path = "../ui" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 chrono = { workspace = true, features = ["serde"] }
