@@ -34,6 +34,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 windows = "0.101"
 windows-core = "0.101"
 
+[profile.dev]
+# Solo líneas y símbolos: los binarios de prueba y los PDB dejan de pesar decenas de GB.
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = "z"
 lto = true
