@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use dux_core::storage::{self, LoadResult, LoadStatus, StoreError};
 use serde::{Deserialize, Serialize};
 
+pub mod panel;
+pub use panel::{NotesFocus, NotesPanel, PanelAction};
+
 const PREVIEW_MAX_CHARS: usize = 120;
 const PREVIEW_MAX_LINES: usize = 2;
 

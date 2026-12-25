@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 dux-core = { path = "../core" }
+dux-ui = { path = "../ui" }
 serde = { workspace = true }
