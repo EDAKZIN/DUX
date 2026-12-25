@@ -1,1 +1,15 @@
-//! Motor de descargas: cola persistente, backends e historial.
+//! Motor de descargas de DUX: cola persistente, backends híbridos (HTTP directo, HLS, yt-dlp y
+//! gallery-dl), historial, pausa/reanudación y detección de recursos en páginas web.
+
+pub mod backends;
+pub mod model;
+pub mod store;
+
+pub use backends::direct::{DirectBackend, SniffedType, sniff_bytes};
+pub use backends::discover::{ResourceLink, detect_resources, extract_resources};
+pub use backends::engine::{Engine, GALLERY_FORMAT_ID, MAX_CONCURRENCY, probe, probe_cancellable};
+pub use backends::gallerydl::GalleryDlBackend;
+pub use backends::hls::HlsBackend;
+pub use backends::ytdlp::YtDlpBackend;
+pub use model::{DownloadEntry, DownloadEvent, DownloadId, DownloadState};
+pub use store::{MAX_HISTORY, Store};
