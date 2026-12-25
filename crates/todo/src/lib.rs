@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use dux_core::storage::{self, LoadResult, LoadStatus, StoreError};
 use serde::{Deserialize, Serialize};
 
+pub mod panel;
+pub use panel::{PanelAction, TodoFilter, TodoFocus, TodoPanel};
+
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn next_id(now_ms: i64, taken: impl Fn(&str) -> bool) -> String {
