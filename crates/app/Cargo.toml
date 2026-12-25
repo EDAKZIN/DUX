@@ -15,3 +15,15 @@ dux-core = { path = "../core" }
 dux-platform = { path = "../platform" }
 dux-settings = { path = "../settings" }
 dux-ui = { path = "../ui" }
+dux-tools = { path = "../tools" }
+dux-notes = { path = "../notes" }
+dux-todo = { path = "../todo" }
+dux-calendar = { path = "../calendar" }
+dux-search = { path = "../search" }
+dux-music = { path = "../music" }
+dux-taskmanager = { path = "../taskmanager" }
+dux-screentime = { path = "../screentime" }
+dux-performance = { path = "../performance" }
+dux-downloads = { path = "../downloads" }
+dux-sensors = { path = "../sensors" }
+windows = { workspace = true, features = ["Win32_Foundation"] }

@@ -442,11 +442,23 @@ name = "dux"
 version = "1.0.0"
 dependencies = [
  "chrono",
+ "dux-calendar",
  "dux-contracts",
  "dux-core",
+ "dux-downloads",
+ "dux-music",
+ "dux-notes",
+ "dux-performance",
  "dux-platform",
+ "dux-screentime",
+ "dux-search",
+ "dux-sensors",
  "dux-settings",
+ "dux-taskmanager",
+ "dux-todo",
+ "dux-tools",
  "dux-ui",
+ "windows",
 ]
 
 [[package]]

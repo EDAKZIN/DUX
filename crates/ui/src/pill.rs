@@ -15,6 +15,10 @@ pub const TOGGLE: &str = "toggle";
 pub const TAB_HOME: &str = "tab.home";
 /// Pestaña Tareas de la isla expandida.
 pub const TAB_TASKS: &str = "tab.tasks";
+/// Pestaña Módulos de la isla expandida.
+pub const TAB_MODULES: &str = "tab.modules";
+/// Tarjeta de un módulo en la pestaña Módulos (`extra` = índice).
+pub const MODULE: &str = "module";
 /// Botón de ajustes de la cabecera de la isla expandida.
 pub const OPEN_SETTINGS: &str = "open.settings";
 /// Botón de cerrar (volver a la pill) de la isla expandida.
@@ -47,6 +51,7 @@ const ICON_CLOSE: &str = "\u{E711}";
 const ICON_CHECK: &str = "\u{E73E}";
 const ICON_INFO: &str = "\u{E946}";
 const ICON_RIGHT: &str = "\u{E76C}";
+const ICON_MODULES: &str = "\u{E71D}";
 
 /// Tamaño y radio de la pill en DIPs.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,6 +108,18 @@ pub enum Content {
 pub enum Tab {
     Home,
     Tasks,
+    Modules,
+}
+
+/// Entrada del lanzador de módulos.
+#[derive(Clone, Copy, Debug)]
+pub struct ModuleEntry<'a> {
+    /// Glifo Segoe MDL2 / Fluent Icons.
+    pub glyph: &'a str,
+    /// Nombre visible ya traducido.
+    pub label: &'a str,
+    /// Identificador interno del módulo.
+    pub id: &'a str,
 }
 
 /// Tarea en curso tal como la muestra la isla.
@@ -124,6 +141,8 @@ pub struct Texts<'a> {
     pub home: &'a str,
     /// Etiqueta de la pestaña Tareas ("Tareas").
     pub tasks: &'a str,
+    /// Etiqueta de la pestaña Módulos ("Módulos").
+    pub modules: &'a str,
     /// Texto cuando no hay tareas ("No hay tareas en curso").
     pub no_tasks: &'a str,
     /// Frase de apoyo cuando no hay tareas ni avisos.
@@ -145,6 +164,8 @@ pub struct View<'a> {
     pub date: &'a str,
     /// Pestaña activa cuando la isla está expandida.
     pub tab: Tab,
+    /// Módulos que ofrece el lanzador de la pestaña Módulos.
+    pub modules: &'a [ModuleEntry<'a>],
     /// Tareas activas, de la más reciente a la más antigua; la primera es la que
     /// resume la pill cerrada.
     pub tasks: &'a [TaskItem],
@@ -428,8 +449,10 @@ fn draw_expanded(painter: &mut Painter<'_>, theme: &Theme, view: &View<'_>) -> R
     let has_tasks = !view.tasks.is_empty();
     let home_w = tab_width(painter, view.texts.home);
     let tasks_w = tab_width(painter, view.texts.tasks) + if has_tasks { 22.0 } else { 0.0 };
+    let modules_w = tab_width(painter, view.texts.modules);
     let home = Rect::new(PAD, HEADER_Y, home_w, HEADER_H);
-    let tasks = Rect::new(PAD + home_w + 6.0, HEADER_Y, tasks_w, HEADER_H);
+    let tasks = Rect::new(PAD + home_w + 4.0, HEADER_Y, tasks_w, HEADER_H);
+    let modules = Rect::new(tasks.x + tasks_w + 4.0, HEADER_Y, modules_w, HEADER_H);
     draw_tab(
         painter,
         theme,
@@ -450,6 +473,16 @@ fn draw_expanded(painter: &mut Painter<'_>, theme: &Theme, view: &View<'_>) -> R
         view.tab == Tab::Tasks,
         has_tasks.then_some(view.tasks.len()),
     )?;
+    draw_tab(
+        painter,
+        theme,
+        TAB_MODULES,
+        modules,
+        ICON_MODULES,
+        view.texts.modules,
+        view.tab == Tab::Modules,
+        None,
+    )?;
 
     // Acciones a la derecha: ajustes y volver a la pill.
     let close = Rect::new(width - PAD - 32.0, HEADER_Y, 32.0, 32.0);
@@ -460,11 +493,12 @@ fn draw_expanded(painter: &mut Painter<'_>, theme: &Theme, view: &View<'_>) -> R
     match view.tab {
         Tab::Home => draw_home(painter, theme, view, width),
         Tab::Tasks => draw_tasks(painter, theme, view, width),
+        Tab::Modules => draw_modules(painter, theme, view, width),
     }
 }
 
 fn tab_width(painter: &Painter<'_>, label: &str) -> f32 {
-    10.0 + 14.0 + 6.0 + painter.measure_text(label, 12.5, 600) + 12.0
+    8.0 + 14.0 + 5.0 + painter.measure_text(label, 12.5, 600) + 8.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -485,7 +519,7 @@ fn draw_tab(
     let icon_color = if active { theme.accent } else { theme.muted };
     painter.icon(
         glyph,
-        Rect::new(rect.x + 10.0, rect.y, 14.0, rect.h),
+        Rect::new(rect.x + 8.0, rect.y, 14.0, rect.h),
         13.0,
         icon_color,
         Align::Left,
@@ -493,12 +527,12 @@ fn draw_tab(
     let label_w = painter.measure_text(label, 12.5, 600);
     painter.text(
         label,
-        Rect::new(rect.x + 30.0, rect.y, label_w + 2.0, rect.h),
+        Rect::new(rect.x + 27.0, rect.y, label_w + 2.0, rect.h),
         TextStyle::new(12.5, 600, fg, Align::Left),
     )?;
     if let Some(count) = badge {
         let d = 15.0;
-        let badge_rect = Rect::new(rect.x + rect.w - 9.0 - d, rect.y + (rect.h - d) / 2.0, d, d);
+        let badge_rect = Rect::new(rect.x + rect.w - 6.0 - d, rect.y + (rect.h - d) / 2.0, d, d);
         painter.rounded_rect(badge_rect, d / 2.0, theme.accent)?;
         let text = if count > 99 {
             "99+".to_string()
@@ -630,6 +664,58 @@ fn draw_home(painter: &mut Painter<'_>, theme: &Theme, view: &View<'_>, width: f
             Rect::new(toast_card.x + 38.0, toast_card.y, text_w, TOAST_H),
             TextStyle::new(12.5, 600, theme.text, Align::Left),
         )?;
+    }
+    Ok(())
+}
+
+fn draw_modules(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    view: &View<'_>,
+    width: f32,
+) -> Result<()> {
+    let inner = width - PAD * 2.0;
+    let gap = 8.0;
+    let card_w = ((inner - gap) / 2.0).max(0.0);
+    let card_h = 31.0;
+    let row_gap = 5.0;
+    let start_y = CONTENT_Y + 2.0;
+    if view.modules.is_empty() {
+        painter.text(
+            "—",
+            Rect::new(PAD, start_y, inner, 60.0),
+            TextStyle::new(13.0, 500, theme.muted, Align::Center),
+        )?;
+        return Ok(());
+    }
+    for (index, module) in view.modules.iter().enumerate() {
+        let column = index % 2;
+        let row = index / 2;
+        let rect = Rect::new(
+            PAD + column as f32 * (card_w + gap),
+            start_y + row as f32 * (card_h + row_gap),
+            card_w,
+            card_h,
+        );
+        if rect.y + rect.h > Shape::EXPANDED.height - 8.0 {
+            break;
+        }
+        painter.rounded_rect(rect, 12.0, theme.glass)?;
+        painter.icon(
+            module.glyph,
+            Rect::new(rect.x + 10.0, rect.y, 18.0, rect.h),
+            14.0,
+            theme.accent,
+            Align::Center,
+        )?;
+        let text_w = (rect.w - 38.0).max(0.0);
+        let label = fit_text(painter, module.label, 11.5, 600, text_w);
+        painter.text(
+            &label,
+            Rect::new(rect.x + 32.0, rect.y, text_w, rect.h),
+            TextStyle::new(11.5, 600, theme.text, Align::Left),
+        )?;
+        painter.region_with(MODULE, rect, index as u64);
     }
     Ok(())
 }
