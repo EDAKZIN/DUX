@@ -107,10 +107,22 @@ impl TimelineState {
         }
     }
 
-    /// Fija una nueva posición base leída de la sesión.
-    fn anchor(&mut self, position_ms: u64) {
+    /// Reancla con una posición leída de la sesión. Mientras suena ignora lecturas
+    /// algo por detrás de lo extrapolado (latencia del reproductor) para que la barra
+    /// no dé tirones hacia atrás; un salto grande hacia atrás (seek) sí se aplica.
+    fn anchor(&mut self, position_ms: u64, playing: bool) {
+        let now = Instant::now();
+        let elapsed_ms = now.duration_since(self.updated_at).as_millis() as u64;
+        if should_ignore_backward(self.base_position_ms, elapsed_ms, position_ms, playing) {
+            return;
+        }
+        self.force_anchor(position_ms, now);
+    }
+
+    /// Ancla siempre (cambio de pista, pausa, seek grande o fin de sesión).
+    fn force_anchor(&mut self, position_ms: u64, now: Instant) {
         self.base_position_ms = position_ms;
-        self.updated_at = Instant::now();
+        self.updated_at = now;
     }
 
     /// Posición actual extrapolada según el estado de reproducción.
@@ -118,6 +130,20 @@ impl TimelineState {
         let elapsed_ms = self.updated_at.elapsed().as_millis() as u64;
         extrapolate(self.base_position_ms, elapsed_ms, duration_ms, playing)
     }
+}
+
+/// Retraso máximo del reproductor que se ignora mientras suena (ms). Por encima es un
+/// salto real de posición (seek hacia atrás) y se reancla.
+const MAX_BACKWARD_DRIFT_MS: u64 = 1500;
+
+/// `true` si la lectura llega por detrás de lo extrapolado pero dentro del margen de
+/// latencia del reproductor: no hay que reanclar hacia atrás.
+fn should_ignore_backward(base_ms: u64, elapsed_ms: u64, reading_ms: u64, playing: bool) -> bool {
+    if !playing {
+        return false;
+    }
+    let predicted = base_ms.saturating_add(elapsed_ms);
+    reading_ms < predicted && predicted - reading_ms <= MAX_BACKWARD_DRIFT_MS
 }
 
 /// Posición extrapolada del timeline: avanza con el reloj solo mientras suena y se
@@ -171,11 +197,18 @@ impl Shared {
         snapshot
     }
 
-    fn anchor_timeline(&self, position_ms: u64) {
+    fn anchor_timeline(&self, position_ms: u64, playing: bool) {
         self.timeline
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .anchor(position_ms);
+            .anchor(position_ms, playing);
+    }
+
+    fn anchor_timeline_force(&self, position_ms: u64) {
+        self.timeline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .force_anchor(position_ms, Instant::now());
     }
 
     fn notify(&self) {
@@ -252,7 +285,7 @@ fn reset_snapshot(shared: &Shared) -> bool {
     let changed = *snapshot != MediaSnapshot::default();
     *snapshot = MediaSnapshot::default();
     drop(snapshot);
-    shared.anchor_timeline(0);
+    shared.anchor_timeline_force(0);
     let cover_taken = shared
         .cover
         .lock()
@@ -428,7 +461,7 @@ fn refresh_timeline(shared: &Shared, hooks: Option<&SessionHooks>) -> bool {
         snapshot.position_ms = position_ms;
         snapshot.duration_ms = duration_ms;
     }
-    shared.anchor_timeline(position_ms);
+    shared.anchor_timeline_force(position_ms);
     changed
 }
 
@@ -448,11 +481,14 @@ fn refresh_playback(shared: &Shared, hooks: Option<&SessionHooks>) -> bool {
             next.can_previous = controls.IsPreviousEnabled().unwrap_or(false);
         }
     }
+    let playing = next.status == PlaybackStatus::Playing;
     let mut anchored = next.position_ms;
+    let mut has_timeline = false;
     if let Some((position_ms, duration_ms)) = session_timeline(hooks) {
         next.position_ms = position_ms;
         next.duration_ms = duration_ms;
         anchored = position_ms;
+        has_timeline = true;
     }
     let mut snapshot = shared
         .snapshot
@@ -464,8 +500,12 @@ fn refresh_playback(shared: &Shared, hooks: Option<&SessionHooks>) -> bool {
         *snapshot = next;
         true
     };
-    // Sin timeline legible se reancla con lo último conocido para no seguir sumando.
-    shared.anchor_timeline(anchored);
+    if has_timeline {
+        shared.anchor_timeline(anchored, playing);
+    } else {
+        // Sin timeline legible se reancla con lo último conocido para no seguir sumando.
+        shared.anchor_timeline_force(anchored);
+    }
     changed
 }
 
@@ -751,6 +791,24 @@ mod tests {
         assert_eq!(extrapolate(30_000, 0, 0, true), 30_000);
         assert_eq!(extrapolate(u64::MAX, 10, 0, true), u64::MAX);
         assert_eq!(extrapolate(u64::MAX, 10, 60_000, true), 60_000);
+    }
+
+    #[test]
+    fn no_retrocede_por_lecturas_atrasadas_del_reproductor() {
+        // Sonando, la posicion prevista es 31_000; una lectura 400 ms por detras se ignora.
+        assert!(should_ignore_backward(30_000, 1_000, 30_600, true));
+        assert!(should_ignore_backward(30_000, 1_000, 30_000, true));
+        // Justo en el limite del margen tambien se ignora.
+        assert!(should_ignore_backward(30_000, 2_000, 30_500, true));
+        // Un salto hacia atras grande (seek) si reancla.
+        assert!(!should_ignore_backward(30_000, 1_000, 20_000, true));
+        assert!(!should_ignore_backward(30_000, 3_000, 30_000, true));
+        // Leer por delante de lo previsto siempre reancla.
+        assert!(!should_ignore_backward(30_000, 1_000, 31_500, true));
+        // En pausa no se ignora nada.
+        assert!(!should_ignore_backward(30_000, 10_000, 30_000, false));
+        // Sin desbordes con valores extremos.
+        assert!(!should_ignore_backward(u64::MAX, 10, 0, true));
     }
 
     #[test]
