@@ -26,7 +26,8 @@ use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -35,11 +36,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, Result, w};
 
@@ -64,6 +65,11 @@ pub enum Event {
     Paint,
     /// Clic izquierdo dentro de la ventana, en DIPs relativos a su esquina.
     Click { x: f32, y: f32 },
+    /// Se soltó el botón izquierdo, en DIPs relativos a la ventana (coordenadas fuera si
+    /// había captura de ratón).
+    MouseUp { x: f32, y: f32 },
+    /// La ventana perdió la captura del ratón (arrastre interrumpido).
+    CaptureLost,
     /// Pulsación de teclado (incluida `VK_ESCAPE`, 0x1B); `vk` es la clave virtual Win32.
     Key { vk: u32, ctrl: bool, shift: bool },
     /// Carácter traducido por Windows (`WM_CHAR`), incluido el retroceso 0x08.
@@ -506,6 +512,21 @@ impl Overlay {
         unsafe { IsWindowVisible(self.state.hwnd).as_bool() }
     }
 
+    /// Captura el ratón para seguir recibiendo movimiento y soltado fuera de la ventana
+    /// (arrastres internos, como reordenar métricas).
+    pub fn capture_mouse(&self) {
+        unsafe {
+            let _ = SetCapture(self.state.hwnd);
+        }
+    }
+
+    /// Suelta la captura del ratón si la tenía esta ventana.
+    pub fn release_mouse(&self) {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+
     /// Deja de recibir arrastres OLE y cierra la ventana terminando el bucle de mensajes.
     pub fn close(&mut self) {
         if self.alive() {
@@ -629,6 +650,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let x = (lparam.0 & 0xFFFF) as u16 as i16 as f32 / scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32 / scale;
             state.push(Event::Click { x, y });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let scale = state.scale.get().max(0.01);
+            let x = (lparam.0 & 0xFFFF) as u16 as i16 as f32 / scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32 / scale;
+            state.push(Event::MouseUp { x, y });
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            state.push(Event::CaptureLost);
             LRESULT(0)
         }
         WM_RBUTTONUP => {

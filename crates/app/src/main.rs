@@ -686,6 +686,28 @@ impl Module {
                 false
             }
             Module::ScreenTime(panel) => panel.mouse_move(x, y),
+            Module::Performance(panel) => panel.mouse_move(x, y),
+            _ => false,
+        }
+    }
+
+    fn mouse_up(&mut self, x: f32, y: f32) -> bool {
+        match self {
+            Module::Performance(panel) => panel.mouse_up(x, y),
+            _ => false,
+        }
+    }
+
+    fn cancel_drag(&mut self) -> bool {
+        match self {
+            Module::Performance(panel) => panel.cancel_drag(),
+            _ => false,
+        }
+    }
+
+    fn is_dragging(&self) -> bool {
+        match self {
+            Module::Performance(panel) => panel.dragging(),
             _ => false,
         }
     }
@@ -1035,6 +1057,8 @@ impl App {
             Event::Wheel { delta } => self.wheel_island(overlay, delta)?,
             Event::MouseMove { x, y } => self.mouse_move_island(overlay, x, y)?,
             Event::MouseLeave => self.mouse_leave_island(overlay)?,
+            Event::MouseUp { x, y } => self.mouse_up_island(overlay, x, y)?,
+            Event::CaptureLost => self.capture_lost_island(overlay)?,
             Event::FocusLost => {
                 if !self.expanded {
                     overlay.set_timer(TIMER_FOREGROUND, FOREGROUND_SETTLE_MS);
@@ -1737,7 +1761,14 @@ impl App {
                             self.render(overlay)?;
                         }
                     }
-                    PerfSection::Overview => {}
+                    PerfSection::Overview => {
+                        let changed = self
+                            .module_mut(TabId::Performance)
+                            .is_some_and(|module| module.mouse_move(rel_x, rel_y - PERF_CONTENT_Y));
+                        if changed {
+                            self.render(overlay)?;
+                        }
+                    }
                 }
             } else {
                 let changed = self
@@ -1749,6 +1780,49 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Suelta del botón izquierdo: los paneles con arrastre (orden del HUD) la consumen.
+    fn mouse_up_island(&mut self, overlay: &mut Overlay, x: f32, y: f32) -> AnyResult<()> {
+        if !self.expanded
+            || self.active != TabId::Performance
+            || self.perf_section != PerfSection::Overview
+        {
+            return Ok(());
+        }
+        let (rel_x, rel_y) = (x - pill::CONTENT_X, y - pill::CONTENT_Y - PERF_CONTENT_Y);
+        let changed = self
+            .module_mut(TabId::Performance)
+            .is_some_and(|module| module.mouse_up(rel_x, rel_y));
+        self.sync_drag_capture(overlay);
+        if changed {
+            self.render(overlay)?;
+        }
+        Ok(())
+    }
+
+    /// La ventana perdió la captura del ratón (alt-tab u otra ventana): se cancela el arrastre.
+    fn capture_lost_island(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
+        let changed = self
+            .module_mut(TabId::Performance)
+            .is_some_and(|module| module.cancel_drag());
+        if changed {
+            self.render(overlay)?;
+        }
+        Ok(())
+    }
+
+    /// Mantiene la captura del ratón mientras Rendimiento arrastra una métrica: así llegan
+    /// el movimiento y el soltado aunque el puntero salga de la isla.
+    fn sync_drag_capture(&mut self, overlay: &Overlay) {
+        if self
+            .active_module()
+            .is_some_and(|module| module.is_dragging())
+        {
+            overlay.capture_mouse();
+        } else {
+            overlay.release_mouse();
+        }
     }
 
     fn mouse_leave_island(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
@@ -2662,6 +2736,7 @@ impl App {
         }
         self.launch_pending_probe(overlay.waker());
         self.sync_fps_capture(overlay.waker());
+        self.sync_drag_capture(overlay);
         self.arm_module_timer(overlay);
         Ok(())
     }
