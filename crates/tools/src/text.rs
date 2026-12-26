@@ -2,6 +2,7 @@
 
 use std::sync::OnceLock;
 
+use dux_contracts::result::{DiffView, ResultView, StatItem, StatsView};
 use dux_contracts::tool::{
     Category, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
@@ -14,6 +15,13 @@ const CATEGORIES: &[Category] = &[Category::Text];
 /// Construye la etiqueta traducida de un resultado: `"Etiqueta: valor"`.
 fn labeled(label_key: &str, value: impl std::fmt::Display) -> String {
     format!("{}: {value}", t(label_key))
+}
+
+/// Vista de una sola tarjeta héroe con la etiqueta ya traducida y la cifra.
+fn single_stat(label: String, value: usize) -> ResultView {
+    ResultView::Stats(StatsView {
+        items: vec![StatItem::new(label, value.to_string()).hero()],
+    })
 }
 
 /// Falla si el texto está vacío o solo tiene espacios.
@@ -65,10 +73,9 @@ impl Tool for WordCount {
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let count = input.text("text").split_whitespace().count();
-        Ok(ToolOutput::text(&labeled(
-            "tools.text.word_count.out.words",
-            count,
-        )))
+        let label = t("tools.text.word_count.out.words");
+        let text = format!("{label}: {count}");
+        Ok(ToolOutput::text(&text).with_view(single_stat(label, count)))
     }
 }
 
@@ -100,12 +107,16 @@ impl Tool for CharCount {
         let text = input.text("text");
         let with_spaces = text.chars().count();
         let without_spaces = text.chars().filter(|ch| !ch.is_whitespace()).count();
-        let output = format!(
-            "{}\n{}",
-            labeled("tools.text.char_count.out.with_spaces", with_spaces),
-            labeled("tools.text.char_count.out.without_spaces", without_spaces)
-        );
-        Ok(ToolOutput::text(&output))
+        let with_label = t("tools.text.char_count.out.with_spaces");
+        let without_label = t("tools.text.char_count.out.without_spaces");
+        let output = format!("{with_label}: {with_spaces}\n{without_label}: {without_spaces}");
+        let view = ResultView::Stats(StatsView {
+            items: vec![
+                StatItem::new(with_label, with_spaces.to_string()).hero(),
+                StatItem::new(without_label, without_spaces.to_string()),
+            ],
+        });
+        Ok(ToolOutput::text(&output).with_view(view))
     }
 }
 
@@ -135,10 +146,9 @@ impl Tool for LineCount {
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let count = input.text("text").lines().count();
-        Ok(ToolOutput::text(&labeled(
-            "tools.text.line_count.out.lines",
-            count,
-        )))
+        let label = t("tools.text.line_count.out.lines");
+        let text = format!("{label}: {count}");
+        Ok(ToolOutput::text(&text).with_view(single_stat(label, count)))
     }
 }
 
@@ -178,10 +188,9 @@ impl Tool for ParagraphCount {
                 paragraphs += 1;
             }
         }
-        Ok(ToolOutput::text(&labeled(
-            "tools.text.paragraph_count.out.paragraphs",
-            paragraphs,
-        )))
+        let label = t("tools.text.paragraph_count.out.paragraphs");
+        let text = format!("{label}: {paragraphs}");
+        Ok(ToolOutput::text(&text).with_view(single_stat(label, paragraphs)))
     }
 }
 
@@ -421,7 +430,11 @@ impl Tool for Diff {
             return Ok(ToolOutput::text(&t("tools.text.diff.out.no_diff")));
         }
         let rendered = diff_lines(&left_lines, &right_lines);
-        Ok(ToolOutput::text(&rendered))
+        let view = ResultView::Diff(DiffView {
+            title: None,
+            unified: rendered.clone(),
+        });
+        Ok(ToolOutput::text(&rendered).with_view(view))
     }
 }
 

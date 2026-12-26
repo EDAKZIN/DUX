@@ -12,12 +12,17 @@
 //! `tools.execute`, `tools.edit`, `tools.cancel`, `tools.copy`, `tools.save`, `tools.file`
 //! y `tools.folder`. Las del formulario las registra `FormState` (`form.*`).
 
+use dux_contracts::result::{
+    BarsView, CodeView, ColorView, DiffView, FilesView, KeyValuesView, PaletteView, ResultView,
+    SpeedTestView, StatsView, TableView,
+};
 use dux_contracts::tool::{Category, FieldKind, ToolDescriptor, ToolField, ToolInput, ToolOutput};
 use dux_core::{i18n, logging, storage};
 use dux_platform::dialog;
 use dux_tools::ToolRegistry;
 use dux_ui::form::{FormAction, FormState, PickKind};
 use dux_ui::input::{Key, TextField};
+use dux_ui::kit;
 use dux_ui::painter::{Align, Painter, Rect, Region, TextStyle};
 use dux_ui::widgets;
 use dux_ui::{Result, Rgba, Theme};
@@ -41,6 +46,8 @@ pub const SAVE_ID: &str = "tools.save";
 pub const BACK_ID: &str = "tools.back";
 pub const FILE_ID: &str = "tools.file";
 pub const FOLDER_ID: &str = "tools.folder";
+/// Enlace discreto de la cabecera del resultado para alternar entre vista y texto plano.
+pub const RAW_TOGGLE_ID: &str = "tools.raw_toggle";
 
 const PAD: f32 = 12.0;
 const HEADER_Y: f32 = 8.0;
@@ -64,6 +71,45 @@ const MAX_WRAP_LINES: usize = 320;
 const RECENT_LIMIT: usize = 12;
 const MAX_LINKS: usize = 4;
 const TXT_FILTER: &[&str] = &["txt"];
+
+// Medidas de las vistas de resultado (en DIP).
+const SECTION_TITLE_H: f32 = 18.0;
+const SECTION_TITLE_GAP: f32 = 4.0;
+const STATS_GAP: f32 = 10.0;
+const STATS_HERO_H: f32 = 90.0;
+const STATS_CARD_H: f32 = 68.0;
+const STATS_MIN_COMPACT_W: f32 = 132.0;
+const STATS_WIDE_MIN: f32 = 320.0;
+const STATS_MAX_COLS: usize = 4;
+const SPEED_WIDE_MIN: f32 = 500.0;
+const SPEED_GAP: f32 = 12.0;
+const SPEED_GAUGE_MIN_H: f32 = 172.0;
+const SPEED_GAUGE_STACK_H: f32 = 146.0;
+const SPEED_GAUGE_FRAC: f32 = 0.52;
+const SPEED_CARD_H: f32 = 72.0;
+const SPEED_CARD_GAP: f32 = 8.0;
+const SPEED_CARD_MIN_W: f32 = 108.0;
+const SPEED_SERVER_H: f32 = 28.0;
+const BAR_ROW_H: f32 = 46.0;
+const FILES_FOLDER_H: f32 = 30.0;
+const COLOR_SWATCH_MIN: f32 = 80.0;
+const COLOR_SWATCH_MAX: f32 = 96.0;
+const COLOR_GAP: f32 = 16.0;
+const COLOR_GAP_NARROW: f32 = 10.0;
+
+/// Paleta pastel local de 10 tonos apagados, solo para barras (color para datos).
+const CHART_PALETTE: [Rgba; 10] = [
+    Rgba(0x7D, 0xD3, 0xFC, 255),
+    Rgba(0x86, 0xEF, 0xAC, 255),
+    Rgba(0xFC, 0xD3, 0x4D, 255),
+    Rgba(0xC4, 0xB5, 0xFD, 255),
+    Rgba(0xF9, 0xA8, 0xD4, 255),
+    Rgba(0xFD, 0xBA, 0x74, 255),
+    Rgba(0x5E, 0xEA, 0xD4, 255),
+    Rgba(0xFC, 0xA5, 0xA5, 255),
+    Rgba(0x93, 0xC5, 0xFD, 255),
+    Rgba(0xCB, 0xD5, 0xE1, 255),
+];
 
 /// Tamano maximo (en bytes) de un archivo de texto que se carga al soltarlo.
 const MAX_DROPPED_TEXT_BYTES: u64 = 4 * 1024 * 1024;
@@ -186,6 +232,10 @@ pub struct ToolsPanel {
     link_targets: Vec<String>,
     result_scroll: f32,
     result_max_scroll: f32,
+    /// Alto visible del área con scroll del resultado (para RePág/AvPág).
+    result_page: f32,
+    /// Muestra el texto plano aunque la herramienta traiga vista tipada.
+    show_raw: bool,
     grid_scroll: f32,
     grid_max_scroll: f32,
     grid_rect: Rect,
@@ -237,6 +287,8 @@ impl ToolsPanel {
             link_targets: Vec::new(),
             result_scroll: 0.0,
             result_max_scroll: 0.0,
+            result_page: 0.0,
+            show_raw: false,
             grid_scroll: 0.0,
             grid_max_scroll: 0.0,
             grid_rect: Rect::default(),
@@ -389,8 +441,8 @@ impl ToolsPanel {
             },
         };
         self.status = RunStatus::Done { tool_id, result };
-        self.result_scroll = 0.0;
-        self.result_max_scroll = 0.0;
+        self.reset_result_scroll();
+        self.show_raw = false;
     }
 
     /// Verdadero si hay un campo del formulario o la busqueda con foco de texto.
@@ -463,6 +515,75 @@ impl ToolsPanel {
         }
     }
 
+    /// Vuelve al inicio del resultado y olvida su alto desplazable.
+    fn reset_result_scroll(&mut self) {
+        self.result_scroll = 0.0;
+        self.result_max_scroll = 0.0;
+        self.result_page = 0.0;
+    }
+
+    /// Vista tipada que se está pintando ahora (None si no hay o se muestra texto plano).
+    fn active_view(&self) -> Option<&ResultView> {
+        match &self.status {
+            RunStatus::Done {
+                result: Ok(output), ..
+            } if !self.show_raw => output.view.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Paso de línea del resultado: mono en Código/Diff, 24 DIP en vistas y 19 en texto.
+    fn result_line_step(&self) -> f32 {
+        match self.active_view() {
+            Some(ResultView::Code(_) | ResultView::Diff(_)) => kit::CODE_LINE_H,
+            Some(_) => 24.0,
+            None => LINE_H,
+        }
+    }
+
+    fn result_is_line_view(&self) -> bool {
+        matches!(
+            self.active_view(),
+            Some(ResultView::Code(_) | ResultView::Diff(_))
+        )
+    }
+
+    /// Paso de RePág/AvPág: alto visible menos una línea (cuantizado en vistas por líneas).
+    fn result_page_step(&self) -> f32 {
+        let line = self.result_line_step();
+        let page = (self.result_page - line).max(line);
+        if self.result_is_line_view() {
+            ((page / line).floor().max(1.0)) * line
+        } else {
+            page
+        }
+    }
+
+    /// Desplaza el resultado `delta` px (negativo sube) con `clamp_scroll` y dice si cambió.
+    fn scroll_result_by(&mut self, delta: f32) -> bool {
+        let page = self.result_page;
+        let next = if page > 0.0 {
+            kit::clamp_scroll(
+                self.result_scroll + delta,
+                self.result_max_scroll + page,
+                page,
+            )
+        } else {
+            (self.result_scroll + delta).clamp(0.0, self.result_max_scroll.max(0.0))
+        };
+        let changed = (next - self.result_scroll).abs() > f32::EPSILON;
+        self.result_scroll = next;
+        changed
+    }
+
+    /// Lleva el resultado a una posición concreta (Inicio/Fin) y dice si cambió.
+    fn scroll_result_to(&mut self, target: f32) -> bool {
+        let next = target.clamp(0.0, self.result_max_scroll.max(0.0));
+        let changed = (next - self.result_scroll).abs() > f32::EPSILON;
+        self.result_scroll = next;
+        changed
+    }
+
     fn is_favorite(&self, id: &str) -> bool {
         self.favorites.iter().any(|item| item == id)
     }
@@ -512,8 +633,8 @@ impl ToolsPanel {
         self.selected_id = Some(id);
         self.form = Some(FormState::new(&descriptor));
         self.search_focused = false;
-        self.result_scroll = 0.0;
-        self.result_max_scroll = 0.0;
+        self.reset_result_scroll();
+        self.show_raw = false;
     }
 
     /// Cierra la herramienta y vuelve al catalogo conservando busqueda y categoria.
@@ -521,8 +642,8 @@ impl ToolsPanel {
         self.selected_id = None;
         self.form = None;
         self.search_focused = false;
-        self.result_scroll = 0.0;
-        self.result_max_scroll = 0.0;
+        self.reset_result_scroll();
+        self.show_raw = false;
         // Si seguia ejecutandose se conserva el estado para recibir el resultado;
         // un resultado ya mostrado se descarta.
         if matches!(self.status, RunStatus::Done { .. }) {
@@ -1290,19 +1411,24 @@ impl ToolsPanel {
         } else {
             "tools.panel.result"
         });
-        let (text, files, folder): (Option<String>, Vec<PathBuf>, Option<PathBuf>) = match result {
-            Ok(output) => (
-                output.text.clone().filter(|text| !text.is_empty()),
-                output.files.clone(),
-                output.folder.clone(),
-            ),
-            Err(message) => (
-                Some(message.clone()).filter(|text| !text.is_empty()),
-                Vec::new(),
-                None,
-            ),
+        let output: Option<&ToolOutput> = result.as_ref().ok();
+        let error_message: Option<&str> = result.as_ref().err().map(String::as_str);
+        let text: Option<&str> = match output {
+            Some(output) => output.text.as_deref().filter(|value| !value.is_empty()),
+            None => error_message.filter(|value| !value.is_empty()),
         };
-        let has_text = text.as_deref().is_some_and(|value| !value.is_empty());
+        let files: &[PathBuf] = output.map(|item| item.files.as_slice()).unwrap_or(&[]);
+        let folder: Option<&PathBuf> = output.and_then(|item| item.folder.as_ref());
+        let view: Option<&ResultView> = if is_error {
+            None
+        } else {
+            output.and_then(|item| item.view.as_ref())
+        };
+        let has_text = text.is_some_and(|value| !value.is_empty());
+        let can_toggle = view.is_some() && has_text && !is_error;
+        let show_view = view.is_some() && !(self.show_raw && has_text);
+        self.result_max_scroll = 0.0;
+        self.result_page = 0.0;
 
         let badge = Rect::new(card.x + 12.0, card.y + 11.0, 24.0, 24.0);
         draw_badge(
@@ -1316,6 +1442,34 @@ impl ToolsPanel {
         // Acciones del resultado: Copiar (primaria) y Guardar como (secundaria). Un error
         // se muestra en la caja de texto, pero no se copia ni se guarda.
         let mut buttons_left = card.x + card.w - 12.0;
+        if can_toggle {
+            let (key, fallback) = if self.show_raw {
+                ("tools.panel.view_toggle", "Ver como vista")
+            } else {
+                ("tools.panel.raw_toggle", "Ver como texto")
+            };
+            let label = translate_or(key, fallback);
+            let toggle_w = (painter.measure_text(&label, 11.5, 600) + 16.0).max(76.0);
+            let toggle = Rect::new(buttons_left - toggle_w, card.y + 10.0, toggle_w, 26.0);
+            buttons_left = toggle.x;
+            let hover = self.is_hovered(toggle);
+            if hover {
+                painter.rounded_rect(toggle, 13.0, theme.glass_hover)?;
+            }
+            let fitted = fit_text(painter, &label, 11.5, 600, (toggle_w - 10.0).max(0.0));
+            painter.text(
+                &fitted,
+                toggle,
+                TextStyle::new(
+                    11.5,
+                    600,
+                    if hover { theme.text } else { theme.muted },
+                    Align::Center,
+                ),
+            )?;
+            self.register(RAW_TOGGLE_ID, toggle, 0);
+            buttons_left -= 6.0;
+        }
         if has_text && !is_error {
             let save_label = i18n::t("tools.panel.save");
             let copy_label = i18n::t("tools.panel.copy");
@@ -1369,10 +1523,40 @@ impl ToolsPanel {
         if body_top >= body_bottom {
             return Ok(());
         }
+        let body = Rect::new(
+            card.x + 12.0,
+            body_top,
+            (card.w - 24.0).max(0.0),
+            body_bottom - body_top,
+        );
+
+        // Resultado con vista propia. La lista de archivos integra sus propios enlaces.
+        if show_view && let Some(view) = view {
+            if matches!(view, ResultView::Files(_)) {
+                self.draw_result_view(painter, theme, body, view, output)?;
+            } else {
+                let total_links = files.len() + usize::from(folder.is_some());
+                let links_h = result_links_height(total_links, MAX_LINKS);
+                let view_rect = if links_h > 0.0 {
+                    Rect::new(body.x, body.y, body.w, (body.h - links_h - 6.0).max(0.0))
+                } else {
+                    body
+                };
+                if view_rect.h > 0.0 {
+                    self.draw_result_view(painter, theme, view_rect, view, output)?;
+                }
+                if links_h > 0.0 && body.h > 0.0 {
+                    let links_y = body.y + body.h - links_h;
+                    let area = Rect::new(body.x, links_y, body.w, links_h);
+                    self.draw_result_links(painter, theme, area, output, accent, MAX_LINKS)?;
+                }
+            }
+            return Ok(());
+        }
 
         // Enlaces a archivos y carpeta; con texto se limita a uno para dejar sitio legible.
         let mut links: Vec<(&'static str, &'static str, String)> = Vec::new();
-        for file in &files {
+        for file in files {
             links.push((FILE_ID, ICON_FILE, file.to_string_lossy().into_owned()));
         }
         if let Some(folder) = &folder {
@@ -1431,10 +1615,11 @@ impl ToolsPanel {
                     (box_rect.h - 14.0).max(0.0),
                 );
                 let text_rect = Rect::new(inner.x, inner.y, (inner.w - 10.0).max(0.0), inner.h);
-                if let Some(text) = text.as_deref().filter(|value| !value.is_empty())
+                if let Some(text) = text.filter(|value| !value.is_empty())
                     && text_rect.w > 8.0
                     && text_rect.h >= LINE_H
                 {
+                    self.result_page = text_rect.h;
                     let (lines, _truncated) =
                         wrap_lines(text, text_rect.w, MAX_WRAP_LINES, &|candidate| {
                             painter.measure_text(candidate, RESULT_FONT, 400)
@@ -1544,6 +1729,677 @@ impl ToolsPanel {
                     TextStyle::new(10.5, 500, theme.muted_faint, Align::Left),
                 )?;
             }
+        }
+        Ok(())
+    }
+
+    /// Dibuja el resultado de una vista tipada sobre `rect` y actualiza el scroll máximo.
+    fn draw_result_view(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        view: &ResultView,
+        output: Option<&ToolOutput>,
+    ) -> Result<()> {
+        if rect.w <= 1.0 || rect.h <= 1.0 {
+            self.result_scroll = 0.0;
+            self.result_max_scroll = 0.0;
+            self.result_page = 0.0;
+            return Ok(());
+        }
+        match view {
+            ResultView::Stats(view) => self.draw_stats_view(painter, theme, rect, view),
+            ResultView::SpeedTest(view) => self.draw_speed_view(painter, theme, rect, view),
+            ResultView::Bars(view) => self.draw_bars_view(painter, theme, rect, view),
+            ResultView::KeyValues(view) => self.draw_key_values_result(painter, theme, rect, view),
+            ResultView::Table(view) => self.draw_table_view(painter, theme, rect, view),
+            ResultView::Code(view) => self.draw_code_result_view(painter, theme, rect, view),
+            ResultView::Diff(view) => self.draw_diff_result_view(painter, theme, rect, view),
+            ResultView::Files(view) => self.draw_files_view(painter, theme, rect, view, output),
+            ResultView::Color(view) => self.draw_color_view(painter, theme, rect, view),
+            ResultView::Palette(view) => self.draw_palette_view(painter, theme, rect, view),
+        }
+    }
+
+    fn draw_stats_view(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        view: &StatsView,
+    ) -> Result<()> {
+        let layout = stats_layout(view, rect.w);
+        let content_h = layout.content_h;
+        let scroll = kit::clamp_scroll(self.result_scroll, content_h, rect.h);
+        self.result_max_scroll = (content_h - rect.h).max(0.0);
+        self.result_page = rect.h;
+        self.result_scroll = scroll;
+        if layout.slots.is_empty() {
+            return Ok(());
+        }
+        painter.push_clip(rect);
+        for slot in &layout.slots {
+            let Some(item) = view.items.get(slot.index) else {
+                continue;
+            };
+            let card_rect = Rect::new(
+                rect.x + slot.rect.x,
+                rect.y + slot.rect.y - scroll,
+                slot.rect.w,
+                slot.rect.h,
+            );
+            if card_rect.y + card_rect.h < rect.y || card_rect.y > rect.y + rect.h {
+                continue;
+            }
+            let mut card = kit::StatCard::new(&item.label, &item.value);
+            card.unit = item.unit.as_deref();
+            card.detail = item.detail.as_deref();
+            card.compact = !slot.hero;
+            kit::stat_card(painter, theme, card_rect, &card)?;
+        }
+        painter.pop_clip();
+        Ok(())
+    }
+
+    fn draw_speed_view(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        view: &SpeedTestView,
+    ) -> Result<()> {
+        let layout = speed_test_layout(view, rect.w);
+        let content_h = layout.content_h;
+        let scroll = kit::clamp_scroll(self.result_scroll, content_h, rect.h);
+        self.result_max_scroll = (content_h - rect.h).max(0.0);
+        self.result_page = rect.h;
+        self.result_scroll = scroll;
+        let offset =
+            |slot: Rect| Rect::new(rect.x + slot.x, rect.y + slot.y - scroll, slot.w, slot.h);
+        painter.push_clip(rect);
+        let download_label = i18n::t("tools.network.speed_test.out.download");
+        let gauge = kit::MeterGauge {
+            value: non_negative(view.download_mbps),
+            min: 0.0,
+            max: speed_gauge_max(view.download_mbps),
+            unit: "Mbps",
+            label: &download_label,
+            caption: None,
+            color: theme.load,
+        };
+        kit::meter_gauge(painter, theme, offset(layout.gauge), &gauge)?;
+
+        let upload_label = i18n::t("tools.network.speed_test.out.upload");
+        let upload_value = format!("{:.1}", non_negative(view.upload_mbps));
+        let mut upload = kit::StatCard::new(&upload_label, &upload_value);
+        upload.unit = Some("Mbps");
+        upload.compact = true;
+        kit::stat_card(painter, theme, offset(layout.upload), &upload)?;
+
+        let latency_label = i18n::t("tools.network.speed_test.out.latency");
+        let latency_value = format!("{:.1}", non_negative(view.latency_ms));
+        let mut latency = kit::StatCard::new(&latency_label, &latency_value);
+        latency.unit = Some("ms");
+        latency.compact = true;
+        kit::stat_card(painter, theme, offset(layout.latency), &latency)?;
+
+        if let (Some(server), Some(server_rect)) = (
+            view.server
+                .as_deref()
+                .filter(|value| !value.trim().is_empty()),
+            layout.server,
+        ) {
+            let server_label = i18n::t("tools.network.speed_test.out.server");
+            draw_speed_server(painter, theme, offset(server_rect), &server_label, server)?;
+        }
+        painter.pop_clip();
+        Ok(())
+    }
+
+    fn draw_bars_view(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        view: &BarsView,
+    ) -> Result<()> {
+        let mut list_rect = rect;
+        if let Some(title) = view
+            .title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+        {
+            draw_section_title(painter, theme, rect.x, rect.y, rect.w, title)?;
+            let step = SECTION_TITLE_H + SECTION_TITLE_GAP;
+            list_rect.y += step;
+            list_rect.h = (list_rect.h - step).max(0.0);
+        }
+        let rows: Vec<kit::BarRow> = view
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| kit::BarRow {
+                label: &row.label,
+                value: &row.value,
+                frac: row.frac,
+                color: chart_color(index, theme),
+            })
+            .collect();
+        let layout = kit::draw_bar_list(
+            painter,
+            theme,
+            list_rect,
+            &rows,
+            BAR_ROW_H,
+            self.result_scroll,
+        )?;
+        self.result_max_scroll = (layout.content_h - list_rect.h).max(0.0);
+        self.result_page = list_rect.h;
+        self.result_scroll = layout.scroll;
+        Ok(())
+    }
+
+    fn draw_key_values_result(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        view: &KeyValuesView,
+    ) -> Result<()> {
+        let rows: Vec<Vec<kit::KeyValueRow>> = view
+            .groups
+            .iter()
+            .map(|group| {
+                group
+                    .rows
+                    .iter()
+                    .map(|row| kit::KeyValueRow {
+                        key: &row.key,
+                        value: &row.value,
+                        mono: row.mono,
+                    })
+                    .collect()
+            })
+            .collect();
+        let groups: Vec<kit::KeyValueGroup> = view
+            .groups
+            .iter()
+            .zip(rows.iter())
+            .map(|(group, rows)| kit::KeyValueGroup {
+                title: &group.title,
+                rows: rows.as_slice(),
+            })
+            .collect();
+        let layout = kit::draw_key_values(painter, theme, rect, &groups, self.result_scroll)?;
+        self.result_max_scroll = (layout.content_h - rect.h).max(0.0);
+        self.result_page = rect.h;
+        self.result_scroll = kit::clamp_scroll(self.result_scroll, layout.content_h, rect.h);
+        Ok(())
+    }
+
+    fn draw_table_view(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        view: &TableView,
+    ) -> Result<()> {
+        if view.columns.is_empty() {
+            self.result_max_scroll = 0.0;
+            self.result_page = rect.h;
+            self.result_scroll = 0.0;
+            return Ok(());
+        }
+        let count = view.columns.len() as f32;
+        let columns: Vec<kit::TableColumn> = view
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, title)| {
+                let column = kit::TableColumn::fraction(title.clone(), 1.0 / count);
+                if view.mono_columns.contains(&index) {
+                    column.mono()
+                } else {
+                    column
+                }
+            })
+            .collect();
+        let mut table = kit::TableSpec::new(columns);
+        table.rows = view.rows.clone();
+        table.hover_row = None;
+        table.zebra = true;
+        let layout = kit::draw_table(painter, theme, rect, &table, self.result_scroll)?;
+        let body_h = (rect.h - 4.0 - 28.0).max(0.0);
+        let rows_h = view.rows.len() as f32 * 28.0;
+        self.result_max_scroll = (rows_h - body_h).max(0.0);
+        self.result_page = body_h;
+        self.result_scroll = layout.scroll;
+        Ok(())
+    }
+
+    fn draw_code_result_view(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        view: &CodeView,
+    ) -> Result<()> {
+        let mut code_rect = rect;
+        if let Some(title) = view
+            .title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+        {
+            draw_section_title(painter, theme, rect.x, rect.y, rect.w, title)?;
+            let step = SECTION_TITLE_H + SECTION_TITLE_GAP;
+            code_rect.y += step;
+            code_rect.h = (code_rect.h - step).max(0.0);
+        }
+        let total = kit::code_lines(&view.source).len();
+        let capacity = ((code_rect.h - 16.0).max(0.0) / kit::CODE_LINE_H).floor() as usize;
+        let max_lines = if code_rect.h > 8.0 && capacity > 0 {
+            total.saturating_sub(capacity)
+        } else {
+            0
+        };
+        let scroll_lines = (self.result_scroll / kit::CODE_LINE_H).round().max(0.0) as usize;
+        let layout = kit::draw_code_view(
+            painter,
+            theme,
+            code_rect,
+            &view.source,
+            scroll_lines,
+            None,
+            None,
+        )?;
+        self.result_max_scroll = max_lines as f32 * kit::CODE_LINE_H;
+        self.result_page = code_rect.h;
+        self.result_scroll = layout.scroll as f32 * kit::CODE_LINE_H;
+        Ok(())
+    }
+
+    fn draw_diff_result_view(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        view: &DiffView,
+    ) -> Result<()> {
+        let title = view
+            .title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty());
+        let model = kit::DiffModel::from_unified(&view.unified).with_header(title);
+        let scroll_lines = (self.result_scroll / kit::CODE_LINE_H).round().max(0.0) as usize;
+        let layout = kit::draw_diff_view(painter, theme, rect, &model, scroll_lines)?;
+        self.result_max_scroll = layout.max_scroll as f32 * kit::CODE_LINE_H;
+        self.result_page = (rect.h - 40.0).max(kit::CODE_LINE_H);
+        self.result_scroll = layout.scroll as f32 * kit::CODE_LINE_H;
+        Ok(())
+    }
+
+    fn draw_files_view(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        view: &FilesView,
+        output: Option<&ToolOutput>,
+    ) -> Result<()> {
+        let output_files: &[PathBuf] = output.map(|item| item.files.as_slice()).unwrap_or(&[]);
+        let extras: Vec<String> = output_files
+            .iter()
+            .skip(view.items.len())
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        let mut rows: Vec<kit::FileRow> = view
+            .items
+            .iter()
+            .map(|item| {
+                let glyph = item
+                    .glyph
+                    .as_deref()
+                    .filter(|glyph| !glyph.is_empty())
+                    .or(Some(kit::file_glyph(&item.name)));
+                kit::FileRow {
+                    name: &item.name,
+                    detail: &item.detail,
+                    glyph,
+                    selected: false,
+                }
+            })
+            .collect();
+        for name in &extras {
+            rows.push(kit::FileRow::new(name, ""));
+        }
+        let folder = output
+            .and_then(|item| {
+                item.folder
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned())
+            })
+            .or_else(|| {
+                view.folder
+                    .clone()
+                    .filter(|folder| !folder.trim().is_empty())
+            });
+        let folder_h = if folder.is_some() {
+            FILES_FOLDER_H + 6.0
+        } else {
+            0.0
+        };
+        let mut list_rect = rect;
+        list_rect.h = (rect.h - folder_h).max(0.0);
+        let content_h = rows.len() as f32 * kit::FILE_ROW_H;
+        let scroll = kit::clamp_scroll(self.result_scroll, content_h, list_rect.h);
+        let hover = if self.pointer_seen && list_rect.contains(self.pointer.0, self.pointer.1) {
+            let index = ((self.pointer.1 - list_rect.y + scroll) / kit::FILE_ROW_H).floor();
+            (index >= 0.0 && (index as usize) < rows.len()).then_some(index as usize)
+        } else {
+            None
+        };
+        let layout = kit::draw_file_list_state(painter, theme, list_rect, &rows, scroll, hover)?;
+
+        // Cada fila que corresponde a un archivo de salida abre ese archivo al pulsarla.
+        let clickable = output_files.len().min(rows.len());
+        for (index, path) in output_files.iter().enumerate().take(clickable) {
+            let row_top = list_rect.y - scroll + index as f32 * kit::FILE_ROW_H;
+            let top = row_top.max(list_rect.y);
+            let bottom = (row_top + kit::FILE_ROW_H).min(list_rect.y + list_rect.h);
+            if bottom - top < 4.0 || list_rect.w <= 0.0 {
+                continue;
+            }
+            let target = path.to_string_lossy().into_owned();
+            let extra = self.link_targets.len() as u64;
+            self.link_targets.push(target);
+            self.register(
+                FILE_ID,
+                Rect::new(list_rect.x, top, list_rect.w, bottom - top),
+                extra,
+            );
+        }
+
+        if let Some(folder) = folder {
+            let row = Rect::new(
+                rect.x,
+                rect.y + rect.h - FILES_FOLDER_H,
+                rect.w,
+                FILES_FOLDER_H,
+            );
+            if row.w > 8.0 && row.h > 4.0 {
+                let hovered = self.is_hovered(row);
+                painter.rounded_rect(
+                    row,
+                    8.0,
+                    if hovered {
+                        theme.glass_hover
+                    } else {
+                        theme.glass
+                    },
+                )?;
+                painter.round_rect_stroke(
+                    row,
+                    8.0,
+                    1.0,
+                    if hovered {
+                        theme.text.with_alpha(52)
+                    } else {
+                        theme.border
+                    },
+                )?;
+                painter.icon(
+                    ICON_FOLDER,
+                    Rect::new(row.x + 8.0, row.y, 16.0, row.h),
+                    13.0,
+                    theme.muted,
+                    Align::Left,
+                )?;
+                let label = i18n::t("tools.panel.folder");
+                let label_w =
+                    (painter.measure_text(&label, 11.5, 500) + 2.0).min((row.w - 62.0).max(0.0));
+                let fitted_label = fit_text(painter, &label, 11.5, 500, label_w);
+                painter.text(
+                    &fitted_label,
+                    Rect::new(row.x + 30.0, row.y, label_w, row.h),
+                    TextStyle::new(11.5, 500, theme.muted, Align::Left),
+                )?;
+                let path_x = row.x + 30.0 + label_w + 8.0;
+                let path_w = (row.x + row.w - 10.0 - path_x).max(0.0);
+                if path_w > 4.0 {
+                    let fitted_path = fit_text(painter, &folder, 11.5, 500, path_w);
+                    painter.text(
+                        &fitted_path,
+                        Rect::new(path_x, row.y, path_w, row.h),
+                        TextStyle::new(11.5, 500, theme.text, Align::Left),
+                    )?;
+                }
+                let extra = self.link_targets.len() as u64;
+                self.link_targets.push(folder);
+                self.register(FOLDER_ID, row, extra);
+            }
+        }
+
+        self.result_max_scroll = if list_rect.h > 0.0 {
+            (content_h - list_rect.h).max(0.0)
+        } else {
+            0.0
+        };
+        self.result_page = list_rect.h;
+        self.result_scroll = layout.scroll;
+        Ok(())
+    }
+
+    fn draw_color_view(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        view: &ColorView,
+    ) -> Result<()> {
+        let gap = if rect.w < 280.0 {
+            COLOR_GAP_NARROW
+        } else {
+            COLOR_GAP
+        };
+        let swatch_w = (rect.w * 0.26)
+            .clamp(COLOR_SWATCH_MIN, COLOR_SWATCH_MAX)
+            .min(rect.w);
+        let swatch_h = swatch_w + 18.0;
+        let swatch = kit::ColorSwatch {
+            color: Rgba(view.red, view.green, view.blue, 255),
+            label: None,
+            hex: Some(&view.hex),
+            border_needed: false,
+        };
+        kit::draw_color_swatch(
+            painter,
+            theme,
+            Rect::new(rect.x, rect.y, swatch_w, swatch_h),
+            &swatch,
+        )?;
+        let info_rect = Rect::new(
+            rect.x + swatch_w + gap,
+            rect.y,
+            (rect.w - swatch_w - gap).max(0.0),
+            rect.h,
+        );
+        let hex_label = i18n::t("tools.dev.color.convert.out.hex");
+        let rgb_label = i18n::t("tools.dev.color.convert.out.rgb");
+        let hsl_label = i18n::t("tools.dev.color.convert.out.hsl");
+        let mut rows: Vec<kit::KeyValueRow> = Vec::with_capacity(3 + view.extra.len());
+        rows.push(kit::KeyValueRow {
+            key: &hex_label,
+            value: &view.hex,
+            mono: true,
+        });
+        rows.push(kit::KeyValueRow {
+            key: &rgb_label,
+            value: &view.rgb,
+            mono: true,
+        });
+        if let Some(hsl) = view.hsl.as_deref().filter(|value| !value.is_empty()) {
+            rows.push(kit::KeyValueRow {
+                key: &hsl_label,
+                value: hsl,
+                mono: true,
+            });
+        }
+        for row in &view.extra {
+            rows.push(kit::KeyValueRow {
+                key: &row.key,
+                value: &row.value,
+                mono: row.mono,
+            });
+        }
+        let groups = [kit::KeyValueGroup {
+            title: "",
+            rows: &rows,
+        }];
+        let layout = kit::draw_key_values(painter, theme, info_rect, &groups, self.result_scroll)?;
+        self.result_max_scroll = (layout.content_h - info_rect.h).max(0.0);
+        self.result_page = info_rect.h;
+        self.result_scroll = kit::clamp_scroll(self.result_scroll, layout.content_h, info_rect.h);
+        Ok(())
+    }
+
+    fn draw_palette_view(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        view: &PaletteView,
+    ) -> Result<()> {
+        let mut grid_rect = rect;
+        if let Some(title) = view
+            .title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+        {
+            draw_section_title(painter, theme, rect.x, rect.y, rect.w, title)?;
+            let step = SECTION_TITLE_H + SECTION_TITLE_GAP;
+            grid_rect.y += step;
+            grid_rect.h = (grid_rect.h - step).max(0.0);
+        }
+        let cols = palette_columns(grid_rect.w);
+        let grid_h = kit::palette_grid_height(view.colors.len(), grid_rect.w, cols);
+        let scroll = kit::clamp_scroll(self.result_scroll, grid_h, grid_rect.h);
+        self.result_max_scroll = (grid_h - grid_rect.h).max(0.0);
+        self.result_page = grid_rect.h;
+        self.result_scroll = scroll;
+        if view.colors.is_empty() || grid_rect.h <= 0.0 || grid_rect.w <= 4.0 {
+            return Ok(());
+        }
+        let samples: Vec<(Rgba, String, f32)> = view
+            .colors
+            .iter()
+            .map(|color| {
+                (
+                    Rgba(color.rgb[0], color.rgb[1], color.rgb[2], 255),
+                    color.hex.clone(),
+                    color.percent,
+                )
+            })
+            .collect();
+        painter.push_clip(grid_rect);
+        kit::draw_palette_grid(
+            painter,
+            theme,
+            Rect::new(grid_rect.x, grid_rect.y - scroll, grid_rect.w, grid_rect.h),
+            &samples,
+            cols,
+        )?;
+        painter.pop_clip();
+        Ok(())
+    }
+
+    /// Pinta la lista de enlaces a archivos/carpeta de un resultado dentro de `area`.
+    fn draw_result_links(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        area: Rect,
+        output: Option<&ToolOutput>,
+        accent: Rgba,
+        max_shown: usize,
+    ) -> Result<()> {
+        let files: &[PathBuf] = output.map(|item| item.files.as_slice()).unwrap_or(&[]);
+        let folder: Option<&PathBuf> = output.and_then(|item| item.folder.as_ref());
+        let mut links: Vec<(&'static str, &'static str, String)> = Vec::new();
+        for file in files {
+            links.push((FILE_ID, ICON_FILE, file.to_string_lossy().into_owned()));
+        }
+        if let Some(folder) = folder {
+            links.push((
+                FOLDER_ID,
+                ICON_FOLDER,
+                folder.to_string_lossy().into_owned(),
+            ));
+        }
+        let total = links.len();
+        if total == 0 || area.w <= 0.0 {
+            return Ok(());
+        }
+        let shown = total.min(max_shown);
+        let hidden = total.saturating_sub(shown);
+        let label = if files.is_empty() && folder.is_some() {
+            i18n::t("tools.panel.folder")
+        } else {
+            i18n::t("tools.panel.files")
+        };
+        painter.text(
+            &label,
+            Rect::new(area.x + 2.0, area.y, area.w, 14.0),
+            TextStyle::new(10.5, 600, theme.muted, Align::Left),
+        )?;
+        let mut y = area.y + 16.0;
+        for (id, glyph, target) in links.into_iter().take(shown) {
+            let row = Rect::new(area.x, y, area.w, LINK_H);
+            let hover = self.is_hovered(row);
+            painter.rounded_rect(
+                row,
+                7.0,
+                if hover {
+                    theme.glass_hover
+                } else {
+                    theme.glass
+                },
+            )?;
+            painter.round_rect_stroke(
+                row,
+                7.0,
+                1.0,
+                if hover {
+                    theme.text.with_alpha(52)
+                } else {
+                    theme.border
+                },
+            )?;
+            painter.icon(
+                glyph,
+                Rect::new(row.x + 8.0, row.y, 14.0, row.h),
+                12.0,
+                accent,
+                Align::Left,
+            )?;
+            let path_w = (row.w - 32.0).max(0.0);
+            let fitted = fit_text(painter, &target, 11.5, 500, path_w);
+            painter.text(
+                &fitted,
+                Rect::new(row.x + 26.0, row.y, path_w, row.h),
+                TextStyle::new(11.5, 500, theme.text, Align::Left),
+            )?;
+            let extra = self.link_targets.len() as u64;
+            self.link_targets.push(target);
+            self.register(id, row, extra);
+            y += LINK_H + LINK_GAP;
+        }
+        if hidden > 0 {
+            painter.text(
+                &format!("+{hidden}"),
+                Rect::new(area.x + 2.0, y, area.w, 14.0),
+                TextStyle::new(10.5, 500, theme.muted_faint, Align::Left),
+            )?;
         }
         Ok(())
     }
@@ -1684,14 +2540,20 @@ impl ToolsPanel {
                         form.reset(&descriptor);
                     }
                     self.status = RunStatus::Idle;
-                    self.result_scroll = 0.0;
-                    self.result_max_scroll = 0.0;
+                    self.reset_result_scroll();
+                    self.show_raw = false;
                 }
                 EDIT_ID => {
                     if self.is_result_view() {
                         self.status = RunStatus::Idle;
-                        self.result_scroll = 0.0;
-                        self.result_max_scroll = 0.0;
+                        self.reset_result_scroll();
+                        self.show_raw = false;
+                    }
+                }
+                RAW_TOGGLE_ID => {
+                    if self.is_result_view() {
+                        self.show_raw = !self.show_raw;
+                        self.reset_result_scroll();
                     }
                 }
                 COPY_ID => {
@@ -1798,23 +2660,21 @@ impl ToolsPanel {
             return self.catalog_key(vk, ctrl, shift);
         }
         if self.is_result_view() {
-            let step = match vk {
-                0x26 => -LINE_H,
-                0x28 => LINE_H,
-                0x21 => -LINE_H * 4.0,
-                0x22 => LINE_H * 4.0,
+            match vk {
+                0x26 => return self.scroll_result_by(-self.result_line_step()),
+                0x28 => return self.scroll_result_by(self.result_line_step()),
+                0x21 => return self.scroll_result_by(-self.result_page_step()),
+                0x22 => return self.scroll_result_by(self.result_page_step()),
+                0x24 => return self.scroll_result_to(0.0),
+                0x23 => return self.scroll_result_to(self.result_max_scroll),
                 0x1B => {
                     self.status = RunStatus::Idle;
-                    self.result_scroll = 0.0;
-                    self.result_max_scroll = 0.0;
+                    self.reset_result_scroll();
+                    self.show_raw = false;
                     return true;
                 }
                 _ => return false,
-            };
-            let next = (self.result_scroll + step).clamp(0.0, self.result_max_scroll);
-            let changed = (next - self.result_scroll).abs() > f32::EPSILON;
-            self.result_scroll = next;
-            return changed;
+            }
         }
         if self.is_running_view() {
             return false;
@@ -1864,11 +2724,14 @@ impl ToolsPanel {
             return self.scroll_catalog(delta);
         }
         if self.is_result_view() {
-            let step = delta as f32 / 120.0 * LINE_H * 3.0;
-            let next = (self.result_scroll - step).clamp(0.0, self.result_max_scroll);
-            let changed = (next - self.result_scroll).abs() > f32::EPSILON;
-            self.result_scroll = next;
-            return changed;
+            let step = if self.result_is_line_view() {
+                (delta as f32 / 120.0 * 3.0).round() * kit::CODE_LINE_H
+            } else if self.active_view().is_some() {
+                delta as f32 / 120.0 * 60.0
+            } else {
+                delta as f32 / 120.0 * LINE_H * 3.0
+            };
+            return self.scroll_result_by(-step);
         }
         if self.is_running_view() {
             return false;
@@ -2431,6 +3294,326 @@ fn map_edit_key(vk: u32) -> Option<Key> {
         0x0D => Key::Enter,
         _ => return None,
     })
+}
+
+/// Traduce `key`; si no está en los locales devuelve `fallback`.
+fn translate_or(key: &str, fallback: &str) -> String {
+    let text = i18n::t(key);
+    if text == key {
+        fallback.to_string()
+    } else {
+        text
+    }
+}
+
+/// Alto de la lista de enlaces a archivos/carpeta (etiqueta, filas visibles y "+N").
+fn result_links_height(total: usize, max_shown: usize) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    let shown = total.min(max_shown);
+    let hidden = total.saturating_sub(shown);
+    16.0 + shown as f32 * LINK_H
+        + shown.saturating_sub(1) as f32 * LINK_GAP
+        + if hidden > 0 { LINK_GAP + 14.0 } else { 0.0 }
+}
+
+/// Fondo superior del medidor de velocidad para un valor en Mbps: 100/300/600/1000/2500
+/// hasta 2500; después el siguiente múltiplo de 1000 (hasta 10 000) o de 5000.
+fn speed_gauge_max(mbps: f32) -> f32 {
+    let value = if mbps.is_finite() { mbps.max(0.0) } else { 0.0 };
+    if value <= 100.0 {
+        100.0
+    } else if value <= 300.0 {
+        300.0
+    } else if value <= 600.0 {
+        600.0
+    } else if value <= 1000.0 {
+        1000.0
+    } else if value <= 2500.0 {
+        2500.0
+    } else if value <= 10_000.0 {
+        ((value / 1000.0).ceil() * 1000.0).max(3000.0)
+    } else {
+        (value / 5000.0).ceil() * 5000.0
+    }
+}
+
+/// Valores no finitos o negativos cuentan como cero (mismo criterio que el resumen).
+fn non_negative(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// Posiciones (en coordenadas locales del cuerpo, origen 0,0) de la vista de velocidad.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SpeedLayout {
+    gauge: Rect,
+    upload: Rect,
+    latency: Rect,
+    server: Option<Rect>,
+    content_h: f32,
+    wide: bool,
+}
+
+/// Layout puro del test de velocidad: dos columnas si hay ≥500 DIP (medidor al 52 %,
+/// tarjetas y servidor a la derecha) o apilado en anchos menores.
+fn speed_test_layout(view: &SpeedTestView, width: f32) -> SpeedLayout {
+    let width = if width.is_finite() {
+        width.max(0.0)
+    } else {
+        0.0
+    };
+    if width <= 0.0 {
+        return SpeedLayout::default();
+    }
+    let has_server = view
+        .server
+        .as_deref()
+        .is_some_and(|server| !server.trim().is_empty());
+    if width >= SPEED_WIDE_MIN {
+        let gauge_w = width * SPEED_GAUGE_FRAC;
+        let right_x = gauge_w + SPEED_GAP;
+        let right_w = (width - right_x).max(0.0);
+        let card_w = ((right_w - SPEED_CARD_GAP) / 2.0).max(0.0);
+        let mut right_h = SPEED_CARD_H;
+        let server = if has_server {
+            let y = SPEED_CARD_H + 8.0;
+            right_h = y + SPEED_SERVER_H;
+            Some(Rect::new(right_x, y, right_w, SPEED_SERVER_H))
+        } else {
+            None
+        };
+        let content_h = SPEED_GAUGE_MIN_H.max(right_h);
+        SpeedLayout {
+            gauge: Rect::new(0.0, 0.0, gauge_w, content_h),
+            upload: Rect::new(right_x, 0.0, card_w, SPEED_CARD_H),
+            latency: Rect::new(right_x + card_w + SPEED_CARD_GAP, 0.0, card_w, SPEED_CARD_H),
+            server,
+            content_h,
+            wide: true,
+        }
+    } else {
+        let gauge_w = width.min(280.0);
+        let gauge = Rect::new((width - gauge_w) / 2.0, 0.0, gauge_w, SPEED_GAUGE_STACK_H);
+        let cards_y = SPEED_GAUGE_STACK_H + 10.0;
+        let side_by_side = width >= 2.0 * SPEED_CARD_MIN_W + SPEED_CARD_GAP;
+        let (upload, latency, cards_bottom) = if side_by_side {
+            let card_w = (width - SPEED_CARD_GAP) / 2.0;
+            (
+                Rect::new(0.0, cards_y, card_w, SPEED_CARD_H),
+                Rect::new(card_w + SPEED_CARD_GAP, cards_y, card_w, SPEED_CARD_H),
+                cards_y + SPEED_CARD_H,
+            )
+        } else {
+            let second_y = cards_y + SPEED_CARD_H + SPEED_CARD_GAP;
+            (
+                Rect::new(0.0, cards_y, width, SPEED_CARD_H),
+                Rect::new(0.0, second_y, width, SPEED_CARD_H),
+                second_y + SPEED_CARD_H,
+            )
+        };
+        let (server, content_h) = if has_server {
+            let y = cards_bottom + 8.0;
+            (
+                Some(Rect::new(0.0, y, width, SPEED_SERVER_H)),
+                y + SPEED_SERVER_H,
+            )
+        } else {
+            (None, cards_bottom)
+        };
+        SpeedLayout {
+            gauge,
+            upload,
+            latency,
+            server,
+            content_h,
+            wide: false,
+        }
+    }
+}
+
+/// Tarjeta KPI colocada por `stats_layout`: índice en `StatsView::items`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StatSlot {
+    index: usize,
+    rect: Rect,
+    /// El slot héroe se pinta grande (no compacto).
+    hero: bool,
+}
+
+/// Resultado del layout de tarjetas KPI en coordenadas locales.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct StatsLayout {
+    slots: Vec<StatSlot>,
+    content_h: f32,
+}
+
+/// Columnas de la rejilla de tarjetas compactas para un ancho: 1 si < 320 DIP y hasta
+/// 4 columnas con un mínimo de 132 DIP por tarjeta más 10 de separación.
+fn stats_columns(width: f32) -> usize {
+    if !width.is_finite() || width < STATS_WIDE_MIN {
+        return 1;
+    }
+    let cols = ((width + STATS_GAP) / (STATS_MIN_COMPACT_W + STATS_GAP)).floor() as usize;
+    cols.clamp(1, STATS_MAX_COLS)
+}
+
+/// Layout puro de `Stats`: si hay un item `hero` (o uno solo) ocupa una fila completa de
+/// 90 DIP y el resto va en rejilla de tarjetas compactas de 68 DIP; si no, rejilla uniforme.
+fn stats_layout(view: &StatsView, width: f32) -> StatsLayout {
+    let width = if width.is_finite() {
+        width.max(0.0)
+    } else {
+        0.0
+    };
+    let items = &view.items;
+    if items.is_empty() || width <= 0.0 {
+        return StatsLayout::default();
+    }
+    let hero_index = if items.len() == 1 {
+        Some(0)
+    } else {
+        items.iter().position(|item| item.hero)
+    };
+    let mut slots = Vec::with_capacity(items.len());
+    let content_h;
+    if let Some(hero) = hero_index {
+        slots.push(StatSlot {
+            index: hero,
+            rect: Rect::new(0.0, 0.0, width, STATS_HERO_H),
+            hero: true,
+        });
+        let mut y = STATS_HERO_H;
+        let rest: Vec<usize> = (0..items.len()).filter(|&index| index != hero).collect();
+        if !rest.is_empty() {
+            y += STATS_GAP;
+            let cols = stats_columns(width).min(rest.len()).max(1);
+            let rows = rest.len().div_ceil(cols);
+            let card_w = ((width - STATS_GAP * (cols as f32 - 1.0)) / cols as f32).max(0.0);
+            for (position, &index) in rest.iter().enumerate() {
+                let row = position / cols;
+                let col = position % cols;
+                slots.push(StatSlot {
+                    index,
+                    rect: Rect::new(
+                        col as f32 * (card_w + STATS_GAP),
+                        y + row as f32 * (STATS_CARD_H + STATS_GAP),
+                        card_w,
+                        STATS_CARD_H,
+                    ),
+                    hero: false,
+                });
+            }
+            y += rows as f32 * STATS_CARD_H + rows.saturating_sub(1) as f32 * STATS_GAP;
+        }
+        content_h = y;
+    } else {
+        let cols = stats_columns(width).min(items.len()).max(1);
+        let rows = items.len().div_ceil(cols);
+        let card_w = ((width - STATS_GAP * (cols as f32 - 1.0)) / cols as f32).max(0.0);
+        for index in 0..items.len() {
+            let row = index / cols;
+            let col = index % cols;
+            slots.push(StatSlot {
+                index,
+                rect: Rect::new(
+                    col as f32 * (card_w + STATS_GAP),
+                    row as f32 * (STATS_CARD_H + STATS_GAP),
+                    card_w,
+                    STATS_CARD_H,
+                ),
+                hero: false,
+            });
+        }
+        content_h = rows as f32 * STATS_CARD_H + rows.saturating_sub(1) as f32 * STATS_GAP;
+    }
+    StatsLayout { slots, content_h }
+}
+
+/// Color de la barra `index` de la paleta pastel local, oscurecido en tema claro.
+fn chart_color(index: usize, theme: &Theme) -> Rgba {
+    let color = CHART_PALETTE[index % CHART_PALETTE.len()];
+    if theme.is_light {
+        ink(color, true)
+    } else {
+        color
+    }
+}
+
+/// Título de sección en mayúsculas suaves sobre una vista (11.5/600 atenuado).
+fn draw_section_title(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    x: f32,
+    y: f32,
+    width: f32,
+    title: &str,
+) -> Result<()> {
+    if width <= 0.0 {
+        return Ok(());
+    }
+    let fitted = fit_text(painter, title, 11.5, 600, width);
+    painter.text(
+        &fitted,
+        Rect::new(x, y, width, SECTION_TITLE_H),
+        TextStyle::new(11.5, 600, theme.muted, Align::Left),
+    )
+}
+
+/// Fila del servidor del test de velocidad: etiqueta atenuada y valor en una línea.
+fn draw_speed_server(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    label: &str,
+    value: &str,
+) -> Result<()> {
+    if rect.w <= 8.0 || rect.h <= 4.0 {
+        return Ok(());
+    }
+    painter.rounded_rect(rect, 8.0, theme.glass)?;
+    painter.round_rect_stroke(rect, 8.0, 1.0, theme.border)?;
+    let pad = 10.0_f32.min(rect.w * 0.1);
+    let label_w = (painter.measure_text(label, 11.5, 500) + 2.0).min((rect.w - pad * 2.0).max(0.0));
+    let fitted_label = fit_text(painter, label, 11.5, 500, label_w);
+    painter.text(
+        &fitted_label,
+        Rect::new(rect.x + pad, rect.y, label_w, rect.h),
+        TextStyle::new(11.5, 500, theme.muted, Align::Left),
+    )?;
+    let value_x = rect.x + pad + label_w + 10.0;
+    let value_w = (rect.x + rect.w - pad - value_x).max(0.0);
+    if value_w > 4.0 {
+        let fitted_value = fit_text(painter, value, 12.0, 500, value_w);
+        painter.text(
+            &fitted_value,
+            Rect::new(value_x, rect.y, value_w, rect.h),
+            TextStyle::new(12.0, 500, theme.text, Align::Left),
+        )?;
+    }
+    Ok(())
+}
+
+/// Columnas de la rejilla de paleta según el ancho disponible.
+fn palette_columns(width: f32) -> usize {
+    if !width.is_finite() {
+        return 2;
+    }
+    if width >= 520.0 {
+        6
+    } else if width >= 420.0 {
+        5
+    } else if width >= 320.0 {
+        4
+    } else if width >= 220.0 {
+        3
+    } else {
+        2
+    }
 }
 
 fn fit_text(painter: &Painter<'_>, text: &str, size: f32, weight: u16, max_width: f32) -> String {

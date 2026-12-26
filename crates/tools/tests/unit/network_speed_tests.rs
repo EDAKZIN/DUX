@@ -157,6 +157,7 @@ fn mide_velocidad_contra_servidor_local() {
     assert_eq!(result.server.name, "Piura");
     assert_eq!(result.server.country, "Peru");
 
+    let output = speed_output(&result);
     let text = format!(
         "{}\nServidor: {}",
         format_summary(
@@ -171,6 +172,21 @@ fn mide_velocidad_contra_servidor_local() {
         ),
         format_server(&result.server)
     );
+    assert_eq!(output.text.as_deref(), Some(text.as_str()));
+    match output.view {
+        Some(ResultView::SpeedTest(view)) => {
+            assert!(
+                (view.download_mbps - result.download_mbps as f32).abs() < 1e-3,
+                "bajada: {} vs {}",
+                view.download_mbps,
+                result.download_mbps
+            );
+            assert!((view.upload_mbps - result.upload_mbps as f32).abs() < 1e-3);
+            assert!((view.latency_ms - result.latency_ms as f32).abs() < 1e-3);
+            assert_eq!(view.server.as_deref(), Some("Mi Fibra ISP (Piura, Peru)"));
+        }
+        other => panic!("vista inesperada: {other:?}"),
+    }
     assert_eq!(text.matches(" Mbps").count(), 2, "resumen: {text}");
     assert!(text.contains("Bajada: "), "resumen: {text}");
     assert!(text.contains("Subida: "), "resumen: {text}");
@@ -190,6 +206,67 @@ fn mide_velocidad_contra_servidor_local() {
     );
     assert_eq!(events.first().unwrap().fraction, Some(0.0));
     assert_eq!(events.last().unwrap().fraction, Some(1.0));
+}
+
+#[test]
+fn salida_de_velocidad_exporta_vista_y_sanea_valores() {
+    let server = Server {
+        url: "http://speedtest.uno:8080/speedtest/upload.php".into(),
+        host: "speedtest.uno:8080".into(),
+        name: "Piura".into(),
+        country: "Peru".into(),
+        sponsor: "Mi Fibra ISP".into(),
+    };
+    let result = SpeedResult {
+        download_mbps: 123.456,
+        upload_mbps: 45.678,
+        latency_ms: 12.345,
+        server,
+    };
+    let output = speed_output(&result);
+    assert_eq!(
+        output.text.as_deref(),
+        Some(
+            "Bajada: 123.5 Mbps · Subida: 45.7 Mbps · Latencia: 12.3 ms\nServidor: Mi Fibra ISP (Piura, Peru)"
+        )
+    );
+    assert_eq!(
+        output.view,
+        Some(ResultView::SpeedTest(SpeedTestView {
+            download_mbps: 123.456,
+            upload_mbps: 45.678,
+            latency_ms: 12.345,
+            server: Some("Mi Fibra ISP (Piura, Peru)".into()),
+        }))
+    );
+
+    // Valores no finitos/negativos se sanean igual que en el resumen; sin servidor no hay fila.
+    let empty_server = Server {
+        url: String::new(),
+        host: String::new(),
+        name: String::new(),
+        country: String::new(),
+        sponsor: String::new(),
+    };
+    let sanitized = speed_output(&SpeedResult {
+        download_mbps: f64::NAN,
+        upload_mbps: -2.0,
+        latency_ms: 0.0,
+        server: empty_server,
+    });
+    assert_eq!(
+        sanitized.text.as_deref(),
+        Some("Bajada: 0.0 Mbps · Subida: 0.0 Mbps · Latencia: 0.0 ms")
+    );
+    assert_eq!(
+        sanitized.view,
+        Some(ResultView::SpeedTest(SpeedTestView {
+            download_mbps: 0.0,
+            upload_mbps: 0.0,
+            latency_ms: 0.0,
+            server: None,
+        }))
+    );
 }
 
 #[test]

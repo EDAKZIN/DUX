@@ -22,6 +22,7 @@ use std::io::Read;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use dux_contracts::result::{ResultView, SpeedTestView};
 use dux_contracts::tool::{
     Category, Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
@@ -622,6 +623,40 @@ fn run_with_discovery(
     })
 }
 
+/// Salida de una prueba: resumen de texto (idéntico al de siempre) y vista tipada con
+/// las cifras medidas y el servidor formateado (`None` si no hay datos de servidor).
+fn speed_output(result: &SpeedResult) -> ToolOutput {
+    let download_label = t("tools.network.speed_test.out.download");
+    let upload_label = t("tools.network.speed_test.out.upload");
+    let latency_label = t("tools.network.speed_test.out.latency");
+    let summary = format_summary(
+        result.download_mbps,
+        result.upload_mbps,
+        result.latency_ms,
+        &SummaryLabels {
+            download: &download_label,
+            upload: &upload_label,
+            latency: &latency_label,
+        },
+    );
+    let server_text = format_server(&result.server);
+    let text = if server_text.is_empty() {
+        summary
+    } else {
+        format!(
+            "{summary}\n{}: {server_text}",
+            t("tools.network.speed_test.out.server")
+        )
+    };
+    let view = SpeedTestView {
+        download_mbps: sanitize(result.download_mbps) as f32,
+        upload_mbps: sanitize(result.upload_mbps) as f32,
+        latency_ms: sanitize(result.latency_ms) as f32,
+        server: (!server_text.is_empty()).then_some(server_text),
+    };
+    ToolOutput::text(&text).with_view(ResultView::SpeedTest(view))
+}
+
 struct SpeedTest;
 
 impl Tool for SpeedTest {
@@ -650,29 +685,7 @@ impl Tool for SpeedTest {
     fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let mode = mode_for(input)?;
         let result = run_with_discovery(DISCOVERY_URL, mode, ctx)?;
-        let download_label = t("tools.network.speed_test.out.download");
-        let upload_label = t("tools.network.speed_test.out.upload");
-        let latency_label = t("tools.network.speed_test.out.latency");
-        let summary = format_summary(
-            result.download_mbps,
-            result.upload_mbps,
-            result.latency_ms,
-            &SummaryLabels {
-                download: &download_label,
-                upload: &upload_label,
-                latency: &latency_label,
-            },
-        );
-        let server_text = format_server(&result.server);
-        let text = if server_text.is_empty() {
-            summary
-        } else {
-            format!(
-                "{summary}\n{}: {server_text}",
-                t("tools.network.speed_test.out.server")
-            )
-        };
-        Ok(ToolOutput::text(&text))
+        Ok(speed_output(&result))
     }
 }
 

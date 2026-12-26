@@ -8,6 +8,7 @@ use barcoders::sym::code128::Code128;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use csv::{ReaderBuilder, Terminator, WriterBuilder};
+use dux_contracts::result::{ColorView, ResultView};
 use dux_contracts::tool::{
     Category, Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
@@ -1032,17 +1033,30 @@ impl Tool for ColorConvert {
         let raw = input.text("color");
         let (r, g, b) = parse_color(raw)?;
         let (hue, saturation, lightness) = rgb_to_hsl(r, g, b);
-        let output = format!(
-            "{}: {}\n{}: rgb({r}, {g}, {b})\n{}: hsl({}, {}%, {}%)",
-            t("tools.dev.color.convert.out.hex"),
-            rgb_to_hex(r, g, b),
-            t("tools.dev.color.convert.out.rgb"),
-            t("tools.dev.color.convert.out.hsl"),
+        let hex = rgb_to_hex(r, g, b);
+        let rgb = format!("rgb({r}, {g}, {b})");
+        let hsl = format!(
+            "hsl({}, {}%, {}%)",
             hue.round() as i64 % 360,
             saturation.round() as i64,
             lightness.round() as i64,
         );
-        Ok(ToolOutput::text(&output))
+        let output = format!(
+            "{}: {hex}\n{}: {rgb}\n{}: {hsl}",
+            t("tools.dev.color.convert.out.hex"),
+            t("tools.dev.color.convert.out.rgb"),
+            t("tools.dev.color.convert.out.hsl"),
+        );
+        let view = ResultView::Color(ColorView {
+            red: r,
+            green: g,
+            blue: b,
+            hex,
+            rgb,
+            hsl: Some(hsl),
+            extra: Vec::new(),
+        });
+        Ok(ToolOutput::text(&output).with_view(view))
     }
 }
 

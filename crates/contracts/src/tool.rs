@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+pub use crate::result::ResultView;
 use crate::task::Progress;
 
 /// Categorías del catálogo de herramientas.
@@ -219,12 +220,15 @@ impl ToolInput {
     }
 }
 
-/// Resultado de una herramienta: texto, archivos generados, carpeta de salida o una mezcla.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Resultado de una herramienta: texto (respaldo), archivos generados, carpeta de
+/// salida, una mezcla o una vista tipada opcional para pintar el resultado.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolOutput {
     pub text: Option<String>,
     pub files: Vec<PathBuf>,
     pub folder: Option<PathBuf>,
+    /// Vista propia del resultado; `None` mantiene la caja de texto de siempre.
+    pub view: Option<ResultView>,
 }
 
 impl ToolOutput {
@@ -233,6 +237,7 @@ impl ToolOutput {
             text: Some(text.to_string()),
             files: Vec::new(),
             folder: None,
+            view: None,
         }
     }
 
@@ -241,6 +246,7 @@ impl ToolOutput {
             text: None,
             files,
             folder: None,
+            view: None,
         }
     }
 
@@ -249,6 +255,7 @@ impl ToolOutput {
             text: None,
             files: Vec::new(),
             folder: Some(folder),
+            view: None,
         }
     }
 
@@ -257,13 +264,21 @@ impl ToolOutput {
             text,
             files,
             folder,
+            view: None,
         }
+    }
+
+    /// Añade una vista tipada sin tocar el texto ni los archivos existentes.
+    pub fn with_view(mut self, view: ResultView) -> Self {
+        self.view = Some(view);
+        self
     }
 
     pub fn is_empty(&self) -> bool {
         self.text.as_deref().is_none_or(str::is_empty)
             && self.files.is_empty()
             && self.folder.is_none()
+            && self.view.is_none()
     }
 }
 

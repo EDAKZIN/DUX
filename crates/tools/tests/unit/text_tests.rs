@@ -245,6 +245,94 @@ fn diff_por_lineas_inserciones_borrados_y_vacios() {
 }
 
 #[test]
+fn contadores_y_diff_exportan_vista_tipada() {
+    let out = run(
+        &WordCount,
+        ToolInput::new().with("text", "Hola mundo, esto es DUX"),
+    )
+    .unwrap();
+    assert_eq!(
+        out.view,
+        Some(ResultView::Stats(StatsView {
+            items: vec![StatItem::new(es("tools.text.word_count.out.words"), "5").hero()],
+        }))
+    );
+
+    let out = run(&CharCount, ToolInput::new().with("text", "a b\nc")).unwrap();
+    assert_eq!(
+        out.view,
+        Some(ResultView::Stats(StatsView {
+            items: vec![
+                StatItem::new(es("tools.text.char_count.out.with_spaces"), "5").hero(),
+                StatItem::new(es("tools.text.char_count.out.without_spaces"), "3"),
+            ],
+        }))
+    );
+    let out = run(&CharCount, ToolInput::new()).unwrap();
+    assert_eq!(
+        out.view,
+        Some(ResultView::Stats(StatsView {
+            items: vec![
+                StatItem::new(es("tools.text.char_count.out.with_spaces"), "0").hero(),
+                StatItem::new(es("tools.text.char_count.out.without_spaces"), "0"),
+            ],
+        }))
+    );
+
+    let out = run(
+        &LineCount,
+        ToolInput::new().with("text", "uno\r\ndos\ntres\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        out.view,
+        Some(ResultView::Stats(StatsView {
+            items: vec![StatItem::new(es("tools.text.line_count.out.lines"), "3").hero()],
+        }))
+    );
+
+    let out = run(
+        &ParagraphCount,
+        ToolInput::new().with("text", "p1\np2\n\np3\n   \n\np4\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        out.view,
+        Some(ResultView::Stats(StatsView {
+            items: vec![StatItem::new(es("tools.text.paragraph_count.out.paragraphs"), "3").hero()],
+        }))
+    );
+
+    let out = run(
+        &Diff,
+        ToolInput::new()
+            .with("left", "uno\ndos\ntres")
+            .with("right", "uno\nDOS\ntres\ncuatro"),
+    )
+    .unwrap();
+    let rendered = "= uno\n- dos\n+ DOS\n= tres\n+ cuatro";
+    assert_eq!(out.text.as_deref(), Some(rendered));
+    assert_eq!(
+        out.view,
+        Some(ResultView::Diff(DiffView {
+            title: None,
+            unified: rendered.to_string(),
+        }))
+    );
+    // Sin diferencias se conserva el aviso en texto y no hay vista de diff.
+    let same = run(
+        &Diff,
+        ToolInput::new().with("left", "uno").with("right", "uno"),
+    )
+    .unwrap();
+    assert_eq!(
+        same.text.as_deref(),
+        Some(es("tools.text.diff.out.no_diff").as_str())
+    );
+    assert_eq!(same.view, None);
+}
+
+#[test]
 fn lorem_ipsum_parrafos_y_frases() {
     let tool = LoremIpsum;
     let out = text_of(&tool, ToolInput::new().with("paragraphs", "4"));

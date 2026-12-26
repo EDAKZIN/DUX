@@ -135,14 +135,17 @@ fn salida_constructores_y_vacio() {
     assert_eq!(text.text.as_deref(), Some("hola"));
     assert!(text.files.is_empty());
     assert!(text.folder.is_none());
+    assert!(text.view.is_none());
     assert!(!text.is_empty());
 
     let files = ToolOutput::files(vec![PathBuf::from("a.png")]);
     assert_eq!(files.files, vec![PathBuf::from("a.png")]);
+    assert!(files.view.is_none());
     assert!(!files.is_empty());
 
     let folder = ToolOutput::folder(PathBuf::from(r"C:\salida"));
     assert_eq!(folder.folder, Some(PathBuf::from(r"C:\salida")));
+    assert!(folder.view.is_none());
     assert!(!folder.is_empty());
 
     let mixed = ToolOutput::mixed(
@@ -153,5 +156,38 @@ fn salida_constructores_y_vacio() {
     assert_eq!(mixed.text.as_deref(), Some("listo"));
     assert_eq!(mixed.files.len(), 1);
     assert_eq!(mixed.folder, Some(PathBuf::from(r"C:\salida")));
+    assert!(mixed.view.is_none());
     assert!(ToolOutput::files(Vec::new()).is_empty());
+}
+
+#[test]
+fn salida_con_vista_conserva_texto_y_no_esta_vacia() {
+    use crate::result::{ResultView, StatsView};
+
+    let view = ResultView::Stats(StatsView::default());
+    assert!(ToolOutput::default().with_view(view.clone()).view.is_some());
+    assert!(!ToolOutput::default().with_view(view.clone()).is_empty());
+    assert!(!ToolOutput::text("").with_view(view.clone()).is_empty());
+
+    let text = ToolOutput::text("Palabras: 2").with_view(view.clone());
+    assert_eq!(text.text.as_deref(), Some("Palabras: 2"));
+    assert_eq!(text.view, Some(view.clone()));
+    assert!(!text.is_empty());
+
+    let files = ToolOutput::files(vec![PathBuf::from("a.png")]).with_view(view.clone());
+    assert_eq!(files.files, vec![PathBuf::from("a.png")]);
+    assert_eq!(files.view, Some(view.clone()));
+
+    let folder = ToolOutput::folder(PathBuf::from(r"C:\salida")).with_view(view.clone());
+    assert_eq!(folder.folder, Some(PathBuf::from(r"C:\salida")));
+    assert_eq!(folder.view, Some(view.clone()));
+
+    let mixed = ToolOutput::mixed(
+        Some("hecho".into()),
+        vec![PathBuf::from("b.txt")],
+        Some(PathBuf::from(r"C:\salida")),
+    )
+    .with_view(view.clone());
+    assert_eq!(mixed.text.as_deref(), Some("hecho"));
+    assert_eq!(mixed.view, Some(view));
 }

@@ -472,6 +472,47 @@ fn color_hex_rgb_y_hsl() {
 }
 
 #[test]
+fn color_exporta_vista_con_formato_y_valores() {
+    let out = run(&ColorConvert, ToolInput::new().with("color", "#3b82f6")).unwrap();
+    let expected = format!(
+        "{}: #3B82F6\n{}: rgb(59, 130, 246)\n{}: hsl(217, 91%, 60%)",
+        es("tools.dev.color.convert.out.hex"),
+        es("tools.dev.color.convert.out.rgb"),
+        es("tools.dev.color.convert.out.hsl"),
+    );
+    assert_eq!(out.text.as_deref(), Some(expected.as_str()));
+    assert_eq!(
+        out.view,
+        Some(ResultView::Color(ColorView {
+            red: 59,
+            green: 130,
+            blue: 246,
+            hex: "#3B82F6".into(),
+            rgb: "rgb(59, 130, 246)".into(),
+            hsl: Some("hsl(217, 91%, 60%)".into()),
+            extra: Vec::new(),
+        }))
+    );
+
+    let white = run(&ColorConvert, ToolInput::new().with("color", "#fff")).unwrap();
+    match white.view {
+        Some(ResultView::Color(view)) => {
+            assert_eq!((view.red, view.green, view.blue), (255, 255, 255));
+            assert_eq!(view.hex, "#FFFFFF");
+            assert_eq!(view.rgb, "rgb(255, 255, 255)");
+            assert_eq!(view.hsl.as_deref(), Some("hsl(0, 0%, 100%)"));
+        }
+        other => panic!("vista inesperada: {other:?}"),
+    }
+    assert!(
+        run(&ColorConvert, ToolInput::new().with("color", "#12345"))
+            .unwrap_err()
+            .to_string()
+            .contains("color no válido")
+    );
+}
+
+#[test]
 fn qr_genera_svg_y_valida_entrada() {
     let tool = QrGenerate;
     let svg = text_of(&tool, ToolInput::new().with("text", "https://dux.local"));

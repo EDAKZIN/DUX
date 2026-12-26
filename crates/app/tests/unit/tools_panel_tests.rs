@@ -1,4 +1,7 @@
 use super::*;
+use dux_contracts::result::{
+    BarRowView, FileItemView, KeyValueGroup, KeyValueRow, PaletteColor, StatItem,
+};
 use dux_core::i18n::translate;
 
 fn translate_es(key: &str) -> String {
@@ -641,4 +644,912 @@ fn campo_de_contenido_prioriza_multilinea_y_excluye_rutas_y_claves_auxiliares() 
         content_field(&solo_texto).map(|field| field.key),
         Some("value")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Vistas tipadas de resultado, scroll y toggle texto/vista
+// ---------------------------------------------------------------------------
+
+fn render_panel(panel: &mut ToolsPanel, theme: &Theme, width: f32, height: f32) -> bool {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let Ok(target) = BitmapTarget::new(width as u32, height as u32) else {
+        return false;
+    };
+    let Ok(dwrite) = dwrite_factory() else {
+        return false;
+    };
+    let mut draw_error: Option<String> = None;
+    let _ = target.draw(|rt| {
+        dux_ui::paint_target(rt, &dwrite, 1.0, |painter| {
+            painter.rounded_rect(Rect::new(0.0, 0.0, width, height), 0.0, theme.window)?;
+            if let Err(error) = panel.draw_embedded(painter, theme, (width, height)) {
+                draw_error = Some(error.to_string());
+            }
+            Ok(())
+        })
+    });
+    if let Some(error) = draw_error {
+        panic!("el panel falló al pintar: {error}");
+    }
+    true
+}
+
+fn sample_stats() -> ResultView {
+    ResultView::Stats(StatsView {
+        items: vec![
+            StatItem::new("Palabras", "1 248").hero(),
+            StatItem::new("Caracteres", "6 234"),
+            StatItem::new("Líneas", "42"),
+            StatItem::new("Párrafos", "7"),
+        ],
+    })
+}
+
+fn sample_speed(server: Option<&str>) -> ResultView {
+    ResultView::SpeedTest(SpeedTestView {
+        download_mbps: 93.4,
+        upload_mbps: 41.2,
+        latency_ms: 12.3,
+        server: server.map(str::to_string),
+    })
+}
+
+fn sample_bars() -> ResultView {
+    let rows = [
+        ("Descargas", "4,8 GB", 0.80),
+        ("Vídeos", "2,1 GB", 0.35),
+        ("Imágenes", "1,4 GB", 0.23),
+        ("Documentos", "0,7 GB", 0.12),
+        ("Otros", "0,3 GB", 0.05),
+    ]
+    .into_iter()
+    .map(|(label, value, frac)| BarRowView {
+        label: label.into(),
+        value: value.into(),
+        frac,
+    })
+    .collect();
+    ResultView::Bars(BarsView {
+        title: Some("Uso por carpeta".into()),
+        rows,
+    })
+}
+
+fn sample_key_values() -> ResultView {
+    ResultView::KeyValues(KeyValuesView {
+        groups: vec![
+            KeyValueGroup {
+                title: "Vídeo".into(),
+                rows: vec![
+                    KeyValueRow::new("Contenedor", "MP4 (H.264 + AAC)"),
+                    KeyValueRow::new("Resolución", "1920 × 1080").mono(),
+                    KeyValueRow::new("Duración", "00:01:34.20").mono(),
+                ],
+            },
+            KeyValueGroup {
+                title: "Audio".into(),
+                rows: vec![
+                    KeyValueRow::new("Códec", "AAC LC").mono(),
+                    KeyValueRow::new("Canales", "Estéreo (2)"),
+                ],
+            },
+        ],
+    })
+}
+
+fn sample_table(rows: usize) -> ResultView {
+    let mut data = Vec::with_capacity(rows);
+    for index in 0..rows {
+        data.push(vec![
+            format!("archivo_{index:02}.png"),
+            format!("{} KB", 120 + index * 37),
+            format!("−{} %", 30 + index % 50),
+        ]);
+    }
+    ResultView::Table(TableView {
+        columns: vec!["Archivo".into(), "Peso".into(), "Reducción".into()],
+        rows: data,
+        mono_columns: vec![1, 2],
+    })
+}
+
+fn sample_code(lines: usize) -> ResultView {
+    let mut source = String::from("{\n  \"herramienta\": \"dev.json.format\",\n");
+    for index in 0..lines {
+        source.push_str(&format!("  \"clave_{index:02}\": {index},\n"));
+    }
+    source.push_str("  \"ok\": true\n}\n");
+    ResultView::Code(CodeView {
+        title: Some("salida.json".into()),
+        source,
+    })
+}
+
+fn sample_diff(rows: usize) -> ResultView {
+    let mut unified = String::new();
+    for index in 0..rows {
+        match index % 3 {
+            0 => unified.push_str(&format!("= linea igual {index}\n")),
+            1 => unified.push_str(&format!("- linea vieja {index}\n")),
+            _ => unified.push_str(&format!("+ linea nueva {index}\n")),
+        }
+    }
+    ResultView::Diff(DiffView {
+        title: Some("cambios.txt".into()),
+        unified,
+    })
+}
+
+fn sample_files() -> ResultView {
+    ResultView::Files(FilesView {
+        items: vec![
+            FileItemView {
+                name: "banner.png".into(),
+                detail: "1,84 MB · PNG".into(),
+                glyph: None,
+            },
+            FileItemView {
+                name: r"C:\salida\hero@2x.webp".into(),
+                detail: "420 KB · WEBP".into(),
+                glyph: Some(kit::file_glyph("hero.webp").to_string()),
+            },
+            FileItemView {
+                name: "informe.pdf".into(),
+                detail: "320 KB · PDF".into(),
+                glyph: None,
+            },
+        ],
+        folder: Some(r"C:\salida".into()),
+    })
+}
+
+fn sample_color() -> ResultView {
+    ResultView::Color(ColorView {
+        red: 59,
+        green: 130,
+        blue: 246,
+        hex: "#3B82F6".into(),
+        rgb: "rgb(59, 130, 246)".into(),
+        hsl: Some("hsl(217, 91%, 60%)".into()),
+        extra: vec![KeyValueRow::new("HSV", "217°, 76%, 96%").mono()],
+    })
+}
+
+fn sample_palette() -> ResultView {
+    let colors = [
+        ("#3B82F6", [59, 130, 246], 32.0),
+        ("#86EFAC", [134, 239, 172], 22.0),
+        ("#C4B5FD", [196, 181, 253], 14.0),
+        ("#FDE68A", [253, 230, 138], 11.0),
+        ("#F9A8D4", [249, 168, 212], 9.0),
+        ("#FCD34D", [252, 211, 77], 6.0),
+        ("#93C5FD", [147, 197, 253], 4.0),
+        ("#6B7280", [107, 114, 128], 2.0),
+    ]
+    .into_iter()
+    .map(|(hex, rgb, percent)| PaletteColor {
+        hex: hex.into(),
+        rgb,
+        percent,
+    })
+    .collect();
+    ResultView::Palette(PaletteView {
+        title: Some("Paleta de la imagen".into()),
+        colors,
+    })
+}
+
+fn sample_views() -> Vec<(&'static str, &'static str, ResultView)> {
+    vec![
+        (
+            "network.speed_test",
+            "velocidad",
+            sample_speed(Some("Mi Fibra ISP (Piura, Peru)")),
+        ),
+        ("text.word_count", "stats", sample_stats()),
+        ("text.diff", "diff", sample_diff(14)),
+        ("dev.color.convert", "color", sample_color()),
+        ("dev.json.format", "code", sample_code(18)),
+        ("files.change_extension", "files", sample_files()),
+        ("dev.json.format", "keyvalues", sample_key_values()),
+        ("dev.json.format", "table", sample_table(16)),
+        ("image.palette", "palette", sample_palette()),
+        ("dev.json.format", "bars", sample_bars()),
+    ]
+}
+
+fn region_for(panel: &ToolsPanel, id: &str) -> Option<Rect> {
+    panel
+        .regions
+        .iter()
+        .rev()
+        .find(|region| region.id == id)
+        .map(|region| region.rect)
+}
+
+fn click_region(panel: &mut ToolsPanel, id: &str) -> Option<ToolsAction> {
+    let rect = region_for(panel, id)?;
+    panel.click(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+}
+
+#[test]
+fn cada_vista_tipada_se_pinta_sin_panico_en_ambos_temas() {
+    for (tool_id, _, view) in sample_views() {
+        for theme in [Theme::dark(), Theme::light()] {
+            for (width, height) in [(648.0, 342.0), (460.0, 342.0)] {
+                let mut panel = panel("views-render");
+                assert!(panel.select_tool(tool_id));
+                panel.set_result(Ok(
+                    ToolOutput::text("respaldo\nlinea 2\nlinea 3").with_view(view.clone())
+                ));
+                render_panel(&mut panel, &theme, width, height);
+                assert!(panel.is_result_view());
+            }
+        }
+    }
+    // Anchos y altos pequeños: los layouts compactos tampoco deben fallar.
+    for (tool_id, _, view) in sample_views() {
+        let mut panel = panel("views-tiny");
+        assert!(panel.select_tool(tool_id));
+        panel.set_result(Ok(ToolOutput::text("x").with_view(view)));
+        render_panel(&mut panel, &Theme::dark(), 240.0, 220.0);
+        assert!(panel.is_result_view());
+    }
+}
+
+#[test]
+fn medidor_de_velocidad_elige_tope_adaptativo() {
+    assert_eq!(speed_gauge_max(0.0), 100.0);
+    assert_eq!(speed_gauge_max(-5.0), 100.0);
+    assert_eq!(speed_gauge_max(f32::NAN), 100.0);
+    assert_eq!(speed_gauge_max(100.0), 100.0);
+    assert_eq!(speed_gauge_max(100.1), 300.0);
+    assert_eq!(speed_gauge_max(300.0), 300.0);
+    assert_eq!(speed_gauge_max(300.1), 600.0);
+    assert_eq!(speed_gauge_max(600.0), 600.0);
+    assert_eq!(speed_gauge_max(600.1), 1000.0);
+    assert_eq!(speed_gauge_max(1000.0), 1000.0);
+    assert_eq!(speed_gauge_max(1000.1), 2500.0);
+    assert_eq!(speed_gauge_max(2500.0), 2500.0);
+    assert_eq!(speed_gauge_max(2500.1), 3000.0);
+    assert_eq!(speed_gauge_max(3200.0), 4000.0);
+    assert_eq!(speed_gauge_max(10_000.0), 10_000.0);
+    assert_eq!(speed_gauge_max(10_001.0), 15_000.0);
+}
+
+#[test]
+fn layout_de_velocidad_aprovecha_el_ancho_y_se_apila_en_compacto() {
+    let wide_view = SpeedTestView {
+        download_mbps: 93.4,
+        upload_mbps: 41.2,
+        latency_ms: 12.3,
+        server: Some("Mi Fibra ISP (Piura, Peru)".into()),
+    };
+    let wide = speed_test_layout(&wide_view, 600.0);
+    assert!(wide.wide);
+    assert!((wide.gauge.w - 312.0).abs() < 0.01);
+    assert_eq!((wide.gauge.x, wide.gauge.y), (0.0, 0.0));
+    assert!((wide.content_h - 172.0).abs() < 0.01);
+    assert_eq!(wide.upload, Rect::new(324.0, 0.0, 134.0, 72.0));
+    assert_eq!(wide.latency, Rect::new(466.0, 0.0, 134.0, 72.0));
+    assert_eq!(wide.server, Some(Rect::new(324.0, 80.0, 276.0, 28.0)));
+    assert!(wide.latency.x >= wide.upload.x + wide.upload.w + 7.9);
+    assert!(wide.gauge.x + wide.gauge.w <= wide.upload.x);
+
+    // Sin servidor no hay fila de servidor ni crece el alto mínimo.
+    let mut without_server = wide_view.clone();
+    without_server.server = None;
+    let no_server = speed_test_layout(&without_server, 600.0);
+    assert_eq!(no_server.server, None);
+    assert!((no_server.content_h - 172.0).abs() < 0.01);
+    let empty_server = SpeedTestView {
+        server: Some("   ".into()),
+        ..without_server.clone()
+    };
+    assert_eq!(speed_test_layout(&empty_server, 600.0).server, None);
+
+    // Compacto (< 500): medidor centrado arriba, tarjetas debajo y servidor al final.
+    let compact = speed_test_layout(&wide_view, 499.0);
+    assert!(!compact.wide);
+    assert_eq!(compact.gauge, Rect::new(109.5, 0.0, 280.0, 146.0));
+    assert_eq!(compact.upload, Rect::new(0.0, 156.0, 245.5, 72.0));
+    assert_eq!(compact.latency, Rect::new(253.5, 156.0, 245.5, 72.0));
+    assert_eq!(compact.server, Some(Rect::new(0.0, 236.0, 499.0, 28.0)));
+    assert!((compact.content_h - 264.0).abs() < 0.01);
+    assert!(compact.content_h > 172.0);
+
+    // Muy estrecho: tarjetas apiladas y todo dentro del ancho.
+    let narrow = speed_test_layout(&wide_view, 200.0);
+    assert!(!narrow.wide);
+    assert_eq!(narrow.gauge, Rect::new(0.0, 0.0, 200.0, 146.0));
+    assert_eq!(narrow.upload, Rect::new(0.0, 156.0, 200.0, 72.0));
+    assert_eq!(narrow.latency, Rect::new(0.0, 236.0, 200.0, 72.0));
+    assert_eq!(narrow.server, Some(Rect::new(0.0, 316.0, 200.0, 28.0)));
+    assert!((narrow.content_h - 344.0).abs() < 0.01);
+    assert_eq!(speed_test_layout(&wide_view, 0.0), SpeedLayout::default());
+}
+
+#[test]
+fn layout_de_stats_es_responsive_y_respeta_el_hero() {
+    let single = StatsView {
+        items: vec![StatItem::new("Palabras", "5")],
+    };
+    let layout = stats_layout(&single, 600.0);
+    assert_eq!(layout.slots.len(), 1);
+    assert!(layout.slots[0].hero);
+    assert_eq!(layout.slots[0].rect, Rect::new(0.0, 0.0, 600.0, 90.0));
+    assert_eq!(layout.content_h, 90.0);
+
+    // Héroe a ancho completo + 3 compactos en una fila de 3 columnas.
+    let hero_and_three = StatsView {
+        items: vec![
+            StatItem::new("Palabras", "1 248").hero(),
+            StatItem::new("Caracteres", "6 234"),
+            StatItem::new("Líneas", "42"),
+            StatItem::new("Párrafos", "7"),
+        ],
+    };
+    let layout = stats_layout(&hero_and_three, 600.0);
+    assert_eq!(layout.slots.len(), 4);
+    assert!(layout.slots[0].hero);
+    assert_eq!(layout.slots[0].rect, Rect::new(0.0, 0.0, 600.0, 90.0));
+    let card_w = (600.0 - 20.0) / 3.0;
+    for (position, slot) in layout.slots[1..].iter().enumerate() {
+        assert!(!slot.hero);
+        assert_eq!(slot.index, position + 1);
+        assert!((slot.rect.w - card_w).abs() < 0.01);
+        assert_eq!(slot.rect.h, 68.0);
+        assert_eq!(slot.rect.y, 100.0);
+        assert!((slot.rect.x - position as f32 * (card_w + 10.0)).abs() < 0.01);
+    }
+    assert!((layout.content_h - 168.0).abs() < 0.01);
+
+    // Héroe + 5 compactos en ancho 400: 2 columnas y 3 filas.
+    let many = StatsView {
+        items: vec![
+            StatItem::new("Palabras", "10").hero(),
+            StatItem::new("A", "1"),
+            StatItem::new("B", "2"),
+            StatItem::new("C", "3"),
+            StatItem::new("D", "4"),
+            StatItem::new("E", "5"),
+        ],
+    };
+    let layout = stats_layout(&many, 400.0);
+    assert_eq!(layout.slots.len(), 6);
+    assert_eq!(layout.slots[1].rect, Rect::new(0.0, 100.0, 195.0, 68.0));
+    assert_eq!(layout.slots[2].rect, Rect::new(205.0, 100.0, 195.0, 68.0));
+    assert_eq!(layout.slots[3].rect, Rect::new(0.0, 178.0, 195.0, 68.0));
+    assert_eq!(layout.slots[4].rect, Rect::new(205.0, 178.0, 195.0, 68.0));
+    assert_eq!(layout.slots[5].rect, Rect::new(0.0, 256.0, 195.0, 68.0));
+    assert!((layout.content_h - 324.0).abs() < 0.01);
+
+    // Todos compactos sin héroe: rejilla uniforme de 4 columnas y 2 filas a 600.
+    let compact_six = StatsView {
+        items: (0..6)
+            .map(|index| StatItem::new(format!("Dato {index}"), index.to_string()))
+            .collect(),
+    };
+    let layout = stats_layout(&compact_six, 600.0);
+    assert_eq!(layout.slots.len(), 6);
+    assert!(layout.slots.iter().all(|slot| !slot.hero));
+    let card_w = (600.0 - 30.0) / 4.0;
+    assert!((layout.slots[0].rect.w - card_w).abs() < 0.01);
+    assert_eq!(layout.slots[0].rect.h, 68.0);
+    assert_eq!(layout.slots[1].rect.x, card_w + 10.0);
+    assert_eq!(layout.slots[3].rect.y, 0.0);
+    assert_eq!(layout.slots[4].rect.y, 78.0);
+    assert_eq!(layout.slots[4].rect.x, 0.0);
+    assert!((layout.content_h - 146.0).abs() < 0.01);
+
+    // Menos de 320 DIP: una sola columna.
+    let layout = stats_layout(&compact_six, 319.0);
+    assert!(layout.slots.iter().all(|slot| slot.rect.x == 0.0));
+    assert!((layout.slots[1].rect.y - 78.0).abs() < 0.01);
+    assert!((layout.slots[0].rect.w - 319.0).abs() < 0.01);
+    assert!((layout.content_h - (6.0 * 68.0 + 5.0 * 10.0)).abs() < 0.01);
+
+    // A 430 caben 3 compactos; a 558 caben 4.
+    assert_eq!(stats_columns(319.0), 1);
+    assert_eq!(stats_columns(320.0), 2);
+    assert_eq!(stats_columns(415.0), 2);
+    assert_eq!(stats_columns(416.0), 3);
+    assert_eq!(stats_columns(557.0), 3);
+    assert_eq!(stats_columns(558.0), 4);
+    assert_eq!(stats_columns(2000.0), 4);
+    let layout = stats_layout(&compact_six, 430.0);
+    assert_eq!(layout.slots[2].rect.y, 0.0);
+    assert_eq!(layout.slots[3].rect.y, 78.0);
+    assert_eq!(
+        stats_layout(&StatsView::default(), 600.0),
+        StatsLayout::default()
+    );
+}
+
+#[test]
+fn scroll_de_vistas_con_rueda_teclas_y_limites() {
+    let mut panel = panel("scroll-views");
+    assert!(panel.select_tool("dev.json.format"));
+    let view = sample_table(24);
+    panel.set_result(Ok(ToolOutput::text("respaldo").with_view(view.clone())));
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    let max = panel.result_max_scroll;
+    assert!(max > 300.0, "max: {max}");
+    assert!(panel.result_page > 80.0, "page: {}", panel.result_page);
+    assert_eq!(panel.result_scroll, 0.0);
+
+    // Rueda: 60 px por muesca; en el tope superior no cambia y devuelve false.
+    assert!(!panel.wheel(120));
+    assert!(panel.wheel(-120));
+    assert!((panel.result_scroll - 60.0).abs() < 0.01);
+    assert!(panel.wheel(120));
+    assert_eq!(panel.result_scroll, 0.0);
+
+    // Flechas: 24 px por paso en vistas que no son de líneas.
+    assert!(panel.key(0x28, false, false));
+    assert!((panel.result_scroll - 24.0).abs() < 0.01);
+    assert!(panel.key(0x28, false, false));
+    assert!((panel.result_scroll - 48.0).abs() < 0.01);
+    assert!(panel.key(0x26, false, false));
+    assert!((panel.result_scroll - 24.0).abs() < 0.01);
+
+    // RePág/AvPág: alto visible menos una línea (24 px).
+    let page_step = (panel.result_page - 24.0).max(24.0);
+    assert!(panel.key(0x22, false, false));
+    assert!((panel.result_scroll - (24.0 + page_step)).abs() < 0.01);
+    assert!(panel.key(0x21, false, false));
+    assert!((panel.result_scroll - 24.0).abs() < 0.01);
+
+    // Fin e Inicio con clamp exacto a los límites.
+    assert!(panel.key(0x23, false, false));
+    assert_eq!(panel.result_scroll, panel.result_max_scroll);
+    assert!(!panel.key(0x23, false, false));
+    assert!(!panel.key(0x28, false, false));
+    assert!(!panel.wheel(-120));
+    assert!(panel.key(0x24, false, false));
+    assert_eq!(panel.result_scroll, 0.0);
+    assert!(!panel.key(0x24, false, false));
+    assert!(!panel.key(0x21, false, false));
+
+    // Un resultado nuevo reinicia el scroll y el máximo.
+    assert!(panel.wheel(-120));
+    assert!(panel.result_scroll > 0.0);
+    panel.set_result(Ok(ToolOutput::text("otro").with_view(view.clone())));
+    assert_eq!(panel.result_scroll, 0.0);
+    assert_eq!(panel.result_max_scroll, 0.0);
+    assert_eq!(panel.result_page, 0.0);
+
+    // Editar y Limpiar también reinician el scroll.
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(panel.wheel(-120));
+    assert!(panel.result_scroll > 0.0);
+    assert!(click_region(&mut panel, EDIT_ID).is_none());
+    assert!(!panel.is_result_view());
+    assert_eq!(panel.result_scroll, 0.0);
+    assert_eq!(panel.result_max_scroll, 0.0);
+
+    panel.set_result(Ok(ToolOutput::text("respaldo").with_view(view)));
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(panel.wheel(-120));
+    assert!(panel.result_scroll > 0.0);
+    assert!(click_region(&mut panel, CLEAR_ID).is_none());
+    assert!(!panel.is_result_view());
+    assert_eq!(panel.result_scroll, 0.0);
+    assert_eq!(panel.result_max_scroll, 0.0);
+}
+
+#[test]
+fn scroll_de_contenido_corto_no_se_mueve() {
+    let mut panel = panel("scroll-short");
+    assert!(panel.select_tool("text.word_count"));
+    panel.set_result(Ok(ToolOutput::text("Palabras: 5").with_view(sample_stats())));
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert_eq!(panel.result_max_scroll, 0.0);
+    assert!(!panel.wheel(-120));
+    assert!(!panel.wheel(120));
+    assert!(!panel.key(0x28, false, false));
+    assert!(!panel.key(0x22, false, false));
+    assert!(!panel.key(0x23, false, false));
+    assert_eq!(panel.result_scroll, 0.0);
+}
+
+#[test]
+fn scroll_de_codigo_y_diff_va_por_lineas() {
+    let line_h = kit::CODE_LINE_H;
+    let mut code_panel = panel("scroll-code");
+    assert!(code_panel.select_tool("dev.json.format"));
+    code_panel.set_result(Ok(
+        ToolOutput::text("codigo\nlargo").with_view(sample_code(60))
+    ));
+    render_panel(&mut code_panel, &Theme::dark(), 648.0, 342.0);
+    assert!(code_panel.result_max_scroll > line_h * 10.0);
+    assert!((code_panel.result_max_scroll / line_h).fract().abs() < 0.001);
+    assert!(code_panel.key(0x28, false, false));
+    assert!((code_panel.result_scroll - line_h).abs() < 0.01);
+    assert!(code_panel.wheel(-120));
+    assert!((code_panel.result_scroll - 4.0 * line_h).abs() < 0.01);
+    assert!(code_panel.key(0x22, false, false));
+    let step = code_panel.result_scroll - 4.0 * line_h;
+    assert!(step >= line_h);
+    assert!((step / line_h).fract().abs() < 0.001, "paso: {step}");
+    assert!(code_panel.key(0x23, false, false));
+    assert_eq!(code_panel.result_scroll, code_panel.result_max_scroll);
+    assert!(code_panel.key(0x26, false, false));
+    assert!((code_panel.result_scroll - (code_panel.result_max_scroll - line_h)).abs() < 0.01);
+    assert!(code_panel.key(0x24, false, false));
+    assert_eq!(code_panel.result_scroll, 0.0);
+
+    // Diff: mismas líneas monoespaciadas, rueda de 3 líneas por muesca.
+    let mut diff_panel = panel("scroll-diff");
+    assert!(diff_panel.select_tool("text.diff"));
+    diff_panel.set_result(Ok(ToolOutput::text("diff").with_view(sample_diff(60))));
+    render_panel(&mut diff_panel, &Theme::dark(), 648.0, 342.0);
+    assert!(diff_panel.result_max_scroll > line_h * 10.0);
+    assert!((diff_panel.result_max_scroll / line_h).fract().abs() < 0.001);
+    assert!(diff_panel.wheel(-120));
+    assert!((diff_panel.result_scroll - 3.0 * line_h).abs() < 0.01);
+    assert!(diff_panel.key(0x28, false, false));
+    assert!((diff_panel.result_scroll - 4.0 * line_h).abs() < 0.01);
+    assert!(diff_panel.key(0x23, false, false));
+    assert_eq!(diff_panel.result_scroll, diff_panel.result_max_scroll);
+}
+
+#[test]
+fn toggle_entre_vista_y_texto_respeta_acciones_y_reinicia_scroll() {
+    let mut panel = panel("toggle");
+    assert!(panel.select_tool("dev.json.format"));
+    let backup = "texto plano de respaldo\nlinea 2\nlinea 3\nlinea 4\nlinea 5\nlinea 6\nlinea 7\nlinea 8\nlinea 9\nlinea 10\nlinea 11\nlinea 12";
+    panel.set_result(Ok(ToolOutput::text(backup).with_view(sample_table(20))));
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+
+    // Acciones existentes intactas con vista.
+    assert!(region_for(&panel, COPY_ID).is_some());
+    assert!(region_for(&panel, SAVE_ID).is_some());
+    assert_eq!(panel.copy(), Some(backup.to_string()));
+
+    let toggle = region_for(&panel, RAW_TOGGLE_ID).expect("enlace Ver como texto");
+    assert!(
+        toggle.w <= 200.0 && toggle.h <= 28.0,
+        "enlace discreto: {toggle:?}"
+    );
+    assert!(panel.wheel(-120));
+    assert!(panel.result_scroll > 0.0);
+
+    // Primer clic: pasa a texto plano y reinicia el scroll.
+    assert!(click_region(&mut panel, RAW_TOGGLE_ID).is_none());
+    assert!(panel.show_raw);
+    assert_eq!(panel.result_scroll, 0.0);
+    assert_eq!(panel.result_max_scroll, 0.0);
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(region_for(&panel, RAW_TOGGLE_ID).is_some());
+    assert_eq!(panel.copy(), Some(backup.to_string()));
+    assert!(panel.wheel(-120));
+    assert!(panel.result_scroll > 0.0);
+
+    // Segundo clic: vuelve a la vista y reinicia el scroll.
+    assert!(click_region(&mut panel, RAW_TOGGLE_ID).is_none());
+    assert!(!panel.show_raw);
+    assert_eq!(panel.result_scroll, 0.0);
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(panel.result_max_scroll > 0.0);
+
+    // Un resultado nuevo vuelve a mostrar la vista (no conserva el modo texto).
+    assert!(click_region(&mut panel, RAW_TOGGLE_ID).is_none());
+    assert!(panel.show_raw);
+    panel.set_result(Ok(ToolOutput::text(backup).with_view(sample_table(6))));
+    assert!(!panel.show_raw);
+    assert_eq!(panel.result_scroll, 0.0);
+}
+
+#[test]
+fn toggle_solo_aparece_con_vista_y_texto_no_vacios() {
+    // Vista con texto vacío: sin enlace de alternar; se pinta la vista.
+    let mut empty_text = panel("toggle-empty");
+    assert!(empty_text.select_tool("dev.json.format"));
+    empty_text.set_result(Ok(ToolOutput::text("").with_view(sample_table(3))));
+    render_panel(&mut empty_text, &Theme::dark(), 648.0, 342.0);
+    assert!(region_for(&empty_text, RAW_TOGGLE_ID).is_none());
+    assert!(region_for(&empty_text, COPY_ID).is_none());
+
+    // Vista sin texto: sin enlace; los archivos siguen siendo clicables.
+    let mut no_text = panel("toggle-none");
+    assert!(no_text.select_tool("files.change_extension"));
+    no_text.set_result(Ok(ToolOutput::files(vec![PathBuf::from(
+        r"C:\salida\a.png",
+    )])
+    .with_view(sample_files())));
+    render_panel(&mut no_text, &Theme::dark(), 648.0, 342.0);
+    assert!(region_for(&no_text, RAW_TOGGLE_ID).is_none());
+    assert!(region_for(&no_text, COPY_ID).is_none());
+    assert!(region_for(&no_text, FILE_ID).is_some());
+
+    // Solo texto (sin vista): comportamiento de siempre, sin enlace de alternar.
+    let mut legacy = panel("toggle-legacy");
+    assert!(legacy.select_tool("dev.json.format"));
+    let long_text = (1..=40)
+        .map(|n| format!("linea {n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    legacy.set_result(Ok(ToolOutput::text(&long_text)));
+    render_panel(&mut legacy, &Theme::dark(), 648.0, 342.0);
+    assert!(region_for(&legacy, RAW_TOGGLE_ID).is_none());
+    assert!(region_for(&legacy, COPY_ID).is_some());
+    assert!(legacy.result_max_scroll > 0.0);
+    assert!(legacy.wheel(-120));
+    assert!((legacy.result_scroll - LINE_H * 3.0).abs() < 0.01);
+    assert!(legacy.key(0x28, false, false));
+    assert!((legacy.result_scroll - LINE_H * 4.0).abs() < 0.01);
+    assert!(legacy.key(0x23, false, false));
+    assert_eq!(legacy.result_scroll, legacy.result_max_scroll);
+    assert!(legacy.key(0x24, false, false));
+    assert_eq!(legacy.result_scroll, 0.0);
+
+    // Error: tarjeta de error de siempre, sin vista ni enlace.
+    let mut error = panel("toggle-error");
+    assert!(error.select_tool("dev.json.format"));
+    error.set_result(Err("JSON inválido en la línea 3".into()));
+    render_panel(&mut error, &Theme::dark(), 648.0, 342.0);
+    assert!(region_for(&error, RAW_TOGGLE_ID).is_none());
+    assert!(region_for(&error, COPY_ID).is_none());
+    assert_eq!(error.copy(), None);
+}
+
+#[test]
+fn vista_de_archivos_integra_enlaces_y_carpeta_clicables() {
+    let mut files_panel = panel("files-view");
+    assert!(files_panel.select_tool("files.change_extension"));
+    let output = ToolOutput::mixed(
+        Some("Cambiados 3 archivos".into()),
+        vec![
+            PathBuf::from(r"C:\salida\banner.png"),
+            PathBuf::from(r"C:\salida\hero.webp"),
+        ],
+        Some(PathBuf::from(r"C:\fotos\salida")),
+    )
+    .with_view(sample_files());
+    files_panel.set_result(Ok(output));
+    render_panel(&mut files_panel, &Theme::dark(), 648.0, 342.0);
+    let file_regions: Vec<Rect> = files_panel
+        .regions
+        .iter()
+        .filter(|region| region.id == FILE_ID)
+        .map(|region| region.rect)
+        .collect();
+    assert_eq!(file_regions.len(), 2);
+    let folder = region_for(&files_panel, FOLDER_ID).expect("fila de carpeta");
+    assert!(file_regions.iter().all(|row| row.y + row.h <= folder.y));
+
+    // El primer archivo de la vista abre el primer archivo de salida.
+    let first = file_regions[0];
+    assert_eq!(
+        files_panel.click(first.x + first.w / 2.0, first.y + first.h / 2.0),
+        Some(ToolsAction::Open(r"C:\salida\banner.png".into()))
+    );
+    // La carpeta de salida del resultado tiene prioridad sobre la de la vista.
+    assert_eq!(
+        click_region(&mut files_panel, FOLDER_ID),
+        Some(ToolsAction::Open(r"C:\fotos\salida".into()))
+    );
+
+    // Sin output.folder: se usa view.folder y sigue siendo clicable.
+    let mut only_view_folder = panel("files-folder");
+    assert!(only_view_folder.select_tool("files.change_extension"));
+    only_view_folder.set_result(Ok(ToolOutput::files(Vec::new()).with_view(sample_files())));
+    render_panel(&mut only_view_folder, &Theme::dark(), 648.0, 342.0);
+    assert!(region_for(&only_view_folder, FILE_ID).is_none());
+    assert_eq!(
+        click_region(&mut only_view_folder, FOLDER_ID),
+        Some(ToolsAction::Open(r"C:\salida".into()))
+    );
+
+    // Si output.files trae más archivos que la vista, se añaden al final y son clicables.
+    let mut extras = panel("files-extra");
+    assert!(extras.select_tool("files.change_extension"));
+    extras.set_result(Ok(ToolOutput::mixed(
+        None,
+        vec![
+            PathBuf::from(r"C:\salida\banner.png"),
+            PathBuf::from(r"C:\salida\hero.webp"),
+            PathBuf::from(r"C:\salida\informe.pdf"),
+            PathBuf::from(r"C:\salida\extra.txt"),
+        ],
+        None,
+    )
+    .with_view(sample_files())));
+    render_panel(&mut extras, &Theme::dark(), 648.0, 342.0);
+    let last = extras
+        .regions
+        .iter()
+        .rfind(|region| region.id == FILE_ID)
+        .map(|region| region.rect)
+        .expect("archivo extra");
+    assert_eq!(
+        extras.click(last.x + last.w / 2.0, last.y + last.h / 2.0),
+        Some(ToolsAction::Open(r"C:\salida\extra.txt".into()))
+    );
+}
+
+#[test]
+fn enlaces_de_archivos_se_conservan_bajo_otras_vistas() {
+    let mut panel = panel("links-view");
+    assert!(panel.select_tool("dev.json.format"));
+    panel.set_result(Ok(ToolOutput::mixed(
+        Some("Listo".into()),
+        vec![PathBuf::from(r"C:\salida\a.json")],
+        Some(PathBuf::from(r"C:\salida")),
+    )
+    .with_view(sample_table(4))));
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(region_for(&panel, FILE_ID).is_some());
+    assert!(region_for(&panel, FOLDER_ID).is_some());
+    assert_eq!(
+        click_region(&mut panel, FILE_ID),
+        Some(ToolsAction::Open(r"C:\salida\a.json".into()))
+    );
+    assert_eq!(
+        click_region(&mut panel, FOLDER_ID),
+        Some(ToolsAction::Open(r"C:\salida".into()))
+    );
+}
+
+#[test]
+fn view_invalida_en_error_no_se_pinta() {
+    // Un error nunca tiene vista: se queda en la tarjeta de error con su texto.
+    let mut panel = panel("error-no-view");
+    assert!(panel.select_tool("dev.json.format"));
+    panel.set_result(Err("fallo controlado".into()));
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(panel.active_view().is_none());
+    assert!(region_for(&panel, RAW_TOGGLE_ID).is_none());
+    assert_eq!(panel.copy(), None);
+}
+
+#[test]
+#[ignore = "genera capturas de las vistas en capturas-tools-views/"]
+fn tools_views_demo_capturas() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capturas-tools-views");
+    fs::create_dir_all(&dir).expect("crear carpeta de capturas");
+
+    let draw_sheet = |theme: &Theme, name: &str| {
+        let cell_w = 648u32;
+        let cell_h = 342u32;
+        let gap = 12u32;
+        let cols = 2u32;
+        let views = sample_views();
+        let rows = (views.len() as u32).div_ceil(cols);
+        let sheet_w = cols * cell_w + (cols + 1) * gap;
+        let sheet_h = rows * cell_h + (rows + 1) * gap;
+        let target = BitmapTarget::new(sheet_w, sheet_h).expect("bitmap hoja");
+        let dwrite = dwrite_factory().expect("dwrite");
+        target
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, 1.0, |painter| {
+                    painter.rounded_rect(
+                        Rect::new(0.0, 0.0, sheet_w as f32, sheet_h as f32),
+                        0.0,
+                        theme.window,
+                    )?;
+                    for (index, (tool_id, _, view)) in views.iter().enumerate() {
+                        let col = index as u32 % cols;
+                        let row = index as u32 / cols;
+                        let x = (gap + col * (cell_w + gap)) as f32;
+                        let y = (gap + row * (cell_h + gap)) as f32;
+                        painter.rounded_rect(
+                            Rect::new(x, y, cell_w as f32, cell_h as f32),
+                            16.0,
+                            theme.surface_top,
+                        )?;
+                        let mut panel = panel("captura-hoja");
+                        assert!(panel.select_tool(tool_id));
+                        panel.set_result(Ok(ToolOutput::text(
+                            "respaldo de texto\nsegunda linea\ntercera linea",
+                        )
+                        .with_view(view.clone())));
+                        painter.with_transform(1.0, x, y, |painter| {
+                            panel.draw_embedded(painter, theme, (cell_w as f32, cell_h as f32))
+                        })?;
+                    }
+                    Ok(())
+                })
+            })
+            .expect("pintar hoja");
+        target.save_png(&dir.join(name)).expect("guardar hoja");
+    };
+    draw_sheet(&Theme::dark(), "hoja-oscuro.png");
+    draw_sheet(&Theme::light(), "hoja-claro.png");
+
+    let save_panel = |name: &str, theme: &Theme, panel: &mut ToolsPanel| {
+        let width = 648u32;
+        let height = 342u32;
+        let target = BitmapTarget::new(width, height).expect("bitmap panel");
+        let dwrite = dwrite_factory().expect("dwrite");
+        target
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, 1.0, |painter| {
+                    painter.rounded_rect(
+                        Rect::new(0.0, 0.0, width as f32, height as f32),
+                        0.0,
+                        theme.window,
+                    )?;
+                    painter.rounded_rect(
+                        Rect::new(0.0, 0.0, width as f32, height as f32),
+                        22.0,
+                        theme.surface_top,
+                    )?;
+                    panel.draw_embedded(painter, theme, (width as f32, height as f32))
+                })
+            })
+            .expect("pintar panel");
+        target
+            .save_png(&dir.join(name))
+            .expect("guardar captura de panel");
+    };
+
+    // Pilotos reales (contadores, diff y color) y velocidad sintética en los dos temas.
+    let registry = ToolRegistry::with_builtin();
+    let ctx = dux_tools::SimpleContext::new(std::env::temp_dir());
+    let pilots: Vec<(&str, &str, ToolInput)> = vec![
+        (
+            "text.word_count",
+            "piloto-word-count",
+            ToolInput::new().with(
+                "text",
+                "DUX es una caja de herramientas rápida y ligera.\nCada utilidad vive dentro de la isla.",
+            ),
+        ),
+        (
+            "text.char_count",
+            "piloto-char-count",
+            ToolInput::new().with("text", "Hola mundo\ncon dos líneas"),
+        ),
+        (
+            "text.diff",
+            "piloto-diff",
+            ToolInput::new()
+                .with(
+                    "left",
+                    "uno\ndos\ntres\ncuatro\ncinco\nseis\nsiete\nuno\ndos\ntres\ncuatro\ncinco\nseis\nsiete\n",
+                )
+                .with(
+                    "right",
+                    "uno\nDOS\ntres\ncuatro\ncinco\nseis\nsiete\nocho\nnueve\ndiez\notra\nmas\nlinea\nfinal\n",
+                ),
+        ),
+        (
+            "dev.color.convert",
+            "piloto-color",
+            ToolInput::new().with("color", "#3b82f6"),
+        ),
+    ];
+    for theme in [Theme::dark(), Theme::light()] {
+        let suffix = if theme.is_light { "claro" } else { "oscuro" };
+        for (tool_id, name, input) in &pilots {
+            let tool = registry.get(tool_id).expect("herramienta piloto");
+            let output = tool.run(input, &ctx).expect("ejecutar piloto");
+            assert!(
+                output.view.is_some(),
+                "el piloto {tool_id} debe exportar vista"
+            );
+            let mut panel = panel("captura-piloto");
+            assert!(panel.select_tool(tool_id));
+            panel.set_result(Ok(output));
+            save_panel(&format!("{name}-{suffix}.png"), &theme, &mut panel);
+        }
+        let mut panel = panel("captura-speed");
+        assert!(panel.select_tool("network.speed_test"));
+        panel.set_result(Ok(ToolOutput::text(
+            "Bajada: 93.4 Mbps · Subida: 41.2 Mbps · Latencia: 12.3 ms\nServidor: Mi Fibra ISP (Piura, Peru)",
+        )
+        .with_view(sample_speed(Some("Mi Fibra ISP (Piura, Peru)")))));
+        save_panel(
+            &format!("piloto-speedtest-{suffix}.png"),
+            &theme,
+            &mut panel,
+        );
+    }
 }

@@ -5,6 +5,7 @@ pub mod download;
 pub mod i18n;
 pub mod media;
 pub mod metrics;
+pub mod result;
 pub mod search;
 pub mod task;
 pub mod tool;
