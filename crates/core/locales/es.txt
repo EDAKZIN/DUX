@@ -1574,7 +1574,7 @@ screentime.empty_day_title = Sin actividad este día
 screentime.empty_hint = Lo que uses aparecerá aquí en unos minutos.
 screentime.disabled_title = Registro desactivado
 screentime.disabled_body = Activa «Tiempo de pantalla» en Ajustes para registrar tu actividad.
-screentime.parallel_note = Tiempo por app: si dos apps coinciden, ambas suman.
+screentime.parallel_note = Cifra y barra: primer plano. Debajo: segundo plano.
 screentime.app.explorer = Explorador de archivos
 screentime.app.notepad = Bloc de notas
 screentime.app.calculator = Calculadora
@@ -2201,3 +2201,5 @@ downloads.error.no_space = No hay espacio suficiente en el disco
 downloads.error.generic = No se pudo completar la descarga
 downloads.error.invalid_url = Escribe un enlace válido que empiece por http:// o https://
 downloads.error.probe_generic = No se pudo analizar el enlace. Comprueba que sea correcto
+# Ronda 19: Tiempo de pantalla
+screentime.background_extra = +{time} en segundo plano

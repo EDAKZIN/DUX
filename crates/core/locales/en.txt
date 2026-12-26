@@ -1574,7 +1574,7 @@ screentime.empty_day_title = No activity on this day
 screentime.empty_hint = What you use will show up here in a few minutes.
 screentime.disabled_title = Tracking is off
 screentime.disabled_body = Turn on "Screen time" in Settings to start tracking your activity.
-screentime.parallel_note = Time per app: if two apps overlap, both add up.
+screentime.parallel_note = Number and bar: foreground time. Below: background time.
 screentime.app.explorer = File Explorer
 screentime.app.notepad = Notepad
 screentime.app.calculator = Calculator
@@ -2201,3 +2201,5 @@ downloads.error.no_space = There isn't enough disk space
 downloads.error.generic = The download couldn't be completed
 downloads.error.invalid_url = Enter a valid link starting with http:// or https://
 downloads.error.probe_generic = Couldn't analyze the link. Check that it's correct
+# Ronda 19: Tiempo de pantalla
+screentime.background_extra = +{time} in background
