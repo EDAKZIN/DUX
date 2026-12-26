@@ -461,11 +461,11 @@ impl KillError {
     /// Texto en español de respaldo si la clave aún no está en los locales.
     pub fn fallback(&self) -> &'static str {
         match self {
-            KillError::SelfProtected => "No se puede terminar el proceso de DUX",
-            KillError::SystemProtected => "No se puede terminar un proceso del sistema",
-            KillError::Denied => "No se pudo terminar: acceso denegado",
+            KillError::SelfProtected => "No se puede cerrar el proceso de DUX",
+            KillError::SystemProtected => "No se puede cerrar un proceso del sistema",
+            KillError::Denied => "Acceso denegado: el proceso necesita permisos.",
             KillError::Gone => "El proceso ya no existe",
-            KillError::Other(_) => "No se pudo terminar el proceso",
+            KillError::Other(_) => "No se pudo cerrar el proceso.",
         }
     }
 

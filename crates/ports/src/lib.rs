@@ -4,8 +4,9 @@ pub mod panel;
 pub mod sampler;
 
 pub use panel::{
-    CLEAR, CONFIRM_WINDOW, KILL, MAX_ROWS, NOTICE_WINDOW, PanelAction, PortsPanel, REFRESH,
-    REFRESH_INTERVAL, ROW, SEARCH, count_processes, filter_entries, normalize_query,
+    CHILD_H, CLEAR, CONFIRM_WINDOW, FILTER, GROUP, GROUP_H, KILL, KILL_CANCEL, MAX_ROWS,
+    NOTICE_CLOSE, NOTICE_WINDOW, PanelAction, PortFilter, PortGroup, PortsPanel, REFRESH,
+    REFRESH_INTERVAL, ROW, SEARCH, count_processes, filter_entries, group_entries, normalize_query,
     search_matches, summarize,
 };
 pub use sampler::{
