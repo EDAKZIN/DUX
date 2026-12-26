@@ -48,6 +48,8 @@ const RUNTIME_KEYS: &[&str] = &[
     "tools.video.probe.out.channels",
     "tools.video.probe.out.sample_rate",
     "tools.video.probe.out.bitrate",
+    "tools.video.strip_metadata.progress",
+    "tools.video.strip_metadata.out.saved",
     "tools.audio.convert.progress",
     "tools.audio.trim.progress",
     "tools.audio.concat.progress",
@@ -59,6 +61,8 @@ const RUNTIME_KEYS: &[&str] = &[
     "tools.audio.normalize.progress.analyze",
     "tools.audio.speed.progress",
     "tools.audio.convert_channels.progress",
+    "tools.audio.strip_metadata.progress",
+    "tools.audio.strip_metadata.out.saved",
 ];
 
 fn md_keys() -> BTreeSet<String> {
@@ -68,7 +72,7 @@ fn md_keys() -> BTreeSet<String> {
 #[test]
 fn catalogo_de_media_respeta_la_nomenclatura() {
     let tools = tools();
-    assert_eq!(tools.len(), 25, "herramientas de audio y vídeo registradas");
+    assert_eq!(tools.len(), 27, "herramientas de audio y vídeo registradas");
     let mut ids = BTreeSet::new();
     let mut video_count = 0;
     let mut audio_count = 0;
@@ -157,8 +161,8 @@ fn catalogo_de_media_respeta_la_nomenclatura() {
             }
         }
     }
-    assert_eq!(video_count, 16);
-    assert_eq!(audio_count, 9);
+    assert_eq!(video_count, 17);
+    assert_eq!(audio_count, 10);
     for id in [
         "video.convert",
         "video.trim",
@@ -173,6 +177,7 @@ fn catalogo_de_media_respeta_la_nomenclatura() {
         "video.make_gif",
         "video.scale",
         "video.remove_audio",
+        "video.strip_metadata",
         "video.add_audio",
         "video.speed",
         "video.probe",
@@ -185,6 +190,7 @@ fn catalogo_de_media_respeta_la_nomenclatura() {
         "audio.normalize",
         "audio.speed",
         "audio.convert_channels",
+        "audio.strip_metadata",
     ] {
         assert!(ids.contains(id), "falta la herramienta {id}");
     }
@@ -2204,4 +2210,393 @@ fn vistas_de_normalizacion_muestran_niveles_y_ganancia() {
     assert!(!stats.items[1].hero);
     assert!(!stats.items[2].hero);
     assert!(super::audio::peak_result_view(f64::NAN).is_none());
+}
+
+// -----------------------------------------------------------------------
+// Limpiar metadatos de vídeo y audio
+// -----------------------------------------------------------------------
+
+fn ffprobe_json(path: &Path) -> serde_json::Value {
+    let ffprobe = sidecars::resolve("ffprobe").expect("ffprobe de vendor/bin");
+    let spec = CommandSpec::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(path.to_string_lossy().into_owned());
+    let output = process::run(&spec, &CancelToken::new(), &mut |_, _| {}).unwrap();
+    assert!(output.success, "ffprobe: {}", output.stderr);
+    serde_json::from_str(&output.stdout).unwrap()
+}
+
+fn tag_keys(value: &serde_json::Value) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(tags) = value
+        .get("format")
+        .and_then(|format| format.get("tags"))
+        .and_then(|tags| tags.as_object())
+    {
+        keys.extend(tags.keys().cloned());
+    }
+    if let Some(streams) = value.get("streams").and_then(|streams| streams.as_array()) {
+        for stream in streams {
+            if let Some(tags) = stream.get("tags").and_then(|tags| tags.as_object()) {
+                keys.extend(tags.keys().cloned());
+            }
+        }
+    }
+    keys.into_iter()
+        .map(|key| key.to_ascii_lowercase())
+        .collect()
+}
+
+fn stream_kinds(value: &serde_json::Value) -> Vec<String> {
+    value
+        .get("streams")
+        .and_then(|streams| streams.as_array())
+        .map(|streams| {
+            streams
+                .iter()
+                .filter_map(|stream| {
+                    stream
+                        .get("codec_type")
+                        .and_then(|kind| kind.as_str())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn video_strip_metadata_quita_etiquetas_y_conserva_pistas() {
+    if !media_available() {
+        return;
+    }
+    let fx = fixtures();
+    let dir = temp_dir("strip_video");
+    let clip = fx.clip.to_string_lossy().into_owned();
+    let dirty = dir.path().join("sucia.mp4");
+    fixture(
+        &[
+            "-i",
+            &clip,
+            "-c",
+            "copy",
+            "-metadata",
+            "title=Título secreto",
+            "-metadata",
+            "artist=Artista",
+            "-metadata",
+            "comment=Nota privada",
+        ],
+        &dirty,
+    );
+    let before = ffprobe_json(&dirty);
+    assert!(
+        tag_keys(&before).contains(&"title".to_string()),
+        "el fixture debe tener título: {:?}",
+        tag_keys(&before)
+    );
+    assert_eq!(stream_kinds(&before), vec!["video", "audio"]);
+
+    let result = run(
+        "video.strip_metadata",
+        ToolInput::new().with("file", path_text(&dirty)),
+    )
+    .unwrap();
+    let output = dir.path().join("sucia-sin-metadatos.mp4");
+    assert_eq!(result.files, vec![output.clone()]);
+    assert_eq!(
+        result.text.as_deref(),
+        Some(
+            format!(
+                "{}: {}",
+                t("tools.video.strip_metadata.out.saved"),
+                output.display()
+            )
+            .as_str()
+        )
+    );
+    let items = files_items(&result);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "sucia-sin-metadatos.mp4");
+    assert!(items[0].detail.ends_with(" · MP4"), "{}", items[0].detail);
+
+    let after = ffprobe_json(&output);
+    let tags = tag_keys(&after);
+    for forbidden in ["title", "artist", "comment"] {
+        assert!(
+            !tags.contains(&forbidden.to_string()),
+            "queda la etiqueta {forbidden}: {tags:?}"
+        );
+    }
+    assert_eq!(stream_kinds(&after), vec!["video", "audio"]);
+    let info = probe(&output).unwrap();
+    assert!(info.has_video() && info.has_audio());
+    let duration = info.duration.unwrap();
+    assert!((duration - 2.0).abs() < 0.3, "duración {duration}");
+    assert_eq!(info.video.unwrap().codec, "h264");
+    assert_eq!(info.audio.unwrap().codec, "aac");
+
+    // Otro contenedor de salida (mkv) y ruta explícita.
+    let mkv = dir.path().join("limpio.mkv");
+    let other = run(
+        "video.strip_metadata",
+        ToolInput::new()
+            .with("file", path_text(&dirty))
+            .with("output", path_text(&mkv)),
+    )
+    .unwrap();
+    assert_eq!(other.files, vec![mkv.clone()]);
+    let mkv_json = ffprobe_json(&mkv);
+    let format_name = mkv_json["format"]["format_name"].as_str().unwrap();
+    assert!(format_name.contains("matroska"), "{format_name}");
+    let mkv_tags = tag_keys(&mkv_json);
+    assert!(!mkv_tags.contains(&"title".to_string()));
+    assert_eq!(stream_kinds(&mkv_json), vec!["video", "audio"]);
+
+    // La salida no puede pisar la entrada.
+    assert!(matches!(
+        run(
+            "video.strip_metadata",
+            ToolInput::new()
+                .with("file", path_text(&dirty))
+                .with("output", path_text(&dirty))
+        ),
+        Err(ToolError::Invalid(_))
+    ));
+}
+
+#[test]
+fn audio_strip_metadata_quita_etiquetas_y_caratula() {
+    if !media_available() {
+        return;
+    }
+    let fx = fixtures();
+    let dir = temp_dir("strip_audio");
+    let tone = fx.tone_mp3.to_string_lossy().into_owned();
+    let cover = fx.img_a.to_string_lossy().into_owned();
+    let dirty = dir.path().join("sucia.mp3");
+    fixture(
+        &[
+            "-i",
+            &tone,
+            "-i",
+            &cover,
+            "-map",
+            "0:a",
+            "-map",
+            "1:v",
+            "-c",
+            "copy",
+            "-id3v2_version",
+            "3",
+            "-metadata:s:v",
+            "title=Portada",
+            "-metadata:s:v",
+            "comment=Cover (front)",
+            "-metadata",
+            "title=Canción secreta",
+            "-metadata",
+            "artist=Artista",
+            "-metadata",
+            "album=Álbum",
+        ],
+        &dirty,
+    );
+    let before = ffprobe_json(&dirty);
+    assert!(
+        tag_keys(&before).contains(&"title".to_string()),
+        "el fixture debe tener título: {:?}",
+        tag_keys(&before)
+    );
+    assert_eq!(
+        stream_kinds(&before).len(),
+        2,
+        "el fixture debe llevar carátula: {:?}",
+        stream_kinds(&before)
+    );
+
+    let result = run(
+        "audio.strip_metadata",
+        ToolInput::new().with("file", path_text(&dirty)),
+    )
+    .unwrap();
+    let output = dir.path().join("sucia-sin-metadatos.mp3");
+    assert_eq!(result.files, vec![output.clone()]);
+    assert_eq!(
+        result.text.as_deref(),
+        Some(
+            format!(
+                "{}: {}",
+                t("tools.audio.strip_metadata.out.saved"),
+                output.display()
+            )
+            .as_str()
+        )
+    );
+    let items = files_items(&result);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "sucia-sin-metadatos.mp3");
+    assert!(items[0].detail.ends_with(" · MP3"), "{}", items[0].detail);
+
+    let after = ffprobe_json(&output);
+    assert_eq!(stream_kinds(&after), vec!["audio"]);
+    let tags = tag_keys(&after);
+    for forbidden in ["title", "artist", "album", "comment"] {
+        assert!(
+            !tags.contains(&forbidden.to_string()),
+            "queda la etiqueta {forbidden}: {tags:?}"
+        );
+    }
+    let info = probe(&output).unwrap();
+    assert!(info.has_audio() && !info.has_video());
+    let duration = info.duration.unwrap();
+    assert!((duration - 2.0).abs() < 0.3, "duración {duration}");
+    // Los bytes no deben arrastrar el título ni el ID3 antiguo.
+    let bytes = fs::read(&output).unwrap();
+    assert!(bytes.len() > 1000);
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!text.contains("Canción secreta"));
+    assert!(!text.contains("Artista"));
+
+    // M4A: también pierde las etiquetas.
+    let dirty_m4a = dir.path().join("sucia.m4a");
+    fixture(
+        &[
+            "-i",
+            &tone,
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-metadata",
+            "title=Título M4A",
+            "-metadata",
+            "artist=Artista M4A",
+        ],
+        &dirty_m4a,
+    );
+    assert!(tag_keys(&ffprobe_json(&dirty_m4a)).contains(&"title".to_string()));
+    let m4a = run(
+        "audio.strip_metadata",
+        ToolInput::new().with("file", path_text(&dirty_m4a)),
+    )
+    .unwrap();
+    let output_m4a = dir.path().join("sucia-sin-metadatos.m4a");
+    assert_eq!(m4a.files, vec![output_m4a.clone()]);
+    let m4a_json = ffprobe_json(&output_m4a);
+    assert_eq!(stream_kinds(&m4a_json), vec!["audio"]);
+    let m4a_tags = tag_keys(&m4a_json);
+    for forbidden in ["title", "artist"] {
+        assert!(
+            !m4a_tags.contains(&forbidden.to_string()),
+            "queda la etiqueta {forbidden}: {m4a_tags:?}"
+        );
+    }
+    assert!(files_items(&m4a)[0].detail.ends_with(" · M4A"));
+
+    // Entrada obligatoria.
+    assert!(matches!(
+        run("audio.strip_metadata", ToolInput::new()),
+        Err(ToolError::Invalid(_))
+    ));
+}
+
+#[test]
+#[ignore = "genera artefactos de muestra si DUX_SNAPSHOT_DIR está definida"]
+fn snapshot_ronda_18_strip_metadata() {
+    let Some(dir) = std::env::var_os("DUX_SNAPSHOT_DIR").map(PathBuf::from) else {
+        return;
+    };
+    if !media_available() {
+        return;
+    }
+    fs::create_dir_all(&dir).unwrap();
+    let fx = fixtures();
+    let clip = fx.clip.to_string_lossy().into_owned();
+    let tone = fx.tone_mp3.to_string_lossy().into_owned();
+    let cover = fx.img_a.to_string_lossy().into_owned();
+    let dirty_video = dir.join("video-sucio.mp4");
+    fixture(
+        &[
+            "-i",
+            &clip,
+            "-c",
+            "copy",
+            "-metadata",
+            "title=Vídeo de ejemplo",
+            "-metadata",
+            "artist=DUX",
+            "-metadata",
+            "comment=Metadatos de prueba",
+        ],
+        &dirty_video,
+    );
+    let dirty_audio = dir.join("audio-sucio.mp3");
+    fixture(
+        &[
+            "-i",
+            &tone,
+            "-i",
+            &cover,
+            "-map",
+            "0:a",
+            "-map",
+            "1:v",
+            "-c",
+            "copy",
+            "-id3v2_version",
+            "3",
+            "-metadata:s:v",
+            "title=Portada",
+            "-metadata:s:v",
+            "comment=Cover (front)",
+            "-metadata",
+            "title=Canción de ejemplo",
+            "-metadata",
+            "artist=DUX",
+            "-metadata",
+            "album=Álbum de prueba",
+        ],
+        &dirty_audio,
+    );
+    let video = run(
+        "video.strip_metadata",
+        ToolInput::new().with("file", path_text(&dirty_video)),
+    )
+    .unwrap();
+    let audio = run(
+        "audio.strip_metadata",
+        ToolInput::new().with("file", path_text(&dirty_audio)),
+    )
+    .unwrap();
+    for (name, path, original) in [
+        ("video-ffprobe-antes.json", &video.files[0], &dirty_video),
+        ("video-ffprobe-despues.json", &video.files[0], &dirty_video),
+        ("audio-ffprobe-antes.json", &audio.files[0], &dirty_audio),
+        ("audio-ffprobe-despues.json", &audio.files[0], &dirty_audio),
+    ] {
+        let target = if name.contains("antes") {
+            original
+        } else {
+            path
+        };
+        let json = ffprobe_json(target);
+        fs::write(dir.join(name), serde_json::to_string_pretty(&json).unwrap()).unwrap();
+    }
+    fs::write(
+        dir.join("resultados.txt"),
+        format!(
+            "{}\n{}\n",
+            video.text.unwrap_or_default(),
+            audio.text.unwrap_or_default()
+        ),
+    )
+    .unwrap();
 }

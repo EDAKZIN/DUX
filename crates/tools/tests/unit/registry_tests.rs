@@ -61,8 +61,8 @@ fn catalogo_integrado_tiene_las_herramientas_y_respeta_la_nomenclatura() {
     let network_count = crate::network::tools().len();
     let system_count = crate::system::tools().len();
     assert_eq!(image_count, 21);
-    assert_eq!(media_count, 25);
-    assert_eq!(documents_count, 19);
+    assert_eq!(media_count, 27);
+    assert_eq!(documents_count, 22);
     assert_eq!(network_count, 1);
     assert_eq!(system_count, 4);
     assert_eq!(
@@ -76,8 +76,8 @@ fn catalogo_integrado_tiene_las_herramientas_y_respeta_la_nomenclatura() {
         (Category::Calc, 21),
         (Category::Files, 4),
         (Category::Image, image_count),
-        (Category::Video, 16),
-        (Category::Audio, 9),
+        (Category::Video, 17),
+        (Category::Audio, 10),
         (Category::Pdf, documents_count),
         (Category::Network, network_count),
         (Category::Misc, 1 + system_count),
@@ -241,7 +241,7 @@ fn modos_de_ejecucion_por_categoria_y_excepciones() {
     expected_instant.sort_unstable();
     assert_eq!(instant, expected_instant);
     assert_eq!(live.len() + instant.len() + manual, descriptors.len());
-    assert_eq!(manual, 67);
+    assert_eq!(manual, 72);
     let mode = |id: &str| {
         descriptors
             .iter()
@@ -262,6 +262,13 @@ fn modos_de_ejecucion_por_categoria_y_excepciones() {
     assert_eq!(mode("calc.currency"), RunMode::Instant);
     assert_eq!(mode("pdf.sign"), RunMode::Manual);
     assert_eq!(mode("image.heic_to_jpg"), RunMode::Manual);
+    // Ronda 18: metadatos por tipo, PDF a Markdown y PDF a DOCX son Manual.
+    assert_eq!(mode("video.strip_metadata"), RunMode::Manual);
+    assert_eq!(mode("audio.strip_metadata"), RunMode::Manual);
+    assert_eq!(mode("pdf.strip_metadata"), RunMode::Manual);
+    assert_eq!(mode("doc.docx_strip_metadata"), RunMode::Manual);
+    assert_eq!(mode("pdf.pdf_to_markdown"), RunMode::Manual);
+    assert_eq!(mode("pdf.pdf_to_word"), RunMode::Manual);
 }
 
 #[test]

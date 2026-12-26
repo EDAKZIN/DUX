@@ -2,6 +2,7 @@
 
 mod convert;
 mod docxutil;
+mod layout;
 mod marks;
 mod pages;
 mod pdf_tools;

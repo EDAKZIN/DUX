@@ -12,14 +12,15 @@ use super::pdfutil::{
     A4_MARGIN, FontKind, PdfBuilder, TextPage, decode_text, fmt_number, pdf_literal, rgb_operators,
 };
 use super::{
-    FILTER_DOCX, FILTER_MD, FILTER_PDF, FILTER_TXT, descriptor, read_bytes, required_path,
-    resolve_output, stats_view, write_bytes,
+    FILTER_DOCX, FILTER_MD, FILTER_PDF, FILTER_TXT, descriptor, files_view, read_bytes,
+    required_path, resolve_output, stats_view, write_bytes,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
     vec![
         Box::new(WordToPdf),
         Box::new(DocxToTxt),
+        Box::new(DocxStripMetadata),
         Box::new(TxtToPdf),
         Box::new(MarkdownToPdf),
     ]
@@ -901,6 +902,88 @@ impl Tool for MarkdownToPdf {
             StatItem::new(t("tools.doc.markdown_to_pdf.out.pages"), pages.to_string()).hero(),
             Vec::new(),
         );
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quitar metadatos DOCX
+// ---------------------------------------------------------------------------
+
+struct DocxStripMetadata;
+
+fn docx_metadata_label(field: &str) -> String {
+    let key = match field {
+        "title" => "tools.doc.docx_strip_metadata.out.title",
+        "author" => "tools.doc.docx_strip_metadata.out.author",
+        "last_modified_by" => "tools.doc.docx_strip_metadata.out.last_modified_by",
+        "subject" => "tools.doc.docx_strip_metadata.out.subject",
+        "keywords" => "tools.doc.docx_strip_metadata.out.keywords",
+        "description" => "tools.doc.docx_strip_metadata.out.description",
+        "category" => "tools.doc.docx_strip_metadata.out.category",
+        "created" => "tools.doc.docx_strip_metadata.out.created",
+        "modified" => "tools.doc.docx_strip_metadata.out.modified",
+        "last_printed" => "tools.doc.docx_strip_metadata.out.last_printed",
+        "application" => "tools.doc.docx_strip_metadata.out.application",
+        "company" => "tools.doc.docx_strip_metadata.out.company",
+        "manager" => "tools.doc.docx_strip_metadata.out.manager",
+        "custom" => "tools.doc.docx_strip_metadata.out.custom",
+        _ => return field.to_string(),
+    };
+    t(key)
+}
+
+impl Tool for DocxStripMetadata {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("doc.docx_strip_metadata", || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_DOCX),
+                    "tools.doc.docx_strip_metadata.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_DOCX),
+                    "tools.doc.docx_strip_metadata.field.output",
+                )
+                .hint("tools.doc.docx_strip_metadata.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un documento Word (.docx)")?;
+        let bytes = read_bytes(&source)?;
+        let message = t("tools.doc.docx_strip_metadata.progress");
+        ctx.progress(0.2, &message);
+        let (clean, fields) = docxutil::strip_docx_metadata(&bytes)?;
+        if ctx.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let output = resolve_output(&source, input.text("output"), "docx", "-sin-metadatos")?;
+        write_bytes(&output, &clean)?;
+        ctx.progress(1.0, &message);
+        let labels: Vec<String> = fields
+            .iter()
+            .map(|field| docx_metadata_label(field))
+            .collect();
+        let removed_text = if labels.is_empty() {
+            t("tools.doc.docx_strip_metadata.out.none")
+        } else {
+            labels.join(", ")
+        };
+        let text = format!(
+            "{}: {}\n{}: {}\n{}: {}",
+            t("tools.doc.docx_strip_metadata.out.removed"),
+            removed_text,
+            t("tools.doc.docx_strip_metadata.out.count"),
+            fields.len(),
+            t("tools.doc.docx_strip_metadata.out.saved"),
+            output.display()
+        );
+        let view = files_view(std::slice::from_ref(&output));
         Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }

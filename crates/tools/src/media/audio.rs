@@ -17,10 +17,10 @@ use super::ffmpeg::{
     split_ranges, write_temp_file,
 };
 use super::{
-    AUDIO_CATEGORIES, FILTER_AUDIO, bool_default, channels_label, collect_input_files, descriptor,
-    file_detail, files_view, parse_range, part_label, path_text, required_path, resolve_output,
-    resolve_output_folder, single_file_view, speed_label, stem_of, validate_input_file,
-    volume_label,
+    AUDIO_CATEGORIES, FILTER_AUDIO, FILTER_AUDIO_OUT, bool_default, channels_label,
+    collect_input_files, descriptor, file_detail, files_view, parse_range, part_label, path_text,
+    required_path, resolve_output, resolve_output_folder, single_file_view, speed_label, stem_of,
+    validate_input_file, volume_label,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -34,6 +34,7 @@ pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
         Box::new(Normalize),
         Box::new(Speed),
         Box::new(ConvertChannels),
+        Box::new(StripMetadata),
     ]
 }
 
@@ -982,5 +983,92 @@ impl Tool for ConvertChannels {
         let extra = channels_label(result_channels);
         let view = single_file_view(&output, file_detail(&output, info.duration, Some(&extra)));
         Ok(ToolOutput::files(vec![output]).with_view(view))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quitar metadatos
+// ---------------------------------------------------------------------------
+
+struct StripMetadata;
+
+impl Tool for StripMetadata {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("audio.strip_metadata", AUDIO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_AUDIO),
+                    "tools.audio.strip_metadata.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_AUDIO_OUT),
+                    "tools.audio.strip_metadata.field.output",
+                )
+                .hint("tools.audio.strip_metadata.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un audio")?;
+        let info = load_audio(&source)?;
+        let source_ext = source
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "mp3".to_string());
+        let raw_output = input.text("output").trim().to_string();
+        let ext = if raw_output.is_empty() {
+            source_ext
+        } else {
+            Path::new(&raw_output)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or(source_ext)
+        };
+        let output = resolve_output(&source, &raw_output, &ext, "-sin-metadatos")?;
+        // Una sola pista de audio (sin carátula ni vídeo adjunto) y sin etiquetas ni capítulos.
+        let mut args = vec![
+            "-i".to_string(),
+            path_text(&source),
+            "-map".to_string(),
+            "0:a:0".to_string(),
+            "-map_metadata".to_string(),
+            "-1".to_string(),
+            "-map_chapters".to_string(),
+            "-1".to_string(),
+            "-c".to_string(),
+            "copy".to_string(),
+        ];
+        if output
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case("mp3"))
+        {
+            // Evita que el muxer MP3 vuelva a escribir etiquetas ID3.
+            args.extend([
+                "-id3v2_version".to_string(),
+                "0".to_string(),
+                "-write_id3v1".to_string(),
+                "0".to_string(),
+            ]);
+        }
+        args.push(path_text(&output));
+        let message = t("tools.audio.strip_metadata.progress");
+        if let Err(error) = run_ffmpeg(&args, info.duration, &message, ctx) {
+            let _ = fs::remove_file(&output);
+            return Err(error);
+        }
+        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        let text = format!(
+            "{}: {}",
+            t("tools.audio.strip_metadata.out.saved"),
+            output.display()
+        );
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }

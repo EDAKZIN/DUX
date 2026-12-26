@@ -1097,23 +1097,27 @@ fn pdf_a_word_genera_docx_valido() {
     let output = dir.path().join("base.docx");
     assert_eq!(result.files, vec![output.clone()]);
     let pdf_word_items = stats_items(&result);
-    assert_eq!(pdf_word_items.len(), 2);
-    assert!(pdf_word_items[0].hero);
     assert_eq!(
         pdf_word_items[0].label,
         t("tools.pdf.pdf_to_word.out.pages")
     );
     assert_eq!(pdf_word_items[0].value, "2");
-    assert_eq!(
-        pdf_word_items[1].label,
-        t("tools.pdf.pdf_to_word.out.paragraphs")
-    );
+    assert!(pdf_word_items[0].hero);
+    for key in ["headings", "tables", "images"] {
+        let label = t(&format!("tools.pdf.pdf_to_word.out.{key}"));
+        assert!(
+            pdf_word_items.iter().any(|item| item.label == label),
+            "falta la métrica {key}"
+        );
+    }
     let bytes = fs::read(&output).unwrap();
     let mut archive = ZipArchive::new(Cursor::new(bytes.clone())).unwrap();
     for name in [
         "[Content_Types].xml",
         "_rels/.rels",
         "word/document.xml",
+        "word/styles.xml",
+        "word/numbering.xml",
         "word/_rels/document.xml.rels",
     ] {
         assert!(archive.by_name(name).is_ok(), "falta {name}");
@@ -1127,6 +1131,7 @@ fn pdf_a_word_genera_docx_valido() {
     assert!(document_xml.contains("Hola mundo"));
     assert!(document_xml.contains("A &amp; B &lt; C"));
     assert!(document_xml.contains("<w:p>"));
+    assert!(document_xml.contains("<w:br w:type=\"page\"/>"));
     let paragraphs = docxutil::read_docx_paragraphs(&bytes).unwrap();
     let texts: Vec<String> = paragraphs.iter().map(|p| p.plain_text()).collect();
     assert!(
@@ -1139,6 +1144,897 @@ fn pdf_a_word_genera_docx_valido() {
     );
     let result_text = result.text.unwrap();
     assert!(result_text.contains(&format!("{}: 2", t("tools.pdf.pdf_to_word.out.pages"))));
+    assert!(result_text.contains(&format!("{}: 0", t("tools.pdf.pdf_to_word.out.headings"))));
+    assert!(result_text.contains(&format!(
+        "{}: {}",
+        t("tools.pdf.pdf_to_word.out.output"),
+        output.display()
+    )));
+}
+
+/// PDF A4 de dos páginas con título, párrafos, listas, tabla, enlace e imagen.
+fn rich_pdf(path: &Path) {
+    use crate::documents::pdfutil::FontKind;
+    let mut builder = PdfBuilder::new();
+    let color = (20, 20, 20);
+    {
+        let page = builder.add_a4_page();
+        page.draw_text(FontKind::Bold, 24.0, 56.0, 80.0, color, "Informe de prueba");
+        page.draw_text(
+            FontKind::Regular,
+            12.0,
+            56.0,
+            140.0,
+            color,
+            "Este párrafo de prueba tiene varias líneas",
+        );
+        page.draw_text(
+            FontKind::Regular,
+            12.0,
+            56.0,
+            158.0,
+            color,
+            "que deben unirse en un solo bloque de texto.",
+        );
+        page.draw_text(
+            FontKind::Regular,
+            12.0,
+            56.0,
+            188.0,
+            color,
+            "Segundo párrafo con listas y una tabla",
+        );
+        page.draw_text(
+            FontKind::Regular,
+            12.0,
+            56.0,
+            206.0,
+            color,
+            "para comprobar el analizador.",
+        );
+        page.draw_text(
+            FontKind::Regular,
+            12.0,
+            56.0,
+            250.0,
+            color,
+            "• Primer elemento",
+        );
+        page.draw_text(
+            FontKind::Regular,
+            12.0,
+            56.0,
+            268.0,
+            color,
+            "• Segundo elemento",
+        );
+        page.draw_text(
+            FontKind::Regular,
+            12.0,
+            56.0,
+            292.0,
+            color,
+            "1. Paso numerado",
+        );
+        page.draw_text(FontKind::Regular, 12.0, 56.0, 310.0, color, "2. Otro paso");
+        page.draw_text(
+            FontKind::Regular,
+            12.0,
+            56.0,
+            342.0,
+            color,
+            "Visita DUX ahora",
+        );
+        let table_rows: [(&str, &str, &str); 3] = [
+            ("Producto", "Cantidad", "Precio"),
+            ("Manzanas", "3", "2,50"),
+            ("Peras", "10", "4,00"),
+        ];
+        for (index, (first, second, third)) in table_rows.iter().enumerate() {
+            let baseline = 390.0 + index as f32 * 20.0;
+            page.draw_text(FontKind::Regular, 12.0, 56.0, baseline, color, first);
+            page.draw_text(FontKind::Regular, 12.0, 200.0, baseline, color, second);
+            page.draw_text(FontKind::Regular, 12.0, 340.0, baseline, color, third);
+        }
+    }
+    {
+        let page = builder.add_a4_page();
+        page.draw_text(
+            FontKind::Bold,
+            16.0,
+            56.0,
+            80.0,
+            color,
+            "Sección de columnas",
+        );
+        let left = [
+            "Columna izquierda con texto",
+            "que sigue en la siguiente",
+            "línea y termina aquí.",
+            "Fin de la izquierda.",
+        ];
+        let right = [
+            "Columna derecha con texto",
+            "que continúa de forma",
+            "independiente y clara.",
+            "Fin de la derecha.",
+        ];
+        for (index, line) in left.iter().enumerate() {
+            let baseline = 130.0 + index as f32 * 18.0;
+            page.draw_text(FontKind::Regular, 12.0, 56.0, baseline, color, line);
+            page.draw_text(
+                FontKind::Regular,
+                12.0,
+                320.0,
+                baseline,
+                color,
+                right[index],
+            );
+        }
+    }
+    let mut doc = builder.build().unwrap();
+    // Enlace sobre la palabra DUX desde una anotación /A /URI.
+    let page_id = doc.get_pages()[&1];
+    let baseline_top = 342.0_f32;
+    let baseline_pdf = crate::documents::pdfutil::A4_HEIGHT - baseline_top;
+    let prefix = FontKind::Regular.text_width("Visita ", 12.0);
+    let link_width = FontKind::Regular.text_width("DUX", 12.0);
+    let annot_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Link",
+        "Rect" => vec![
+            Object::Real(f64::from(56.0 + prefix - 1.0)),
+            Object::Real(f64::from(baseline_pdf - 3.0)),
+            Object::Real(f64::from(56.0 + prefix + link_width + 1.0)),
+            Object::Real(f64::from(baseline_pdf + 12.0)),
+        ],
+        "Border" => vec![Object::Integer(0), Object::Integer(0), Object::Integer(0)],
+        "A" => dictionary! {
+            "S" => "URI",
+            "URI" => Object::String(b"https://dux.local/guia".to_vec(), lopdf::StringFormat::Literal),
+        },
+    });
+    doc.get_object_mut(page_id)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("Annots", Object::Array(vec![Object::Reference(annot_id)]));
+    // Imagen JPEG incrustada como XObject (DCTDecode) en la página 1.
+    let mut jpeg = Vec::new();
+    let pixels = image::RgbImage::from_fn(8, 8, |x, y| {
+        image::Rgb([(x * 30) as u8, (y * 30) as u8, 120])
+    });
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+        .encode_image(&pixels)
+        .unwrap();
+    let stream = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 8,
+            "Height" => 8,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+        },
+        jpeg,
+    );
+    crate::documents::pdfutil::add_page_resource_object(
+        &mut doc,
+        page_id,
+        b"XObject",
+        b"Im0",
+        Object::Stream(stream),
+    )
+    .unwrap();
+    crate::documents::save_document(&mut doc, path).unwrap();
+}
+
+#[test]
+fn pdf_a_docx_editable_con_estilos_tabla_enlace_e_imagen() {
+    if dux_core::sidecars::resolve("pdfium.dll").is_none() {
+        let dir = temp_dir("pdf_docx_sin_pdfium");
+        let source = dir.path().join("rico.pdf");
+        fixture_pdf(&source, &["Hola"]);
+        let error = run(
+            "pdf.pdf_to_word",
+            ToolInput::new().with("file", path_text(&source)),
+        )
+        .unwrap_err();
+        assert!(matches!(error, ToolError::Failed(_)));
+        assert!(error.to_string().contains("No se pudo leer el PDF."));
+        return;
+    }
+    let dir = temp_dir("pdf_docx");
+    let source = dir.path().join("rico.pdf");
+    rich_pdf(&source);
+    let result = run(
+        "pdf.pdf_to_word",
+        ToolInput::new().with("file", path_text(&source)),
+    )
+    .unwrap();
+    let output = dir.path().join("rico.docx");
+    assert_eq!(result.files, vec![output.clone()]);
+    let items = stats_items(&result);
+    assert_eq!(items[0].label, t("tools.pdf.pdf_to_word.out.pages"));
+    assert_eq!(items[0].value, "2");
+    assert!(items[0].hero);
+    for (key, value) in [("headings", "2"), ("tables", "1"), ("images", "1")] {
+        let label = t(&format!("tools.pdf.pdf_to_word.out.{key}"));
+        let item = items
+            .iter()
+            .find(|item| item.label == label)
+            .unwrap_or_else(|| panic!("falta la métrica {key}"));
+        assert_eq!(item.value, value, "{key}");
+    }
+    let text = result.text.unwrap();
+    for fragment in [
+        format!("{}: 2", t("tools.pdf.pdf_to_word.out.pages")),
+        format!("{}: 2", t("tools.pdf.pdf_to_word.out.headings")),
+        format!("{}: 1", t("tools.pdf.pdf_to_word.out.tables")),
+        format!("{}: 1", t("tools.pdf.pdf_to_word.out.images")),
+        format!(
+            "{}: {}",
+            t("tools.pdf.pdf_to_word.out.output"),
+            output.display()
+        ),
+    ] {
+        assert!(text.contains(&fragment), "falta '{fragment}' en: {text}");
+    }
+    assert!(!text.contains(&t("tools.pdf.pdf_to_word.out.scanned")));
+
+    let bytes = fs::read(&output).unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(bytes.clone())).unwrap();
+    let mut entries = std::collections::BTreeSet::new();
+    for index in 0..archive.len() {
+        entries.insert(archive.by_index(index).unwrap().name().unwrap().to_string());
+    }
+    for name in [
+        "[Content_Types].xml",
+        "_rels/.rels",
+        "word/document.xml",
+        "word/styles.xml",
+        "word/numbering.xml",
+        "word/_rels/document.xml.rels",
+        "word/media/image1.jpg",
+    ] {
+        assert!(entries.contains(name), "falta {name} en {entries:?}");
+    }
+    fn read_entry<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>, name: &str) -> String {
+        let mut content = String::new();
+        archive
+            .by_name(name)
+            .unwrap()
+            .read_to_string(&mut content)
+            .unwrap();
+        content
+    }
+    let document_xml = read_entry(&mut archive, "word/document.xml");
+    assert!(document_xml.contains("<w:pStyle w:val=\"Heading1\"/>"));
+    assert!(document_xml.contains("<w:pStyle w:val=\"Heading2\"/>"));
+    assert!(document_xml.contains("<w:tbl>"));
+    assert!(document_xml.contains("<w:tr>"));
+    assert!(document_xml.contains("<w:hyperlink r:id=\"rId"));
+    assert!(document_xml.contains("<w:drawing>"));
+    assert!(document_xml.contains("<w:numPr>"));
+    assert!(document_xml.contains("<w:numId w:val=\"1\"/>"));
+    assert!(document_xml.contains("<w:numId w:val=\"3\"/>"));
+    assert!(document_xml.contains("<w:br w:type=\"page\"/>"));
+    assert!(!document_xml.contains("Heading3"));
+    assert!(
+        document_xml.contains("<w:pgSz w:w=\"11906\" w:h=\"16838\"/>"),
+        "tamaño de página A4 en twips"
+    );
+    let styles_xml = read_entry(&mut archive, "word/styles.xml");
+    for style in [
+        "Normal",
+        "Heading1",
+        "Heading2",
+        "Heading3",
+        "ListBullet",
+        "ListNumber",
+        "TableGrid",
+    ] {
+        assert!(
+            styles_xml.contains(&format!("w:styleId=\"{style}\"")),
+            "falta el estilo {style}"
+        );
+    }
+    let numbering_xml = read_entry(&mut archive, "word/numbering.xml");
+    assert!(numbering_xml.contains("w:abstractNumId=\"0\""));
+    assert!(numbering_xml.contains("w:abstractNumId=\"1\""));
+    assert!(numbering_xml.contains("w:numId=\"3\""));
+    let rels_xml = read_entry(&mut archive, "word/_rels/document.xml.rels");
+    assert!(rels_xml.contains("Target=\"styles.xml\""));
+    assert!(rels_xml.contains("Target=\"numbering.xml\""));
+    assert!(rels_xml.contains("Target=\"media/image1.jpg\""));
+    assert!(rels_xml.contains("Target=\"https://dux.local/guia\" TargetMode=\"External\""));
+    // Cada relación interna apunta a una entrada presente del zip.
+    let mut target = String::new();
+    for chunk in rels_xml.split("Target=\"").skip(1) {
+        target.clear();
+        for ch in chunk.chars() {
+            if ch == '"' {
+                break;
+            }
+            target.push(ch);
+        }
+        if target.starts_with("http") {
+            continue;
+        }
+        let path_in_zip = format!("word/{target}");
+        assert!(
+            entries.contains(&path_in_zip),
+            "la relación apunta a {path_in_zip}, que no existe"
+        );
+    }
+    // Los r:embed / r:id del documento existen en las relaciones.
+    for marker in ["r:embed=\"", "r:id=\""] {
+        for chunk in document_xml.split(marker).skip(1) {
+            let id: String = chunk.chars().take_while(|ch| *ch != '"').collect();
+            assert!(
+                rels_xml.contains(&format!("Id=\"{id}\"")),
+                "relación {id} no declarada"
+            );
+        }
+    }
+    let content_types = read_entry(&mut archive, "[Content_Types].xml");
+    for part in [
+        "/word/document.xml",
+        "/word/styles.xml",
+        "/word/numbering.xml",
+    ] {
+        assert!(
+            content_types.contains(&format!("PartName=\"{part}\"")),
+            "falta el tipo de {part}"
+        );
+    }
+    assert!(content_types.contains("Extension=\"jpg\" ContentType=\"image/jpeg\""));
+    assert!(content_types.contains("Extension=\"png\" ContentType=\"image/png\""));
+
+    let paragraphs = docxutil::read_docx_paragraphs(&bytes).unwrap();
+    let texts: Vec<String> = paragraphs.iter().map(|p| p.plain_text()).collect();
+    let joined = texts.join("\n");
+    for expected in [
+        "Informe de prueba",
+        "Este párrafo de prueba tiene varias líneas que deben unirse en un solo bloque de texto.",
+        "Segundo párrafo con listas y una tabla para comprobar el analizador.",
+        "Primer elemento",
+        "Segundo elemento",
+        "Paso numerado",
+        "Otro paso",
+        "Producto\tCantidad\tPrecio",
+        "Manzanas\t3\t2,50",
+        "Peras\t10\t4,00",
+        "Visita DUX ahora",
+        "Sección de columnas",
+    ] {
+        assert!(
+            joined.contains(expected),
+            "falta '{expected}' en:\n{joined}"
+        );
+    }
+
+    // Páginas concretas: solo la 2 y con salida personalizada.
+    let page2 = dir.path().join("solo-dos.docx");
+    let only = run(
+        "pdf.pdf_to_word",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("pages", "2")
+            .with("output", path_text(&page2)),
+    )
+    .unwrap();
+    assert_eq!(only.files, vec![page2.clone()]);
+    let only_bytes = fs::read(&page2).unwrap();
+    let only_paras = docxutil::read_docx_paragraphs(&only_bytes).unwrap();
+    let only_text: String = only_paras
+        .iter()
+        .map(|p| p.plain_text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(only_text.contains("Sección de columnas"));
+    assert!(!only_text.contains("Informe de prueba"));
+    assert_eq!(stats_items(&only)[0].value, "1");
+
+    // Errores de entrada.
+    for input in [
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("pages", "9"),
+        ToolInput::new().with("file", path_text(&dir.path().join("no.pdf"))),
+    ] {
+        assert!(matches!(
+            run("pdf.pdf_to_word", input),
+            Err(ToolError::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn pdf_a_markdown_con_tabla_listas_enlace_e_imagenes() {
+    if dux_core::sidecars::resolve("pdfium.dll").is_none() {
+        return;
+    }
+    let dir = temp_dir("pdf_md");
+    let source = dir.path().join("rico.pdf");
+    rich_pdf(&source);
+    let result = run(
+        "pdf.pdf_to_markdown",
+        ToolInput::new().with("file", path_text(&source)),
+    )
+    .unwrap();
+    let markdown_path = dir.path().join("rico.md");
+    let images_dir = dir.path().join("rico_files");
+    let image_path = images_dir.join("imagen-1.jpg");
+    assert_eq!(
+        result.files,
+        vec![markdown_path.clone(), image_path.clone()]
+    );
+    assert_eq!(result.folder.as_deref(), Some(images_dir.as_path()));
+    let items = files_items(&result);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].name, "rico.md");
+    assert_eq!(items[1].name, "imagen-1.jpg");
+    let markdown = fs::read_to_string(&markdown_path).unwrap();
+    for fragment in [
+        "# Informe de prueba",
+        "Este párrafo de prueba tiene varias líneas que deben unirse en un solo bloque de texto.",
+        "Visita [DUX](https://dux.local/guia) ahora",
+        "- Primer elemento",
+        "- Segundo elemento",
+        "1. Paso numerado",
+        "1. Otro paso",
+        "| Producto | Cantidad | Precio |\n| --- | --- | --- |\n| Manzanas | 3 | 2,50 |\n| Peras | 10 | 4,00 |",
+        "![Imagen 1](rico_files/imagen-1.jpg)",
+        "---",
+        "## Sección de columnas",
+        "Columna izquierda con texto",
+        "Columna derecha con texto",
+    ] {
+        assert!(
+            markdown.contains(fragment),
+            "falta '{fragment}' en:\n{markdown}"
+        );
+    }
+    assert_eq!(markdown.matches("\n\n---\n\n").count(), 1);
+    let image_bytes = fs::read(&image_path).unwrap();
+    assert!(image_bytes.starts_with(&[0xFF, 0xD8]), "JPEG incrustado");
+    let text = result.text.unwrap();
+    for fragment in [
+        format!("{}: 2", t("tools.pdf.pdf_to_markdown.out.pages")),
+        format!("{}: 2", t("tools.pdf.pdf_to_markdown.out.headings")),
+        format!("{}: 4", t("tools.pdf.pdf_to_markdown.out.lists")),
+        format!("{}: 1", t("tools.pdf.pdf_to_markdown.out.tables")),
+        format!(
+            "{}: {}",
+            t("tools.pdf.pdf_to_markdown.out.output"),
+            markdown_path.display()
+        ),
+    ] {
+        assert!(text.contains(&fragment), "falta '{fragment}' en: {text}");
+    }
+
+    // Solo la página 2 y salida personalizada: sin imágenes ni separador de página.
+    let page2 = dir.path().join("solo-dos.md");
+    let only = run(
+        "pdf.pdf_to_markdown",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("pages", "2")
+            .with("output", path_text(&page2)),
+    )
+    .unwrap();
+    assert_eq!(only.files, vec![page2.clone()]);
+    assert!(only.folder.is_none());
+    let only_md = fs::read_to_string(&page2).unwrap();
+    assert!(only_md.contains("## Sección de columnas"));
+    assert!(!only_md.contains("Informe de prueba"));
+    assert!(!only_md.contains("\n\n---\n\n"));
+    assert!(!only_md.contains("![Imagen"));
+    assert!(!dir.path().join("solo-dos_files").exists());
+
+    // Errores de entrada.
+    assert!(matches!(
+        run(
+            "pdf.pdf_to_markdown",
+            ToolInput::new()
+                .with("file", path_text(&source))
+                .with("pages", "0-9")
+        ),
+        Err(ToolError::Invalid(_))
+    ));
+    assert!(matches!(
+        run("pdf.pdf_to_markdown", ToolInput::new()),
+        Err(ToolError::Invalid(_))
+    ));
+}
+
+#[test]
+fn pdf_escaneado_se_inserta_como_imagen_sin_ocr() {
+    if dux_core::sidecars::resolve("pdfium.dll").is_none() {
+        return;
+    }
+    let dir = temp_dir("pdf_escaneado");
+    let source = dir.path().join("escaneado.pdf");
+    let mut builder = PdfBuilder::new();
+    {
+        let page = builder.add_a4_page();
+        page.fill_rect(60.0, 60.0, 200.0, 80.0, (200, 30, 30));
+        page.fill_rect(60.0, 200.0, 300.0, 20.0, (30, 30, 200));
+    }
+    builder.save(&source).unwrap();
+
+    let word = run(
+        "pdf.pdf_to_word",
+        ToolInput::new().with("file", path_text(&source)),
+    )
+    .unwrap();
+    let docx = dir.path().join("escaneado.docx");
+    assert_eq!(word.files, vec![docx.clone()]);
+    let items = stats_items(&word);
+    let scanned_label = t("tools.pdf.pdf_to_word.out.scanned");
+    let scanned_item = items
+        .iter()
+        .find(|item| item.label == scanned_label)
+        .expect("aviso de páginas sin texto");
+    assert_eq!(scanned_item.value, "1");
+    let text = word.text.unwrap();
+    assert!(text.contains(&format!("{scanned_label}: 1")), "{text}");
+    let bytes = fs::read(&docx).unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+    let names: Vec<String> = (0..archive.len())
+        .map(|index| archive.by_index(index).unwrap().name().unwrap().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|name| name == "word/media/image1.png"),
+        "imagen de página: {names:?}"
+    );
+    let mut document_xml = String::new();
+    archive
+        .by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut document_xml)
+        .unwrap();
+    assert!(document_xml.contains("<w:drawing>"));
+    assert!(document_xml.contains("r:embed=\"rId3\""));
+    assert!(docxutil::read_docx_paragraphs(&bytes).unwrap().is_empty());
+
+    let markdown = run(
+        "pdf.pdf_to_markdown",
+        ToolInput::new().with("file", path_text(&source)),
+    )
+    .unwrap();
+    let md_path = dir.path().join("escaneado.md");
+    let image_path = dir.path().join("escaneado_files").join("imagen-1.png");
+    assert_eq!(markdown.files, vec![md_path.clone(), image_path.clone()]);
+    let md_text = fs::read_to_string(&md_path).unwrap();
+    assert_eq!(md_text.trim(), "![Imagen 1](escaneado_files/imagen-1.png)");
+    let image = image::open(&image_path).unwrap();
+    assert_eq!(image.dimensions(), (794, 1123));
+}
+
+#[test]
+fn pdf_strip_metadata_quita_info_y_xmp_y_conserva_contenido() {
+    let dir = temp_dir("pdf_meta");
+    let source = dir.path().join("base.pdf");
+    fixture_pdf(&source, &["Contenido intacto"]);
+    let mut doc = Document::load(&source).unwrap();
+    let info_id = doc.add_object(dictionary! {
+        "Title" => crate::documents::pdfutil::pdf_text_object("Título secreto"),
+        "Author" => crate::documents::pdfutil::pdf_text_object("Ana Autora"),
+        "Producer" => crate::documents::pdfutil::pdf_text_object("DUX"),
+    });
+    doc.trailer.set("Info", Object::Reference(info_id));
+    let xmp_id = doc.add_object(Object::Stream(Stream::new(
+        dictionary! {
+            "Type" => "Metadata",
+            "Subtype" => "XML",
+        },
+        b"<x:xmpmeta>secreto-xmp</x:xmpmeta>".to_vec(),
+    )));
+    let catalog_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let catalog = doc
+        .get_object_mut(catalog_id)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap();
+    catalog.set("Metadata", Object::Reference(xmp_id));
+    catalog.set("PieceInfo", Object::Dictionary(Dictionary::new()));
+    let dirty = dir.path().join("sucia.pdf");
+    doc.save(&dirty).unwrap();
+    let before_text = Document::load(&dirty).unwrap().extract_text(&[1]).unwrap();
+    assert!(before_text.contains("Contenido intacto"));
+
+    let result = run(
+        "pdf.strip_metadata",
+        ToolInput::new().with("file", path_text(&dirty)),
+    )
+    .unwrap();
+    let output = dir.path().join("sucia-sin-metadatos.pdf");
+    assert_eq!(result.files, vec![output.clone()]);
+    let items = stats_items(&result);
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].label, t("tools.pdf.strip_metadata.out.count"));
+    // 3 campos de /Info + XMP + PieceInfo.
+    assert_eq!(items[0].value, "5");
+    assert!(items[0].hero);
+    assert_eq!(items[1].label, t("tools.pdf.strip_metadata.out.before"));
+    assert_eq!(items[2].label, t("tools.pdf.strip_metadata.out.after"));
+    let text = result.text.unwrap();
+    for key in ["title", "author", "producer", "xmp", "piece_info"] {
+        let label = t(&format!("tools.pdf.strip_metadata.out.{key}"));
+        assert!(text.contains(&label), "falta '{label}' en: {text}");
+    }
+    assert!(text.contains(&format!("{}: 5", t("tools.pdf.strip_metadata.out.count"))));
+    assert!(text.contains(&format!(
+        "{}: {}",
+        t("tools.pdf.strip_metadata.out.output"),
+        output.display()
+    )));
+
+    let clean = Document::load(&output).unwrap();
+    assert!(clean.trailer.get(b"Info").is_err());
+    let catalog = clean.catalog().unwrap();
+    assert!(catalog.get(b"Metadata").is_err());
+    assert!(catalog.get(b"PieceInfo").is_err());
+    let after_text = clean.extract_text(&[1]).unwrap();
+    assert_eq!(after_text.trim(), before_text.trim());
+    let raw = fs::read(&output).unwrap();
+    let raw_text = String::from_utf8_lossy(&raw);
+    assert!(!raw_text.contains("xmpmeta"));
+    assert!(!raw_text.contains("Título secreto"));
+    assert!(!raw_text.contains("Ana Autora"));
+
+    // Un PDF ya limpio no tiene nada que quitar.
+    let again = run(
+        "pdf.strip_metadata",
+        ToolInput::new()
+            .with("file", path_text(&output))
+            .with("output", path_text(&dir.path().join("limpio2.pdf"))),
+    )
+    .unwrap();
+    let again_items = stats_items(&again);
+    assert_eq!(again_items[0].value, "0");
+    let again_text = again.text.unwrap();
+    assert!(again_text.contains(&t("tools.pdf.strip_metadata.out.none")));
+
+    // PDF cifrado: error humano.
+    let protected = dir.path().join("protegido.pdf");
+    run(
+        "pdf.protect",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("password", "clave")
+            .with("output", path_text(&protected)),
+    )
+    .unwrap();
+    let error = run(
+        "pdf.strip_metadata",
+        ToolInput::new().with("file", path_text(&protected)),
+    )
+    .unwrap_err();
+    assert!(matches!(error, ToolError::Failed(_)));
+    assert!(error.to_string().contains("protegido con contraseña"));
+}
+
+/// DOCX mínimo con `docProps/core.xml`, `app.xml` y `custom.xml` llenos de metadatos.
+fn dirty_docx(path: &Path) {
+    let document_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>\
+<w:p><w:r><w:t>Hola DOCX</w:t></w:r></w:p></w:body></w:document>";
+    let core = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
+<dc:title>Título secreto</dc:title><dc:creator>Ana</dc:creator><cp:lastModifiedBy>Luis</cp:lastModifiedBy>\
+<dc:subject>Asunto</dc:subject><dc:description>Descripción</dc:description><cp:keywords>uno, dos</cp:keywords>\
+<cp:category>Categoría</cp:category><dcterms:created xsi:type=\"dcterms:W3CDTF\">2026-01-01T00:00:00Z</dcterms:created>\
+<dcterms:modified xsi:type=\"dcterms:W3CDTF\">2026-01-02T00:00:00Z</dcterms:modified></cp:coreProperties>";
+    let app = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">\
+<Application>Microsoft Office Word</Application><Company>Empresa X</Company></Properties>";
+    let custom = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">\
+<property fmtid=\"{D5CDD505-2E9C-101B-9397-08002B2CF9AE}\" pid=\"2\" name=\"Proyecto\"><vt:lpwstr>Secreto</vt:lpwstr></property></Properties>";
+    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>\
+<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/>\
+<Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>\
+<Override PartName=\"/docProps/custom.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.custom-properties+xml\"/>\
+</Types>";
+    let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/>\
+<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties\" Target=\"docProps/app.xml\"/>\
+<Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties\" Target=\"docProps/custom.xml\"/>\
+</Relationships>";
+    let document_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>";
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, content) in [
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", root_rels),
+        ("word/document.xml", document_xml),
+        ("word/_rels/document.xml.rels", document_rels),
+        ("docProps/core.xml", core),
+        ("docProps/app.xml", app),
+        ("docProps/custom.xml", custom),
+    ] {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(content.as_bytes()).unwrap();
+    }
+    fs::write(path, writer.finish().unwrap().into_inner()).unwrap();
+}
+
+#[test]
+fn docx_blocks_apaisado_y_saltos_de_pagina() {
+    use super::layout::{Block, Run};
+    let dir = temp_dir("docx_bloques");
+    let output = dir.path().join("apaisado.docx");
+    let run = |text: &str| Run {
+        text: text.to_string(),
+        bold: false,
+        italic: false,
+        url: None,
+    };
+    let blocks = [
+        Block::Heading {
+            level: 2,
+            runs: vec![run("Título")],
+        },
+        Block::Paragraph {
+            runs: vec![run("Cuerpo")],
+        },
+        Block::PageBreak,
+        Block::ListItem {
+            ordered: true,
+            indent: 1,
+            runs: vec![run("Punto")],
+        },
+    ];
+    docxutil::write_docx_blocks(&output, &blocks, (841.89, 595.28)).unwrap();
+    let bytes = fs::read(&output).unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+    let mut xml = String::new();
+    archive
+        .by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut xml)
+        .unwrap();
+    assert!(xml.contains("<w:pgSz w:w=\"16838\" w:h=\"11906\" w:orient=\"landscape\"/>"));
+    assert!(xml.contains("<w:pStyle w:val=\"Heading2\"/>"));
+    assert!(xml.contains("<w:br w:type=\"page\"/>"));
+    assert!(xml.contains("<w:ilvl w:val=\"1\"/>"));
+    let paragraphs = docxutil::read_docx_paragraphs(&bytes).unwrap();
+    let texts: Vec<String> = paragraphs.iter().map(|p| p.plain_text()).collect();
+    assert!(texts.contains(&"Título".to_string()));
+    assert!(texts.contains(&"Cuerpo".to_string()));
+    assert!(texts.contains(&"Punto".to_string()));
+}
+
+#[test]
+fn docx_strip_metadata_vacia_docprops_y_conserva_el_documento() {
+    let dir = temp_dir("docx_meta");
+    let source = dir.path().join("doc.docx");
+    dirty_docx(&source);
+    let original = fs::read(&source).unwrap();
+    let result = run(
+        "doc.docx_strip_metadata",
+        ToolInput::new().with("file", path_text(&source)),
+    )
+    .unwrap();
+    let output = dir.path().join("doc-sin-metadatos.docx");
+    assert_eq!(result.files, vec![output.clone()]);
+    let items = files_items(&result);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "doc-sin-metadatos.docx");
+    assert!(items[0].detail.ends_with(" · DOCX"));
+    let text = result.text.unwrap();
+    for key in [
+        "title",
+        "author",
+        "last_modified_by",
+        "subject",
+        "keywords",
+        "description",
+        "category",
+        "created",
+        "modified",
+        "application",
+        "company",
+        "custom",
+    ] {
+        let label = t(&format!("tools.doc.docx_strip_metadata.out.{key}"));
+        assert!(text.contains(&label), "falta '{label}' en: {text}");
+    }
+    assert!(text.contains(&format!(
+        "{}: 12",
+        t("tools.doc.docx_strip_metadata.out.count")
+    )));
+
+    let bytes = fs::read(&output).unwrap();
+    let mut original_archive = ZipArchive::new(Cursor::new(original.as_slice())).unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+    assert_eq!(archive.len(), original_archive.len());
+    for index in 0..archive.len() {
+        let name = archive.by_index(index).unwrap().name().unwrap().to_string();
+        assert_eq!(
+            name,
+            original_archive.by_index(index).unwrap().name().unwrap()
+        );
+    }
+    let read = |archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str| -> Vec<u8> {
+        let mut content = Vec::new();
+        archive
+            .by_name(name)
+            .unwrap()
+            .read_to_end(&mut content)
+            .unwrap();
+        content
+    };
+    let core = String::from_utf8(read(&mut archive, "docProps/core.xml")).unwrap();
+    assert!(core.contains("<cp:coreProperties"));
+    assert!(core.contains("/>"));
+    for secret in ["Título secreto", "Ana", "Luis", "uno, dos", "2026-01-01"] {
+        assert!(!core.contains(secret), "queda '{secret}' en core.xml");
+    }
+    let app = String::from_utf8(read(&mut archive, "docProps/app.xml")).unwrap();
+    assert!(!app.contains("Microsoft Office Word"));
+    assert!(!app.contains("Empresa X"));
+    assert!(app.contains("<Properties"));
+    let custom = String::from_utf8(read(&mut archive, "docProps/custom.xml")).unwrap();
+    assert!(!custom.contains("Proyecto"));
+    assert!(!custom.contains("Secreto"));
+    assert!(custom.contains("<Properties"));
+    // El documento y las relaciones se copian tal cual.
+    let document_after = read(&mut archive, "word/document.xml");
+    let document_before = {
+        let mut content = Vec::new();
+        original_archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_end(&mut content)
+            .unwrap();
+        content
+    };
+    assert_eq!(document_after, document_before);
+    let rels = String::from_utf8(read(&mut archive, "word/_rels/document.xml.rels")).unwrap();
+    assert!(rels.contains("Relationships"));
+    let paragraphs = docxutil::read_docx_paragraphs(&bytes).unwrap();
+    assert_eq!(paragraphs[0].plain_text(), "Hola DOCX");
+
+    // Un DOCX ya limpio no tiene campos que quitar.
+    let again = run(
+        "doc.docx_strip_metadata",
+        ToolInput::new()
+            .with("file", path_text(&output))
+            .with("output", path_text(&dir.path().join("limpio2.docx"))),
+    )
+    .unwrap();
+    let again_text = again.text.clone().unwrap_or_default();
+    let again_name = files_items(&again)[0].name.clone();
+    assert!(again_text.contains(&t("tools.doc.docx_strip_metadata.out.none")));
+    assert_eq!(again_name, "limpio2.docx");
+
+    // Un archivo que no es DOCX falla como entrada inválida.
+    let bad = dir.path().join("malo.docx");
+    fs::write(&bad, b"no es un docx").unwrap();
+    assert!(matches!(
+        run(
+            "doc.docx_strip_metadata",
+            ToolInput::new().with("file", path_text(&bad))
+        ),
+        Err(ToolError::Invalid(_))
+    ));
+    // Entrada obligatoria.
+    assert!(matches!(
+        run("doc.docx_strip_metadata", ToolInput::new()),
+        Err(ToolError::Invalid(_))
+    ));
 }
 
 #[test]
@@ -1555,7 +2451,7 @@ fn vistas_auxiliares_de_archivos_y_estadisticas() {
 #[test]
 fn catalogo_documentos_respeta_nomenclatura() {
     let tools = super::tools();
-    assert_eq!(tools.len(), 19, "herramientas de PDF y documentos");
+    assert_eq!(tools.len(), 22, "herramientas de PDF y documentos");
     let mut ids = BTreeSet::new();
     for tool in &tools {
         let descriptor = tool.descriptor();
@@ -1632,7 +2528,7 @@ fn catalogo_documentos_respeta_nomenclatura() {
             }
         }
     }
-    assert_eq!(ids.len(), 19);
+    assert_eq!(ids.len(), 22);
     for expected in [
         "pdf.merge",
         "pdf.split",
@@ -1653,6 +2549,9 @@ fn catalogo_documentos_respeta_nomenclatura() {
         "doc.txt_to_pdf",
         "doc.markdown_to_pdf",
         "pdf.sign",
+        "pdf.strip_metadata",
+        "pdf.pdf_to_markdown",
+        "doc.docx_strip_metadata",
     ] {
         assert!(ids.contains(expected), "falta {expected}");
     }
@@ -1740,8 +2639,34 @@ const RUNTIME_KEYS: &[&str] = &[
     "tools.pdf.compress.out.output",
     "tools.pdf.pdf_to_word.progress",
     "tools.pdf.pdf_to_word.out.pages",
-    "tools.pdf.pdf_to_word.out.paragraphs",
+    "tools.pdf.pdf_to_word.out.headings",
+    "tools.pdf.pdf_to_word.out.tables",
+    "tools.pdf.pdf_to_word.out.images",
+    "tools.pdf.pdf_to_word.out.scanned",
     "tools.pdf.pdf_to_word.out.output",
+    "tools.pdf.pdf_to_markdown.progress",
+    "tools.pdf.pdf_to_markdown.out.pages",
+    "tools.pdf.pdf_to_markdown.out.headings",
+    "tools.pdf.pdf_to_markdown.out.lists",
+    "tools.pdf.pdf_to_markdown.out.tables",
+    "tools.pdf.pdf_to_markdown.out.output",
+    "tools.pdf.strip_metadata.progress",
+    "tools.pdf.strip_metadata.out.removed",
+    "tools.pdf.strip_metadata.out.none",
+    "tools.pdf.strip_metadata.out.count",
+    "tools.pdf.strip_metadata.out.before",
+    "tools.pdf.strip_metadata.out.after",
+    "tools.pdf.strip_metadata.out.output",
+    "tools.pdf.strip_metadata.out.title",
+    "tools.pdf.strip_metadata.out.author",
+    "tools.pdf.strip_metadata.out.subject",
+    "tools.pdf.strip_metadata.out.keywords",
+    "tools.pdf.strip_metadata.out.creator",
+    "tools.pdf.strip_metadata.out.producer",
+    "tools.pdf.strip_metadata.out.creation_date",
+    "tools.pdf.strip_metadata.out.mod_date",
+    "tools.pdf.strip_metadata.out.xmp",
+    "tools.pdf.strip_metadata.out.piece_info",
     "tools.pdf.pdf_to_images.progress",
     "tools.pdf.pdf_to_images.out.pages",
     "tools.pdf.pdf_to_images.out.dpi",
@@ -1770,4 +2695,123 @@ const RUNTIME_KEYS: &[&str] = &[
     "tools.doc.markdown_to_pdf.progress",
     "tools.doc.markdown_to_pdf.out.pages",
     "tools.doc.markdown_to_pdf.out.output",
+    "tools.doc.docx_strip_metadata.progress",
+    "tools.doc.docx_strip_metadata.out.removed",
+    "tools.doc.docx_strip_metadata.out.none",
+    "tools.doc.docx_strip_metadata.out.count",
+    "tools.doc.docx_strip_metadata.out.saved",
+    "tools.doc.docx_strip_metadata.out.title",
+    "tools.doc.docx_strip_metadata.out.author",
+    "tools.doc.docx_strip_metadata.out.last_modified_by",
+    "tools.doc.docx_strip_metadata.out.subject",
+    "tools.doc.docx_strip_metadata.out.keywords",
+    "tools.doc.docx_strip_metadata.out.description",
+    "tools.doc.docx_strip_metadata.out.category",
+    "tools.doc.docx_strip_metadata.out.created",
+    "tools.doc.docx_strip_metadata.out.modified",
+    "tools.doc.docx_strip_metadata.out.last_printed",
+    "tools.doc.docx_strip_metadata.out.application",
+    "tools.doc.docx_strip_metadata.out.company",
+    "tools.doc.docx_strip_metadata.out.manager",
+    "tools.doc.docx_strip_metadata.out.custom",
 ];
+
+#[test]
+#[ignore = "genera artefactos de muestra si DUX_SNAPSHOT_DIR está definida"]
+fn snapshot_ronda_18_documentos() {
+    let Some(dir) = std::env::var_os("DUX_SNAPSHOT_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    if dux_core::sidecars::resolve("pdfium.dll").is_none() {
+        return;
+    }
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("ejemplo-rico.pdf");
+    rich_pdf(&source);
+    let docx = dir.join("ejemplo-rico.docx");
+    run(
+        "pdf.pdf_to_word",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("output", path_text(&docx)),
+    )
+    .unwrap();
+    run(
+        "pdf.pdf_to_markdown",
+        ToolInput::new().with("file", path_text(&source)),
+    )
+    .unwrap();
+    // Descomprime el DOCX para revisar el XML.
+    let xml_dir = dir.join("ejemplo-rico-docx-xml");
+    fs::create_dir_all(&xml_dir).unwrap();
+    let bytes = fs::read(&docx).unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut content = Vec::new();
+        entry.read_to_end(&mut content).unwrap();
+        let target = xml_dir.join(name.replace('/', "__"));
+        fs::write(target, content).unwrap();
+    }
+    // PDF con metadatos -> limpio.
+    let dirty_pdf = dir.join("metadatos-sucio.pdf");
+    fixture_pdf(&dirty_pdf, &["Contenido de ejemplo"]);
+    let mut doc = Document::load(&dirty_pdf).unwrap();
+    let info_id = doc.add_object(dictionary! {
+        "Title" => crate::documents::pdfutil::pdf_text_object("Título de ejemplo"),
+        "Author" => crate::documents::pdfutil::pdf_text_object("Ana"),
+        "Producer" => crate::documents::pdfutil::pdf_text_object("DUX"),
+    });
+    doc.trailer.set("Info", Object::Reference(info_id));
+    let xmp_id = doc.add_object(Object::Stream(Stream::new(
+        dictionary! { "Type" => "Metadata", "Subtype" => "XML" },
+        b"<x:xmpmeta>ejemplo</x:xmpmeta>".to_vec(),
+    )));
+    let catalog_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    doc.get_object_mut(catalog_id)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("Metadata", Object::Reference(xmp_id));
+    crate::documents::save_document(&mut doc, &dirty_pdf).unwrap();
+    let pdf_result = run(
+        "pdf.strip_metadata",
+        ToolInput::new().with("file", path_text(&dirty_pdf)),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pdf-strip-metadatos.txt"),
+        pdf_result.text.unwrap_or_default(),
+    )
+    .unwrap();
+    // DOCX con docProps -> limpio y docProps vacios.
+    let dirty_docx_path = dir.join("docx-sucio.docx");
+    dirty_docx(&dirty_docx_path);
+    let docx_result = run(
+        "doc.docx_strip_metadata",
+        ToolInput::new().with("file", path_text(&dirty_docx_path)),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("docx-strip-metadatos.txt"),
+        docx_result.text.unwrap_or_default(),
+    )
+    .unwrap();
+    let clean_bytes = fs::read(&docx_result.files[0]).unwrap();
+    let mut clean_archive = ZipArchive::new(Cursor::new(clean_bytes.as_slice())).unwrap();
+    for name in [
+        "docProps/core.xml",
+        "docProps/app.xml",
+        "docProps/custom.xml",
+    ] {
+        let mut entry = clean_archive.by_name(name).unwrap();
+        let mut content = String::new();
+        entry.read_to_string(&mut content).unwrap();
+        fs::write(
+            dir.join(format!("docx-limpio-{}", name.replace('/', "-"))),
+            content,
+        )
+        .unwrap();
+    }
+}

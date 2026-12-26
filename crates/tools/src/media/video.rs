@@ -42,6 +42,7 @@ pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
         Box::new(MakeGif),
         Box::new(Scale),
         Box::new(RemoveAudio),
+        Box::new(StripMetadata),
         Box::new(AddAudio),
         Box::new(Speed),
         Box::new(Probe),
@@ -1570,6 +1571,70 @@ impl Tool for RemoveAudio {
         )?;
         let view = single_file_view(&output, file_detail(&output, info.duration, None));
         Ok(ToolOutput::files(vec![output]).with_view(view))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quitar metadatos
+// ---------------------------------------------------------------------------
+
+struct StripMetadata;
+
+impl Tool for StripMetadata {
+    fn descriptor(&self) -> ToolDescriptor {
+        descriptor!("video.strip_metadata", VIDEO_CATEGORIES, || {
+            vec![
+                ToolField::new(
+                    "file",
+                    FieldKind::File(FILTER_VIDEO),
+                    "tools.video.strip_metadata.field.file",
+                )
+                .required(),
+                ToolField::new(
+                    "output",
+                    FieldKind::SaveFile(FILTER_VIDEO),
+                    "tools.video.strip_metadata.field.output",
+                )
+                .hint("tools.video.strip_metadata.field.output.hint"),
+            ]
+        })
+    }
+
+    fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
+        let source = required_path(input, "file", "selecciona un vídeo")?;
+        let info = load_video(&source)?;
+        let (output, _) =
+            resolve_video_target(&source, input.text("output"), "-sin-metadatos", None)?;
+        // Solo pistas de vídeo, audio y subtítulos: fuera carátulas, adjuntos y capítulos.
+        let mut args = vec![
+            "-i".to_string(),
+            path_text(&source),
+            "-map".to_string(),
+            "0:v?".to_string(),
+            "-map".to_string(),
+            "0:a?".to_string(),
+            "-map".to_string(),
+            "0:s?".to_string(),
+            "-map_metadata".to_string(),
+            "-1".to_string(),
+            "-map_chapters".to_string(),
+            "-1".to_string(),
+            "-c".to_string(),
+            "copy".to_string(),
+        ];
+        args.push(path_text(&output));
+        let message = t("tools.video.strip_metadata.progress");
+        if let Err(error) = run_ffmpeg(&args, info.duration, &message, ctx) {
+            let _ = fs::remove_file(&output);
+            return Err(error);
+        }
+        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        let text = format!(
+            "{}: {}",
+            t("tools.video.strip_metadata.out.saved"),
+            output.display()
+        );
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }
 
