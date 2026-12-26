@@ -1692,3 +1692,5 @@ tools.media.view.before = Before
 tools.media.view.after = After
 tools.media.view.gain = Gain
 tools.pdf.metadata.view.document = Document
+tools.files.bulk_rename.out.old = Original
+tools.files.bulk_rename.out.new = New
