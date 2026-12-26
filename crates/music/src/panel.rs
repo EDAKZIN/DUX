@@ -1,13 +1,20 @@
-//! Panel de música: portada, metadatos, progreso y controles de la sesión activa del
-//! sistema (GSMTC). Lee `snapshot()` en cada dibujo y delega las acciones en el control
-//! de medios; la portada se pide al cambiar de pista y se decodifica desde memoria.
+//! Panel de música: portada, metadatos, barra de búsqueda interactiva y controles de la
+//! sesión activa del sistema (GSMTC). Lee `snapshot()` en cada dibujo y delega las acciones
+//! en el control de medios; la portada se pide al cambiar de pista y se decodifica desde
+//! memoria.
 //!
-//! Las flechas izquierda/derecha y la barra espaciadora actúan de forma global en el
-//! panel cuando está enfocado, sin depender de qué botón tenga el foco.
+//! La barra de la sesión registra la región [`SEEK_ID`] y es clicable y arrastrable:
+//! `click` sobre ella inicia un arrastre con vista previa (cabeza y tiempo destino),
+//! `mouse_move` actualiza la vista previa y `mouse_up` confirma llamando a `seek`.
+//! `cancel_drag` lo cancela sin buscar e `is_dragging` indica si hay un arrastre activo.
+//!
+//! Teclado global del panel: Espacio reproduce/pausa; las flechas izquierda/derecha buscan
+//! ±5 s (Mayús ±30 s) y Ctrl+flechas cambian de pista.
 
-use dux_contracts::media::{MediaController, MediaSnapshot, PlaybackStatus};
-use dux_ui::widgets;
-use dux_ui::{Align, Painter, Rect, Result, TextStyle, Theme};
+use dux_contracts::media::{MediaController, MediaSnapshot, PlaybackStatus, RepeatMode};
+use dux_ui::{Align, Painter, Rect, Result, Rgba, TextStyle, Theme};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
 
@@ -19,6 +26,12 @@ pub const PREV_ID: &str = "music.prev";
 pub const PLAY_ID: &str = "music.play";
 /// Región del botón de pista siguiente.
 pub const NEXT_ID: &str = "music.next";
+/// Región del botón de modo aleatorio.
+pub const SHUFFLE_ID: &str = "music.shuffle";
+/// Región del botón de repetición.
+pub const REPEAT_ID: &str = "music.repeat";
+/// Región de la barra de búsqueda (pista y zona clicable de 20 DIP de alto).
+pub const SEEK_ID: &str = "music.seek";
 
 /// Acción que la app debe ejecutar tras un clic o una tecla. En Música los controles
 /// actúan directamente sobre la sesión, así que el panel no genera acciones propias.
@@ -28,29 +41,52 @@ pub enum PanelAction {
     Open(String),
 }
 
-const PAD: f32 = 32.0;
-const HEADER_ICON: f32 = 36.0;
-const CARD_Y: f32 = 92.0;
+// Ventana completa.
+const PAD: f32 = 28.0;
+const HEADER_Y: f32 = 16.0;
+const HEADER_ICON: f32 = 32.0;
+const CARD_Y: f32 = 72.0;
 const CARD_RADIUS: f32 = 16.0;
-const CARD_PAD: f32 = 24.0;
-const BOTTOM_PAD: f32 = 24.0;
-const COVER: f32 = 116.0;
-const PLAY_R: f32 = 30.0;
-const SIDE_R: f32 = 22.0;
-const CONTROL_GAP: f32 = 92.0;
-const BAR_H: f32 = 6.0;
+const BOTTOM_PAD: f32 = 18.0;
 
-// Modo embebido dentro de la isla: sin cabecera, vidrio y controles más compactos.
+// Composición de la tarjeta del reproductor (común a ventana y modo embebido).
+const CARD_PAD: f32 = 14.0;
+const COVER: f32 = 112.0;
+const COVER_RADIUS: f32 = 14.0;
+const COVER_GAP: f32 = 18.0;
+const TITLE_TOP: f32 = 0.0;
+const ARTIST_TOP: f32 = 28.0;
+const ALBUM_TOP: f32 = 46.0;
+/// Centro vertical de la barra y los tiempos respecto al borde superior de la columna.
+const SEEK_CENTER: f32 = 86.0;
+const TIME_SIZE: f32 = 11.0;
+const TIME_GAP: f32 = 10.0;
+const BAR_TRACK_H: f32 = 4.5;
+const BAR_ACTIVE_H: f32 = 6.0;
+const SEEK_HIT_H: f32 = 20.0;
+const SEEK_HIT_PAD: f32 = 8.0;
+const THUMB_R: f32 = 6.0;
+const THUMB_DRAG_R: f32 = 7.0;
+const PLAY_R: f32 = 20.0;
+const SIDE_R: f32 = 17.0;
+const TOGGLE_R: f32 = 14.0;
+const SIDE_DX: f32 = 48.0;
+const TOGGLE_DX: f32 = 86.0;
+/// Ancho mínimo de la columna de texto para mostrar aleatorio y repetir.
+const MIN_TOGGLE_COL_W: f32 = 220.0;
+const FOOTER_H: f32 = 14.0;
+const EMPTY_CIRCLE: f32 = 48.0;
+
+// Modo embebido dentro de la isla: sin cabecera, vidrio y carátula menor si es estrecho.
 const EMBED_PAD: f32 = 14.0;
 const EMBED_TOP: f32 = 6.0;
 const EMBED_BOTTOM: f32 = 6.0;
 const EMBED_RADIUS: f32 = 14.0;
-const EMBED_COVER: f32 = 108.0;
 const EMBED_COVER_NARROW: f32 = 84.0;
-const EMBED_PLAY_R: f32 = 25.0;
-const EMBED_SIDE_R: f32 = 19.0;
-const EMBED_CONTROL_GAP: f32 = 70.0;
-const EMBED_BAR_H: f32 = 4.5;
+
+// Pasos de búsqueda con el teclado.
+const SEEK_STEP_MS: i64 = 5_000;
+const SEEK_STEP_LARGE_MS: i64 = 30_000;
 
 // Teclas virtuales de Win32.
 const VK_SPACE: u32 = 0x20;
@@ -63,6 +99,9 @@ const GLYPH_PLAY: &str = "\u{E768}";
 const GLYPH_PAUSE: &str = "\u{E769}";
 const GLYPH_PREV: &str = "\u{E892}";
 const GLYPH_NEXT: &str = "\u{E893}";
+const GLYPH_SHUFFLE: &str = "\u{E8B1}";
+const GLYPH_REPEAT_ALL: &str = "\u{E8EE}";
+const GLYPH_REPEAT_ONE: &str = "\u{E8ED}";
 
 /// Fuente de estado y control de reproducción; `SystemMedia` es la implementación real.
 trait MediaSource {
@@ -70,6 +109,20 @@ trait MediaSource {
     fn play_pause(&self);
     fn next(&self);
     fn previous(&self);
+    /// Pide mover la reproducción a `position_ms`; devuelve si se aceptó.
+    fn seek(&self, position_ms: u64) -> bool {
+        let _ = position_ms;
+        false
+    }
+    /// Pide activar o desactivar el modo aleatorio; devuelve si se aceptó.
+    fn set_shuffle(&self, on: bool) -> bool {
+        let _ = on;
+        false
+    }
+    /// Pide el siguiente modo de repetición; devuelve si se aceptó.
+    fn cycle_repeat(&self) -> bool {
+        false
+    }
     /// Pide la portada de la pista actual sin bloquear.
     fn request_cover_art(&self) {}
     /// Recoge los bytes de portada listos, si los hay.
@@ -95,6 +148,18 @@ impl MediaSource for SystemMedia {
         MediaController::previous(self);
     }
 
+    fn seek(&self, position_ms: u64) -> bool {
+        MediaController::seek(self, position_ms)
+    }
+
+    fn set_shuffle(&self, on: bool) -> bool {
+        MediaController::set_shuffle(self, on)
+    }
+
+    fn cycle_repeat(&self) -> bool {
+        MediaController::cycle_repeat(self)
+    }
+
     fn request_cover_art(&self) {
         SystemMedia::request_cover_art(self);
     }
@@ -104,11 +169,26 @@ impl MediaSource for SystemMedia {
     }
 }
 
+/// Elemento interactivo del reproductor (para hover y acciones).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Control {
     Previous,
     PlayPause,
     Next,
+    Shuffle,
+    Repeat,
+    Seek,
+}
+
+/// Estilo visual de un botón circular.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlKind {
+    /// Botón principal de reproducir/pausar (relleno de acento).
+    Primary,
+    /// Botones laterales de pista anterior/siguiente (vidrio).
+    Side,
+    /// Aleatorio y repetir: sin fondo si están inactivos y con tinte de acento si activos.
+    Toggle,
 }
 
 fn t_or(key: &str, fallback: &str) -> String {
@@ -174,12 +254,73 @@ pub fn controls_enabled(snapshot: &MediaSnapshot) -> (bool, bool, bool) {
     (snapshot.can_previous, play_pause, snapshot.can_next)
 }
 
+/// Verdadero si la sesión permite buscar y conoce su duración.
+pub fn can_seek(snapshot: &MediaSnapshot) -> bool {
+    snapshot.can_seek && snapshot.duration_ms > 0
+}
+
+/// Posición (ms) correspondiente a una fracción `0..=1` de la barra, limitada a la duración.
+pub fn position_from_fraction(fraction: f32, duration_ms: u64) -> u64 {
+    if duration_ms == 0 {
+        return 0;
+    }
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (fraction as f64 * duration_ms as f64)
+        .round()
+        .clamp(0.0, duration_ms as f64) as u64
+}
+
+/// Destino de `seek` para una fracción de la barra; `None` si la sesión no permite buscar
+/// o no tiene duración.
+pub fn seek_target_from_fraction(snapshot: &MediaSnapshot, fraction: f32) -> Option<u64> {
+    can_seek(snapshot).then(|| position_from_fraction(fraction, snapshot.duration_ms))
+}
+
+/// Fracción `0..=1` de la pista `track` que corresponde a la coordenada `x` (con límites).
+pub fn fraction_at_x(track: Rect, x: f32) -> f32 {
+    if track.w <= 0.0 {
+        return 0.0;
+    }
+    ((x - track.x) / track.w).clamp(0.0, 1.0)
+}
+
+/// Destino de `seek` relativo a la posición actual (`delta_ms` positivo avanza); `None` si
+/// la sesión no permite buscar o el resultado no cambia (ya está en el límite).
+pub fn seek_step(snapshot: &MediaSnapshot, delta_ms: i64) -> Option<u64> {
+    if !can_seek(snapshot) {
+        return None;
+    }
+    let current = snapshot.position_ms.min(snapshot.duration_ms);
+    let target = if delta_ms >= 0 {
+        current
+            .saturating_add(delta_ms as u64)
+            .min(snapshot.duration_ms)
+    } else {
+        current.saturating_sub(delta_ms.unsigned_abs())
+    };
+    (target != current).then_some(target)
+}
+
 /// Panel de música del sistema.
 pub struct MusicPanel {
     source: Box<dyn MediaSource>,
     prev_rect: Option<Rect>,
     play_rect: Option<Rect>,
     next_rect: Option<Rect>,
+    shuffle_rect: Option<Rect>,
+    repeat_rect: Option<Rect>,
+    /// Pista de la barra (x y ancho para convertir clics en fracción; alto = zona de arrastre).
+    seek_track: Option<Rect>,
+    /// Zona clicable de la barra (pista con margen para la cabeza, 20 DIP de alto).
+    seek_hit: Option<Rect>,
+    /// Fracción `0..=1` de vista previa mientras se arrastra la barra.
+    drag: Option<f32>,
+    /// Control bajo el puntero.
+    hover: Option<Control>,
     phase: f32,
     /// Bytes de portada de la pista actual, si ya se recibieron.
     cover: Option<Vec<u8>>,
@@ -199,6 +340,12 @@ impl MusicPanel {
             prev_rect: None,
             play_rect: None,
             next_rect: None,
+            shuffle_rect: None,
+            repeat_rect: None,
+            seek_track: None,
+            seek_hit: None,
+            drag: None,
+            hover: None,
             phase: 0.0,
             cover: None,
             cover_key: None,
@@ -227,7 +374,7 @@ impl MusicPanel {
     }
 
     /// Dibuja la vista embebida en la isla: sin `clear` ni cabecera, tarjeta de vidrio y
-    /// controles compactos (reduce la carátula si el ancho baja de 480 DIP).
+    /// carátula reducida si el ancho baja de 480 DIP.
     pub fn draw_embedded(
         &mut self,
         painter: &mut Painter<'_>,
@@ -248,6 +395,10 @@ impl MusicPanel {
         self.prev_rect = None;
         self.play_rect = None;
         self.next_rect = None;
+        self.shuffle_rect = None;
+        self.repeat_rect = None;
+        self.seek_track = None;
+        self.seek_hit = None;
         if width <= 0.0 || height <= 0.0 {
             return Ok(());
         }
@@ -264,6 +415,8 @@ impl MusicPanel {
         if has_session(&snapshot) {
             self.draw_session(painter, theme, width, height, &snapshot, embedded)
         } else {
+            self.hover = None;
+            self.drag = None;
             draw_empty(painter, theme, width, height, embedded)
         }
     }
@@ -292,30 +445,135 @@ impl MusicPanel {
         }
     }
 
-    /// Procesa un clic en coordenadas DIPs sobre los botones de la última vista dibujada.
+    /// Procesa un clic en coordenadas DIPs sobre los controles de la última vista dibujada.
+    /// Sobre la barra (si la sesión permite buscar) inicia un arrastre con vista previa que
+    /// confirma `mouse_up`; el resto de clics actúan directamente sobre la sesión.
     pub fn click(&mut self, x: f32, y: f32) -> Option<PanelAction> {
+        let snapshot = self.source.snapshot();
+        if self.seek_hit.is_some_and(|rect| rect.contains(x, y))
+            && can_seek(&snapshot)
+            && let Some(track) = self.seek_track
+        {
+            self.drag = Some(fraction_at_x(track, x));
+            self.hover = Some(Control::Seek);
+            return None;
+        }
+        // Cualquier otro clic descarta un arrastre pendiente (por si no llegó `mouse_up`).
+        self.drag = None;
         if self.prev_rect.is_some_and(|rect| rect.contains(x, y)) {
             self.invoke(Control::Previous);
         } else if self.play_rect.is_some_and(|rect| rect.contains(x, y)) {
             self.invoke(Control::PlayPause);
         } else if self.next_rect.is_some_and(|rect| rect.contains(x, y)) {
             self.invoke(Control::Next);
+        } else if self.shuffle_rect.is_some_and(|rect| rect.contains(x, y)) {
+            self.invoke(Control::Shuffle);
+        } else if self.repeat_rect.is_some_and(|rect| rect.contains(x, y)) {
+            self.invoke(Control::Repeat);
         }
         None
     }
 
-    /// Espacio alterna reproducción y las flechas izquierda/derecha cambian de pista.
-    /// Devuelve si se ejecutó el control (los desactivados se ignoran).
-    pub fn key(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
-        if ctrl || shift {
-            return false;
+    /// Movimiento del puntero en coordenadas del panel. Si hay un arrastre de la barra,
+    /// actualiza la fracción de vista previa (con límites en los extremos); si no, actualiza
+    /// el hover de los controles. Devuelve `true` si hay que repintar.
+    pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
+        if self.drag.is_some() {
+            let Some(track) = self.seek_track else {
+                return false;
+            };
+            let fraction = fraction_at_x(track, x);
+            let changed = self.drag != Some(fraction);
+            self.drag = Some(fraction);
+            if self.hover != Some(Control::Seek) {
+                self.hover = Some(Control::Seek);
+                return true;
+            }
+            return changed;
         }
+        let hover = self.control_at(x, y);
+        if hover != self.hover {
+            self.hover = hover;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Suelta del botón: si había un arrastre de la barra confirma la búsqueda en la
+    /// posición de vista previa (limitada a la duración) y vuelve a dibujar. Devuelve `true`
+    /// si había algo que confirmar.
+    pub fn mouse_up(&mut self, _x: f32, _y: f32) -> bool {
+        let Some(fraction) = self.drag.take() else {
+            return false;
+        };
+        let snapshot = self.source.snapshot();
+        if let Some(target) = seek_target_from_fraction(&snapshot, fraction) {
+            self.source.seek(target);
+        }
+        true
+    }
+
+    /// Cancela un arrastre de la barra sin buscar. Devuelve `true` si había uno activo.
+    pub fn cancel_drag(&mut self) -> bool {
+        let had = self.drag.take().is_some();
+        if had && self.hover == Some(Control::Seek) {
+            self.hover = None;
+        }
+        had
+    }
+
+    /// Verdadero mientras se arrastra la barra de búsqueda (para capturar el ratón).
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    fn control_at(&self, x: f32, y: f32) -> Option<Control> {
+        if self.prev_rect.is_some_and(|rect| rect.contains(x, y)) {
+            Some(Control::Previous)
+        } else if self.play_rect.is_some_and(|rect| rect.contains(x, y)) {
+            Some(Control::PlayPause)
+        } else if self.next_rect.is_some_and(|rect| rect.contains(x, y)) {
+            Some(Control::Next)
+        } else if self.shuffle_rect.is_some_and(|rect| rect.contains(x, y)) {
+            Some(Control::Shuffle)
+        } else if self.repeat_rect.is_some_and(|rect| rect.contains(x, y)) {
+            Some(Control::Repeat)
+        } else if self.seek_hit.is_some_and(|rect| rect.contains(x, y)) {
+            Some(Control::Seek)
+        } else {
+            None
+        }
+    }
+
+    /// Teclado: Espacio alterna reproducción; izquierda/derecha buscan ±5 s (Mayús ±30 s) y
+    /// Ctrl+izquierda/derecha cambian de pista. Devuelve si se ejecutó la acción (los
+    /// controles desactivados o en el límite se ignoran).
+    pub fn key(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
         match vk {
-            VK_SPACE => self.invoke(Control::PlayPause),
-            VK_LEFT => self.invoke(Control::Previous),
-            VK_RIGHT => self.invoke(Control::Next),
+            VK_SPACE => !ctrl && !shift && self.invoke(Control::PlayPause),
+            VK_LEFT if ctrl => self.invoke(Control::Previous),
+            VK_RIGHT if ctrl => self.invoke(Control::Next),
+            VK_LEFT => self.seek_relative(if shift {
+                -SEEK_STEP_LARGE_MS
+            } else {
+                -SEEK_STEP_MS
+            }),
+            VK_RIGHT => self.seek_relative(if shift {
+                SEEK_STEP_LARGE_MS
+            } else {
+                SEEK_STEP_MS
+            }),
             _ => false,
         }
+    }
+
+    fn seek_relative(&self, delta_ms: i64) -> bool {
+        let snapshot = self.source.snapshot();
+        let Some(target) = seek_step(&snapshot, delta_ms) else {
+            return false;
+        };
+        self.source.seek(target)
     }
 
     /// El panel no recibe texto.
@@ -342,12 +600,24 @@ impl MusicPanel {
         let snapshot = self.source.snapshot();
         let (prev, play, next) = controls_enabled(&snapshot);
         match control {
-            Control::Previous if prev => self.source.previous(),
-            Control::PlayPause if play => self.source.play_pause(),
-            Control::Next if next => self.source.next(),
-            _ => return false,
+            Control::Previous if prev => {
+                self.source.previous();
+                true
+            }
+            Control::PlayPause if play => {
+                self.source.play_pause();
+                true
+            }
+            Control::Next if next => {
+                self.source.next();
+                true
+            }
+            Control::Shuffle if snapshot.can_shuffle => {
+                self.source.set_shuffle(!snapshot.shuffle.unwrap_or(false))
+            }
+            Control::Repeat if snapshot.can_repeat => self.source.cycle_repeat(),
+            _ => false,
         }
-        true
     }
 
     fn draw_session(
@@ -359,168 +629,36 @@ impl MusicPanel {
         snapshot: &MediaSnapshot,
         embedded: bool,
     ) -> Result<()> {
+        let card = if embedded {
+            Rect::new(
+                EMBED_PAD,
+                EMBED_TOP,
+                (width - EMBED_PAD * 2.0).max(0.0),
+                (height - EMBED_TOP - EMBED_BOTTOM).max(0.0),
+            )
+        } else {
+            Rect::new(
+                PAD,
+                CARD_Y,
+                (width - PAD * 2.0).max(0.0),
+                (height - CARD_Y - BOTTOM_PAD).max(0.0),
+            )
+        };
+        if card.w <= 1.0 || card.h <= 1.0 {
+            return Ok(());
+        }
         if embedded {
-            return self.draw_session_embedded(painter, theme, width, height, snapshot);
-        }
-        let card = Rect::new(
-            PAD,
-            CARD_Y,
-            (width - PAD * 2.0).max(0.0),
-            (height - CARD_Y - BOTTOM_PAD).max(0.0),
-        );
-        if card.w <= 1.0 || card.h <= 1.0 {
-            return Ok(());
-        }
-        painter.rounded_rect(card, CARD_RADIUS, theme.card)?;
-
-        // Portada genérica: aún no se decodifican los bytes de la carátula.
-        let cover_side = COVER
-            .min((card.h - CARD_PAD * 2.0).max(0.0))
-            .min((card.w - CARD_PAD * 2.0).max(0.0));
-        let cover_rect = Rect::new(card.x + CARD_PAD, card.y + CARD_PAD, cover_side, cover_side);
-        if cover_side > 1.0 {
-            draw_cover(
-                painter,
-                theme,
-                cover_rect,
-                18.0,
-                self.cover.as_deref(),
-                (cover_side * 0.38).clamp(16.0, 44.0),
-            )?;
-        }
-
-        let text_x = cover_rect.x + cover_rect.w + 24.0;
-        let text_w = (card.x + card.w - CARD_PAD - text_x).max(0.0);
-        if text_w > 1.0 {
-            let top = card.y + CARD_PAD + 4.0;
-            let (title, artist, album) = session_texts(snapshot);
-            painter.text(
-                &title,
-                Rect::new(text_x, top, text_w, 32.0),
-                TextStyle::new(22.0, 700, theme.text, Align::Left),
-            )?;
-            painter.text(
-                &artist,
-                Rect::new(text_x, top + 40.0, text_w, 22.0),
-                TextStyle::new(14.0, 400, theme.muted, Align::Left),
-            )?;
-            painter.text(
-                &album,
-                Rect::new(text_x, top + 66.0, text_w, 18.0),
-                TextStyle::new(12.0, 400, theme.muted, Align::Left),
-            )?;
-        }
-
-        let cx = card.x + card.w / 2.0;
-        let cy = card.y + card.h - CARD_PAD - 6.0 - PLAY_R;
-        let play_top = cy - PLAY_R;
-
-        // Barra de progreso entre el bloque de metadatos y los controles.
-        let bar_x = card.x + CARD_PAD;
-        let bar_w = (card.w - CARD_PAD * 2.0).max(0.0);
-        if bar_w > 1.0 {
-            let cover_bottom = if cover_side > 1.0 {
-                cover_rect.y + cover_rect.h
-            } else {
-                card.y + CARD_PAD
-            };
-            let bar_y = ((cover_bottom + play_top) / 2.0 - 14.0).max(cover_bottom + 10.0);
-            widgets::progress(
-                painter,
-                theme,
-                Rect::new(bar_x, bar_y, bar_w, BAR_H),
-                progress_fraction(snapshot),
-                self.phase,
-            )?;
-            let position = if snapshot.duration_ms > 0 {
-                snapshot.position_ms.min(snapshot.duration_ms)
-            } else {
-                snapshot.position_ms
-            };
-            let time_w = 140.0_f32.min(bar_w / 2.0);
-            painter.text(
-                &format_time(position),
-                Rect::new(bar_x, bar_y + 12.0, time_w, 18.0),
-                TextStyle::new(11.5, 500, theme.muted, Align::Left),
-            )?;
-            painter.text(
-                &format_remaining(position, snapshot.duration_ms),
-                Rect::new(bar_x + bar_w - time_w, bar_y + 12.0, time_w, 18.0),
-                TextStyle::new(11.5, 500, theme.muted, Align::Right),
-            )?;
-        }
-
-        let (prev_on, play_on, next_on) = controls_enabled(snapshot);
-        let prev_rect = Rect::new(
-            cx - CONTROL_GAP - SIDE_R,
-            cy - SIDE_R,
-            SIDE_R * 2.0,
-            SIDE_R * 2.0,
-        );
-        let play_rect = Rect::new(cx - PLAY_R, cy - PLAY_R, PLAY_R * 2.0, PLAY_R * 2.0);
-        let next_rect = Rect::new(
-            cx + CONTROL_GAP - SIDE_R,
-            cy - SIDE_R,
-            SIDE_R * 2.0,
-            SIDE_R * 2.0,
-        );
-        draw_control(
-            painter, theme, PREV_ID, prev_rect, GLYPH_PREV, prev_on, false, 18.0,
-        )?;
-        let play_glyph = if snapshot.status == PlaybackStatus::Playing {
-            GLYPH_PAUSE
+            glass_card(painter, theme, card, EMBED_RADIUS)?;
         } else {
-            GLYPH_PLAY
-        };
-        draw_control(
-            painter, theme, PLAY_ID, play_rect, play_glyph, play_on, true, 24.0,
-        )?;
-        draw_control(
-            painter, theme, NEXT_ID, next_rect, GLYPH_NEXT, next_on, false, 18.0,
-        )?;
-        self.prev_rect = Some(prev_rect);
-        self.play_rect = Some(play_rect);
-        self.next_rect = Some(next_rect);
-
-        let source = snapshot.source_app.trim();
-        if !source.is_empty() {
-            painter.text(
-                source,
-                Rect::new(card.x + CARD_PAD, card.y + card.h - 23.0, bar_w, 18.0),
-                TextStyle::new(11.5, 500, theme.muted, Align::Left),
-            )?;
+            painter.rounded_rect(card, CARD_RADIUS, theme.card)?;
+            painter.round_rect_stroke(card, CARD_RADIUS, 1.0, theme.line)?;
         }
-        Ok(())
-    }
 
-    fn draw_session_embedded(
-        &mut self,
-        painter: &mut Painter<'_>,
-        theme: &Theme,
-        width: f32,
-        height: f32,
-        snapshot: &MediaSnapshot,
-    ) -> Result<()> {
-        let card = Rect::new(
-            EMBED_PAD,
-            EMBED_TOP,
-            (width - EMBED_PAD * 2.0).max(0.0),
-            (height - EMBED_TOP - EMBED_BOTTOM).max(0.0),
-        );
-        if card.w <= 1.0 || card.h <= 1.0 {
-            return Ok(());
-        }
-        glass_card(painter, theme, card, EMBED_RADIUS)?;
+        let narrow = embedded && width < 480.0;
+        let pad = if narrow { 12.0 } else { CARD_PAD };
 
-        let narrow = width < 480.0;
-        let pad = if narrow { 14.0 } else { 16.0 };
-
-        // Portada genérica: se reduce en anchos estrechos (< 480).
-        let cover_max = if narrow {
-            EMBED_COVER_NARROW
-        } else {
-            EMBED_COVER
-        };
+        // Carátula real si hay bytes decodificables; si no, la genérica.
+        let cover_max = if narrow { EMBED_COVER_NARROW } else { COVER };
         let cover_side = cover_max
             .min((card.h - pad * 2.0).max(0.0))
             .min((card.w - pad * 2.0).max(0.0));
@@ -535,11 +673,13 @@ impl MusicPanel {
                 painter,
                 theme,
                 cover_rect,
-                16.0,
+                COVER_RADIUS,
                 self.cover.as_deref(),
-                (cover_side * 0.36).clamp(16.0, 40.0),
+                (cover_side * 0.36).clamp(15.0, 40.0),
             )?;
         }
+
+        // Pie: fuente de la sesión, discreta y alineada a la izquierda bajo la carátula.
         let source = snapshot.source_app.trim();
         if !source.is_empty() && cover_side > 1.0 {
             let label = ellipsize(painter, source, 10.5, 500, cover_rect.w);
@@ -547,94 +687,208 @@ impl MusicPanel {
                 &label,
                 Rect::new(
                     cover_rect.x,
-                    cover_rect.y + cover_rect.h + 4.0,
+                    card.y + card.h - pad - FOOTER_H,
                     cover_rect.w,
-                    16.0,
+                    FOOTER_H,
                 ),
-                TextStyle::new(10.5, 500, theme.muted, Align::Center),
+                TextStyle::new(10.5, 500, theme.muted, Align::Left),
             )?;
         }
 
-        let col_x = cover_rect.x + cover_rect.w + if narrow { 14.0 } else { 18.0 };
+        let col_x = cover_rect.x + cover_rect.w + if narrow { 14.0 } else { COVER_GAP };
         let col_w = (card.x + card.w - pad - col_x).max(0.0);
-
-        // Metadatos: título, artista en acento y álbum.
-        let title_size = if narrow { 16.0 } else { 19.0 };
+        let top = card.y + pad;
         if col_w > 1.0 {
-            let top = card.y + if narrow { 12.0 } else { 14.0 };
+            let title_size = if narrow { 18.0 } else { 20.0 };
             let (title, artist, album) = session_texts(snapshot);
             let title = ellipsize(painter, &title, title_size, 700, col_w);
             painter.text(
                 &title,
-                Rect::new(col_x, top, col_w, 28.0),
+                Rect::new(col_x, top + TITLE_TOP, col_w, 26.0),
                 TextStyle::new(title_size, 700, theme.text, Align::Left),
             )?;
             let artist = ellipsize(painter, &artist, 13.0, 500, col_w);
             painter.text(
                 &artist,
-                Rect::new(col_x, top + 28.0, col_w, 18.0),
-                TextStyle::new(13.0, 500, theme.accent, Align::Left),
+                Rect::new(col_x, top + ARTIST_TOP, col_w, 17.0),
+                TextStyle::new(13.0, 500, theme.muted, Align::Left),
             )?;
             let album = ellipsize(painter, &album, 11.5, 400, col_w);
             painter.text(
                 &album,
-                Rect::new(col_x, top + 47.0, col_w, 16.0),
+                Rect::new(col_x, top + ALBUM_TOP, col_w, 15.0),
                 TextStyle::new(11.5, 400, theme.muted, Align::Left),
             )?;
         }
 
-        // Progreso y tiempos compactos.
-        if col_w >= 60.0 {
-            let bar_y = card.y + 86.0;
-            widgets::progress(
-                painter,
-                theme,
-                Rect::new(col_x, bar_y, col_w, EMBED_BAR_H),
-                progress_fraction(snapshot),
-                self.phase,
-            )?;
-            let position = if snapshot.duration_ms > 0 {
-                snapshot.position_ms.min(snapshot.duration_ms)
-            } else {
-                snapshot.position_ms
-            };
-            let time_w = 100.0_f32.min(col_w / 2.0);
-            painter.text(
-                &format_time(position),
-                Rect::new(col_x, bar_y + 9.0, time_w, 16.0),
-                TextStyle::new(11.0, 500, theme.muted, Align::Left),
-            )?;
-            painter.text(
-                &format_remaining(position, snapshot.duration_ms),
-                Rect::new(col_x + col_w - time_w, bar_y + 9.0, time_w, 16.0),
-                TextStyle::new(11.0, 500, theme.muted, Align::Right),
-            )?;
+        // Barra y tiempos bajo el texto; la barra es clicable y arrastrable.
+        let time_w = (col_w * 0.16).clamp(34.0, 48.0);
+        self.draw_seek(
+            painter,
+            theme,
+            col_x,
+            col_w,
+            top + SEEK_CENTER,
+            time_w,
+            snapshot,
+        )?;
+
+        // Controles centrados en la columna de texto.
+        self.draw_controls(painter, theme, col_x, col_w, card, pad, snapshot)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_seek(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        col_x: f32,
+        col_w: f32,
+        center_y: f32,
+        time_w: f32,
+        snapshot: &MediaSnapshot,
+    ) -> Result<()> {
+        if col_w < 40.0 {
+            return Ok(());
+        }
+        let bar_x = col_x + time_w + TIME_GAP;
+        let bar_w = (col_w - (time_w + TIME_GAP) * 2.0).max(0.0);
+        let seekable = can_seek(snapshot);
+        let fraction = self.drag.or_else(|| progress_fraction(snapshot));
+        let dragging = self.drag.is_some();
+        let active = dragging || self.hover == Some(Control::Seek);
+
+        // Tiempos monoespaciados a los lados: actual (o destino durante el arrastre) y total.
+        let duration = snapshot.duration_ms;
+        let shown_position = match self.drag {
+            Some(preview) if duration > 0 => position_from_fraction(preview, duration),
+            _ => snapshot.position_ms.min(duration.max(snapshot.position_ms)),
+        };
+        let time_color = if dragging { theme.text } else { theme.muted };
+        painter.text(
+            &format_time(shown_position),
+            Rect::new(col_x, center_y - 9.0, time_w, 18.0),
+            TextStyle::mono(TIME_SIZE, 500, time_color, Align::Left),
+        )?;
+        let total = if duration > 0 {
+            format_time(duration)
+        } else {
+            "--:--".to_string()
+        };
+        painter.text(
+            &total,
+            Rect::new(col_x + col_w - time_w, center_y - 9.0, time_w, 18.0),
+            TextStyle::mono(TIME_SIZE, 500, theme.muted, Align::Right),
+        )?;
+        if bar_w <= 1.0 {
+            return Ok(());
         }
 
-        // Controles centrados en la columna derecha.
+        let track_h = if active && seekable {
+            BAR_ACTIVE_H
+        } else {
+            BAR_TRACK_H
+        };
+        let track_y = center_y - track_h / 2.0;
+        painter.rounded_rect(
+            Rect::new(bar_x, track_y, bar_w, track_h),
+            track_h / 2.0,
+            theme.track,
+        )?;
+        match fraction {
+            Some(fraction) => {
+                let fraction = if fraction.is_finite() {
+                    fraction.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let fill_w = bar_w * fraction;
+                if fill_w > 0.5 {
+                    painter.rounded_rect(
+                        Rect::new(bar_x, track_y, fill_w, track_h),
+                        track_h / 2.0,
+                        theme.load,
+                    )?;
+                }
+                if active && seekable {
+                    let thumb_x = bar_x + bar_w * fraction;
+                    let r = if dragging { THUMB_DRAG_R } else { THUMB_R };
+                    painter.rounded_rect(
+                        Rect::new(thumb_x - r, center_y - r + 1.0, r * 2.0, r * 2.0),
+                        r,
+                        Rgba::BLACK.with_alpha(70),
+                    )?;
+                    painter.rounded_rect(
+                        Rect::new(thumb_x - r, center_y - r, r * 2.0, r * 2.0),
+                        r,
+                        theme.text,
+                    )?;
+                }
+            }
+            None => {
+                // Duración desconocida: segmento deslizante mientras suena.
+                if snapshot.status == PlaybackStatus::Playing {
+                    let width = (bar_w * 0.28).max(track_h).min(bar_w);
+                    let x = bar_x + (bar_w - width) * self.phase;
+                    painter.rounded_rect(
+                        Rect::new(x, track_y, width, track_h),
+                        track_h / 2.0,
+                        theme.load,
+                    )?;
+                }
+            }
+        }
+
+        // Zona clicable: la pista con margen para la cabeza y 20 DIP de alto.
+        let hit = Rect::new(
+            bar_x - SEEK_HIT_PAD,
+            center_y - SEEK_HIT_H / 2.0,
+            bar_w + SEEK_HIT_PAD * 2.0,
+            SEEK_HIT_H,
+        );
+        painter.region(SEEK_ID, hit);
+        self.seek_track = Some(Rect::new(
+            bar_x,
+            center_y - SEEK_HIT_H / 2.0,
+            bar_w,
+            SEEK_HIT_H,
+        ));
+        self.seek_hit = Some(hit);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_controls(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        col_x: f32,
+        col_w: f32,
+        card: Rect,
+        pad: f32,
+        snapshot: &MediaSnapshot,
+    ) -> Result<()> {
+        if col_w < 80.0 {
+            return Ok(());
+        }
         let cx = col_x + col_w / 2.0;
-        let cy = card.y + card.h - 14.0 - EMBED_PLAY_R;
+        let cy = card.y + card.h - pad - PLAY_R;
         let (prev_on, play_on, next_on) = controls_enabled(snapshot);
-        let prev_rect = Rect::new(
-            cx - EMBED_CONTROL_GAP - EMBED_SIDE_R,
-            cy - EMBED_SIDE_R,
-            EMBED_SIDE_R * 2.0,
-            EMBED_SIDE_R * 2.0,
-        );
-        let play_rect = Rect::new(
-            cx - EMBED_PLAY_R,
-            cy - EMBED_PLAY_R,
-            EMBED_PLAY_R * 2.0,
-            EMBED_PLAY_R * 2.0,
-        );
-        let next_rect = Rect::new(
-            cx + EMBED_CONTROL_GAP - EMBED_SIDE_R,
-            cy - EMBED_SIDE_R,
-            EMBED_SIDE_R * 2.0,
-            EMBED_SIDE_R * 2.0,
-        );
+
+        let prev_rect = circle(cx - SIDE_DX, cy, SIDE_R);
+        let play_rect = circle(cx, cy, PLAY_R);
+        let next_rect = circle(cx + SIDE_DX, cy, SIDE_R);
         draw_control(
-            painter, theme, PREV_ID, prev_rect, GLYPH_PREV, prev_on, false, 16.0,
+            painter,
+            theme,
+            PREV_ID,
+            prev_rect,
+            GLYPH_PREV,
+            prev_on,
+            ControlKind::Side,
+            self.hover == Some(Control::Previous),
+            false,
+            16.0,
         )?;
         let play_glyph = if snapshot.status == PlaybackStatus::Playing {
             GLYPH_PAUSE
@@ -642,16 +896,80 @@ impl MusicPanel {
             GLYPH_PLAY
         };
         draw_control(
-            painter, theme, PLAY_ID, play_rect, play_glyph, play_on, true, 22.0,
+            painter,
+            theme,
+            PLAY_ID,
+            play_rect,
+            play_glyph,
+            play_on,
+            ControlKind::Primary,
+            self.hover == Some(Control::PlayPause),
+            false,
+            20.0,
         )?;
         draw_control(
-            painter, theme, NEXT_ID, next_rect, GLYPH_NEXT, next_on, false, 16.0,
+            painter,
+            theme,
+            NEXT_ID,
+            next_rect,
+            GLYPH_NEXT,
+            next_on,
+            ControlKind::Side,
+            self.hover == Some(Control::Next),
+            false,
+            16.0,
         )?;
         self.prev_rect = Some(prev_rect);
         self.play_rect = Some(play_rect);
         self.next_rect = Some(next_rect);
+
+        // Aleatorio y repetir solo si la sesión los admite y cabe la fila de cinco botones.
+        if col_w >= MIN_TOGGLE_COL_W && snapshot.can_shuffle {
+            let rect = circle(cx - TOGGLE_DX, cy, TOGGLE_R);
+            let active = snapshot.shuffle.unwrap_or(false);
+            draw_control(
+                painter,
+                theme,
+                SHUFFLE_ID,
+                rect,
+                GLYPH_SHUFFLE,
+                true,
+                ControlKind::Toggle,
+                self.hover == Some(Control::Shuffle),
+                active,
+                14.0,
+            )?;
+            self.shuffle_rect = Some(rect);
+        }
+        if col_w >= MIN_TOGGLE_COL_W && snapshot.can_repeat {
+            let rect = circle(cx + TOGGLE_DX, cy, TOGGLE_R);
+            let mode = snapshot.repeat.unwrap_or_default();
+            let glyph = if mode == RepeatMode::One {
+                GLYPH_REPEAT_ONE
+            } else {
+                GLYPH_REPEAT_ALL
+            };
+            draw_control(
+                painter,
+                theme,
+                REPEAT_ID,
+                rect,
+                glyph,
+                true,
+                ControlKind::Toggle,
+                self.hover == Some(Control::Repeat),
+                mode != RepeatMode::Off,
+                14.0,
+            )?;
+            self.repeat_rect = Some(rect);
+        }
         Ok(())
     }
+}
+
+/// Rectángulo de un botón circular centrado en `(cx, cy)`.
+fn circle(cx: f32, cy: f32, r: f32) -> Rect {
+    Rect::new(cx - r, cy - r, r * 2.0, r * 2.0)
 }
 
 /// Dibuja la portada real si hay bytes decodificables; si no o si falla, la carátula
@@ -745,23 +1063,23 @@ fn draw_header(
     title: &str,
     subtitle: &str,
 ) -> Result<()> {
-    let icon = Rect::new(PAD, 24.0, HEADER_ICON, HEADER_ICON);
-    painter.rounded_rect(icon, 10.0, theme.accent_soft)?;
-    painter.icon(GLYPH_MUSIC, icon, 18.0, theme.accent, Align::Center)?;
-    let text_x = PAD + HEADER_ICON + 12.0;
+    let icon = Rect::new(PAD, HEADER_Y, HEADER_ICON, HEADER_ICON);
+    painter.rounded_rect(icon, 9.0, theme.accent_soft)?;
+    painter.icon(GLYPH_MUSIC, icon, 16.0, theme.accent, Align::Center)?;
+    let text_x = PAD + HEADER_ICON + 10.0;
     let text_w = (width - text_x - PAD).max(0.0);
     if text_w <= 0.0 {
         return Ok(());
     }
     painter.text(
         title,
-        Rect::new(text_x, 18.0, text_w, 36.0),
-        TextStyle::new(26.0, 700, theme.text, Align::Left),
+        Rect::new(text_x, HEADER_Y - 3.0, text_w, 22.0),
+        TextStyle::new(22.0, 700, theme.text, Align::Left),
     )?;
     painter.text(
         subtitle,
-        Rect::new(text_x, 55.0, text_w, 18.0),
-        TextStyle::new(12.5, 400, theme.muted, Align::Left),
+        Rect::new(text_x, HEADER_Y + 17.0, text_w, 16.0),
+        TextStyle::new(12.0, 400, theme.muted, Align::Left),
     )
 }
 
@@ -792,49 +1110,47 @@ fn draw_empty(
     }
     if embedded {
         glass_card(painter, theme, area, EMBED_RADIUS)?;
+    } else {
+        painter.rounded_rect(area, CARD_RADIUS, theme.card)?;
+        painter.round_rect_stroke(area, CARD_RADIUS, 1.0, theme.line)?;
     }
-    let circle = if embedded { 64.0 } else { 96.0 };
-    let gap = if embedded { 12.0 } else { 18.0 };
-    let heading_h = if embedded { 22.0 } else { 26.0 };
-    let block_h = circle + gap + heading_h + 6.0 + 20.0;
-    let top = area.y + ((area.h - block_h) / 2.0).max(if embedded { 10.0 } else { 16.0 });
+
+    let heading = t_or("music.empty_title", "Reproduce algo en tu reproductor");
+    let hint = t_or(
+        "music.empty_hint",
+        "Abre tu app de música y pulsa reproducir",
+    );
+    let gap_icon = 12.0;
+    let heading_h = 22.0;
+    let gap_text = 4.0;
+    let hint_h = 18.0;
+    let block_h = EMPTY_CIRCLE + gap_icon + heading_h + gap_text + hint_h;
+    let top = area.y + ((area.h - block_h) / 2.0).max(8.0);
     let cx = area.x + area.w / 2.0;
-    let icon_rect = Rect::new(cx - circle / 2.0, top, circle, circle);
-    painter.rounded_rect(icon_rect, circle / 2.0, theme.accent_soft)?;
-    painter.icon(
-        GLYPH_MUSIC,
-        icon_rect,
-        if embedded { 28.0 } else { 42.0 },
-        theme.accent,
-        Align::Center,
-    )?;
+    let icon_rect = Rect::new(cx - EMPTY_CIRCLE / 2.0, top, EMPTY_CIRCLE, EMPTY_CIRCLE);
+    painter.rounded_rect(icon_rect, EMPTY_CIRCLE / 2.0, theme.accent_soft)?;
+    painter.icon(GLYPH_MUSIC, icon_rect, 22.0, theme.accent, Align::Center)?;
 
     let text_w = (area.w - 48.0).max(0.0);
-    let heading = t_or("music.nothing", "No hay nada reproduciéndose");
-    let hint = t_or(
-        "music.nothing_hint",
-        "Reproduce algo en cualquier app y aparecerá aquí",
-    );
-    let heading_size = if embedded { 15.0 } else { 17.0 };
     painter.text(
         &heading,
-        Rect::new(area.x + 24.0, top + circle + gap, text_w, heading_h),
-        TextStyle::new(heading_size, 600, theme.text, Align::Center),
+        Rect::new(
+            area.x + 24.0,
+            top + EMPTY_CIRCLE + gap_icon,
+            text_w,
+            heading_h,
+        ),
+        TextStyle::new(15.0, 600, theme.text, Align::Center),
     )?;
     painter.text(
         &hint,
         Rect::new(
             area.x + 24.0,
-            top + circle + gap + heading_h + 6.0,
+            top + EMPTY_CIRCLE + gap_icon + heading_h + gap_text,
             text_w,
-            20.0,
+            hint_h,
         ),
-        TextStyle::new(
-            if embedded { 11.5 } else { 12.5 },
-            400,
-            theme.muted,
-            Align::Center,
-        ),
+        TextStyle::new(12.0, 400, theme.muted, Align::Center),
     )
 }
 
@@ -846,63 +1162,152 @@ fn draw_control(
     rect: Rect,
     glyph: &str,
     enabled: bool,
-    primary: bool,
+    kind: ControlKind,
+    hovered: bool,
+    active: bool,
     icon_size: f32,
 ) -> Result<()> {
     let radius = rect.w.min(rect.h) / 2.0;
-    let (fill, color) = if primary {
-        if enabled {
-            (theme.accent, theme.on_accent)
-        } else {
-            (theme.track, theme.muted)
+    let (fill, color) = match kind {
+        ControlKind::Primary => {
+            if enabled {
+                (theme.accent, theme.on_accent)
+            } else {
+                (theme.track, theme.muted)
+            }
         }
-    } else if enabled {
-        (theme.glass_strong, theme.text)
-    } else {
-        (theme.track.with_alpha(110), theme.muted.with_alpha(120))
+        ControlKind::Side => {
+            if enabled {
+                let fill = if hovered {
+                    theme.glass_hover
+                } else {
+                    theme.glass_strong
+                };
+                (fill, theme.text)
+            } else {
+                (theme.track.with_alpha(110), theme.muted.with_alpha(120))
+            }
+        }
+        ControlKind::Toggle => {
+            if active {
+                (theme.accent_soft, theme.accent)
+            } else if hovered {
+                (theme.glass_hover, theme.text)
+            } else {
+                (Rgba::TRANSPARENT, theme.muted)
+            }
+        }
     };
-    painter.rounded_rect(rect, radius, fill)?;
+    if fill.3 > 0 {
+        painter.rounded_rect(rect, radius, fill)?;
+    }
+    if hovered && enabled {
+        let ring = if kind == ControlKind::Primary {
+            theme.on_accent.with_alpha(48)
+        } else {
+            theme.border
+        };
+        painter.round_rect_stroke(rect, radius, 1.0, ring)?;
+    }
     painter.icon(glyph, rect, icon_size, color, Align::Center)?;
     painter.region(id, rect);
     Ok(())
 }
 
-/// Contadores de controles compartidos con las pruebas.
+/// Fuente simulada para las pruebas: registra las llamadas y actualiza su estado.
 #[cfg(test)]
+struct FakeInner {
+    snapshot: Mutex<MediaSnapshot>,
+    plays: AtomicUsize,
+    nexts: AtomicUsize,
+    prevs: AtomicUsize,
+    seeks: Mutex<Vec<u64>>,
+    shuffles: Mutex<Vec<bool>>,
+    repeats: AtomicUsize,
+    cover: Mutex<Option<Vec<u8>>>,
+    cover_requests: AtomicUsize,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
 struct FakeSource {
-    snapshot: MediaSnapshot,
-    plays: Arc<std::sync::atomic::AtomicUsize>,
-    nexts: Arc<std::sync::atomic::AtomicUsize>,
-    prevs: Arc<std::sync::atomic::AtomicUsize>,
-    cover: Arc<Mutex<Option<Vec<u8>>>>,
-    cover_requests: Arc<std::sync::atomic::AtomicUsize>,
+    inner: Arc<FakeInner>,
+}
+
+#[cfg(test)]
+impl FakeSource {
+    fn new(snapshot: MediaSnapshot) -> Self {
+        Self {
+            inner: Arc::new(FakeInner {
+                snapshot: Mutex::new(snapshot),
+                plays: AtomicUsize::new(0),
+                nexts: AtomicUsize::new(0),
+                prevs: AtomicUsize::new(0),
+                seeks: Mutex::new(Vec::new()),
+                shuffles: Mutex::new(Vec::new()),
+                repeats: AtomicUsize::new(0),
+                cover: Mutex::new(None),
+                cover_requests: AtomicUsize::new(0),
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
 impl MediaSource for FakeSource {
     fn snapshot(&self) -> MediaSnapshot {
-        self.snapshot.clone()
+        self.inner.snapshot.lock().unwrap().clone()
     }
 
     fn play_pause(&self) {
-        self.plays.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.plays.fetch_add(1, Ordering::SeqCst);
     }
 
     fn next(&self) {
-        self.nexts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.nexts.fetch_add(1, Ordering::SeqCst);
     }
 
     fn previous(&self) {
-        self.prevs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.prevs.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn seek(&self, position_ms: u64) -> bool {
+        let mut snapshot = self.inner.snapshot.lock().unwrap();
+        if !snapshot.can_seek || snapshot.duration_ms == 0 {
+            return false;
+        }
+        let target = position_ms.min(snapshot.duration_ms);
+        self.inner.seeks.lock().unwrap().push(target);
+        snapshot.position_ms = target;
+        true
+    }
+
+    fn set_shuffle(&self, on: bool) -> bool {
+        let mut snapshot = self.inner.snapshot.lock().unwrap();
+        if !snapshot.can_shuffle {
+            return false;
+        }
+        self.inner.shuffles.lock().unwrap().push(on);
+        snapshot.shuffle = Some(on);
+        true
+    }
+
+    fn cycle_repeat(&self) -> bool {
+        let mut snapshot = self.inner.snapshot.lock().unwrap();
+        if !snapshot.can_repeat {
+            return false;
+        }
+        self.inner.repeats.fetch_add(1, Ordering::SeqCst);
+        snapshot.repeat = Some(snapshot.repeat.unwrap_or_default().next());
+        true
     }
 
     fn request_cover_art(&self) {
-        self.cover_requests
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.cover_requests.fetch_add(1, Ordering::SeqCst);
     }
 
     fn take_cover_art(&self) -> Option<Vec<u8>> {
-        self.cover.lock().unwrap().take()
+        self.inner.cover.lock().unwrap().take()
     }
 }
 

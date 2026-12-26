@@ -4,7 +4,8 @@
 //! y la sesión actual. Los manejadores de eventos no llaman a WinRT ni bloquean: solo marcan
 //! banderas y despiertan al hilo, que hace las lecturas asíncronas (`join`), actualiza la
 //! instantánea y llama a `on_change` fuera de cualquier cerrojo. Los controles (`play_pause`,
-//! `next`, `previous`) tampoco bloquean al llamador: encolan la petición y el hilo la ejecuta.
+//! `next`, `previous`, seek, aleatorio y repetir) tampoco bloquean al llamador: encolan la
+//! petición y el hilo la ejecuta.
 //!
 //! `Position` es la posición en el instante `LastUpdatedTime`; mientras suena, la posición
 //! efectiva es `Position + (ahora - LastUpdatedTime)`. Las lecturas nuevas del reproductor
@@ -17,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use dux_contracts::media::{MediaController, MediaSnapshot, PlaybackStatus};
+use dux_contracts::media::{MediaController, MediaSnapshot, PlaybackStatus, RepeatMode};
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
@@ -25,12 +26,14 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionMediaProperties, MediaPropertiesChangedEventArgs,
     PlaybackInfoChangedEventArgs, TimelinePropertiesChangedEventArgs,
 };
+use windows::Media::MediaPlaybackAutoRepeatMode;
 use windows::Storage::Streams::{DataReader, IRandomAccessStream};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::Interface;
 
 use crate::metadata::{
-    friendly_app_name, parse_title_artist, playback_status_from_raw, timeline_ms,
+    friendly_app_name, ms_to_ticks, parse_title_artist, playback_status_from_raw,
+    repeat_mode_from_raw, repeat_mode_to_raw, seek_target, timeline_ms,
 };
 
 const WAKE_SESSION: u32 = 1;
@@ -155,6 +158,9 @@ const RATE_DEADBAND_MS: f64 = 60.0;
 /// Velocidad mínima y máxima de la barra durante la corrección (±10 %).
 const MIN_RATE: f64 = 0.90;
 const MAX_RATE: f64 = 1.10;
+/// Ventana (ms) tras un seek propio en la que se ignoran lecturas que aún reflejan la
+/// posición anterior hasta que el reproductor publica la nueva.
+const SEEK_GUARD_MS: u64 = 1500;
 
 /// Reloj local de la barra con la lógica pura de anclaje. `now_ms` es un reloj monótono
 /// local y `wall_ms` el reloj UTC que se compara con `LastUpdatedTime`.
@@ -170,6 +176,9 @@ struct TimelineCore {
     state: TransportState,
     last_updated_ms: Option<u64>,
     last_raw_position_ms: Option<u64>,
+    /// Hasta este instante local (exclusivo) se descartan lecturas frescas que contradicen
+    /// un seek pedido por DUX; 0 si no hay guarda.
+    seek_guard_until_ms: u64,
 }
 
 impl TimelineCore {
@@ -184,6 +193,7 @@ impl TimelineCore {
             state: TransportState::Transient,
             last_updated_ms: None,
             last_raw_position_ms: None,
+            seek_guard_until_ms: 0,
         }
     }
 
@@ -269,6 +279,20 @@ impl TimelineCore {
         self.playing = playing;
     }
 
+    /// Ancla la barra en la posición de un seek propio ya aceptado y activa la guarda para
+    /// no retroceder con lecturas antiguas que el reproductor aún no ha reemplazado.
+    fn seek_to(&mut self, now_ms: u64, position_ms: u64, playing: bool) {
+        let clamped = Self::clamp_duration(position_ms, self.duration_ms);
+        self.anchor_exact(clamped, now_ms, playing);
+        self.seek_guard_until_ms = now_ms.saturating_add(SEEK_GUARD_MS);
+    }
+
+    /// Verdadero si la lectura contradice un seek propio todavía en guarda (se ignora).
+    fn contradice_seek(&self, now_ms: u64, leida_ms: u64, mostrada_ms: u64) -> bool {
+        self.seek_guard_until_ms > now_ms
+            && leida_ms.abs_diff(mostrada_ms) > SNAP_THRESHOLD_MS as u64
+    }
+
     /// Aplica una lectura del reproductor. Devuelve si movió el ancla.
     fn apply(&mut self, now_ms: u64, wall_ms: u64, reading: TimelineReading) -> bool {
         if reading.state == TransportState::Transient {
@@ -301,6 +325,12 @@ impl TimelineCore {
                         reading.duration_ms,
                         true,
                     );
+                    // Lectura anterior a un seek propio: se descarta hasta que el
+                    // reproductor publique la posición nueva o venza la guarda.
+                    if self.contradice_seek(now_ms, effective, self.position(now_ms)) {
+                        return false;
+                    }
+                    self.seek_guard_until_ms = 0;
                     // La base sigue en lo mostrado; solo se ajusta la velocidad.
                     let shown = self.shown_f64(now_ms).round().clamp(0.0, u64::MAX as f64) as u64;
                     let (base, rate) = reanchor(shown, 0, 1.0, effective, true);
@@ -340,6 +370,11 @@ impl TimelineCore {
             }
             TransportState::Paused | TransportState::Stopped => {
                 if fresh {
+                    // En pausa una lectura anterior al seek propio no debe deshacerlo.
+                    if self.contradice_seek(now_ms, raw, self.base_position_ms) {
+                        return false;
+                    }
+                    self.seek_guard_until_ms = 0;
                     let target = if self.playing {
                         // Al dejar de sonar no se retrocede por una diferencia pequeña de
                         // reloj; solo un salto atrás grande (seek confirmado) se acepta.
@@ -395,6 +430,7 @@ impl TimelineCore {
         );
         self.duration_ms = reading.duration_ms;
         self.state = reading.state;
+        self.seek_guard_until_ms = 0;
         self.anchor_exact(effective, now_ms, playing);
         self.remember(
             reading.last_updated_ms,
@@ -453,6 +489,14 @@ fn reanchor(
     (new_base, new_rate)
 }
 
+/// Petición de control que el hilo ejecuta en orden (las que no son transporte simple).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    Seek(u64),
+    Shuffle(bool),
+    Repeat(RepeatMode),
+}
+
 struct Shared {
     snapshot: RwLock<MediaSnapshot>,
     timeline: Mutex<TimelineCore>,
@@ -465,6 +509,7 @@ struct Shared {
     toggle_requests: AtomicU32,
     next_requests: AtomicU32,
     previous_requests: AtomicU32,
+    commands: Mutex<Vec<Command>>,
     on_change: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -502,6 +547,19 @@ impl Shared {
 
     fn notify(&self) {
         (self.on_change)();
+    }
+
+    /// Encola una petición de control y despierta al hilo MTA. No bloquea.
+    fn enqueue(&self, command: Command) -> bool {
+        if self.stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(command);
+        self.signal.raise(WAKE_COMMAND);
+        true
     }
 }
 
@@ -575,6 +633,12 @@ fn reset_snapshot(shared: &Shared) -> bool {
     *snapshot = MediaSnapshot::default();
     drop(snapshot);
     shared.reset_timeline();
+    // Las peticiones pendientes pertenecen a la sesión anterior.
+    shared
+        .commands
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
     let cover_taken = shared
         .cover
         .lock()
@@ -780,7 +844,16 @@ fn refresh_playback_with(
             next.can_pause = controls.IsPauseEnabled().unwrap_or(false);
             next.can_next = controls.IsNextEnabled().unwrap_or(false);
             next.can_previous = controls.IsPreviousEnabled().unwrap_or(false);
+            next.can_seek = controls.IsPlaybackPositionEnabled().unwrap_or(false);
+            next.can_shuffle = controls.IsShuffleEnabled().unwrap_or(false);
+            next.can_repeat = controls.IsRepeatEnabled().unwrap_or(false);
         }
+        next.shuffle = info.IsShuffleActive().and_then(|value| value.Value()).ok();
+        next.repeat = info
+            .AutoRepeatMode()
+            .and_then(|value| value.Value())
+            .ok()
+            .and_then(|mode| repeat_mode_from_raw(mode.0));
     }
     let reading = session_timeline(hooks);
     let now_ms = shared.now_ms();
@@ -849,7 +922,14 @@ fn run_commands(shared: &Shared, hooks: Option<&SessionHooks>) -> bool {
     let toggles = shared.toggle_requests.swap(0, Ordering::SeqCst);
     let nexts = shared.next_requests.swap(0, Ordering::SeqCst);
     let previous = shared.previous_requests.swap(0, Ordering::SeqCst);
-    if toggles == 0 && nexts == 0 && previous == 0 {
+    let commands: Vec<Command> = {
+        let mut queue = shared
+            .commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *queue)
+    };
+    if toggles == 0 && nexts == 0 && previous == 0 && commands.is_empty() {
         return false;
     }
     let Some(hooks) = hooks else {
@@ -872,6 +952,41 @@ fn run_commands(shared: &Shared, hooks: Option<&SessionHooks>) -> bool {
             .session
             .TrySkipPreviousAsync()
             .and_then(|operation| operation.join());
+    }
+    for command in commands {
+        match command {
+            Command::Seek(position_ms) => {
+                let accepted = hooks
+                    .session
+                    .TryChangePlaybackPositionAsync(ms_to_ticks(position_ms))
+                    .and_then(|operation| operation.join())
+                    .unwrap_or(false);
+                if accepted {
+                    // Ancla la barra en el destino para no esperar al siguiente timeline.
+                    let playing = shared.base_snapshot().status == PlaybackStatus::Playing;
+                    let now_ms = shared.now_ms();
+                    shared
+                        .timeline
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .seek_to(now_ms, position_ms, playing);
+                }
+            }
+            Command::Shuffle(on) => {
+                let _ = hooks
+                    .session
+                    .TryChangeShuffleActiveAsync(on)
+                    .and_then(|operation| operation.join());
+            }
+            Command::Repeat(mode) => {
+                let _ = hooks
+                    .session
+                    .TryChangeAutoRepeatModeAsync(MediaPlaybackAutoRepeatMode(repeat_mode_to_raw(
+                        mode,
+                    )))
+                    .and_then(|operation| operation.join());
+            }
+        }
     }
     true
 }
@@ -996,6 +1111,7 @@ impl SystemMedia {
             toggle_requests: AtomicU32::new(0),
             next_requests: AtomicU32::new(0),
             previous_requests: AtomicU32::new(0),
+            commands: Mutex::new(Vec::new()),
             on_change,
         });
         let (ready, initialized) = mpsc::channel::<Result<(), String>>();
@@ -1086,6 +1202,36 @@ impl MediaController for SystemMedia {
             self.shared.previous_requests.fetch_add(1, Ordering::SeqCst);
             self.shared.signal.raise(WAKE_COMMAND);
         }
+    }
+
+    fn seek(&self, position_ms: u64) -> bool {
+        if self.is_stopped() {
+            return false;
+        }
+        let snapshot = self.shared.base_snapshot();
+        let Some(target) = seek_target(position_ms, snapshot.duration_ms, snapshot.can_seek) else {
+            return false;
+        };
+        self.shared.enqueue(Command::Seek(target))
+    }
+
+    fn set_shuffle(&self, on: bool) -> bool {
+        if self.is_stopped() || !self.shared.base_snapshot().can_shuffle {
+            return false;
+        }
+        self.shared.enqueue(Command::Shuffle(on))
+    }
+
+    fn cycle_repeat(&self) -> bool {
+        if self.is_stopped() {
+            return false;
+        }
+        let snapshot = self.shared.base_snapshot();
+        if !snapshot.can_repeat {
+            return false;
+        }
+        let next = snapshot.repeat.unwrap_or_default().next();
+        self.shared.enqueue(Command::Repeat(next))
     }
 }
 

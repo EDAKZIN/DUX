@@ -67,3 +67,30 @@ fn convierte_timeline_a_milisegundos() {
     // Sin duración conocida no se recorta.
     assert_eq!(timeline_ms(0, 0, 50_000_000), (5_000, 0));
 }
+
+#[test]
+fn mapea_modos_de_repeticion_gsmtc() {
+    assert_eq!(repeat_mode_from_raw(0), Some(RepeatMode::Off));
+    assert_eq!(repeat_mode_from_raw(1), Some(RepeatMode::One));
+    assert_eq!(repeat_mode_from_raw(2), Some(RepeatMode::All));
+    assert_eq!(repeat_mode_from_raw(-1), None);
+    assert_eq!(repeat_mode_from_raw(3), None);
+    assert_eq!(repeat_mode_to_raw(RepeatMode::Off), 0);
+    assert_eq!(repeat_mode_to_raw(RepeatMode::All), 2);
+    assert_eq!(repeat_mode_to_raw(RepeatMode::One), 1);
+}
+
+#[test]
+fn convierte_milisegundos_a_ticks_y_valida_objetivo_de_seek() {
+    assert_eq!(ms_to_ticks(0), 0);
+    assert_eq!(ms_to_ticks(1_000), 10_000_000);
+    assert_eq!(ms_to_ticks(90_000), 900_000_000);
+    assert_eq!(ms_to_ticks(u64::MAX), i64::MAX / 10_000 * 10_000);
+
+    assert_eq!(seek_target(30_000, 120_000, true), Some(30_000));
+    // Un objetivo por encima de la duración se limita a la duración.
+    assert_eq!(seek_target(500_000, 120_000, true), Some(120_000));
+    // Sin permiso de seek o sin duración no hay objetivo.
+    assert_eq!(seek_target(30_000, 120_000, false), None);
+    assert_eq!(seek_target(30_000, 0, true), None);
+}

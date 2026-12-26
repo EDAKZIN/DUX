@@ -1,6 +1,6 @@
 //! Funciones puras de metadatos y estado para la sesión de medios.
 
-use dux_contracts::media::PlaybackStatus;
+use dux_contracts::media::{PlaybackStatus, RepeatMode};
 
 /// Convierte el código bruto de `GlobalSystemMediaTransportControlsSessionPlaybackStatus`.
 pub fn playback_status_from_raw(raw: i32) -> PlaybackStatus {
@@ -12,6 +12,39 @@ pub fn playback_status_from_raw(raw: i32) -> PlaybackStatus {
         5 => PlaybackStatus::Paused,
         _ => PlaybackStatus::Closed,
     }
+}
+
+/// Convierte el valor bruto de `MediaPlaybackAutoRepeatMode` de GSMTC
+/// (`0` ninguno, `1` pista, `2` lista) al modo del contrato.
+pub fn repeat_mode_from_raw(raw: i32) -> Option<RepeatMode> {
+    match raw {
+        0 => Some(RepeatMode::Off),
+        1 => Some(RepeatMode::One),
+        2 => Some(RepeatMode::All),
+        _ => None,
+    }
+}
+
+/// Valor bruto de `MediaPlaybackAutoRepeatMode` para un modo del contrato.
+pub fn repeat_mode_to_raw(mode: RepeatMode) -> i32 {
+    match mode {
+        RepeatMode::Off => 0,
+        RepeatMode::One => 1,
+        RepeatMode::All => 2,
+    }
+}
+
+/// Convierte milisegundos a ticks de 100 ns para `TryChangePlaybackPositionAsync`,
+/// saturando en vez de desbordar.
+pub fn ms_to_ticks(ms: u64) -> i64 {
+    let max_ms = (i64::MAX / 10_000) as u64;
+    (ms.min(max_ms) * 10_000) as i64
+}
+
+/// Objetivo válido para un seek: exige `can_seek` y duración conocida, y lo limita a la
+/// duración para no saltar al inicio cuando el valor la supera.
+pub fn seek_target(position_ms: u64, duration_ms: u64, can_seek: bool) -> Option<u64> {
+    (can_seek && duration_ms > 0).then(|| position_ms.min(duration_ms))
 }
 
 /// Limpia espacios sobrantes de un texto de metadatos.

@@ -497,12 +497,298 @@ fn arranca_sin_sesion_y_se_detiene_ordenadamente() {
     media.play_pause();
     media.previous();
     media.next();
+    // Un seek, aleatorio o repetición sin sesión se rechazan sin bloquear.
+    assert!(!media.seek(1_000));
+    assert!(!media.set_shuffle(true));
+    assert!(!media.cycle_repeat());
 
     let started = Instant::now();
     media.stop();
     assert!(media.is_stopped());
     assert!(started.elapsed() < Duration::from_secs(3));
+    // Tras detenerse, las peticiones nuevas se rechazan.
+    assert!(!media.seek(1_000));
+    assert!(!media.set_shuffle(true));
+    assert!(!media.cycle_repeat());
     // stop es idempotente y Drop no vuelve a bloquear.
     media.stop();
     drop(media);
+}
+
+#[test]
+fn seek_propio_ancla_y_ignora_lecturas_anteriores() {
+    let mut core = TimelineCore::new();
+    core.apply(0, T0, reading(0, 300_000, T0, TransportState::Playing));
+    // A los 10 s se busca a 100 s: la barra salta al destino y sigue avanzando.
+    core.seek_to(10_000, 100_000, true);
+    assert_eq!(core.position(10_000), 100_000);
+    assert_eq!(core.position(11_000), 101_000);
+    // Una lectura fresca que aún refleja la posición anterior se descarta.
+    assert!(!core.apply(
+        10_500,
+        T0 + 10_500,
+        reading(10_500, 300_000, T0 + 10_500, TransportState::Playing)
+    ));
+    assert_eq!(core.position(10_500), 100_500);
+    // Llega la lectura nueva del reproductor: coincide y se vuelve a aplicar.
+    assert!(core.apply(
+        11_000,
+        T0 + 11_000,
+        reading(101_000, 300_000, T0 + 11_000, TransportState::Playing)
+    ));
+    assert_eq!(core.position(11_000), 101_000);
+    assert_eq!(core.rate, 1.0);
+    assert_eq!(core.seek_guard_until_ms, 0);
+    // El destino se limita a la duración conocida.
+    core.seek_to(12_000, 500_000, true);
+    assert_eq!(core.position(12_000), 300_000);
+}
+
+#[test]
+fn seek_en_pausa_conserva_el_destino_hasta_lectura_nueva() {
+    let mut core = TimelineCore::new();
+    core.apply(0, T0, reading(20_000, 200_000, T0, TransportState::Paused));
+    core.seek_to(1_000, 90_000, false);
+    assert_eq!(core.position(2_000), 90_000);
+    // Lectura fresca con la posición vieja (anterior al seek): se descarta.
+    assert!(!core.apply(
+        1_200,
+        T0 + 1_200,
+        reading(21_000, 200_000, T0 + 1_200, TransportState::Paused)
+    ));
+    assert_eq!(core.position(1_300), 90_000);
+    // El reproductor publica el destino: se acepta y se limpia la guarda.
+    assert!(core.apply(
+        1_500,
+        T0 + 1_500,
+        reading(90_000, 200_000, T0 + 1_500, TransportState::Paused)
+    ));
+    assert_eq!(core.position(1_600), 90_000);
+    assert_eq!(core.seek_guard_until_ms, 0);
+}
+
+#[test]
+fn guarda_de_seek_vence_y_acepta_saltos_posteriores() {
+    let mut core = TimelineCore::new();
+    core.apply(0, T0, reading(0, 300_000, T0, TransportState::Playing));
+    core.seek_to(10_000, 200_000, true);
+    // Dentro de la guarda se ignora una lectura que contradice el seek.
+    assert!(!core.apply(
+        10_200,
+        T0 + 10_200,
+        reading(10_200, 300_000, T0 + 10_200, TransportState::Playing)
+    ));
+    // Pasada la ventana de guarda (1,5 s), un salto desde otra app se acepta.
+    assert!(core.apply(
+        12_000,
+        T0 + 12_000,
+        reading(5_000, 300_000, T0 + 12_000, TransportState::Playing)
+    ));
+    assert_eq!(core.position(12_000), 5_000);
+    // Un cambio de pista real limpia la guarda y ancla en seco.
+    core.seek_to(13_000, 150_000, true);
+    core.force_apply(
+        14_000,
+        T0 + 14_000,
+        reading(0, 180_000, T0 + 14_000, TransportState::Playing),
+    );
+    assert_eq!(core.seek_guard_until_ms, 0);
+    assert_eq!(core.position(15_000), 1_000);
+}
+
+/// Sonda manual contra la sesión GSMTC real del sistema (útil para comprobar seek,
+/// aleatorio y repetir con un reproductor abierto). Sin `DUX_MUSIC_PROBE=1` solo imprime
+/// la instantánea; con `DUX_MUSIC_PROBE=1` además prueba los controles y los restaura.
+#[test]
+#[ignore = "sonda manual con DUX_MUSIC_PROBE=1 (usa la sesión real del sistema)"]
+fn sondeo_real_gsmtc() {
+    let media = SystemMedia::start(Box::new(|| {})).expect("start");
+    thread::sleep(Duration::from_millis(1200));
+    let snapshot = media.snapshot();
+    println!("snapshot: {snapshot:?}");
+    // Listado de solo lectura de todas las sesiones GSMTC y sus capacidades.
+    {
+        use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackControls as Controls;
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if let Ok(manager) = SessionManager::RequestAsync().and_then(|operation| operation.join())
+            && let Ok(sessions) = manager.GetSessions()
+        {
+            for index in 0..sessions.Size().unwrap_or(0) {
+                let Ok(session) = sessions.GetAt(index) else {
+                    continue;
+                };
+                let source = session
+                    .SourceAppUserModelId()
+                    .map(|id| id.to_string_lossy())
+                    .unwrap_or_default();
+                let info = session.GetPlaybackInfo().ok();
+                let flag = |f: fn(&Controls) -> windows::core::Result<bool>| {
+                    info.as_ref()
+                        .and_then(|info| info.Controls().ok())
+                        .and_then(|controls| f(&controls).ok())
+                        .unwrap_or(false)
+                };
+                let status = info
+                    .as_ref()
+                    .and_then(|info| info.PlaybackStatus().ok())
+                    .map(|status| status.0)
+                    .unwrap_or(-1);
+                let shuffle = info.as_ref().and_then(|info| info.IsShuffleActive().ok());
+                let shuffle = shuffle.and_then(|value| value.Value().ok());
+                let repeat = info.as_ref().and_then(|info| info.AutoRepeatMode().ok());
+                let repeat = repeat.and_then(|value| value.Value().ok());
+                println!(
+                    "session[{index}] source={source} status={status} play={} pause={} next={} prev={} seek={} shuffle_ctrl={} shuffle={shuffle:?} repeat_ctrl={} repeat={repeat:?}",
+                    flag(|c| c.IsPlayEnabled()),
+                    flag(|c| c.IsPauseEnabled()),
+                    flag(|c| c.IsNextEnabled()),
+                    flag(|c| c.IsPreviousEnabled()),
+                    flag(|c| c.IsPlaybackPositionEnabled()),
+                    flag(|c| c.IsShuffleEnabled()),
+                    flag(|c| c.IsRepeatEnabled()),
+                );
+            }
+        }
+    }
+    if std::env::var("DUX_MUSIC_PROBE").as_deref() != Ok("1") {
+        media.stop();
+        return;
+    }
+    let original = snapshot.position_ms;
+    if snapshot.can_seek && snapshot.duration_ms > 0 {
+        let target = (original + 10_000).min(snapshot.duration_ms.saturating_sub(2_000));
+        let accepted = media.seek(target);
+        thread::sleep(Duration::from_millis(900));
+        println!(
+            "seek({target}) accepted={accepted} -> {:?}",
+            media.snapshot()
+        );
+        let back = media.seek(original);
+        thread::sleep(Duration::from_millis(700));
+        println!("seek({original}) accepted={back} -> {:?}", media.snapshot());
+    }
+    if snapshot.can_shuffle {
+        let on = !snapshot.shuffle.unwrap_or(false);
+        let accepted = media.set_shuffle(on);
+        thread::sleep(Duration::from_millis(700));
+        println!(
+            "set_shuffle({on}) accepted={accepted} -> {:?}",
+            media.snapshot().shuffle
+        );
+        let back = media.set_shuffle(!on);
+        thread::sleep(Duration::from_millis(500));
+        println!(
+            "set_shuffle({}) accepted={back} -> {:?}",
+            !on,
+            media.snapshot().shuffle
+        );
+    }
+    if snapshot.can_repeat {
+        for step in 1..=3 {
+            let accepted = media.cycle_repeat();
+            thread::sleep(Duration::from_millis(700));
+            println!(
+                "cycle_repeat #{step} accepted={accepted} -> {:?}",
+                media.snapshot().repeat
+            );
+        }
+    }
+    // Opcional: prueba aleatorio/repetir sobre cualquier sesión que los anuncie (p. ej.
+    // Spotify en segundo plano) y restaura su estado original.
+    if std::env::var("DUX_MUSIC_PROBE_ALL").as_deref() == Ok("1")
+        && let Ok(manager) = SessionManager::RequestAsync().and_then(|operation| operation.join())
+        && let Ok(sessions) = manager.GetSessions()
+    {
+        for index in 0..sessions.Size().unwrap_or(0) {
+            let Ok(session) = sessions.GetAt(index) else {
+                continue;
+            };
+            let source = session
+                .SourceAppUserModelId()
+                .map(|id| id.to_string_lossy())
+                .unwrap_or_default();
+            let Ok(info) = session.GetPlaybackInfo() else {
+                continue;
+            };
+            let Ok(controls) = info.Controls() else {
+                continue;
+            };
+            if controls.IsShuffleEnabled().unwrap_or(false) {
+                let initial = info
+                    .IsShuffleActive()
+                    .ok()
+                    .and_then(|value| value.Value().ok());
+                let target = !initial.unwrap_or(false);
+                let accepted = session
+                    .TryChangeShuffleActiveAsync(target)
+                    .and_then(|operation| operation.join())
+                    .unwrap_or(false);
+                thread::sleep(Duration::from_millis(1500));
+                let after = session
+                    .GetPlaybackInfo()
+                    .and_then(|info| info.IsShuffleActive())
+                    .and_then(|value| value.Value())
+                    .ok();
+                println!(
+                    "[{source}] aleatorio {initial:?} -> set({target}) accepted={accepted} -> {after:?}"
+                );
+                if let Some(initial) = initial {
+                    let restored = session
+                        .TryChangeShuffleActiveAsync(initial)
+                        .and_then(|operation| operation.join())
+                        .unwrap_or(false);
+                    thread::sleep(Duration::from_millis(400));
+                    let after = session
+                        .GetPlaybackInfo()
+                        .and_then(|info| info.IsShuffleActive())
+                        .and_then(|value| value.Value())
+                        .ok();
+                    println!(
+                        "[{source}] restaurar aleatorio a {initial} accepted={restored} -> {after:?}"
+                    );
+                }
+            }
+            if controls.IsRepeatEnabled().unwrap_or(false) {
+                let initial = session
+                    .GetPlaybackInfo()
+                    .ok()
+                    .and_then(|info| info.AutoRepeatMode().ok())
+                    .and_then(|value| value.Value().ok());
+                let target = if initial == Some(MediaPlaybackAutoRepeatMode(2)) {
+                    MediaPlaybackAutoRepeatMode(1)
+                } else {
+                    MediaPlaybackAutoRepeatMode(2)
+                };
+                let accepted = session
+                    .TryChangeAutoRepeatModeAsync(target)
+                    .and_then(|operation| operation.join())
+                    .unwrap_or(false);
+                thread::sleep(Duration::from_millis(1500));
+                let after = session
+                    .GetPlaybackInfo()
+                    .and_then(|info| info.AutoRepeatMode())
+                    .and_then(|value| value.Value())
+                    .ok();
+                println!(
+                    "[{source}] repetir {initial:?} -> set({target:?}) accepted={accepted} -> {after:?}"
+                );
+                if let Some(initial) = initial {
+                    let restored = session
+                        .TryChangeAutoRepeatModeAsync(initial)
+                        .and_then(|operation| operation.join())
+                        .unwrap_or(false);
+                    thread::sleep(Duration::from_millis(400));
+                    let after = session
+                        .GetPlaybackInfo()
+                        .and_then(|info| info.AutoRepeatMode())
+                        .and_then(|value| value.Value())
+                        .ok();
+                    println!(
+                        "[{source}] restaurar repetir a {initial:?} accepted={restored} -> {after:?}"
+                    );
+                }
+            }
+        }
+    }
+    media.stop();
 }

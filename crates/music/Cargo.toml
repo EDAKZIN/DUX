@@ -16,3 +16,6 @@ windows = { workspace = true, features = [
     "Storage_Streams",
     "Win32_System_Com",
 ] }
+
+[dev-dependencies]
+dux-platform = { path = "../platform" }
