@@ -49,6 +49,7 @@ fn shape_for_tab_usa_la_tabla_y_minimos() {
         (TabId::Downloads, 660.0, 378.0),
         (TabId::ScreenTime, 560.0, 318.0),
         (TabId::Ports, 640.0, 358.0),
+        (TabId::Extras, 660.0, 398.0),
     ];
     for (tab, width, height) in esperados {
         assert_eq!(tab.size(), (width, height), "{tab:?}");
@@ -63,7 +64,7 @@ fn shape_for_tab_usa_la_tabla_y_minimos() {
 
 #[test]
 fn tabs_completas_con_glifo_y_acento() {
-    assert_eq!(TABS.len(), 12);
+    assert_eq!(TABS.len(), 13);
     let mut unicos = std::collections::HashSet::new();
     let mut glifos = std::collections::HashSet::new();
     let mut acentos = std::collections::HashSet::new();
@@ -100,10 +101,10 @@ fn fila_de_pestanas_cabe_entre_margenes_y_botones() {
         // El paso coincide con la fórmula del informe.
         let esperado = ((shape.width - SIDE_LEFT - SIDE_RIGHT) / count).min(32.0);
         assert!((step - esperado).abs() < 0.001);
-        // Con 12 pestañas la isla mínima de 460 DIP deja ~27,7 DIP por celda: la caja
-        // de 26 cabe con margen sin tocar la siguiente.
+        // Con 13 pestañas la isla mínima de 460 DIP deja ~25,2 DIP por celda: la caja
+        // de 24 cabe con margen sin tocar la siguiente.
         assert!(step >= TAB_BOX_W + 1.0, "{tab:?}: paso {step}");
-        // Las cajas de 26 de cada celda no pisan el botón de ajustes.
+        // Las cajas de 24 de cada celda no pisan el botón de ajustes.
         let settings_x = shape.width - 14.0 - 32.0 - 8.0 - 32.0;
         let last = start + step * (count - 1.0);
         let box_right = last + (step - step.min(TAB_BOX_W)) / 2.0 + step.min(TAB_BOX_W);

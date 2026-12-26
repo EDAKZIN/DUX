@@ -58,7 +58,7 @@ const SIDE_LEFT: f32 = 44.0;
 /// Margen reservado a la derecha: botones de ajustes y cerrar (86) más 2 de holgura.
 const SIDE_RIGHT: f32 = 88.0;
 const TAB_STEP_MAX: f32 = 32.0;
-const TAB_BOX_W: f32 = 26.0;
+const TAB_BOX_W: f32 = 24.0;
 const TAB_BOX_H: f32 = 24.0;
 const TAB_BOX_Y: f32 = 25.0;
 const TAB_BOX_R: f32 = 9.0;
@@ -109,6 +109,7 @@ pub enum TabId {
     Downloads,
     ScreenTime,
     Ports,
+    Extras,
 }
 
 /// Orden de las pestañas en la fila de iconos.
@@ -125,6 +126,7 @@ pub const TABS: &[TabId] = &[
     TabId::Downloads,
     TabId::ScreenTime,
     TabId::Ports,
+    TabId::Extras,
 ];
 
 impl TabId {
@@ -143,6 +145,7 @@ impl TabId {
             TabId::Downloads => "\u{E896}",
             TabId::ScreenTime => "\u{E916}",
             TabId::Ports => "\u{E774}",
+            TabId::Extras => "\u{E71D}",
         }
     }
 
@@ -161,6 +164,7 @@ impl TabId {
             TabId::Downloads => ModuleAccent::Downloads,
             TabId::ScreenTime => ModuleAccent::ScreenTime,
             TabId::Ports => ModuleAccent::Ports,
+            TabId::Extras => ModuleAccent::Extras,
         }
     }
 
@@ -184,6 +188,7 @@ impl TabId {
             TabId::Downloads => (660.0, 378.0),
             TabId::ScreenTime => (560.0, 318.0),
             TabId::Ports => (640.0, 358.0),
+            TabId::Extras => (660.0, 398.0),
         }
     }
 }

@@ -12,6 +12,12 @@ fn bool_field(config: &AppConfig, hit: &str) -> bool {
         TOGGLE_HIDE_FULLSCREEN => config.island.hide_in_fullscreen,
         TOGGLE_EXPAND_FROM_NOTCH => config.island.expand_from_notch,
         TOGGLE_SCREENTIME => config.screentime.enabled,
+        TOGGLE_WEATHER => config.extras.weather_enabled,
+        TOGGLE_NETWORK => config.extras.network_enabled,
+        TOGGLE_STOPWATCH => config.extras.stopwatch_enabled,
+        TOGGLE_SHORTCUTS => config.extras.shortcuts_enabled,
+        TOGGLE_REMINDERS => config.extras.reminders_enabled,
+        TOGGLE_SHUTDOWN => config.extras.shutdown_enabled,
         otro => panic!("toggle inesperado: {otro}"),
     }
 }
@@ -24,6 +30,8 @@ fn navegacion_cambia_seccion_y_no_devuelve_config() {
     assert_eq!(view.section(), Section::Island);
     assert_eq!(view.click(NAV_ISLAND), None);
     assert_eq!(view.section(), Section::Island);
+    assert_eq!(view.click(NAV_EXTRAS), None);
+    assert_eq!(view.section(), Section::Extras);
     assert_eq!(view.click(NAV_SCREENTIME), None);
     assert_eq!(view.section(), Section::ScreenTime);
     assert_eq!(view.click(NAV_ABOUT), None);
@@ -76,6 +84,12 @@ fn cada_toggle_alterna_su_opcion() {
         TOGGLE_HIDE_FULLSCREEN,
         TOGGLE_EXPAND_FROM_NOTCH,
         TOGGLE_SCREENTIME,
+        TOGGLE_WEATHER,
+        TOGGLE_NETWORK,
+        TOGGLE_STOPWATCH,
+        TOGGLE_SHORTCUTS,
+        TOGGLE_REMINDERS,
+        TOGGLE_SHUTDOWN,
     ];
     for hit in hits {
         let default = AppConfig::default();
@@ -109,6 +123,55 @@ fn screentime_se_desactiva_y_vuelve_a_activar() {
     assert!(!off.screentime.enabled);
     assert_eq!(view.click(TOGGLE_SCREENTIME).unwrap(), AppConfig::default());
     assert!(view.config.screentime.enabled);
+}
+
+#[test]
+fn seccion_varios_dibuja_sus_interruptores() {
+    assert_eq!(TOGGLE_WEATHER, "extras.weather");
+    assert_eq!(NAV_EXTRAS, "nav.extras");
+    let mut view = SettingsView::new(&AppConfig::default());
+    assert_eq!(view.click(NAV_EXTRAS), None);
+    assert_eq!(view.section(), Section::Extras);
+    // Todos los interruptores de Varios están activos por defecto y se alternan.
+    for hit in [
+        TOGGLE_WEATHER,
+        TOGGLE_NETWORK,
+        TOGGLE_STOPWATCH,
+        TOGGLE_SHORTCUTS,
+        TOGGLE_REMINDERS,
+        TOGGLE_SHUTDOWN,
+    ] {
+        let mut view = SettingsView::new(&AppConfig::default());
+        view.click(NAV_EXTRAS);
+        let off = view.click(hit).expect("debe desactivarse");
+        assert!(!bool_field(&off, hit), "{hit}");
+        assert!(off.extras.weather_city.is_empty());
+        assert_eq!(view.click(hit).unwrap(), AppConfig::default(), "{hit}");
+    }
+    view.set_hover(Some(TOGGLE_WEATHER));
+    for theme in [Theme::dark(), Theme::light()] {
+        render_settings(&view, &theme);
+    }
+    for size in [(420.0, 360.0), (320.0, 300.0)] {
+        render_settings_size(&view, &Theme::dark(), size);
+    }
+}
+
+fn render_settings_size(view: &SettingsView, theme: &Theme, size: (f32, f32)) -> bool {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let Ok(target) = BitmapTarget::new(size.0 as u32, size.1 as u32) else {
+        return false;
+    };
+    let Ok(dwrite) = dwrite_factory() else {
+        return false;
+    };
+    target
+        .draw(|rt| {
+            dux_ui::paint_target(rt, &dwrite, 1.0, |painter| view.draw(painter, theme, size))
+        })
+        .is_ok()
 }
 
 #[test]
@@ -527,6 +590,33 @@ fn snapshot_tiempo_de_pantalla_con_iconos() {
             .expect("dibujo");
         target
             .save_png(&out_dir.join(format!("tiempo-pantalla-iconos-{name}.png")))
+            .expect("guardar png");
+    }
+}
+
+/// Captura manual de Ajustes → Varios: `cargo test -p dux-settings snapshot_ajustes_varios -- --ignored`.
+#[test]
+#[ignore]
+fn snapshot_ajustes_varios() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let mut view = SettingsView::new(&AppConfig::default());
+    let _ = view.click(NAV_EXTRAS);
+    view.set_hover(Some(TOGGLE_WEATHER));
+    let out_dir =
+        std::path::Path::new(r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-extras");
+    std::fs::create_dir_all(out_dir).expect("carpeta de capturas");
+    for (name, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        let target = BitmapTarget::new(SIZE.0 as u32, SIZE.1 as u32).expect("bitmap");
+        let dwrite = dwrite_factory().expect("dwrite");
+        target
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, 1.0, |painter| view.draw(painter, &theme, SIZE))
+            })
+            .expect("dibujo");
+        target
+            .save_png(&out_dir.join(format!("ajustes-{name}.png")))
             .expect("guardar png");
     }
 }

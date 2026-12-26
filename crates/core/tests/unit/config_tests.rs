@@ -200,6 +200,77 @@ fn store_conserva_ultima_config_valida() {
 }
 
 #[test]
+fn extras_por_defecto_y_toml_antiguo() {
+    let defaults = AppConfig::default();
+    assert!(defaults.extras.weather_enabled);
+    assert!(defaults.extras.weather_city.is_empty());
+    assert!(defaults.extras.network_enabled);
+    assert!(defaults.extras.stopwatch_enabled);
+    assert!(defaults.extras.shortcuts_enabled);
+    assert!(defaults.extras.reminders_enabled);
+    assert!(defaults.extras.shutdown_enabled);
+    let path = temp_file("extras-old");
+    assert_eq!(load(&path).unwrap().extras, defaults.extras);
+    // Un config.toml anterior (sin [extras]) carga con todos los widgets activos.
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "[general]\nlanguage = \"es\"\n").unwrap();
+    let old = load(&path).unwrap();
+    assert!(old.extras.weather_enabled);
+    assert!(old.extras.weather_city.is_empty());
+    assert!(old.extras.network_enabled);
+    assert!(old.extras.stopwatch_enabled);
+    assert!(old.extras.shortcuts_enabled);
+    assert!(old.extras.reminders_enabled);
+    assert!(old.extras.shutdown_enabled);
+
+    // Un [extras] parcial (solo clima) mantiene activos los widgets ausentes.
+    fs::write(&path, "[extras]\nweather_enabled = false\n").unwrap();
+    let partial = load(&path).unwrap();
+    assert!(!partial.extras.weather_enabled);
+    assert!(partial.extras.network_enabled);
+    assert!(partial.extras.stopwatch_enabled);
+    assert!(partial.extras.shortcuts_enabled);
+    assert!(partial.extras.reminders_enabled);
+    assert!(partial.extras.shutdown_enabled);
+}
+
+#[test]
+fn extras_se_lee_normaliza_y_guarda() {
+    let path = temp_file("extras");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        "[extras]\nweather_enabled = false\nweather_city = \"  Piura  \"\nnetwork_enabled = false\nstopwatch_enabled = false\nshortcuts_enabled = false\nreminders_enabled = false\nshutdown_enabled = false\n",
+    )
+    .unwrap();
+    let loaded = load(&path).unwrap();
+    assert!(!loaded.extras.weather_enabled);
+    assert_eq!(loaded.extras.weather_city, "Piura");
+    assert!(!loaded.extras.network_enabled);
+    assert!(!loaded.extras.stopwatch_enabled);
+    assert!(!loaded.extras.shortcuts_enabled);
+    assert!(!loaded.extras.reminders_enabled);
+    assert!(!loaded.extras.shutdown_enabled);
+
+    let mut store = ConfigStore::open(&path);
+    store.set(loaded.clone()).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("extras.weather_enabled"));
+    assert!(text.contains("[extras]"));
+    assert!(text.contains("weather_enabled = false"));
+    assert!(text.contains("weather_city = \"Piura\""));
+    assert!(text.contains("network_enabled = false"));
+    assert!(text.contains("shutdown_enabled = false"));
+    assert_eq!(load(&path).unwrap(), loaded);
+
+    // Al guardar, la ciudad se recorta.
+    let mut dirty = loaded.clone();
+    dirty.extras.weather_city = "  Lima ".into();
+    store.set(dirty).unwrap();
+    assert_eq!(load(&path).unwrap().extras.weather_city, "Lima");
+}
+
+#[test]
 fn set_guarda_y_se_puede_releer() {
     let path = temp_file("set");
     let mut store = ConfigStore::open(&path);

@@ -17,6 +17,7 @@ pub const SIZE: (f32, f32) = (820.0, 560.0);
 pub enum Section {
     General,
     Island,
+    Extras,
     ScreenTime,
     About,
 }
@@ -24,6 +25,7 @@ pub enum Section {
 /// Ids de región de navegación y opciones.
 pub const NAV_GENERAL: &str = "nav.general";
 pub const NAV_ISLAND: &str = "nav.island";
+pub const NAV_EXTRAS: &str = "nav.extras";
 pub const NAV_SCREENTIME: &str = "nav.screentime";
 pub const NAV_ABOUT: &str = "nav.about";
 pub const LANG_ES: &str = "lang.es";
@@ -37,6 +39,13 @@ pub const TOGGLE_SHOW_DATE: &str = "toggle.show_date";
 pub const TOGGLE_HIDE_FULLSCREEN: &str = "toggle.hide_fullscreen";
 pub const TOGGLE_EXPAND_FROM_NOTCH: &str = "toggle.expand_from_notch";
 pub const TOGGLE_SCREENTIME: &str = "toggle.screentime";
+/// Interruptores de los widgets de la pestaña Varios.
+pub const TOGGLE_WEATHER: &str = "extras.weather";
+pub const TOGGLE_NETWORK: &str = "extras.network";
+pub const TOGGLE_STOPWATCH: &str = "extras.stopwatch";
+pub const TOGGLE_SHORTCUTS: &str = "extras.shortcuts";
+pub const TOGGLE_REMINDERS: &str = "extras.reminders";
+pub const TOGGLE_SHUTDOWN: &str = "extras.shutdown";
 /// Botón "Ocultar" de una fila de actividad (`extra` = índice en la lista visible).
 pub const SCREENTIME_HIDE: &str = "hidden.hide";
 /// Botón "Mostrar" de una fila de apps ocultas (`extra` = índice en la lista).
@@ -292,6 +301,10 @@ impl SettingsView {
                 self.section = Section::Island;
                 None
             }
+            NAV_EXTRAS => {
+                self.section = Section::Extras;
+                None
+            }
             NAV_SCREENTIME => {
                 self.section = Section::ScreenTime;
                 None
@@ -330,6 +343,30 @@ impl SettingsView {
             }
             TOGGLE_SCREENTIME => {
                 self.config.screentime.enabled = !self.config.screentime.enabled;
+                Some(self.config.clone())
+            }
+            TOGGLE_WEATHER => {
+                self.config.extras.weather_enabled = !self.config.extras.weather_enabled;
+                Some(self.config.clone())
+            }
+            TOGGLE_NETWORK => {
+                self.config.extras.network_enabled = !self.config.extras.network_enabled;
+                Some(self.config.clone())
+            }
+            TOGGLE_STOPWATCH => {
+                self.config.extras.stopwatch_enabled = !self.config.extras.stopwatch_enabled;
+                Some(self.config.clone())
+            }
+            TOGGLE_SHORTCUTS => {
+                self.config.extras.shortcuts_enabled = !self.config.extras.shortcuts_enabled;
+                Some(self.config.clone())
+            }
+            TOGGLE_REMINDERS => {
+                self.config.extras.reminders_enabled = !self.config.extras.reminders_enabled;
+                Some(self.config.clone())
+            }
+            TOGGLE_SHUTDOWN => {
+                self.config.extras.shutdown_enabled = !self.config.extras.shutdown_enabled;
                 Some(self.config.clone())
             }
             SCREENTIME_HIDE => {
@@ -407,16 +444,17 @@ impl SettingsView {
         let (title_key, desc_key) = match self.section {
             Section::General => ("settings.general", "settings.general.hint"),
             Section::Island => ("settings.island", "settings.island.hint"),
+            Section::Extras => ("settings.extras", "settings.extras.hint"),
             Section::ScreenTime => ("settings.screentime", "settings.screentime.desc"),
             Section::About => ("settings.about", "settings.about.hint"),
         };
         painter.text(
-            &i18n::t(title_key),
+            &settings_text(title_key),
             Rect::new(content_x, HEADER_Y, content_w, 32.0),
             TextStyle::new(24.0, 700, theme.text, Align::Left),
         )?;
         painter.text(
-            &i18n::t(desc_key),
+            &settings_text(desc_key),
             Rect::new(content_x, HEADER_Y + 34.0, content_w, 18.0),
             TextStyle::new(12.5, 400, theme.muted, Align::Left),
         )?;
@@ -467,6 +505,13 @@ impl SettingsView {
                 Section::Island,
             ),
             (
+                NAV_EXTRAS,
+                "\u{E71D}",
+                "nav.extras",
+                "nav.extras.hint",
+                Section::Extras,
+            ),
+            (
                 NAV_SCREENTIME,
                 "\u{E916}",
                 "nav.screentime",
@@ -494,8 +539,8 @@ impl SettingsView {
                 id,
                 rect,
                 glyph,
-                &i18n::t(label_key),
-                &i18n::t(hint_key),
+                &settings_text(label_key),
+                &settings_text(hint_key),
                 self.section == section,
                 self.hover == Some(id),
             )?;
@@ -513,6 +558,7 @@ impl SettingsView {
         match self.section {
             Section::General => self.draw_general(painter, theme, x, width),
             Section::Island => self.draw_island(painter, theme, x, width),
+            Section::Extras => self.draw_extras(painter, theme, x, width),
             Section::ScreenTime => self.draw_screentime(painter, theme, x, width),
             Section::About => self.draw_about(painter, theme, x, width),
         }
@@ -618,6 +664,81 @@ impl SettingsView {
             &i18n::t("settings.tray_icon.hint"),
             self.config.general.show_tray_icon,
         )
+    }
+
+    fn draw_extras(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        x: f32,
+        width: f32,
+    ) -> Result<()> {
+        let top = self.draw_group_label_text(
+            painter,
+            theme,
+            x,
+            width,
+            CONTENT_Y,
+            &settings_text("settings.group.extras"),
+        )?;
+        let rows: [(&'static str, bool, &str, &str); 6] = [
+            (
+                TOGGLE_WEATHER,
+                self.config.extras.weather_enabled,
+                "settings.extras.weather",
+                "settings.extras.weather.hint",
+            ),
+            (
+                TOGGLE_NETWORK,
+                self.config.extras.network_enabled,
+                "settings.extras.network",
+                "settings.extras.network.hint",
+            ),
+            (
+                TOGGLE_STOPWATCH,
+                self.config.extras.stopwatch_enabled,
+                "settings.extras.stopwatch",
+                "settings.extras.stopwatch.hint",
+            ),
+            (
+                TOGGLE_SHORTCUTS,
+                self.config.extras.shortcuts_enabled,
+                "settings.extras.shortcuts",
+                "settings.extras.shortcuts.hint",
+            ),
+            (
+                TOGGLE_REMINDERS,
+                self.config.extras.reminders_enabled,
+                "settings.extras.reminders",
+                "settings.extras.reminders.hint",
+            ),
+            (
+                TOGGLE_SHUTDOWN,
+                self.config.extras.shutdown_enabled,
+                "settings.extras.shutdown",
+                "settings.extras.shutdown.hint",
+            ),
+        ];
+        let card = Rect::new(x, top, width, ROW_H * rows.len() as f32);
+        draw_card(painter, theme, card)?;
+        for (index, (id, on, title_key, hint_key)) in rows.into_iter().enumerate() {
+            let y = card.y + ROW_H * index as f32;
+            if index > 0 {
+                draw_separator(painter, theme, x, y, width)?;
+            }
+            self.draw_toggle_row(
+                painter,
+                theme,
+                x,
+                y,
+                width,
+                id,
+                &tr(title_key, settings_extras_fallback(title_key)),
+                &tr(hint_key, settings_extras_fallback(hint_key)),
+                on,
+            )?;
+        }
+        Ok(())
     }
 
     fn draw_island(
@@ -1407,6 +1528,46 @@ fn draw_row(
         }
     }
     Ok(())
+}
+
+/// Respaldo en español de las filas nuevas de Ajustes → Varios.
+fn settings_extras_fallback(key: &str) -> &'static str {
+    match key {
+        "settings.extras" => "Varios",
+        "settings.extras.hint" => "Activa o desactiva los widgets de la pestaña Varios.",
+        "nav.extras" => "Varios",
+        "nav.extras.hint" => "Widgets de la pestaña Varios",
+        "settings.group.extras" => "Widgets",
+        "settings.extras.weather" => "Mostrar el clima en Varios",
+        "settings.extras.weather.hint" => {
+            "Si lo desactivas, la pestaña Varios oculta el widget del clima."
+        }
+        "settings.extras.network" => "Mostrar la tarjeta de red",
+        "settings.extras.network.hint" => "IP local, IP pública y estado de la conexión.",
+        "settings.extras.stopwatch" => "Mostrar el cronómetro",
+        "settings.extras.stopwatch.hint" => {
+            "Cronómetro con vueltas; se detiene al cerrar la pestaña."
+        }
+        "settings.extras.shortcuts" => "Mostrar los accesos directos",
+        "settings.extras.shortcuts.hint" => "Lista de accesos directos guardados en el equipo.",
+        "settings.extras.reminders" => "Mostrar los recordatorios rápidos",
+        "settings.extras.reminders.hint" => {
+            "Avisos con cuenta atrás que también se muestran en la isla."
+        }
+        "settings.extras.shutdown" => "Mostrar el temporizador de apagado",
+        "settings.extras.shutdown.hint" => "Programa o cancela el apagado automático del equipo.",
+        _ => "",
+    }
+}
+
+/// Texto de una clave de Ajustes con respaldo en español para las claves nuevas.
+fn settings_text(key: &str) -> String {
+    let fallback = settings_extras_fallback(key);
+    if fallback.is_empty() {
+        i18n::t(key)
+    } else {
+        tr(key, fallback)
+    }
 }
 
 /// Texto traducido de una clave nueva con respaldo en español mientras no esté en los locales.

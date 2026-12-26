@@ -21,6 +21,7 @@ pub struct AppConfig {
     pub tools: ToolsConfig,
     pub downloads: DownloadsConfig,
     pub performance: PerformanceConfig,
+    pub extras: ExtrasConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -154,6 +155,39 @@ impl Default for PerformanceConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtrasConfig {
+    /// Mostrar el widget del clima en la pestaña Varios.
+    pub weather_enabled: bool,
+    /// Ciudad manual para el clima; vacío = detectar por IP (sin guardar la detectada).
+    pub weather_city: String,
+    /// Mostrar la tarjeta de red (IP local, IP pública y estado).
+    pub network_enabled: bool,
+    /// Mostrar el cronómetro.
+    pub stopwatch_enabled: bool,
+    /// Mostrar los accesos directos.
+    pub shortcuts_enabled: bool,
+    /// Mostrar los recordatorios rápidos.
+    pub reminders_enabled: bool,
+    /// Mostrar el temporizador de apagado.
+    pub shutdown_enabled: bool,
+}
+
+impl Default for ExtrasConfig {
+    fn default() -> Self {
+        Self {
+            weather_enabled: true,
+            weather_city: String::new(),
+            network_enabled: true,
+            stopwatch_enabled: true,
+            shortcuts_enabled: true,
+            reminders_enabled: true,
+            shutdown_enabled: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     Io(String),
@@ -211,9 +245,16 @@ pub fn load(path: &Path) -> Result<AppConfig, ConfigError> {
     };
     let mut config: AppConfig =
         toml::from_str(&text).map_err(|error| ConfigError::Parse(error.to_string()))?;
-    config.screentime.hidden_apps = normalize_hidden_apps(config.screentime.hidden_apps);
+    normalize(&mut config);
     validate(&config)?;
     Ok(config)
+}
+
+/// Normaliza los campos derivados: apps ocultas sin ruta ni `.exe` y ciudad sin espacios.
+fn normalize(config: &mut AppConfig) {
+    let hidden = std::mem::take(&mut config.screentime.hidden_apps);
+    config.screentime.hidden_apps = normalize_hidden_apps(hidden);
+    config.extras.weather_city = config.extras.weather_city.trim().to_string();
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
@@ -225,7 +266,7 @@ fn tmp_path(path: &Path) -> PathBuf {
 /// Guarda la configuración de forma atómica. Valida antes de escribir.
 pub fn save(path: &Path, config: &AppConfig) -> Result<(), ConfigError> {
     let mut config = config.clone();
-    config.screentime.hidden_apps = normalize_hidden_apps(config.screentime.hidden_apps);
+    normalize(&mut config);
     validate(&config)?;
     let body = toml::to_string(&config).map_err(|error| ConfigError::Parse(error.to_string()))?;
     let content = format!(
@@ -235,7 +276,9 @@ pub fn save(path: &Path, config: &AppConfig) -> Result<(), ConfigError> {
          # island.hide_in_fullscreen: en pantalla completa, dejar la isla como una muesca en el borde superior.\n\
          # island.expand_from_notch: un clic en la muesca abre la isla.\n\
          # screentime.enabled: registrar el tiempo de uso por aplicación.\n\
-         # screentime.hidden_apps: apps excluidas del registro (minúsculas, sin ruta ni .exe).\n\n{body}"
+         # screentime.hidden_apps: apps excluidas del registro (minúsculas, sin ruta ni .exe).\n\
+         # extras.weather_enabled, network_enabled, stopwatch_enabled, shortcuts_enabled, reminders_enabled, shutdown_enabled: widgets visibles en Varios.\n\
+         # extras.weather_city: ciudad manual para el clima (vacío = detectar por IP).\n\n{body}"
     );
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| ConfigError::Io(error.to_string()))?;
@@ -302,7 +345,7 @@ impl ConfigStore {
 
     /// Valida, normaliza, guarda y aplica la configuración.
     pub fn set(&mut self, mut config: AppConfig) -> Result<(), ConfigError> {
-        config.screentime.hidden_apps = normalize_hidden_apps(config.screentime.hidden_apps);
+        normalize(&mut config);
         save(&self.path, &config)?;
         self.current = config;
         self.last_error = None;

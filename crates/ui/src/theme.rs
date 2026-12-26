@@ -227,6 +227,7 @@ pub mod accents {
         Downloads,
         ScreenTime,
         Ports,
+        Extras,
         Settings,
     }
 
