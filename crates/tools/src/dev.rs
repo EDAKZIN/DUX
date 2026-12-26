@@ -8,7 +8,9 @@ use barcoders::sym::code128::Code128;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use csv::{ReaderBuilder, Terminator, WriterBuilder};
-use dux_contracts::result::{ColorView, ResultView};
+use dux_contracts::result::{
+    CodeView, ColorView, KeyValueGroup, KeyValueRow, KeyValuesView, ResultView, TableView,
+};
 use dux_contracts::tool::{
     Category, Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
@@ -59,6 +61,14 @@ fn required_non_empty<'a>(
 // ---------------------------------------------------------------------------
 // JSON / YAML / CSV
 // ---------------------------------------------------------------------------
+
+/// Vista de código de solo lectura con el mismo texto que el resultado.
+fn code_view(source: &str) -> ResultView {
+    ResultView::Code(CodeView {
+        title: None,
+        source: source.to_string(),
+    })
+}
 
 fn parse_json(raw: &str) -> Result<Value, ToolError> {
     serde_json::from_str(raw)
@@ -123,7 +133,8 @@ impl Tool for JsonFormat {
             return Err(ToolError::invalid("la indentación debe estar entre 0 y 8"));
         }
         let value = parse_json(raw)?;
-        Ok(ToolOutput::text(&format_json(&value, indent as usize)?))
+        let formatted = format_json(&value, indent as usize)?;
+        Ok(ToolOutput::text(&formatted).with_view(code_view(&formatted)))
     }
 }
 
@@ -161,7 +172,8 @@ impl Tool for JsonToYaml {
         options.no_lang_directive = true;
         let yaml = serde_saphyr::to_string_with_options(&value, options)
             .map_err(|error| ToolError::failed(format!("no se pudo convertir a YAML: {error}")))?;
-        Ok(ToolOutput::text(yaml.trim_end()))
+        let yaml = yaml.trim_end();
+        Ok(ToolOutput::text(yaml).with_view(code_view(yaml)))
     }
 }
 
@@ -196,7 +208,7 @@ impl Tool for YamlToJson {
             .map_err(|error| ToolError::invalid(format!("YAML no válido: {error}")))?;
         let json = serde_json::to_string_pretty(&value)
             .map_err(|error| ToolError::failed(format!("no se pudo convertir a JSON: {error}")))?;
-        Ok(ToolOutput::text(&json))
+        Ok(ToolOutput::text(&json).with_view(code_view(&json)))
     }
 }
 
@@ -312,6 +324,7 @@ impl Tool for JsonToCsv {
         let csv_error =
             |error: csv::Error| ToolError::failed(format!("no se pudo generar el CSV: {error}"));
         writer.write_record(headers.iter()).map_err(csv_error)?;
+        let mut table_rows = Vec::with_capacity(rows.len());
         for row in rows {
             let object = row.as_object().expect("ya validado como objeto");
             let cells: Vec<String> = headers
@@ -323,6 +336,7 @@ impl Tool for JsonToCsv {
                 })
                 .collect();
             writer.write_record(cells.iter()).map_err(csv_error)?;
+            table_rows.push(cells);
         }
         let mut bytes = writer
             .into_inner()
@@ -333,7 +347,12 @@ impl Tool for JsonToCsv {
         }
         let csv = String::from_utf8(bytes)
             .map_err(|error| ToolError::failed(format!("no se pudo generar el CSV: {error}")))?;
-        Ok(ToolOutput::text(&csv))
+        let view = ResultView::Table(TableView {
+            columns: headers,
+            rows: table_rows,
+            mono_columns: Vec::new(),
+        });
+        Ok(ToolOutput::text(&csv).with_view(view))
     }
 }
 
@@ -383,6 +402,7 @@ impl Tool for CsvToJson {
             }
         }
         let mut items = Vec::with_capacity(data.len());
+        let mut table_rows = Vec::with_capacity(data.len());
         for (index, row) in data.iter().enumerate() {
             if row.len() > headers.len() {
                 return Err(ToolError::invalid(format!(
@@ -391,15 +411,23 @@ impl Tool for CsvToJson {
                 )));
             }
             let mut object = serde_json::Map::new();
+            let mut cells = Vec::with_capacity(headers.len());
             for (column, header) in headers.iter().enumerate() {
                 let value = row.get(column).cloned().unwrap_or_default();
-                object.insert(header.clone(), Value::String(value));
+                object.insert(header.clone(), Value::String(value.clone()));
+                cells.push(value);
             }
             items.push(Value::Object(object));
+            table_rows.push(cells);
         }
         let json = serde_json::to_string_pretty(&Value::Array(items))
             .map_err(|error| ToolError::failed(format!("no se pudo generar el JSON: {error}")))?;
-        Ok(ToolOutput::text(&json))
+        let view = ResultView::Table(TableView {
+            columns: headers.clone(),
+            rows: table_rows,
+            mono_columns: Vec::new(),
+        });
+        Ok(ToolOutput::text(&json).with_view(view))
     }
 }
 
@@ -678,7 +706,8 @@ impl Tool for XmlFormat {
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let raw = required_non_empty(input, "xml", "el XML está vacío")?;
-        Ok(ToolOutput::text(&format_xml(raw)?))
+        let formatted = format_xml(raw)?;
+        Ok(ToolOutput::text(&formatted).with_view(code_view(&formatted)))
     }
 }
 
@@ -713,7 +742,8 @@ impl Tool for Base64Encode {
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let text = required_non_empty(input, "text", "el texto está vacío")?;
-        Ok(ToolOutput::text(&STANDARD.encode(text.as_bytes())))
+        let encoded = STANDARD.encode(text.as_bytes());
+        Ok(ToolOutput::text(&encoded).with_view(code_view(&encoded)))
     }
 }
 
@@ -754,7 +784,7 @@ impl Tool for Base64Decode {
             .map_err(|error| ToolError::invalid(format!("Base64 no válido: {error}")))?;
         let text = String::from_utf8(bytes)
             .map_err(|_| ToolError::invalid("el resultado no es texto UTF-8 válido"))?;
-        Ok(ToolOutput::text(&text))
+        Ok(ToolOutput::text(&text).with_view(code_view(&text)))
     }
 }
 
@@ -808,7 +838,8 @@ impl Tool for UuidGenerate {
             }
             lines.push(uuid);
         }
-        Ok(ToolOutput::text(&lines.join("\n")))
+        let output = lines.join("\n");
+        Ok(ToolOutput::text(&output).with_view(code_view(&output)))
     }
 }
 
@@ -818,6 +849,16 @@ fn hex_encode(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Vista de un hash como fila clave/valor con el hexadecimal en monoespaciada.
+fn hash_view(algorithm: &str, hash: &str) -> ResultView {
+    ResultView::KeyValues(KeyValuesView {
+        groups: vec![KeyValueGroup {
+            title: String::new(),
+            rows: vec![KeyValueRow::new(algorithm, hash).mono()],
+        }],
+    })
 }
 
 struct Sha1Tool;
@@ -844,7 +885,8 @@ impl Tool for Sha1Tool {
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let text = required_non_empty(input, "text", "el texto está vacío")?;
         let digest = Sha1::digest(text.as_bytes());
-        Ok(ToolOutput::text(&hex_encode(&digest)))
+        let hash = hex_encode(&digest);
+        Ok(ToolOutput::text(&hash).with_view(hash_view("SHA-1", &hash)))
     }
 }
 
@@ -872,7 +914,8 @@ impl Tool for Sha256Tool {
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let text = required_non_empty(input, "text", "el texto está vacío")?;
         let digest = Sha256::digest(text.as_bytes());
-        Ok(ToolOutput::text(&hex_encode(&digest)))
+        let hash = hex_encode(&digest);
+        Ok(ToolOutput::text(&hash).with_view(hash_view("SHA-256", &hash)))
     }
 }
 
@@ -1141,7 +1184,7 @@ impl Tool for QrGenerate {
             .min_dimensions(256, 256)
             .quiet_zone(true)
             .build();
-        Ok(ToolOutput::text(&rendered))
+        Ok(ToolOutput::text(&rendered).with_view(code_view(&rendered)))
     }
 }
 
@@ -1223,7 +1266,8 @@ impl Tool for BarcodeGenerate {
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let text = input.text("text");
-        Ok(ToolOutput::text(&code128_svg(text)?))
+        let svg = code128_svg(text)?;
+        Ok(ToolOutput::text(&svg).with_view(code_view(&svg)))
     }
 }
 

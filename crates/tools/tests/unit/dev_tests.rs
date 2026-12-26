@@ -561,3 +561,237 @@ fn codigo_de_barras_code128_en_svg() {
         Err(ToolError::Invalid(_))
     ));
 }
+
+#[test]
+fn vistas_de_formateadores_usan_code_con_el_mismo_texto() {
+    let json = run(&JsonFormat, ToolInput::new().with("json", r#"{"a":1}"#)).unwrap();
+    let json_text = "{\n  \"a\": 1\n}";
+    assert_eq!(json.text.as_deref(), Some(json_text));
+    assert_eq!(
+        json.view,
+        Some(ResultView::Code(CodeView {
+            title: None,
+            source: json_text.into(),
+        }))
+    );
+
+    let yaml = run(
+        &JsonToYaml,
+        ToolInput::new().with("json", r#"{"name":"DUX","n":2}"#),
+    )
+    .unwrap();
+    let yaml_text = "n: 2\nname: DUX";
+    assert_eq!(yaml.text.as_deref(), Some(yaml_text));
+    assert_eq!(
+        yaml.view,
+        Some(ResultView::Code(CodeView {
+            title: None,
+            source: yaml_text.into(),
+        }))
+    );
+
+    let converted = run(
+        &YamlToJson,
+        ToolInput::new().with("yaml", "name: DUX\nn: 2\n"),
+    )
+    .unwrap();
+    let expected_json =
+        serde_json::to_string_pretty(&serde_json::json!({"name": "DUX", "n": 2})).unwrap();
+    assert_eq!(converted.text.as_deref(), Some(expected_json.as_str()));
+    assert_eq!(
+        converted.view,
+        Some(ResultView::Code(CodeView {
+            title: None,
+            source: expected_json,
+        }))
+    );
+
+    let xml = run(
+        &XmlFormat,
+        ToolInput::new().with("xml", "<root><a>1</a></root>"),
+    )
+    .unwrap();
+    let xml_text = "<root>\n  <a>1</a>\n</root>";
+    assert_eq!(xml.text.as_deref(), Some(xml_text));
+    assert_eq!(
+        xml.view,
+        Some(ResultView::Code(CodeView {
+            title: None,
+            source: xml_text.into(),
+        }))
+    );
+}
+
+#[test]
+fn vistas_csv_usan_table_con_columnas_y_filas() {
+    let csv = run(
+        &JsonToCsv,
+        ToolInput::new().with(
+            "json",
+            r#"[{"a":"x,y","b":1},{"c":true,"a":"di \"hola\""}]"#,
+        ),
+    )
+    .unwrap();
+    let csv_text = "a,b,c\n\"x,y\",1,\n\"di \"\"hola\"\"\",,true";
+    assert_eq!(csv.text.as_deref(), Some(csv_text));
+    assert_eq!(
+        csv.view,
+        Some(ResultView::Table(TableView {
+            columns: vec!["a".into(), "b".into(), "c".into()],
+            rows: vec![
+                vec!["x,y".into(), "1".into(), String::new()],
+                vec!["di \"hola\"".into(), String::new(), "true".into()],
+            ],
+            mono_columns: Vec::new(),
+        }))
+    );
+
+    let json = run(
+        &CsvToJson,
+        ToolInput::new().with("csv", "name,age\r\nAna,30\r\n\"Díaz, Luis\",\"25\"\r\n"),
+    )
+    .unwrap();
+    let expected_json = serde_json::to_string_pretty(&serde_json::json!([
+        {"name": "Ana", "age": "30"},
+        {"name": "Díaz, Luis", "age": "25"}
+    ]))
+    .unwrap();
+    assert_eq!(json.text.as_deref(), Some(expected_json.as_str()));
+    assert_eq!(
+        json.view,
+        Some(ResultView::Table(TableView {
+            columns: vec!["name".into(), "age".into()],
+            rows: vec![
+                vec!["Ana".into(), "30".into()],
+                vec!["Díaz, Luis".into(), "25".into()],
+            ],
+            mono_columns: Vec::new(),
+        }))
+    );
+
+    // Fila corta: la celda que falta queda vacía también en la tabla.
+    let short = run(&CsvToJson, ToolInput::new().with("csv", "a,b\nuno")).unwrap();
+    let short_json =
+        serde_json::to_string_pretty(&serde_json::json!([{"a": "uno", "b": ""}])).unwrap();
+    assert_eq!(short.text.as_deref(), Some(short_json.as_str()));
+    assert_eq!(
+        short.view,
+        Some(ResultView::Table(TableView {
+            columns: vec!["a".into(), "b".into()],
+            rows: vec![vec!["uno".into(), String::new()]],
+            mono_columns: Vec::new(),
+        }))
+    );
+
+    // Solo cabecera: tabla sin filas y JSON vacío.
+    let empty = run(&CsvToJson, ToolInput::new().with("csv", "a,b\n")).unwrap();
+    assert_eq!(empty.text.as_deref(), Some("[]"));
+    assert_eq!(
+        empty.view,
+        Some(ResultView::Table(TableView {
+            columns: vec!["a".into(), "b".into()],
+            rows: Vec::new(),
+            mono_columns: Vec::new(),
+        }))
+    );
+}
+
+#[test]
+fn vistas_base64_uuid_y_hashes() {
+    let encoded = run(&Base64Encode, ToolInput::new().with("text", "Hola DUX")).unwrap();
+    assert_eq!(encoded.text.as_deref(), Some("SG9sYSBEVVg="));
+    assert_eq!(
+        encoded.view,
+        Some(ResultView::Code(CodeView {
+            title: None,
+            source: "SG9sYSBEVVg=".into(),
+        }))
+    );
+
+    let decoded = run(&Base64Decode, ToolInput::new().with("text", "SG9sYSBEVVg=")).unwrap();
+    assert_eq!(decoded.text.as_deref(), Some("Hola DUX"));
+    assert_eq!(
+        decoded.view,
+        Some(ResultView::Code(CodeView {
+            title: None,
+            source: "Hola DUX".into(),
+        }))
+    );
+
+    let uuids = run(&UuidGenerate, ToolInput::new().with("count", "3")).unwrap();
+    let uuid_text = uuids.text.clone().unwrap();
+    assert_eq!(uuid_text.lines().count(), 3);
+    assert_eq!(
+        uuids.view,
+        Some(ResultView::Code(CodeView {
+            title: None,
+            source: uuid_text,
+        }))
+    );
+
+    let single = run(&UuidGenerate, ToolInput::new()).unwrap();
+    let single_text = single.text.clone().unwrap();
+    assert_eq!(single_text.len(), 36);
+    assert_eq!(
+        single.view,
+        Some(ResultView::Code(CodeView {
+            title: None,
+            source: single_text,
+        }))
+    );
+
+    let sha1_hash = "a9993e364706816aba3e25717850c26c9cd0d89d";
+    let sha1 = run(&Sha1Tool, ToolInput::new().with("text", "abc")).unwrap();
+    assert_eq!(sha1.text.as_deref(), Some(sha1_hash));
+    assert_eq!(
+        sha1.view,
+        Some(ResultView::KeyValues(KeyValuesView {
+            groups: vec![KeyValueGroup {
+                title: String::new(),
+                rows: vec![KeyValueRow::new("SHA-1", sha1_hash).mono()],
+            }],
+        }))
+    );
+
+    let sha256_hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let sha256 = run(&Sha256Tool, ToolInput::new().with("text", "abc")).unwrap();
+    assert_eq!(sha256.text.as_deref(), Some(sha256_hash));
+    assert_eq!(
+        sha256.view,
+        Some(ResultView::KeyValues(KeyValuesView {
+            groups: vec![KeyValueGroup {
+                title: String::new(),
+                rows: vec![KeyValueRow::new("SHA-256", sha256_hash).mono()],
+            }],
+        }))
+    );
+}
+
+#[test]
+fn vistas_qr_y_codigo_de_barras_usan_code() {
+    let qr = run(
+        &QrGenerate,
+        ToolInput::new().with("text", "https://dux.local"),
+    )
+    .unwrap();
+    let qr_svg = qr.text.clone().unwrap();
+    assert!(qr_svg.contains("<svg"));
+    assert_eq!(
+        qr.view,
+        Some(ResultView::Code(CodeView {
+            title: None,
+            source: qr_svg,
+        }))
+    );
+
+    let barcode = run(&BarcodeGenerate, ToolInput::new().with("text", "DUX-2026")).unwrap();
+    let barcode_svg = barcode.text.clone().unwrap();
+    assert!(barcode_svg.starts_with("<svg"));
+    assert_eq!(
+        barcode.view,
+        Some(ResultView::Code(CodeView {
+            title: None,
+            source: barcode_svg,
+        }))
+    );
+}
