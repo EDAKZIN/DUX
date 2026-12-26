@@ -1,7 +1,8 @@
 //! Panel de Rendimiento: barra superior mínima (Extendido/Compacto, HUD, Métricas), popover
-//! de configuración del HUD, rejilla de tarjetas agrupada por familias con umbrales de aviso,
-//! selectores de métricas, fila de captura de FPS al pie (Activando/Capturando/Desactivar) y
-//! ajustes de la superposición tipo Afterburner.
+//! de configuración del HUD, vista "Orden del HUD" con vista previa y listas ordenables,
+//! rejilla de tarjetas agrupada por familias con umbrales de aviso, selector de métricas
+//! visibles del panel, fila de captura de FPS al pie y ajustes de la superposición tipo
+//! Afterburner.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -15,6 +16,10 @@ use dux_ui::widgets;
 use dux_ui::{Result, Theme};
 
 use crate::history::History;
+use crate::overlay::{
+    OVERLAY_HEIGHT, OVERLAY_MAX_WIDTH, draw_overlay, layout_overlay_rows, overlay_fields,
+    overlay_size,
+};
 use crate::palette::metric_rgba;
 use crate::{
     METRIC_ORDER, Monitor, OverlayAnchor, PerformanceSettings, default_unit, display_value,
@@ -35,10 +40,23 @@ pub const OVERLAY_TOGGLE: &str = "performance.overlay";
 pub const METRIC_TOGGLE: &str = "performance.metric";
 /// Chips de posición de la superposición; `extra` es el índice en [`OVERLAY_ANCHORS`].
 pub const OVERLAY_ANCHOR: &str = "performance.overlay.anchor";
-/// Botón que despliega el selector de métricas de la superposición.
+/// Botón que abre la vista "Orden del HUD" desde el popover.
 pub const OVERLAY_METRICS_BUTTON: &str = "performance.overlay.metrics";
-/// Interruptor de una métrica en la superposición; `extra` es el índice en [`METRIC_ORDER`].
+/// Interruptor antiguo de una métrica en la superposición; `extra` es el índice en
+/// [`METRIC_ORDER`]. La vista de orden usa [`OVERLAY_ORDER_ROW`], [`OVERLAY_REMOVE`] y
+/// [`OVERLAY_ADD`]; se conserva por compatibilidad.
 pub const OVERLAY_METRIC: &str = "performance.overlay.metric";
+/// Fondo de la vista "Orden del HUD" (bloquea clics que no van a sus controles).
+pub const OVERLAY_ORDER_POPUP: &str = "performance.overlay.order";
+/// Botón de cierre de la vista "Orden del HUD".
+pub const OVERLAY_ORDER_CLOSE: &str = "performance.overlay.order_close";
+/// Fila de la lista de métricas activas; pulsar en ella inicia el arrastre para reordenar.
+/// `extra` es el índice en `overlay_visible`.
+pub const OVERLAY_ORDER_ROW: &str = "performance.overlay.row";
+/// Quita una métrica de la superposición; `extra` es el índice en `overlay_visible`.
+pub const OVERLAY_REMOVE: &str = "performance.overlay.remove";
+/// Añade una métrica al final del orden del HUD; `extra` es el índice en [`METRIC_ORDER`].
+pub const OVERLAY_ADD: &str = "performance.overlay.add";
 /// Chips de transparencia del fondo de la superposición; `extra` es el índice en
 /// [`OVERLAY_TRANSPARENCIES`].
 pub const OVERLAY_TRANSPARENCY: &str = "performance.overlay.transparency";
@@ -80,6 +98,41 @@ const POPOVER_ANCHOR_LABEL_W: f32 = 46.0;
 const POPOVER_TRANSPARENCY_LABEL_W: f32 = 78.0;
 /// Separación horizontal entre chips del popover.
 const POPOVER_CHIP_GAP: f32 = 4.0;
+
+// Geometría de la vista "Orden del HUD".
+const ORDER_PAD: f32 = 14.0;
+const ORDER_HEADER_H: f32 = 20.0;
+const ORDER_GAP: f32 = 8.0;
+/// Relleno interior de la tarjeta de vista previa.
+const ORDER_PREVIEW_PAD: f32 = 8.0;
+/// Separación entre la línea de información y las columnas.
+const ORDER_PREVIEW_GAP: f32 = 10.0;
+/// Alto de la línea de información ("N px · M fila(s)") bajo la vista previa.
+const ORDER_INFO_H: f32 = 14.0;
+/// Separación entre la tarjeta de vista previa y su línea de información.
+const ORDER_INFO_GAP: f32 = 3.0;
+const ORDER_COL_HEADER_H: f32 = 16.0;
+const ORDER_COL_HEADER_GAP: f32 = 4.0;
+const ORDER_COL_GAP: f32 = 12.0;
+const ORDER_ROW_H: f32 = 28.0;
+const ORDER_ROW_BG_H: f32 = 26.0;
+const ORDER_BTN: f32 = 20.0;
+const ORDER_ROW_RIGHT_PAD: f32 = 8.0;
+const ORDER_AVAIL_COLS: usize = 2;
+const ORDER_AVAIL_CHIP_H: f32 = 24.0;
+const ORDER_AVAIL_GAP: f32 = 4.0;
+const ORDER_SCROLLBAR_W: f32 = 3.0;
+/// Avance de la rueda por muesca (3 filas de la lista activa).
+const ORDER_SCROLL_STEP: f32 = 84.0;
+/// Movimiento mínimo (DIP) para distinguir un clic de un arrastre.
+const DRAG_THRESHOLD: f32 = 4.0;
+/// Franja superior/inferior de la lista que activa el auto-scroll al arrastrar.
+const DRAG_EDGE: f32 = 18.0;
+/// Avance del auto-scroll por cada evento de movimiento mientras el puntero está en el borde.
+const DRAG_SCROLL_STEP: f32 = 14.0;
+/// Fondo oscuro neutro de la vista previa del HUD (la píldora siempre es oscura).
+const PREVIEW_BG: Rgba = Rgba(20, 21, 25, 255);
+const PREVIEW_BORDER: Rgba = Rgba(255, 255, 255, 28);
 
 /// Recorte máximo (en caracteres) del error en el mensaje `performance.fps.failed`.
 pub const FPS_ERROR_MAX_CHARS: usize = 90;
@@ -320,6 +373,175 @@ fn is_popover_region(id: &str) -> bool {
     )
 }
 
+/// Regiones que pertenecen a la vista "Orden del HUD" (un clic fuera de ellas la cierra
+/// sin activar lo que haya debajo).
+fn is_order_region(id: &str) -> bool {
+    matches!(
+        id,
+        OVERLAY_ORDER_POPUP
+            | OVERLAY_ORDER_CLOSE
+            | OVERLAY_ORDER_ROW
+            | OVERLAY_REMOVE
+            | OVERLAY_ADD
+    )
+}
+
+/// Elemento de la vista "Orden del HUD" bajo el puntero (para el resaltado de hover).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrderHover {
+    /// Fila de la lista activa (`extra` = índice en `overlay_visible`).
+    Row(usize),
+    /// Botón × de una fila (`extra` = índice en `overlay_visible`).
+    Remove(usize),
+    /// Chip de métrica disponible (`extra` = índice en [`METRIC_ORDER`]).
+    Add(usize),
+    /// Botón de cierre de la vista.
+    Close,
+}
+
+/// Estado del arrastre de una fila de la lista activa. Mientras se arrastra no se tocan
+/// los ajustes: el orden provisional se calcula con [`drag_order`] y solo se confirma en
+/// [`PerformancePanel::mouse_up`].
+#[derive(Clone, Debug, PartialEq)]
+struct OrderDrag {
+    /// Índice de la métrica en `overlay_visible` al pulsar la fila.
+    from: usize,
+    /// Métrica arrastrada.
+    kind: MetricKind,
+    /// Índice provisional dentro de la lista (posición donde caería si se suelta ahora).
+    target: usize,
+    start_x: f32,
+    start_y: f32,
+    /// Último puntero en coordenadas locales del panel (para la fila fantasma).
+    x: f32,
+    y: f32,
+    /// Desplazamiento vertical dentro de la fila al pulsar.
+    grab_offset: f32,
+    /// `true` cuando el puntero ya superó [`DRAG_THRESHOLD`].
+    active: bool,
+}
+
+/// Orden provisional al mover la métrica del índice `from` al índice `target`.
+fn drag_order(order: &[MetricKind], from: usize, target: usize) -> Vec<MetricKind> {
+    let mut display = order.to_vec();
+    if from >= display.len() {
+        return display;
+    }
+    let kind = display.remove(from);
+    let target = target.min(display.len());
+    display.insert(target, kind);
+    display
+}
+
+/// Geometría de la tarjeta "Orden del HUD": vista previa arriba y dos columnas (activas
+/// ordenables con scroll a la izquierda, disponibles a la derecha). Lógica pura.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OrderPopupLayout {
+    rect: Rect,
+    preview: Rect,
+    info: Rect,
+    columns_header_y: f32,
+    left_x: f32,
+    left_w: f32,
+    right_x: f32,
+    right_w: f32,
+    separator_x: f32,
+    list_y: f32,
+    list_h: f32,
+}
+
+/// Escala y alto de la tarjeta de vista previa para un HUD de tamaño `hud_size` dentro de
+/// una tarjeta de ancho `card_w`: la escala nunca amplía por encima de 1 y el alto es
+/// `max(34, alto_hud * escala) + padding * 2`. Lógica pura.
+fn preview_fit(card_w: f32, hud_size: (f32, f32)) -> (f32, f32) {
+    let inner_w = (card_w - ORDER_PREVIEW_PAD * 2.0).max(1.0);
+    let scale = if hud_size.0.is_finite() && hud_size.0 > 0.0 {
+        (inner_w / hud_size.0).min(1.0)
+    } else {
+        1.0
+    };
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let hud_h = if hud_size.1.is_finite() {
+        hud_size.1.max(OVERLAY_HEIGHT)
+    } else {
+        OVERLAY_HEIGHT
+    };
+    let card_h = (hud_h * scale).max(OVERLAY_HEIGHT) + ORDER_PREVIEW_PAD * 2.0;
+    (scale, card_h)
+}
+
+fn order_popup_layout(
+    embedded: bool,
+    margin: f32,
+    inner_w: f32,
+    preferred_y: f32,
+    height: f32,
+    preview_h: f32,
+) -> OrderPopupLayout {
+    let panel_w = inner_w.min(if embedded { 600.0 } else { 640.0 });
+    let desired_h: f32 = if embedded { 244.0 } else { 276.0 };
+    let max_h = (height - preferred_y - 6.0).max(0.0);
+    let panel_h = desired_h.min(max_h);
+    let panel_x = margin + (inner_w - panel_w) / 2.0;
+    let rect = Rect::new(panel_x, preferred_y, panel_w, panel_h);
+    let inner_x = rect.x + ORDER_PAD;
+    let inner_w_card = (rect.w - ORDER_PAD * 2.0).max(0.0);
+    // Reserva al menos dos filas visibles de la lista activa; si la vista previa crece más
+    // de lo que cabe, se acota su tarjeta y el dibujo se escala además para caber entero.
+    let reserved_below = ORDER_INFO_GAP
+        + ORDER_INFO_H
+        + ORDER_PREVIEW_GAP
+        + ORDER_COL_HEADER_H
+        + ORDER_COL_HEADER_GAP
+        + ORDER_ROW_H * 2.0;
+    let min_preview_h = OVERLAY_HEIGHT + ORDER_PREVIEW_PAD * 2.0;
+    let max_preview_h = (panel_h - ORDER_PAD * 2.0 - ORDER_HEADER_H - ORDER_GAP - reserved_below)
+        .max(min_preview_h);
+    let preview_h = if preview_h.is_finite() {
+        preview_h.clamp(min_preview_h, max_preview_h)
+    } else {
+        min_preview_h
+    };
+    let preview = Rect::new(
+        inner_x,
+        rect.y + ORDER_PAD + ORDER_HEADER_H + ORDER_GAP,
+        inner_w_card,
+        preview_h,
+    );
+    let info = Rect::new(
+        inner_x,
+        preview.y + preview.h + ORDER_INFO_GAP,
+        inner_w_card,
+        ORDER_INFO_H,
+    );
+    let columns_header_y = info.y + info.h + ORDER_PREVIEW_GAP;
+    let list_y = columns_header_y + ORDER_COL_HEADER_H + ORDER_COL_HEADER_GAP;
+    let list_h = (rect.y + rect.h - ORDER_PAD - list_y).max(0.0);
+    let usable = (inner_w_card - ORDER_COL_GAP).max(0.0);
+    let left_w = (usable * 0.52).floor();
+    let right_w = (usable - left_w).max(0.0);
+    let left_x = inner_x;
+    let right_x = left_x + left_w + ORDER_COL_GAP;
+    let separator_x = left_x + left_w + ORDER_COL_GAP / 2.0;
+    OrderPopupLayout {
+        rect,
+        preview,
+        info,
+        columns_header_y,
+        left_x,
+        left_w,
+        right_x,
+        right_w,
+        separator_x,
+        list_y,
+        list_h,
+    }
+}
+
 /// Regiones de la última vista dibujada; la última registrada tiene prioridad.
 #[derive(Default)]
 struct Hits {
@@ -499,6 +721,27 @@ pub fn metrics_with_data(samples: &[MetricSample]) -> Vec<MetricKind> {
                 .any(|sample| sample.kind == *kind && sample.value.is_some_and(f32::is_finite))
         })
         .collect()
+}
+
+/// Métricas con dato de la última muestra que aún no están en la superposición, en orden
+/// canónico. Son las que la vista de orden ofrece para añadir al final del HUD.
+fn overlay_addable_metrics(
+    settings: &PerformanceSettings,
+    samples: &[MetricSample],
+) -> Vec<MetricKind> {
+    metrics_with_data(samples)
+        .into_iter()
+        .filter(|kind| !settings.is_overlay_visible(*kind))
+        .collect()
+}
+
+/// Altura del contenido de una lista de filas con scroll (sin el hueco final).
+fn order_content_h(rows: usize, row_h: f32, gap: f32) -> f32 {
+    if rows == 0 {
+        0.0
+    } else {
+        rows as f32 * row_h + (rows - 1) as f32 * gap
+    }
 }
 
 /// Geometría del selector flotante de métricas.
@@ -892,6 +1135,7 @@ pub struct PerformancePanel {
     samples: Vec<MetricSample>,
     history: History,
     show_metrics: bool,
+    /// Vista "Orden del HUD" abierta (sustituye al antiguo selector de métricas del HUD).
     show_overlay_metrics: bool,
     show_hud_popover: bool,
     notice: Option<String>,
@@ -900,6 +1144,20 @@ pub struct PerformancePanel {
     scroll: f32,
     grid_view_h: f32,
     grid_content_h: f32,
+    /// Desplazamiento de la lista de métricas activas y de la de disponibles.
+    order_scroll: f32,
+    order_avail_scroll: f32,
+    /// Alto visible de cada lista en el último dibujo (para acotar la rueda).
+    order_active_view_h: f32,
+    order_avail_view_h: f32,
+    /// Última área dibujada del panel (para detectar solturas fuera de la ventana).
+    view_size: (f32, f32),
+    /// Rectángulo de la lista activa en el último dibujo (coordenadas locales del panel).
+    order_list_rect: Rect,
+    /// Elemento de la vista de orden bajo el puntero.
+    order_hover: Option<OrderHover>,
+    /// Arrastre en curso (o pendiente de superar el umbral) en la lista activa.
+    drag: Option<OrderDrag>,
     hits: Hits,
 }
 
@@ -920,6 +1178,14 @@ impl PerformancePanel {
             scroll: 0.0,
             grid_view_h: 0.0,
             grid_content_h: 0.0,
+            order_scroll: 0.0,
+            order_avail_scroll: 0.0,
+            order_active_view_h: 0.0,
+            order_avail_view_h: 0.0,
+            view_size: (0.0, 0.0),
+            order_list_rect: Rect::default(),
+            order_hover: None,
+            drag: None,
             hits: Hits::default(),
         };
         panel.advance(now_ms());
@@ -967,7 +1233,7 @@ impl PerformancePanel {
         self.show_metrics
     }
 
-    /// Verdadero si el selector de métricas de la superposición está desplegado.
+    /// Verdadero si la vista "Orden del HUD" está abierta.
     pub fn show_overlay_metrics(&self) -> bool {
         self.show_overlay_metrics
     }
@@ -977,7 +1243,7 @@ impl PerformancePanel {
         self.show_hud_popover
     }
 
-    /// Métricas activas en la superposición, en orden canónico.
+    /// Métricas activas en la superposición en el orden elegido para el HUD.
     pub fn overlay_visible(&self) -> &[MetricKind] {
         &self.monitor.settings().overlay_visible
     }
@@ -1062,6 +1328,8 @@ impl PerformancePanel {
         settings.set_overlay(overlay);
         if !overlay {
             self.show_overlay_metrics = false;
+            self.cancel_drag();
+            self.order_hover = None;
         }
         self.apply_settings(settings);
     }
@@ -1083,11 +1351,191 @@ impl PerformancePanel {
         self.apply_settings(settings);
     }
 
-    /// Reemplaza las métricas de la superposición, persiste y vuelve a muestrear.
+    /// Reemplaza las métricas de la superposición conservando el orden recibido, persiste
+    /// y vuelve a muestrear.
     pub fn set_overlay_visible(&mut self, kinds: Vec<MetricKind>) {
         let mut settings = self.monitor.settings().clone();
         settings.set_overlay_visible(kinds);
         self.apply_settings(settings);
+    }
+
+    /// Mueve una métrica de la superposición `delta` posiciones (negativo arriba, positivo
+    /// abajo), persiste si cambió y devuelve si se movió.
+    pub fn move_overlay_metric(&mut self, kind: MetricKind, delta: i32) -> bool {
+        let mut settings = self.monitor.settings().clone();
+        if !settings.move_overlay_metric(kind, delta) {
+            return false;
+        }
+        self.apply_settings(settings);
+        true
+    }
+
+    fn open_overlay_order(&mut self) {
+        self.show_overlay_metrics = true;
+        self.show_hud_popover = false;
+        self.show_metrics = false;
+        self.order_scroll = 0.0;
+        self.order_avail_scroll = 0.0;
+        self.order_hover = None;
+        self.drag = None;
+    }
+
+    /// Verdadero mientras haya un arrastre de fila pendiente o activo en la vista de orden.
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// Cancela el arrastre en curso sin modificar ajustes ni orden. Devuelve `true` si había
+    /// algo que cancelar (y por tanto hay que repintar).
+    pub fn cancel_drag(&mut self) -> bool {
+        let changed = self.drag.take().is_some();
+        if changed {
+            self.order_hover = None;
+        }
+        changed
+    }
+
+    /// Orden provisional de la lista activa: el real si no hay arrastre activo; con un
+    /// arrastre, la métrica arrastrada en su índice provisional (sin tocar los ajustes).
+    fn display_overlay_order(&self) -> Vec<MetricKind> {
+        let base = &self.monitor.settings().overlay_visible;
+        match &self.drag {
+            Some(drag) if drag.active => drag_order(base, drag.from, drag.target),
+            _ => base.clone(),
+        }
+    }
+
+    /// Elemento de la vista de orden bajo el puntero según las regiones del último dibujo.
+    fn hover_at(&self, x: f32, y: f32) -> Option<OrderHover> {
+        let hit = self.hits.hit(x, y)?;
+        match hit.id {
+            OVERLAY_ORDER_ROW => Some(OrderHover::Row(hit.extra as usize)),
+            OVERLAY_REMOVE => Some(OrderHover::Remove(hit.extra as usize)),
+            OVERLAY_ADD => Some(OrderHover::Add(hit.extra as usize)),
+            OVERLAY_ORDER_CLOSE => Some(OrderHover::Close),
+            _ => None,
+        }
+    }
+
+    fn set_order_hover(&mut self, hover: Option<OrderHover>) -> bool {
+        if self.order_hover != hover {
+            self.order_hover = hover;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Índice destino para la coordenada `y` del puntero durante un arrastre. Auto-desplaza
+    /// la lista si el puntero está cerca de los bordes o fuera de ella; fuera de la lista el
+    /// destino se fija en la primera o última fila visible según la dirección.
+    fn drag_target_at(&mut self, y: f32) -> usize {
+        let list = self.order_list_rect;
+        let len = self.monitor.settings().overlay_visible.len();
+        if len == 0 || list.h <= 0.0 {
+            return 0;
+        }
+        let content = order_content_h(len, ORDER_ROW_H, 0.0);
+        let max_scroll = (content - list.h).max(0.0);
+        let mut scroll = if self.order_scroll.is_finite() {
+            self.order_scroll.clamp(0.0, max_scroll)
+        } else {
+            0.0
+        };
+        if y < list.y + DRAG_EDGE && scroll > 0.0 {
+            scroll = (scroll - DRAG_SCROLL_STEP).max(0.0);
+        } else if y > list.y + list.h - DRAG_EDGE && scroll < max_scroll {
+            scroll = (scroll + DRAG_SCROLL_STEP).min(max_scroll);
+        }
+        self.order_scroll = scroll;
+        let first_visible = ((scroll / ORDER_ROW_H).floor() as usize).min(len - 1);
+        let last_visible = (((scroll + list.h - 0.01) / ORDER_ROW_H).floor() as usize).min(len - 1);
+        if y < list.y {
+            return first_visible;
+        }
+        if y >= list.y + list.h {
+            return last_visible;
+        }
+        let local = scroll + (y - list.y);
+        ((local / ORDER_ROW_H).floor() as usize).min(len - 1)
+    }
+
+    /// Movimiento del puntero en coordenadas locales del panel (las mismas que `click`).
+    /// Actualiza el hover de filas/botones de la vista "Orden del HUD" y, si hay un arrastre,
+    /// la posición de la fila fantasma, el índice destino y el auto-scroll. Devuelve `true`
+    /// si hay que repintar el panel (`draw_embedded`).
+    pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
+        if !self.show_overlay_metrics {
+            return false;
+        }
+        if let Some(drag) = self.drag.as_ref() {
+            if !drag.active {
+                let dx = x - drag.start_x;
+                let dy = y - drag.start_y;
+                if dx * dx + dy * dy < DRAG_THRESHOLD * DRAG_THRESHOLD {
+                    let hover = self.hover_at(x, y);
+                    if let Some(drag) = self.drag.as_mut() {
+                        drag.x = x;
+                        drag.y = y;
+                    }
+                    // Bajo el umbral no hay fantasma ni cambio visual salvo el hover.
+                    return self.set_order_hover(hover);
+                }
+            }
+        } else {
+            let hover = self.hover_at(x, y);
+            return self.set_order_hover(hover);
+        }
+        let before = self.drag.as_ref().map(|drag| (drag.x, drag.y, drag.target));
+        let before_scroll = self.order_scroll;
+        let target = self.drag_target_at(y);
+        self.order_hover = None;
+        let Some(drag) = self.drag.as_mut() else {
+            return false;
+        };
+        drag.x = x;
+        drag.y = y;
+        drag.active = true;
+        drag.target = target;
+        let Some((old_x, old_y, old_target)) = before else {
+            return true;
+        };
+        target != old_target || self.order_scroll != before_scroll || x != old_x || y != old_y
+    }
+
+    /// Suelta el botón sobre la vista "Orden del HUD": si había un arrastre activo dentro
+    /// del panel confirma el orden provisional y guarda `performance.json`; si no se superó
+    /// el umbral, no cambió el destino o se suelta fuera del panel, cancela sin cambios.
+    /// Devuelve `true` si hay que repintar.
+    pub fn mouse_up(&mut self, x: f32, y: f32) -> bool {
+        let Some(drag) = self.drag.take() else {
+            return false;
+        };
+        self.order_hover = None;
+        if !drag.active {
+            return true;
+        }
+        let (w, h) = self.view_size;
+        let inside_panel = if w > 0.0 && h > 0.0 {
+            (0.0..w).contains(&x) && (0.0..h).contains(&y)
+        } else {
+            x >= 0.0 && y >= 0.0
+        };
+        if !inside_panel {
+            return true;
+        }
+        let base = self.monitor.settings().overlay_visible.clone();
+        if drag.from >= base.len() || drag.target == drag.from {
+            return true;
+        }
+        let new_order = drag_order(&base, drag.from, drag.target);
+        if new_order == base {
+            return true;
+        }
+        let mut settings = self.monitor.settings().clone();
+        settings.set_overlay_visible(new_order);
+        self.apply_settings(settings);
+        true
     }
 
     /// Fija la opacidad interna del fondo de la superposición (acotada a 0..=100 %), persiste
@@ -1131,12 +1579,85 @@ impl PerformancePanel {
     }
 
     /// Aplica un clic en coordenadas del panel usando las regiones de la última vista dibujada.
-    /// Con el popover del HUD abierto, un clic fuera de él solo lo cierra (no activa lo de
-    /// debajo); el botón HUD sí lo alterna.
+    /// Con la vista "Orden del HUD" abierta, solo responden sus controles: pulsar una fila
+    /// de la lista activa inicia un arrastre (no cambia el orden todavía); un clic fuera de
+    /// la tarjeta la cierra sin activar lo de debajo. Con el popover del HUD abierto, un
+    /// clic fuera de él solo lo cierra; el botón HUD sí lo alterna.
     pub fn click(&mut self, x: f32, y: f32) -> Option<PanelAction> {
-        let Some(hit) = self.hits.hit(x, y) else {
+        let hit = self.hits.hit(x, y);
+        if self.show_overlay_metrics {
+            let Some(hit) = hit.filter(|hit| is_order_region(hit.id)) else {
+                if self.drag.take().is_some() {
+                    // Durante un arrastre, un clic fuera de la tarjeta solo lo cancela.
+                    self.order_hover = None;
+                } else {
+                    self.show_overlay_metrics = false;
+                }
+                return None;
+            };
+            if self.drag.as_ref().is_some_and(|drag| drag.active) {
+                // Mientras se arrastra, el siguiente botón es el de soltar (`mouse_up`).
+                return None;
+            }
+            // Un clic nuevo sin soltar el anterior descarta el arrastre pendiente (aún sin
+            // superar el umbral); así un clic normal seguido de ×/+/cerrar no se bloquea.
+            self.drag = None;
+            match hit.id {
+                OVERLAY_ORDER_CLOSE => {
+                    self.show_overlay_metrics = false;
+                    self.order_hover = None;
+                }
+                OVERLAY_REMOVE => {
+                    if let Some(kind) = self
+                        .monitor
+                        .settings()
+                        .overlay_visible
+                        .get(hit.extra as usize)
+                        .copied()
+                    {
+                        self.toggle_overlay_metric(kind);
+                        self.order_hover = None;
+                    }
+                }
+                OVERLAY_ADD => {
+                    if let Some(kind) = METRIC_ORDER.get(hit.extra as usize).copied()
+                        && !self.monitor.settings().is_overlay_visible(kind)
+                    {
+                        self.toggle_overlay_metric(kind);
+                        self.order_hover = None;
+                    }
+                }
+                OVERLAY_ORDER_ROW => {
+                    let index = hit.extra as usize;
+                    if let Some(&kind) = self.monitor.settings().overlay_visible.get(index) {
+                        let list = self.order_list_rect;
+                        let row_y = list.y - self.order_scroll + index as f32 * ORDER_ROW_H;
+                        let grab_offset = if list.h > 0.0 {
+                            (y - row_y).clamp(0.0, ORDER_ROW_H - 1.0)
+                        } else {
+                            ORDER_ROW_H / 2.0
+                        };
+                        self.drag = Some(OrderDrag {
+                            from: index,
+                            kind,
+                            target: index,
+                            start_x: x,
+                            start_y: y,
+                            x,
+                            y,
+                            grab_offset,
+                            active: false,
+                        });
+                        self.order_hover = None;
+                    }
+                }
+                // Fondo de la vista o cualquier región interior sin acción.
+                _ => {}
+            }
+            return None;
+        }
+        let Some(hit) = hit else {
             self.show_metrics = false;
-            self.show_overlay_metrics = false;
             self.show_hud_popover = false;
             return None;
         };
@@ -1147,31 +1668,25 @@ impl PerformancePanel {
         match hit.id {
             VIEW_EXTENDED => {
                 self.show_metrics = false;
-                self.show_overlay_metrics = false;
                 self.show_hud_popover = false;
                 self.set_compact(false);
             }
             VIEW_COMPACT => {
                 self.show_metrics = false;
-                self.show_overlay_metrics = false;
                 self.show_hud_popover = false;
                 self.set_compact(true);
             }
             HUD_BUTTON => {
                 self.show_hud_popover = !self.show_hud_popover;
                 self.show_metrics = false;
-                self.show_overlay_metrics = false;
             }
             METRICS_BUTTON => {
                 self.show_metrics = !self.show_metrics;
-                self.show_overlay_metrics = false;
                 self.show_hud_popover = false;
             }
             OVERLAY_METRICS_BUTTON => {
-                // Desde el popover del HUD: lo cierra y abre el selector de métricas del HUD.
-                self.show_overlay_metrics = !self.show_overlay_metrics;
-                self.show_hud_popover = false;
-                self.show_metrics = false;
+                // Desde el popover del HUD: lo cierra y abre la vista "Orden del HUD".
+                self.open_overlay_order();
             }
             OVERLAY_ANCHOR => {
                 if let Some(anchor) = OVERLAY_ANCHORS.get(hit.extra as usize) {
@@ -1203,18 +1718,21 @@ impl PerformancePanel {
             HUD_POPOVER => {}
             _ => {
                 self.show_metrics = false;
-                self.show_overlay_metrics = false;
                 self.show_hud_popover = false;
             }
         }
         None
     }
 
-    /// Escape cierra primero el selector o el popover abierto (y consume la tecla).
+    /// Escape cancela primero un arrastre en curso (sin cerrar la vista); si no hay arrastre,
+    /// cierra la vista de orden, el selector o el popover abierto (y consume la tecla).
     pub fn key(&mut self, vk: u32, _ctrl: bool, _shift: bool) -> bool {
         const VK_ESCAPE: u32 = 0x1B;
         if vk != VK_ESCAPE {
             return false;
+        }
+        if self.cancel_drag() {
+            return true;
         }
         let any_open = self.show_metrics || self.show_overlay_metrics || self.show_hud_popover;
         if any_open {
@@ -1230,9 +1748,39 @@ impl PerformancePanel {
         false
     }
 
-    /// Desplaza la rejilla de tarjetas (si un selector está abierto, no hace nada).
+    /// Rueda dentro de la vista "Orden del HUD": desplaza la lista de activas y, cuando llega
+    /// a un extremo, el resto del desplazamiento pasa a la lista de disponibles.
+    fn scroll_overlay_order(&mut self, delta: i32) -> bool {
+        let step = delta as f32 / 120.0 * ORDER_SCROLL_STEP;
+        if !step.is_finite() || step == 0.0 {
+            return false;
+        }
+        let desired = -step;
+        let active_rows = self.monitor.settings().overlay_visible.len();
+        let active_content = order_content_h(active_rows, ORDER_ROW_H, 0.0);
+        let active_max = (active_content - self.order_active_view_h).max(0.0);
+        let next_active = (self.order_scroll + desired).clamp(0.0, active_max);
+        let remainder = desired - (next_active - self.order_scroll);
+
+        let available = overlay_addable_metrics(self.monitor.settings(), &self.samples);
+        let avail_rows = available.len().div_ceil(ORDER_AVAIL_COLS);
+        let avail_content = order_content_h(avail_rows, ORDER_AVAIL_CHIP_H, ORDER_AVAIL_GAP);
+        let avail_max = (avail_content - self.order_avail_view_h).max(0.0);
+        let next_avail = (self.order_avail_scroll + remainder).clamp(0.0, avail_max);
+        let changed = next_active != self.order_scroll || next_avail != self.order_avail_scroll;
+        self.order_scroll = next_active;
+        self.order_avail_scroll = next_avail;
+        changed
+    }
+
+    /// Desplaza la rejilla de tarjetas o, con la vista "Orden del HUD" abierta, sus listas
+    /// (primero la de activas y, al llegar al extremo, la de disponibles). Con el selector
+    /// de métricas del panel abierto no hace nada.
     pub fn wheel(&mut self, delta: i32) -> bool {
-        if self.show_metrics || self.show_overlay_metrics {
+        if self.show_overlay_metrics {
+            return self.scroll_overlay_order(delta);
+        }
+        if self.show_metrics {
             return false;
         }
         let max = (self.grid_content_h - self.grid_view_h).max(0.0);
@@ -1287,23 +1835,31 @@ impl PerformancePanel {
     ///   canónico dentro de cada bloque; en vista extendida cada bloque con métricas lleva un
     ///   rótulo de 10 DIP. La rejilla empieza justo bajo la barra y hace scroll con rueda.
     /// - Popover del HUD (`HUD_POPOVER`) anclado bajo el botón HUD y alineado a la derecha;
-    ///   lo pinta [`Self::draw_hud_popover`] después de la rejilla.
+    ///   lo pinta [`Self::draw_hud_popover`] después de la rejilla. Su botón "Métricas de la
+    ///   superposición" abre la vista "Orden del HUD".
+    /// - Vista "Orden del HUD" (`OVERLAY_ORDER_POPUP`, tarjeta flotante de hasta 600×244 DIP
+    ///   en embebido): vista previa en vivo de la píldora, lista de métricas activas que se
+    ///   reordena arrastrando filas (× para quitar) con scroll y métricas disponibles para
+    ///   añadir (+) con scroll.
     /// - Fila de estado de la captura de FPS al pie, encima de la nota de métricas sin dato:
     ///   solo se muestra al iniciar, capturar o fallar; la app la actualiza con
     ///   [`Self::set_fps_ui_state`] y decide la captura según la superposición.
-    /// - Selectores de métricas (panel o HUD) de 4 columnas × hasta 6 filas, encima de todo.
+    /// - Selector de métricas visibles del panel de 4 columnas × hasta 6 filas, encima de todo.
     ///
     /// Regiones: `VIEW_EXTENDED`, `VIEW_COMPACT`, `HUD_BUTTON`, `METRICS_BUTTON`,
     /// `HUD_POPOVER`, `OVERLAY_TOGGLE`, `OVERLAY_ANCHOR`, `OVERLAY_TRANSPARENCY`,
-    /// `OVERLAY_LABELS_WHITE`, `OVERLAY_METRICS_BUTTON`, `METRIC_TOGGLE` y `OVERLAY_METRIC`
-    /// (estas dos con extra = índice en [`METRIC_ORDER`]).
+    /// `OVERLAY_LABELS_WHITE`, `OVERLAY_METRICS_BUTTON`, `METRIC_TOGGLE` (extra = índice en
+    /// [`METRIC_ORDER`]), `OVERLAY_ORDER_POPUP`, `OVERLAY_ORDER_CLOSE`, `OVERLAY_ORDER_ROW`,
+    /// `OVERLAY_REMOVE` (extra = índice en `overlay_visible`) y `OVERLAY_ADD` (extra =
+    /// índice en [`METRIC_ORDER`]). El arrastre se gestiona con `click` (inicio),
+    /// `mouse_move` (destino provisional) y `mouse_up` (confirmar o cancelar).
     ///
-    /// Selectores de métricas: celdas de 24 DIP en embebido → 34 + 144 + 6 = 184 DIP de alto
-    /// como máximo con 6 filas (4 columnas × 6 = 24 celdas; caben las 22 actuales y hasta
-    /// 24), ancho máximo 600 DIP embebido / 640 DIP en ventana. Solo listan métricas con dato. El shell entrega el área en 628×324 y, tras las sub-pestañas
-    /// (30 DIP), el panel recibe 628×294; el selector empieza en y≈42 y termina en y≈226 como
-    /// mucho (6 filas), así que cabe sin scroll. Si aun así no cupiera abajo, se empuja hacia
-    /// arriba.
+    /// Selector de métricas visibles: celdas de 24 DIP en embebido → 34 + 144 + 6 = 184 DIP de
+    /// alto como máximo con 6 filas (4 columnas × 6 = 24 celdas; caben las 22 actuales y hasta
+    /// 24), ancho máximo 600 DIP embebido / 640 DIP en ventana. Solo lista métricas con dato.
+    /// El shell entrega el área en 628×324 y, tras las sub-pestañas (30 DIP), el panel recibe
+    /// 628×294; el selector empieza en y≈42 y termina en y≈226 como mucho (6 filas), así que
+    /// cabe sin scroll. Si aun así no cupiera abajo, se empuja hacia arriba.
     pub fn draw_embedded(
         &mut self,
         painter: &mut Painter<'_>,
@@ -1321,6 +1877,7 @@ impl PerformancePanel {
         embedded: bool,
     ) -> Result<()> {
         let (width, height) = size;
+        self.view_size = size;
         self.hits.clear();
 
         if !embedded {
@@ -1663,23 +2220,29 @@ impl PerformancePanel {
             )?;
         }
 
-        // Popover de configuración del HUD (encima de la rejilla; los selectores van después).
+        // Popover de configuración del HUD (encima de la rejilla).
         if self.show_hud_popover {
             self.draw_hud_popover(painter, theme, margin, inner_w, bar_y + bar_h, embedded)?;
         }
 
-        // Selector flotante de métricas (visibles del panel o de la superposición), encima
-        // de la rejilla y del popover. Solo lista las métricas con dato de la última muestra.
-        if self.show_metrics || self.show_overlay_metrics {
-            let metrics_mode = self.show_metrics;
-            let title = if metrics_mode {
-                tr("performance.metrics_title", "Métricas visibles")
-            } else {
-                tr(
-                    "performance.overlay.metrics",
-                    "Métricas de la superposición",
-                )
-            };
+        // Vista "Orden del HUD" (vista previa + listas), encima de la rejilla y del popover.
+        if self.show_overlay_metrics {
+            let preferred_y = bar_y + bar_h + 6.0;
+            self.draw_overlay_order(
+                painter,
+                theme,
+                margin,
+                inner_w,
+                preferred_y,
+                height,
+                embedded,
+            )?;
+        }
+
+        // Selector flotante de métricas visibles del panel, encima de la rejilla.
+        // Solo lista las métricas con dato de la última muestra.
+        if self.show_metrics {
+            let title = tr("performance.metrics_title", "Métricas visibles");
             // 4 columnas × hasta 6 filas (24 celdas: 22 actuales y hasta 24 previstas; celda
             // de 24 DIP en embebido -> máximo 34 + 144 + 6 = 184 DIP de alto). La geometría
             // se acota al alto visible.
@@ -1743,11 +2306,6 @@ impl PerformancePanel {
                     TextStyle::new(11.5, 400, theme.muted, Align::Left),
                 )?;
             } else {
-                let region = if metrics_mode {
-                    METRIC_TOGGLE
-                } else {
-                    OVERLAY_METRIC
-                };
                 let cell_w = (rect.w - 20.0) / cols as f32;
                 for (slot, kind) in available.iter().enumerate() {
                     let row = slot / cols;
@@ -1758,11 +2316,7 @@ impl PerformancePanel {
                         cell_w,
                         cell_h,
                     );
-                    let on = if metrics_mode {
-                        self.monitor.settings().is_visible(*kind)
-                    } else {
-                        self.monitor.settings().is_overlay_visible(*kind)
-                    };
+                    let on = self.monitor.settings().is_visible(*kind);
                     let sw_cell_w = if embedded { 34.0 } else { 40.0 };
                     let label_w = (cell.w - sw_cell_w - 16.0).max(0.0);
                     let label_font = if embedded { 11.0 } else { 12.5 };
@@ -1780,16 +2334,537 @@ impl PerformancePanel {
                         sw_cell_w,
                         sw_h,
                     );
-                    widgets::switch(painter, theme, region, switch_rect, on)?;
+                    widgets::switch(painter, theme, METRIC_TOGGLE, switch_rect, on)?;
                     let index = METRIC_ORDER
                         .iter()
                         .position(|item| item == kind)
                         .unwrap_or(0) as u64;
-                    self.hits.add_painted(painter, region, cell, index);
+                    self.hits.add_painted(painter, METRIC_TOGGLE, cell, index);
                 }
             }
         }
         Ok(())
+    }
+
+    /// Intersección de dos rectángulos; `None` si no se solapan.
+    fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+        let x0 = a.x.max(b.x);
+        let y0 = a.y.max(b.y);
+        let x1 = (a.x + a.w).min(b.x + b.w);
+        let y1 = (a.y + a.h).min(b.y + b.h);
+        if x1 <= x0 || y1 <= y0 {
+            None
+        } else {
+            Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+        }
+    }
+
+    /// Vista "Orden del HUD": tarjeta flotante con vista previa en vivo de la píldora,
+    /// lista de métricas activas que se reordena arrastrando filas (× para quitar) y
+    /// disponibles para añadir (+) con clic.
+    /// Regiones: `OVERLAY_ORDER_POPUP`, `OVERLAY_ORDER_CLOSE`, `OVERLAY_ORDER_ROW`,
+    /// `OVERLAY_REMOVE` (extra = índice en `overlay_visible`) y `OVERLAY_ADD` (extra =
+    /// índice en [`METRIC_ORDER`]).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_overlay_order(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        margin: f32,
+        inner_w: f32,
+        preferred_y: f32,
+        height: f32,
+        embedded: bool,
+    ) -> Result<()> {
+        // Orden que se pinta (provisional si hay un arrastre activo) y estado del arrastre.
+        let display_order = self.display_overlay_order();
+        let drag_active = self.drag.as_ref().filter(|drag| drag.active).cloned();
+        // Tamaño del HUD con el orden que se ve (incluido el provisional) para dimensionar
+        // la vista previa y su línea de información.
+        let mut preview_settings = self.monitor.settings().clone();
+        preview_settings.overlay_visible = display_order.clone();
+        let hud_size = overlay_size(&self.samples, &preview_settings);
+        let preview_fields = overlay_fields(&self.samples, &preview_settings);
+        let hud_rows = layout_overlay_rows(&preview_fields, OVERLAY_MAX_WIDTH)
+            .len()
+            .max(1);
+        let panel_w = inner_w.min(if embedded { 600.0 } else { 640.0 });
+        let card_inner_w = (panel_w - ORDER_PAD * 2.0).max(0.0);
+        let (_, preview_card_h) = preview_fit(card_inner_w, hud_size);
+        let layout = order_popup_layout(
+            embedded,
+            margin,
+            inner_w,
+            preferred_y,
+            height,
+            preview_card_h,
+        );
+        let rect = layout.rect;
+        if rect.h < 160.0 || rect.w < 260.0 {
+            return Ok(());
+        }
+        let radius = 14.0;
+        painter.rounded_rect(
+            Rect::new(rect.x + 1.0, rect.y + 3.0, (rect.w - 2.0).max(0.0), rect.h),
+            radius,
+            Rgba(0, 0, 0, 60),
+        )?;
+        painter.rounded_rect(rect, radius, theme.card)?;
+        painter.round_rect_stroke(rect, radius, 1.0, theme.border)?;
+        self.hits.add_painted(painter, OVERLAY_ORDER_POPUP, rect, 0);
+
+        // Cabecera: título, pista de arrastre y botón de cierre.
+        let header = Rect::new(
+            rect.x + ORDER_PAD,
+            rect.y + ORDER_PAD,
+            (rect.w - ORDER_PAD * 2.0).max(0.0),
+            ORDER_HEADER_H,
+        );
+        let close = Rect::new(header.x + header.w - 22.0, header.y - 1.0, 22.0, 22.0);
+        let title_w = (header.w - 30.0).max(0.0);
+        let title = ellipsize(
+            painter,
+            &tr("performance.overlay.order_title", "Orden del HUD"),
+            13.5,
+            700,
+            title_w,
+        );
+        painter.text(
+            &title,
+            Rect::new(header.x, header.y, title_w, header.h),
+            TextStyle::new(13.5, 700, theme.text, Align::Left),
+        )?;
+        let title_used = painter.measure_text(&title, 13.5, 700);
+        let hint_x = header.x + title_used + 12.0;
+        let hint_w = (close.x - 8.0 - hint_x).max(0.0);
+        if hint_w > 24.0 {
+            let hint = ellipsize(
+                painter,
+                &tr("performance.overlay.drag_hint", "Arrastra para ordenar"),
+                10.5,
+                500,
+                hint_w,
+            );
+            painter.text(
+                &hint,
+                Rect::new(hint_x, header.y, hint_w, header.h),
+                TextStyle::new(10.5, 500, theme.muted, Align::Left),
+            )?;
+        }
+        let close_hover = self.order_hover == Some(OrderHover::Close);
+        self.draw_order_button(painter, theme, close, "×", true, close_hover, embedded)?;
+        self.hits
+            .add_painted(painter, OVERLAY_ORDER_CLOSE, close, 0);
+
+        // Vista previa: el HUD entero escalado para que quepa a lo ancho de la tarjeta (nunca
+        // se amplía) y centrado; con un arrastre activo usa el orden provisional.
+        let preview = layout.preview;
+        if preview.h > 0.0 {
+            painter.rounded_rect(preview, 12.0, PREVIEW_BG)?;
+            painter.round_rect_stroke(preview, 12.0, 1.0, PREVIEW_BORDER)?;
+            let inner_w = (preview.w - ORDER_PREVIEW_PAD * 2.0).max(1.0);
+            let inner_h = (preview.h - ORDER_PREVIEW_PAD * 2.0).max(1.0);
+            let mut scale = if hud_size.0.is_finite() && hud_size.0 > 0.0 {
+                (inner_w / hud_size.0).min(1.0)
+            } else {
+                1.0
+            };
+            if hud_size.1.is_finite() && hud_size.1 > 0.0 {
+                scale = scale.min(inner_h / hud_size.1);
+            }
+            let scale = if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            };
+            let scaled_w = (hud_size.0 * scale).max(0.0);
+            let scaled_h = (hud_size.1 * scale).max(0.0);
+            let dx = preview.x + ORDER_PREVIEW_PAD + ((inner_w - scaled_w) / 2.0).max(0.0);
+            let dy = preview.y + ORDER_PREVIEW_PAD + ((inner_h - scaled_h) / 2.0).max(0.0);
+            let clip = Rect::new(
+                preview.x + 1.0,
+                preview.y + 1.0,
+                (preview.w - 2.0).max(0.0),
+                (preview.h - 2.0).max(0.0),
+            );
+            painter.push_clip(clip);
+            let samples = &self.samples;
+            let drawn = painter.with_transform(scale, dx, dy, |p| {
+                draw_overlay(p, theme, samples, &preview_settings)
+            });
+            painter.pop_clip();
+            drawn?;
+        }
+        // Línea tenue con el ancho y las filas que ocupará el HUD (aviso si son varias).
+        if layout.info.w > 8.0 {
+            let base = tr(
+                "performance.overlay.size_hint",
+                "{width} px · {rows} fila(s)",
+            )
+            .replace("{width}", &format!("{:.0}", hud_size.0.round()))
+            .replace("{rows}", &hud_rows.to_string());
+            let info_text = if hud_rows > 1 {
+                format!(
+                    "{base} · {}",
+                    tr(
+                        "performance.overlay.multi_row_hint",
+                        "el HUD se reparte en varias filas"
+                    )
+                )
+            } else {
+                base
+            };
+            let info_label = ellipsize(painter, &info_text, 10.0, 500, layout.info.w);
+            painter.text(
+                &info_label,
+                layout.info,
+                TextStyle::new(10.0, 500, theme.muted, Align::Left),
+            )?;
+        }
+
+        if layout.list_h < 8.0 {
+            return Ok(());
+        }
+        let list_y = layout.list_y;
+        let list_h = layout.list_h;
+
+        // Separador vertical entre columnas.
+        painter.rounded_rect(
+            Rect::new(
+                layout.separator_x,
+                layout.columns_header_y + 2.0,
+                1.0,
+                (list_y + list_h - layout.columns_header_y - 4.0).max(0.0),
+            ),
+            0.5,
+            theme.border,
+        )?;
+
+        // Rótulos de sección.
+        let active_title =
+            tr("performance.overlay.active_title", "En la superposición").to_uppercase();
+        let available_title =
+            tr("performance.overlay.available_title", "Disponibles").to_uppercase();
+        painter.text(
+            &ellipsize(painter, &active_title, 10.0, 700, layout.left_w),
+            Rect::new(
+                layout.left_x,
+                layout.columns_header_y,
+                layout.left_w,
+                ORDER_COL_HEADER_H,
+            ),
+            TextStyle::new(10.0, 700, theme.muted, Align::Left),
+        )?;
+        painter.text(
+            &ellipsize(painter, &available_title, 10.0, 700, layout.right_w),
+            Rect::new(
+                layout.right_x,
+                layout.columns_header_y,
+                layout.right_w,
+                ORDER_COL_HEADER_H,
+            ),
+            TextStyle::new(10.0, 700, theme.muted, Align::Left),
+        )?;
+
+        // Lista de métricas activas en el orden de overlay_visible (o el provisional del
+        // arrastre). Cada fila se registra antes que su botón × para que este tenga prioridad.
+        let active: Vec<MetricKind> = display_order;
+        let active_content = order_content_h(active.len(), ORDER_ROW_H, 0.0);
+        let active_max = (active_content - list_h).max(0.0);
+        self.order_active_view_h = list_h;
+        self.order_scroll = if self.order_scroll.is_finite() {
+            self.order_scroll.clamp(0.0, active_max)
+        } else {
+            0.0
+        };
+        let left_list = Rect::new(layout.left_x, list_y, layout.left_w, list_h);
+        self.order_list_rect = left_list;
+        if active.is_empty() {
+            let empty = tr(
+                "performance.overlay.empty",
+                "Sin métricas en la superposición",
+            );
+            let text = ellipsize(painter, &empty, 11.0, 500, (left_list.w - 8.0).max(0.0));
+            painter.text(
+                &text,
+                Rect::new(
+                    left_list.x + 4.0,
+                    list_y,
+                    (left_list.w - 8.0).max(0.0),
+                    ORDER_ROW_H,
+                ),
+                TextStyle::new(11.0, 500, theme.muted, Align::Left),
+            )?;
+        } else {
+            let dragging = drag_active.is_some();
+            let remove_x = left_list.x + left_list.w - ORDER_ROW_RIGHT_PAD - ORDER_BTN;
+            painter.push_clip(left_list);
+            for (index, kind) in active.iter().enumerate() {
+                let row_y = list_y - self.order_scroll + index as f32 * ORDER_ROW_H;
+                if row_y + ORDER_ROW_H <= list_y || row_y >= list_y + list_h {
+                    continue;
+                }
+                let row = Rect::new(left_list.x, row_y, left_list.w, ORDER_ROW_H);
+                // Hueco de la fila que se arrastra: la fila fantasma se pinta encima.
+                if drag_active.as_ref().is_some_and(|drag| drag.kind == *kind) {
+                    let slot = Rect::new(row.x, row.y + 1.0, row.w, ORDER_ROW_BG_H);
+                    painter.rounded_rect(slot, 8.0, theme.accent_soft)?;
+                    painter.round_rect_stroke(slot, 8.0, 1.0, theme.accent.with_alpha(150))?;
+                    continue;
+                }
+                let hovered_row = !dragging
+                    && (self.order_hover == Some(OrderHover::Row(index))
+                        || self
+                            .drag
+                            .as_ref()
+                            .is_some_and(|drag| !drag.active && drag.from == index));
+                let row_bg = if hovered_row {
+                    theme.glass_hover
+                } else {
+                    theme.glass
+                };
+                painter.rounded_rect(
+                    Rect::new(row.x, row.y + 1.0, row.w, ORDER_ROW_BG_H),
+                    8.0,
+                    row_bg,
+                )?;
+                let cy = row.y + ORDER_ROW_H / 2.0;
+                painter.rounded_rect(
+                    Rect::new(row.x + 10.0, cy - 4.0, 8.0, 8.0),
+                    4.0,
+                    metric_rgba(*kind, theme),
+                )?;
+                let label_x = row.x + 24.0;
+                let label_w = (remove_x - 6.0 - label_x).max(0.0);
+                let label = ellipsize(painter, &metric_label(*kind), 11.5, 600, label_w);
+                painter.text(
+                    &label,
+                    Rect::new(label_x, row.y, label_w, ORDER_ROW_H),
+                    TextStyle::new(11.5, 600, theme.text, Align::Left),
+                )?;
+                if !dragging && let Some(hit_rect) = Self::intersect_rect(row, left_list) {
+                    self.hits
+                        .add_painted(painter, OVERLAY_ORDER_ROW, hit_rect, index as u64);
+                }
+                let remove = Rect::new(
+                    remove_x,
+                    row.y + (ORDER_ROW_H - ORDER_BTN) / 2.0,
+                    ORDER_BTN,
+                    ORDER_BTN,
+                );
+                let remove_hover = !dragging && self.order_hover == Some(OrderHover::Remove(index));
+                self.draw_order_button(painter, theme, remove, "×", true, remove_hover, embedded)?;
+                if !dragging && let Some(hit_rect) = Self::intersect_rect(remove, left_list) {
+                    self.hits
+                        .add_painted(painter, OVERLAY_REMOVE, hit_rect, index as u64);
+                }
+            }
+            painter.pop_clip();
+            self.draw_order_scrollbar(
+                painter,
+                theme,
+                left_list,
+                active_content,
+                self.order_scroll,
+            )?;
+            // Fila fantasma resaltada que sigue al puntero (acotada al alto de la lista).
+            if let Some(drag) = &drag_active {
+                let ghost_y = (drag.y - drag.grab_offset)
+                    .clamp(list_y, (list_y + list_h - ORDER_ROW_H).max(list_y));
+                let ghost_bg = Rect::new(left_list.x, ghost_y + 1.0, left_list.w, ORDER_ROW_BG_H);
+                painter.rounded_rect(
+                    Rect::new(
+                        ghost_bg.x + 1.0,
+                        ghost_bg.y + 3.0,
+                        (ghost_bg.w - 2.0).max(0.0),
+                        ghost_bg.h,
+                    ),
+                    9.0,
+                    Rgba(0, 0, 0, 85),
+                )?;
+                painter.rounded_rect(ghost_bg, 8.0, theme.glass_strong)?;
+                painter.round_rect_stroke(ghost_bg, 8.0, 1.5, theme.accent)?;
+                let cy = ghost_bg.y + ORDER_ROW_BG_H / 2.0;
+                painter.rounded_rect(
+                    Rect::new(ghost_bg.x + 10.0, cy - 4.0, 8.0, 8.0),
+                    4.0,
+                    metric_rgba(drag.kind, theme),
+                )?;
+                let label_x = ghost_bg.x + 24.0;
+                let label_w = (ghost_bg.x + ghost_bg.w - 34.0 - label_x).max(0.0);
+                let label = ellipsize(painter, &metric_label(drag.kind), 11.5, 600, label_w);
+                painter.text(
+                    &label,
+                    Rect::new(label_x, ghost_bg.y, label_w, ORDER_ROW_BG_H),
+                    TextStyle::new(11.5, 600, theme.text, Align::Left),
+                )?;
+                // Asa de arrastre (tres barras) a la derecha.
+                for offset in [-4.0_f32, 0.0, 4.0] {
+                    painter.rounded_rect(
+                        Rect::new(ghost_bg.x + ghost_bg.w - 24.0, cy + offset - 1.0, 12.0, 2.0),
+                        1.0,
+                        theme.accent,
+                    )?;
+                }
+            }
+        }
+
+        // Lista de métricas disponibles para añadir al final del orden.
+        let available = overlay_addable_metrics(self.monitor.settings(), &self.samples);
+        let avail_rows = available.len().div_ceil(ORDER_AVAIL_COLS);
+        let avail_content = order_content_h(avail_rows, ORDER_AVAIL_CHIP_H, ORDER_AVAIL_GAP);
+        let avail_max = (avail_content - list_h).max(0.0);
+        self.order_avail_view_h = list_h;
+        self.order_avail_scroll = if self.order_avail_scroll.is_finite() {
+            self.order_avail_scroll.clamp(0.0, avail_max)
+        } else {
+            0.0
+        };
+        let right_list = Rect::new(layout.right_x, list_y, layout.right_w, list_h);
+        if available.is_empty() {
+            let empty = tr(
+                "performance.overlay.available_empty",
+                "Todas las métricas están en la superposición",
+            );
+            let text = ellipsize(painter, &empty, 11.0, 500, (right_list.w - 8.0).max(0.0));
+            painter.text(
+                &text,
+                Rect::new(
+                    right_list.x + 4.0,
+                    list_y,
+                    (right_list.w - 8.0).max(0.0),
+                    ORDER_ROW_H,
+                ),
+                TextStyle::new(11.0, 500, theme.muted, Align::Left),
+            )?;
+        } else {
+            let chip_w = ((right_list.w - ORDER_AVAIL_GAP) / ORDER_AVAIL_COLS as f32).max(0.0);
+            painter.push_clip(right_list);
+            for (slot, kind) in available.iter().enumerate() {
+                let row = slot / ORDER_AVAIL_COLS;
+                let col = slot % ORDER_AVAIL_COLS;
+                let chip_y = list_y - self.order_avail_scroll
+                    + row as f32 * (ORDER_AVAIL_CHIP_H + ORDER_AVAIL_GAP);
+                if chip_y + ORDER_AVAIL_CHIP_H <= list_y || chip_y >= list_y + list_h {
+                    continue;
+                }
+                let chip = Rect::new(
+                    right_list.x + col as f32 * (chip_w + ORDER_AVAIL_GAP),
+                    chip_y,
+                    chip_w,
+                    ORDER_AVAIL_CHIP_H,
+                );
+                let chip_index = METRIC_ORDER
+                    .iter()
+                    .position(|item| item == kind)
+                    .unwrap_or(0) as u64;
+                let hovered = self.order_hover == Some(OrderHover::Add(chip_index as usize));
+                let chip_fill = if hovered {
+                    theme.glass_hover
+                } else {
+                    theme.glass
+                };
+                let chip_border = if hovered {
+                    theme.accent.with_alpha(150)
+                } else {
+                    theme.border
+                };
+                painter.rounded_rect(chip, 8.0, chip_fill)?;
+                painter.round_rect_stroke(chip, 8.0, 1.0, chip_border)?;
+                painter.text(
+                    "+",
+                    Rect::new(chip.x + 6.0, chip.y, 12.0, chip.h),
+                    TextStyle::new(13.0, 600, theme.accent, Align::Center),
+                )?;
+                let label_x = chip.x + 20.0;
+                let label_w = (chip.x + chip.w - 6.0 - label_x).max(0.0);
+                let label = ellipsize(painter, &metric_label(*kind), 10.5, 500, label_w);
+                painter.text(
+                    &label,
+                    Rect::new(label_x, chip.y, label_w, chip.h),
+                    TextStyle::new(10.5, 500, theme.text, Align::Left),
+                )?;
+                if let Some(hit_rect) = Self::intersect_rect(chip, right_list) {
+                    self.hits
+                        .add_painted(painter, OVERLAY_ADD, hit_rect, chip_index);
+                }
+            }
+            painter.pop_clip();
+            self.draw_order_scrollbar(
+                painter,
+                theme,
+                right_list,
+                avail_content,
+                self.order_avail_scroll,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Botón de la vista de orden (×). Deshabilitado se pinta atenuado; con hover se
+    /// resalta con el acento. Quien llama decide si registra su región.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_order_button(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        glyph: &str,
+        enabled: bool,
+        hovered: bool,
+        embedded: bool,
+    ) -> Result<()> {
+        let (fill, color) = if enabled && hovered {
+            (theme.accent_soft, theme.text)
+        } else if enabled {
+            (
+                if embedded {
+                    theme.glass_strong
+                } else {
+                    theme.track
+                },
+                theme.text,
+            )
+        } else {
+            (theme.glass, theme.muted_faint.with_alpha(110))
+        };
+        painter.rounded_rect(rect, 7.0, fill)?;
+        if enabled {
+            let border = if hovered {
+                theme.accent.with_alpha(150)
+            } else {
+                theme.border
+            };
+            painter.round_rect_stroke(rect, 7.0, 1.0, border)?;
+        }
+        painter.text(glyph, rect, TextStyle::new(13.0, 600, color, Align::Center))
+    }
+
+    /// Barra de scroll fina de una lista de la vista de orden.
+    fn draw_order_scrollbar(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        list: Rect,
+        content_h: f32,
+        scroll: f32,
+    ) -> Result<()> {
+        if content_h <= list.h || list.h <= 0.0 {
+            return Ok(());
+        }
+        let max_scroll = content_h - list.h;
+        let thumb = (list.h * list.h / content_h).clamp(20.0_f32.min(list.h), list.h);
+        let y = list.y + (list.h - thumb) * (scroll / max_scroll).clamp(0.0, 1.0);
+        painter.rounded_rect(
+            Rect::new(
+                list.x + list.w - ORDER_SCROLLBAR_W,
+                y,
+                ORDER_SCROLLBAR_W,
+                thumb,
+            ),
+            ORDER_SCROLLBAR_W / 2.0,
+            theme.muted.with_alpha(110),
+        )
     }
 
     /// Fila de estado de la captura de FPS al pie del panel (solo al iniciar, capturar o

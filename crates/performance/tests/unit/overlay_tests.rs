@@ -1,4 +1,5 @@
 use super::*;
+use crate::{METRIC_ORDER, default_overlay_visible};
 use dux_contracts::metrics::MetricKind;
 
 fn base_samples() -> Vec<MetricSample> {
@@ -204,12 +205,75 @@ fn metricas_nuevas_tienen_campo_y_formato() {
     // Una métrica nueva sin dato (None) no aparece.
     let sin_procesos = vec![MetricSample::new(MetricKind::ProcessCount, None, "")];
     assert!(overlay_fields(&sin_procesos, &PerformanceSettings::default()).is_empty());
-    // overlay_visible puede excluir las nuevas como cualquier otra.
+    // overlay_visible puede excluir las nuevas como cualquier otra y manda su orden.
     let mut settings = PerformanceSettings::default();
     settings.set_overlay_visible(vec![MetricKind::NetUp, MetricKind::CpuFrequency]);
     let fields = overlay_fields(&samples, &settings);
     let labels: Vec<&str> = fields.iter().map(|field| field.0).collect();
-    assert_eq!(labels, vec!["CPU", "NET↑"]);
+    assert_eq!(labels, vec!["NET↑", "CPU"]);
+}
+
+#[test]
+fn orden_personalizado_se_respeta_en_campos_y_tamano() {
+    let samples = base_samples();
+    let mut settings = PerformanceSettings::default();
+    // Orden distinto del canónico: VRAM, FPS (sin dato), RAM, CPU y GPU.
+    settings.set_overlay_visible(vec![
+        MetricKind::VramUsage,
+        MetricKind::Fps,
+        MetricKind::RamUsage,
+        MetricKind::CpuUsage,
+        MetricKind::GpuUsage,
+    ]);
+    let fields = overlay_fields(&samples, &settings);
+    let labels: Vec<&str> = fields.iter().map(|field| field.0).collect();
+    assert_eq!(labels, vec!["VRAM", "RAM", "CPU", "GPU"]);
+    assert_eq!(fields[0].2, "17");
+    assert_eq!(fields[1].2, "45.6");
+
+    // El tamaño sale de los campos en ese orden (sin FPS, que no tiene dato).
+    let (width, height) = overlay_size(&samples, &settings);
+    assert_eq!(width, estimated_width(&fields));
+    assert_eq!(height, OVERLAY_HEIGHT);
+
+    // Si el panel oculta una métrica, se omite sin alterar el orden del resto.
+    settings
+        .visible
+        .retain(|kind| *kind != MetricKind::RamUsage);
+    let fields = overlay_fields(&samples, &settings);
+    let labels: Vec<&str> = fields.iter().map(|field| field.0).collect();
+    assert_eq!(labels, vec!["VRAM", "CPU", "GPU"]);
+    assert_eq!(
+        overlay_size(&samples, &settings).0,
+        estimated_width(&fields)
+    );
+
+    // Mover una métrica cambia el orden de los campos.
+    settings.visible = METRIC_ORDER.to_vec();
+    assert_eq!(
+        fields_labels(&samples, &settings),
+        vec!["VRAM", "RAM", "CPU", "GPU"]
+    );
+    assert!(settings.move_overlay_metric(MetricKind::GpuUsage, -2));
+    assert_eq!(
+        fields_labels(&samples, &settings),
+        vec!["VRAM", "GPU", "RAM", "CPU"]
+    );
+
+    // Un duplicado manual no repite campo: manda la primera aparición.
+    settings.overlay_visible = vec![
+        MetricKind::RamUsage,
+        MetricKind::CpuUsage,
+        MetricKind::RamUsage,
+    ];
+    assert_eq!(fields_labels(&samples, &settings), vec!["RAM", "CPU"]);
+}
+
+fn fields_labels(samples: &[MetricSample], settings: &PerformanceSettings) -> Vec<&'static str> {
+    overlay_fields(samples, settings)
+        .iter()
+        .map(|field| field.0)
+        .collect()
 }
 
 #[test]
@@ -291,6 +355,140 @@ fn ping_tiene_etiqueta_y_formato_corto_en_la_pildora() {
     assert!(overlay_fields(&ausente, &settings).is_empty());
     // Por defecto el Ping no está en el HUD (solo en el panel y en el selector del HUD).
     assert!(overlay_fields(&samples, &PerformanceSettings::default()).is_empty());
+}
+
+fn todas_las_muestras() -> Vec<MetricSample> {
+    METRIC_ORDER
+        .iter()
+        .map(|kind| MetricSample::new(*kind, Some(10.0), default_unit(*kind)))
+        .collect()
+}
+
+#[test]
+fn reparto_en_filas_para_muchas_metricas() {
+    let samples = todas_las_muestras();
+    let mut settings = PerformanceSettings::default();
+    settings.set_overlay_visible(METRIC_ORDER.to_vec());
+    let fields = overlay_fields(&samples, &settings);
+    assert_eq!(fields.len(), 22);
+    let rows = layout_overlay_rows(&fields, OVERLAY_MAX_WIDTH);
+    assert!(rows.len() >= 2, "filas: {}", rows.len());
+    // Las filas parten la lista en orden, sin huecos ni repeticiones, y cada una cabe en
+    // el ancho máximo estimado.
+    let mut flat = Vec::new();
+    for row in &rows {
+        assert!(!row.is_empty());
+        assert!(estimated_row_width(&fields, row) <= OVERLAY_MAX_WIDTH + 0.01);
+        for &index in row {
+            if let Some(&prev) = flat.last() {
+                assert_eq!(index, prev + 1, "orden global preservado");
+            } else {
+                assert_eq!(index, 0);
+            }
+            flat.push(index);
+        }
+    }
+    assert_eq!(flat, (0..22).collect::<Vec<_>>());
+
+    // Tamaño: ancho de la fila más ancha y alto = filas*34 + gaps.
+    let (width, height) = overlay_size(&samples, &settings);
+    let expected_w = rows
+        .iter()
+        .map(|row| estimated_row_width(&fields, row))
+        .fold(0.0_f32, f32::max);
+    assert_eq!(width, expected_w);
+    assert!(width <= OVERLAY_MAX_WIDTH + 0.01);
+    assert_eq!(
+        height,
+        rows.len() as f32 * OVERLAY_HEIGHT + (rows.len() - 1) as f32 * OVERLAY_ROW_GAP
+    );
+    assert_eq!(OVERLAY_ROW_GAP, 4.0);
+    assert_eq!(OVERLAY_HEIGHT, 34.0);
+    // Con 2 filas el alto es 72; una sola fila sigue midiendo 34.
+    assert_eq!(
+        height,
+        rows.len() as f32 * 34.0 + (rows.len() - 1) as f32 * 4.0
+    );
+    let mut una = settings.clone();
+    una.set_overlay_visible(default_overlay_visible());
+    assert_eq!(overlay_size(&samples, &una).1, 34.0);
+    assert_eq!(
+        layout_overlay_rows(&overlay_fields(&samples, &una), OVERLAY_MAX_WIDTH).len(),
+        1
+    );
+
+    // Una métrica más ancha que el máximo va sola en su fila; las demás siguen su orden.
+    let small = || ("CPU", Rgba(255, 255, 255, 255), "12".to_string(), "%");
+    let huge = (
+        "HUGE",
+        Rgba(255, 255, 255, 255),
+        "123456789012345678901234567890".to_string(),
+        "MB/s",
+    );
+    let campos = vec![huge, small(), small()];
+    let rows = layout_overlay_rows(&campos, 160.0);
+    assert_eq!(rows, vec![vec![0], vec![1, 2]]);
+
+    // Sin campos: una fila vacía para "Sin datos" y tamaño 96×34.
+    let rows = layout_overlay_rows(&[], OVERLAY_MAX_WIDTH);
+    assert_eq!(rows, vec![Vec::<usize>::new()]);
+    let mut vacio = settings;
+    vacio.set_overlay_visible(Vec::new());
+    assert_eq!(overlay_size(&samples, &vacio), (96.0, 34.0));
+}
+
+#[test]
+fn draw_overlay_multifila_no_panico_y_respeta_el_alto() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use dux_ui::paint_target;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let Ok(dwrite) = dwrite_factory() else {
+        return;
+    };
+    let theme = Theme::dark();
+    let samples = todas_las_muestras();
+    let mut settings = PerformanceSettings::default();
+    settings.set_overlay_visible(METRIC_ORDER.to_vec());
+    let (w, h) = overlay_size(&samples, &settings);
+    assert!(h > 34.0, "varias filas: alto {h}");
+    let target = BitmapTarget::new(w.ceil() as u32 + 8, h.ceil() as u32 + 8).expect("bitmap");
+    let mut drawn = 0.0_f32;
+    target
+        .draw(|rt| {
+            paint_target(rt, &dwrite, 1.0, |painter| {
+                let width = draw_overlay(painter, &theme, &samples, &settings)?;
+                drawn = width;
+                Ok(())
+            })
+        })
+        .expect("dibujo multifila");
+    assert!(drawn > 0.0);
+    assert!(drawn <= OVERLAY_MAX_WIDTH + 80.0, "ancho dibujado {drawn}");
+
+    // Una sola fila y el estado sin datos también se dibujan sin pánico.
+    let mut una = PerformanceSettings::default();
+    let (w1, h1) = overlay_size(&samples, &una);
+    assert_eq!(h1, 34.0);
+    let target1 = BitmapTarget::new(w1.ceil() as u32 + 8, h1.ceil() as u32 + 8).expect("bitmap");
+    target1
+        .draw(|rt| {
+            paint_target(rt, &dwrite, 1.0, |painter| {
+                draw_overlay(painter, &theme, &samples, &una)?;
+                Ok(())
+            })
+        })
+        .expect("dibujo una fila");
+    una.set_overlay_visible(Vec::new());
+    let target0 = BitmapTarget::new(120, 48).expect("bitmap");
+    target0
+        .draw(|rt| {
+            paint_target(rt, &dwrite, 1.0, |painter| {
+                draw_overlay(painter, &theme, &samples, &una)?;
+                Ok(())
+            })
+        })
+        .expect("dibujo sin datos");
 }
 
 #[test]

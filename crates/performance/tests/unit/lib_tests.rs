@@ -196,7 +196,7 @@ fn overlay_visible_serde_tolerante() {
         ]
     );
 
-    // Desconocidas se ignoran; duplicadas y desordenadas se normalizan.
+    // Desconocidas se ignoran; los duplicados se quitan y se conserva el orden de aparición.
     fs::write(
         &path,
         r#"{"overlay_visible": ["vram_usage", "cpu_usage", "desconocida", "cpu_usage"]}"#,
@@ -205,15 +205,33 @@ fn overlay_visible_serde_tolerante() {
     let loaded = PerformanceSettings::load(&path);
     assert_eq!(
         loaded.overlay_visible,
-        vec![MetricKind::CpuUsage, MetricKind::VramUsage]
+        vec![MetricKind::VramUsage, MetricKind::CpuUsage]
     );
 
     // Lista vacia se respeta (no vuelve a las por defecto).
     fs::write(&path, r#"{"overlay_visible": []}"#).unwrap();
     assert!(PerformanceSettings::load(&path).overlay_visible.is_empty());
 
-    // Roundtrip con nombres estables, sin variantes Rust.
+    // Un JSON antiguo con el orden canónico carga tal cual.
+    fs::write(
+        &path,
+        r#"{"overlay_visible": ["cpu_usage", "fps", "ram_usage", "vram_usage"]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        PerformanceSettings::load(&path).overlay_visible,
+        vec![
+            MetricKind::CpuUsage,
+            MetricKind::Fps,
+            MetricKind::RamUsage,
+            MetricKind::VramUsage
+        ]
+    );
+
+    // Roundtrip con nombres estables y orden personalizado.
     let mut settings = PerformanceSettings::default();
+    assert!(settings.move_overlay_metric(MetricKind::VramUsage, -40));
+    settings.toggle_overlay_metric(MetricKind::RamUsage);
     settings.toggle_overlay_metric(MetricKind::RamUsage);
     settings.set_overlay(true);
     settings.set_overlay_anchor(OverlayAnchor::BottomRight);
@@ -222,6 +240,22 @@ fn overlay_visible_serde_tolerante() {
     let text = fs::read_to_string(&path).unwrap();
     assert!(text.contains("\"overlay_visible\""));
     assert!(!text.contains("RamUsage"));
+    let overlay_part = text
+        .split("\"overlay_visible\"")
+        .nth(1)
+        .expect("campo overlay_visible");
+    let first = overlay_part.find("\"vram_usage\"").unwrap();
+    let second = overlay_part.find("\"cpu_usage\"").unwrap();
+    assert!(first < second, "el JSON conserva el orden personalizado");
+    let saved = PerformanceSettings::load(&path);
+    assert_eq!(
+        saved.overlay_visible.first().copied(),
+        Some(MetricKind::VramUsage)
+    );
+    assert_eq!(
+        saved.overlay_visible.last().copied(),
+        Some(MetricKind::RamUsage)
+    );
 }
 
 #[test]
@@ -230,50 +264,123 @@ fn toggle_y_set_de_metricas_de_superposicion() {
     let base = default_overlay_visible();
     assert!(settings.is_overlay_visible(MetricKind::RamUsage));
 
+    // Quitar conserva el orden del resto.
     settings.toggle_overlay_metric(MetricKind::RamUsage);
     assert!(!settings.is_overlay_visible(MetricKind::RamUsage));
     assert_eq!(settings.overlay_visible.len(), base.len() - 1);
+    assert_eq!(
+        settings.overlay_visible,
+        base.iter()
+            .copied()
+            .filter(|kind| *kind != MetricKind::RamUsage)
+            .collect::<Vec<_>>()
+    );
 
+    // Volver a anadirla la coloca al final, no en su posicion canonica.
     settings.toggle_overlay_metric(MetricKind::RamUsage);
     assert!(settings.is_overlay_visible(MetricKind::RamUsage));
-    assert_eq!(settings.overlay_visible, base);
+    let mut esperado = base.clone();
+    esperado.retain(|kind| *kind != MetricKind::RamUsage);
+    esperado.push(MetricKind::RamUsage);
+    assert_eq!(settings.overlay_visible, esperado);
+    assert_eq!(settings.overlay_visible.last(), Some(&MetricKind::RamUsage));
 
-    // Quitar una del medio y reactivarla la devuelve a su posicion canonica.
-    settings.toggle_overlay_metric(MetricKind::Fps);
-    assert!(!settings.is_overlay_visible(MetricKind::Fps));
-    settings.toggle_overlay_metric(MetricKind::CpuUsage);
-    assert!(!settings.is_overlay_visible(MetricKind::CpuUsage));
+    // Quitar dos del medio y reanimarlas las anade en el orden en que se pulsan.
     settings.toggle_overlay_metric(MetricKind::Fps);
     settings.toggle_overlay_metric(MetricKind::CpuUsage);
-    assert_eq!(settings.overlay_visible, base);
+    settings.toggle_overlay_metric(MetricKind::Fps);
+    settings.toggle_overlay_metric(MetricKind::CpuUsage);
+    let mut esperado = base.clone();
+    esperado.retain(|kind| {
+        !matches!(
+            kind,
+            MetricKind::Fps | MetricKind::CpuUsage | MetricKind::RamUsage
+        )
+    });
+    esperado.extend([MetricKind::RamUsage, MetricKind::Fps, MetricKind::CpuUsage]);
+    assert_eq!(settings.overlay_visible, esperado);
 
-    // Una metrica fuera del conjunto por defecto se anade en su posicion canonica.
+    // Una metrica fuera del conjunto por defecto tambien se anade al final.
     settings.toggle_overlay_metric(MetricKind::SwapUsage);
     assert!(settings.is_overlay_visible(MetricKind::SwapUsage));
-    let mut esperado = base.clone();
-    esperado.push(MetricKind::SwapUsage);
-    assert_eq!(settings.overlay_visible, normalize_visible(esperado));
+    assert_eq!(
+        settings.overlay_visible.last(),
+        Some(&MetricKind::SwapUsage)
+    );
     settings.toggle_overlay_metric(MetricKind::SwapUsage);
-    assert_eq!(settings.overlay_visible, base);
+    assert_eq!(settings.overlay_visible, esperado);
 
-    // set_overlay_visible ordena, deduplica e ignora nada (solo recibe MetricKind).
+    // set_overlay_visible conserva el orden recibido y quita duplicados.
     settings.set_overlay_visible(vec![
         MetricKind::VramUsage,
         MetricKind::CpuUsage,
         MetricKind::VramUsage,
+        MetricKind::Fps,
     ]);
     assert_eq!(
         settings.overlay_visible,
-        vec![MetricKind::CpuUsage, MetricKind::VramUsage]
+        vec![MetricKind::VramUsage, MetricKind::CpuUsage, MetricKind::Fps]
+    );
+    // set_overlay_order es el mismo contrato.
+    settings.set_overlay_order(vec![MetricKind::Fps, MetricKind::VramUsage]);
+    assert_eq!(
+        settings.overlay_visible,
+        vec![MetricKind::Fps, MetricKind::VramUsage]
     );
 
-    // normalize corrige una lista manipulada directamente.
-    settings.overlay_visible = vec![MetricKind::RamUsage, MetricKind::CpuUsage];
+    // normalize conserva el orden de la superposicion y solo quita duplicados.
+    settings.overlay_visible = vec![
+        MetricKind::RamUsage,
+        MetricKind::CpuUsage,
+        MetricKind::RamUsage,
+    ];
     settings.normalize();
     assert_eq!(
         settings.overlay_visible,
-        vec![MetricKind::CpuUsage, MetricKind::RamUsage]
+        vec![MetricKind::RamUsage, MetricKind::CpuUsage]
     );
+}
+
+#[test]
+fn mover_metricas_de_superposicion_arriba_abajo_y_extremos() {
+    let mut settings = PerformanceSettings::default();
+    let base = settings.overlay_visible.clone();
+    // CPU usage (índice 0) no puede subir más y no cambia nada.
+    assert!(!settings.move_overlay_metric(MetricKind::CpuUsage, -1));
+    assert_eq!(settings.overlay_visible, base);
+    // Vram (última) no puede bajar más.
+    assert!(!settings.move_overlay_metric(MetricKind::VramUsage, 1));
+    assert_eq!(settings.overlay_visible, base);
+    // Un delta grande se acota al extremo.
+    assert!(settings.move_overlay_metric(MetricKind::CpuUsage, 99));
+    assert_eq!(settings.overlay_visible.last(), Some(&MetricKind::CpuUsage));
+    assert_eq!(settings.overlay_visible.len(), base.len());
+    assert!(settings.move_overlay_metric(MetricKind::CpuUsage, -99));
+    assert_eq!(
+        settings.overlay_visible.first(),
+        Some(&MetricKind::CpuUsage)
+    );
+
+    // Un paso arriba/abajo intercambia con el vecino y conserva el resto.
+    assert!(settings.move_overlay_metric(MetricKind::Fps, -1));
+    let fps = settings
+        .overlay_visible
+        .iter()
+        .position(|kind| *kind == MetricKind::Fps)
+        .unwrap();
+    assert_eq!(
+        settings.overlay_visible[fps - 1],
+        MetricKind::GpuTemperature
+    );
+    assert_eq!(settings.overlay_visible[fps + 1], MetricKind::GpuPower);
+    assert!(settings.move_overlay_metric(MetricKind::Fps, 1));
+    assert_eq!(settings.overlay_visible, base);
+    // Una métrica que no está en la superposición no se mueve.
+    assert!(!settings.move_overlay_metric(MetricKind::Ping, -1));
+    assert_eq!(settings.overlay_visible, base);
+    // Delta 0 no cambia nada.
+    assert!(!settings.move_overlay_metric(MetricKind::Fps, 0));
+    assert_eq!(settings.overlay_visible, base);
 }
 
 #[test]

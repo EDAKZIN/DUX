@@ -8,12 +8,17 @@ use dux_ui::theme::{Rgba, Theme};
 
 use crate::palette::metric_color;
 use crate::{
-    METRIC_ORDER, OVERLAY_OPACITY_DEFAULT, OVERLAY_OPACITY_MAX, OVERLAY_OPACITY_MIN,
-    PerformanceSettings, default_unit, format_mb_per_s, trim_number,
+    OVERLAY_OPACITY_DEFAULT, OVERLAY_OPACITY_MAX, OVERLAY_OPACITY_MIN, PerformanceSettings,
+    default_unit, format_mb_per_s, trim_number,
 };
 
-/// Alto fijo de la píldora en DIPs.
+/// Alto fijo de cada fila de la píldora en DIPs.
 pub const OVERLAY_HEIGHT: f32 = 34.0;
+/// Ancho máximo de una fila de la píldora en DIPs; si las métricas no caben, el HUD se
+/// reparte en filas adicionales apiladas.
+pub const OVERLAY_MAX_WIDTH: f32 = 980.0;
+/// Separación vertical entre filas de la píldora cuando hay más de una.
+pub const OVERLAY_ROW_GAP: f32 = 4.0;
 /// Relleno lateral de la píldora.
 pub const OVERLAY_PAD_X: f32 = 14.0;
 /// Separación a cada lado del separador vertical entre métricas.
@@ -130,14 +135,19 @@ fn scaled_alpha(base: u8, opacity: u8) -> u8 {
         .clamp(0.0, 255.0) as u8
 }
 
-/// Campos visibles de la píldora en orden canónico: solo métricas visibles en el panel y
-/// activas en la superposición, con valor finito. Las ausentes se omiten. Lógica pura.
+/// Campos visibles de la píldora en el orden de `overlay_visible`: solo métricas visibles
+/// en el panel y activas en la superposición, con valor finito. Las ausentes se omiten.
+/// Lógica pura.
 pub fn overlay_fields(
     samples: &[MetricSample],
     settings: &PerformanceSettings,
 ) -> Vec<OverlayField> {
     let mut fields = Vec::new();
-    for kind in METRIC_ORDER {
+    for (position, &kind) in settings.overlay_visible.iter().enumerate() {
+        // Una lista construida a mano podría traer duplicados: manda la primera aparición.
+        if settings.overlay_visible[..position].contains(&kind) {
+            continue;
+        }
         if !settings.is_visible(kind) || !settings.is_overlay_visible(kind) {
             continue;
         }
@@ -164,29 +174,98 @@ pub fn overlay_fields(
     fields
 }
 
-/// Ancho estimado de los campos visibles con holgura para que no se recorte el último valor.
+/// Ancho estimado de un campo con holgura para que no se recorte su último valor.
+fn field_estimated_width(field: &OverlayField) -> f32 {
+    let (label, _, value, unit) = field;
+    let mut width = label.chars().count() as f32 * 7.8 + 4.0;
+    width += value.chars().count() as f32 * 7.6;
+    if !unit.is_empty() {
+        width += 2.0 + unit.chars().count() as f32 * 7.0;
+    }
+    width
+}
+
+/// Ancho estimado de una fila de píldora con holgura (incluye relleno y separadores).
+fn estimated_row_width(fields: &[OverlayField], row: &[usize]) -> f32 {
+    if row.is_empty() {
+        return NODATA_ESTIMATE;
+    }
+    let mut total =
+        OVERLAY_PAD_X * 2.0 + (row.len().saturating_sub(1)) as f32 * (SEP_GAP * 2.0 + 1.0);
+    for &index in row {
+        if let Some(field) = fields.get(index) {
+            total += field_estimated_width(field);
+        }
+    }
+    total
+}
+
+/// Ancho estimado de todos los campos en una sola fila (holgura para el último valor).
+#[cfg(test)]
 fn estimated_width(fields: &[OverlayField]) -> f32 {
     if fields.is_empty() {
         return NODATA_ESTIMATE;
     }
     let mut total =
         OVERLAY_PAD_X * 2.0 + (fields.len().saturating_sub(1)) as f32 * (SEP_GAP * 2.0 + 1.0);
-    for (label, _, value, unit) in fields {
-        total += label.chars().count() as f32 * 7.8 + 4.0;
-        total += value.chars().count() as f32 * 7.6;
-        if !unit.is_empty() {
-            total += 2.0 + unit.chars().count() as f32 * 7.0;
-        }
+    for field in fields {
+        total += field_estimated_width(field);
     }
     total
 }
 
-/// Tamaño de la píldora para dimensionar la ventana antes de pintar: ancho estimado
-/// con holgura según las etiquetas y valores de los campos visibles. El alto es siempre
-/// [`OVERLAY_HEIGHT`].
+/// Reparte los campos en filas en su orden, sin superar `max_width` según el ancho estimado.
+/// Una métrica más ancha que `max_width` ocupa su propia fila (nunca se corta) y sin campos
+/// devuelve una fila vacía para la píldora "Sin datos". Lógica pura.
+pub fn layout_overlay_rows(fields: &[OverlayField], max_width: f32) -> Vec<Vec<usize>> {
+    if fields.is_empty() {
+        return vec![Vec::new()];
+    }
+    let max_width = if max_width.is_finite() && max_width > 0.0 {
+        max_width
+    } else {
+        OVERLAY_MAX_WIDTH
+    };
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut current_w = 0.0_f32;
+    for (index, field) in fields.iter().enumerate() {
+        let field_w = field_estimated_width(field);
+        let single = OVERLAY_PAD_X * 2.0 + field_w;
+        let with_next = if current.is_empty() {
+            single
+        } else {
+            current_w + SEP_GAP * 2.0 + 1.0 + field_w
+        };
+        if !current.is_empty() && with_next > max_width {
+            rows.push(std::mem::take(&mut current));
+            current_w = single;
+        } else {
+            current_w = with_next;
+        }
+        current.push(index);
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    rows
+}
+
+/// Tamaño de la píldora para dimensionar la ventana antes de pintar: ancho máximo estimado
+/// de las filas (con holgura) y alto según el número de filas: `filas * 34 + gaps` (una
+/// fila mide 34 DIP; dos filas, 72). El reparto usa [`layout_overlay_rows`] con
+/// [`OVERLAY_MAX_WIDTH`].
 pub fn overlay_size(samples: &[MetricSample], settings: &PerformanceSettings) -> (f32, f32) {
     let fields = overlay_fields(samples, settings);
-    (estimated_width(&fields).max(1.0), OVERLAY_HEIGHT)
+    let rows = layout_overlay_rows(&fields, OVERLAY_MAX_WIDTH);
+    let width = rows
+        .iter()
+        .map(|row| estimated_row_width(&fields, row))
+        .fold(0.0_f32, f32::max)
+        .max(1.0);
+    let count = rows.len().max(1) as f32;
+    let height = count * OVERLAY_HEIGHT + (count - 1.0).max(0.0) * OVERLAY_ROW_GAP;
+    (width, height)
 }
 
 /// Sombra fina de texto (contorno oscuro) para cuando la píldora no pinta fondo: mantiene
@@ -212,10 +291,11 @@ fn overlay_text(
     painter.text(text, rect, style)
 }
 
-/// Dibuja la píldora desde (0, 0) y devuelve el ancho real medido en DIPs. El fondo, borde y
-/// separadores siguen `overlay_opacity` (0 = sin fondo ni líneas, solo textos); las etiquetas
-/// usan el color de cada métrica o blanco según `overlay_labels_white`; los valores son siempre
-/// blancos.
+/// Dibuja la píldora desde (0, 0) y devuelve el ancho real máximo de las filas en DIPs.
+/// Cada fila es su propia píldora redondeada (fondo, borde y separadores según
+/// `overlay_opacity`; etiquetas en su color o blancas según `overlay_labels_white`);
+/// las filas se apilan con [`OVERLAY_ROW_GAP`] y los separadores solo van dentro de cada
+/// fila. Sin campos dibuja una sola píldora "Sin datos" de alto [`OVERLAY_HEIGHT`].
 pub fn draw_overlay(
     painter: &mut Painter<'_>,
     _theme: &Theme,
@@ -223,98 +303,108 @@ pub fn draw_overlay(
     settings: &PerformanceSettings,
 ) -> Result<f32> {
     let fields = overlay_fields(samples, settings);
+    let rows = layout_overlay_rows(&fields, OVERLAY_MAX_WIDTH);
     let nodata = tr("performance.overlay.nodata", "Sin datos");
     let opacity = settings.overlay_opacity;
     let bg_alpha = overlay_bg_alpha(opacity);
     let shadow = !draws_pill_background(opacity);
-
-    // Primera pasada: medir el ancho total con la fuente real.
-    let mut total = OVERLAY_PAD_X * 2.0;
-    if fields.is_empty() {
-        total += painter.measure_text(&nodata, 11.0, 600);
-    } else {
-        for (index, (label, _, value, unit)) in fields.iter().enumerate() {
-            if index > 0 {
-                total += SEP_GAP * 2.0 + 1.0;
-            }
-            total += painter.measure_text(label, LABEL_SIZE, LABEL_WEIGHT) + 4.0;
-            total += painter.measure_text(value, VALUE_SIZE, VALUE_WEIGHT);
-            if !unit.is_empty() {
-                total += 2.0 + painter.measure_text(unit, UNIT_SIZE, UNIT_WEIGHT);
-            }
-        }
-    }
-    let width = total.max(estimated_width(&fields)).max(1.0);
     let radius = OVERLAY_HEIGHT / 2.0;
-    let pill = Rect::new(0.0, 0.0, width, OVERLAY_HEIGHT);
-    // Con transparencia total (opacidad 0) no se pinta ni fondo, ni borde, ni separadores.
-    if bg_alpha > 0 {
-        let border = PILL_BORDER.with_alpha(scaled_alpha(PILL_BORDER.3, opacity));
-        painter.rounded_rect(pill, radius, border)?;
-        let inner = Rect::new(1.0, 1.0, (width - 2.0).max(0.0), OVERLAY_HEIGHT - 2.0);
-        painter.rounded_rect(inner, radius - 1.0, PILL_BG.with_alpha(bg_alpha))?;
-    }
     let sep_alpha = scaled_alpha(PILL_SEP.3, opacity);
+    let mut max_width = 1.0_f32;
 
-    if fields.is_empty() {
-        // Sin métricas con dato: la píldora queda con "Sin datos" centrado.
-        overlay_text(
-            painter,
-            &nodata,
-            Rect::new(0.0, 0.0, width, OVERLAY_HEIGHT),
-            TextStyle::new(11.0, 600, NODATA_COLOR, Align::Center),
-            shadow,
-        )?;
-        return Ok(width);
-    }
-
-    let mut x = OVERLAY_PAD_X;
-    let text_y = 0.0;
-    let full_h = OVERLAY_HEIGHT;
-    for (index, (label, color, value, unit)) in fields.iter().enumerate() {
-        if index > 0 {
-            let sep_x = x + SEP_GAP;
-            if sep_alpha > 0 {
-                painter.rounded_rect(
-                    Rect::new(sep_x, (OVERLAY_HEIGHT - 14.0) / 2.0, 1.0, 14.0),
-                    0.5,
-                    PILL_SEP.with_alpha(sep_alpha),
-                )?;
+    for (row_index, row) in rows.iter().enumerate() {
+        let y = row_index as f32 * (OVERLAY_HEIGHT + OVERLAY_ROW_GAP);
+        let width = if fields.is_empty() {
+            let total = OVERLAY_PAD_X * 2.0 + painter.measure_text(&nodata, 11.0, 600);
+            total.max(estimated_row_width(&fields, row)).max(1.0)
+        } else {
+            // Medir el ancho real de esta fila con la fuente real.
+            let mut total = OVERLAY_PAD_X * 2.0;
+            for (position, &index) in row.iter().enumerate() {
+                let Some((label, _, value, unit)) = fields.get(index) else {
+                    continue;
+                };
+                if position > 0 {
+                    total += SEP_GAP * 2.0 + 1.0;
+                }
+                total += painter.measure_text(label, LABEL_SIZE, LABEL_WEIGHT) + 4.0;
+                total += painter.measure_text(value, VALUE_SIZE, VALUE_WEIGHT);
+                if !unit.is_empty() {
+                    total += 2.0 + painter.measure_text(unit, UNIT_SIZE, UNIT_WEIGHT);
+                }
             }
-            x = sep_x + 1.0 + SEP_GAP;
+            total.max(estimated_row_width(&fields, row)).max(1.0)
+        };
+        max_width = max_width.max(width);
+        let pill = Rect::new(0.0, y, width, OVERLAY_HEIGHT);
+        // Con transparencia total (opacidad 0) no se pinta ni fondo, ni borde, ni separadores.
+        if bg_alpha > 0 {
+            let border = PILL_BORDER.with_alpha(scaled_alpha(PILL_BORDER.3, opacity));
+            painter.rounded_rect(pill, radius, border)?;
+            let inner = Rect::new(1.0, y + 1.0, (width - 2.0).max(0.0), OVERLAY_HEIGHT - 2.0);
+            painter.rounded_rect(inner, radius - 1.0, PILL_BG.with_alpha(bg_alpha))?;
         }
-        let label_w = painter.measure_text(label, LABEL_SIZE, LABEL_WEIGHT);
-        overlay_text(
-            painter,
-            label,
-            Rect::new(x, text_y, label_w + 2.0, full_h),
-            TextStyle::new(LABEL_SIZE, LABEL_WEIGHT, *color, Align::Left),
-            shadow,
-        )?;
-        x += label_w + 4.0;
-        let value_w = painter.measure_text(value, VALUE_SIZE, VALUE_WEIGHT);
-        overlay_text(
-            painter,
-            value,
-            Rect::new(x, text_y, value_w + 2.0, full_h),
-            TextStyle::new(VALUE_SIZE, VALUE_WEIGHT, VALUE_COLOR, Align::Left),
-            shadow,
-        )?;
-        x += value_w;
-        if !unit.is_empty() {
-            x += 2.0;
-            let unit_w = painter.measure_text(unit, UNIT_SIZE, UNIT_WEIGHT);
+        if fields.is_empty() {
+            // Sin métricas con dato: una sola píldora con "Sin datos" centrado.
             overlay_text(
                 painter,
-                unit,
-                Rect::new(x, text_y, unit_w + 2.0, full_h),
-                TextStyle::new(UNIT_SIZE, UNIT_WEIGHT, UNIT_COLOR, Align::Left),
+                &nodata,
+                Rect::new(0.0, y, width, OVERLAY_HEIGHT),
+                TextStyle::new(11.0, 600, NODATA_COLOR, Align::Center),
                 shadow,
             )?;
-            x += unit_w;
+            continue;
+        }
+        let mut x = OVERLAY_PAD_X;
+        let full_h = OVERLAY_HEIGHT;
+        for (position, &index) in row.iter().enumerate() {
+            let Some((label, color, value, unit)) = fields.get(index) else {
+                continue;
+            };
+            if position > 0 {
+                let sep_x = x + SEP_GAP;
+                if sep_alpha > 0 {
+                    painter.rounded_rect(
+                        Rect::new(sep_x, y + (OVERLAY_HEIGHT - 14.0) / 2.0, 1.0, 14.0),
+                        0.5,
+                        PILL_SEP.with_alpha(sep_alpha),
+                    )?;
+                }
+                x = sep_x + 1.0 + SEP_GAP;
+            }
+            let label_w = painter.measure_text(label, LABEL_SIZE, LABEL_WEIGHT);
+            overlay_text(
+                painter,
+                label,
+                Rect::new(x, y, label_w + 2.0, full_h),
+                TextStyle::new(LABEL_SIZE, LABEL_WEIGHT, *color, Align::Left),
+                shadow,
+            )?;
+            x += label_w + 4.0;
+            let value_w = painter.measure_text(value, VALUE_SIZE, VALUE_WEIGHT);
+            overlay_text(
+                painter,
+                value,
+                Rect::new(x, y, value_w + 2.0, full_h),
+                TextStyle::new(VALUE_SIZE, VALUE_WEIGHT, VALUE_COLOR, Align::Left),
+                shadow,
+            )?;
+            x += value_w;
+            if !unit.is_empty() {
+                x += 2.0;
+                let unit_w = painter.measure_text(unit, UNIT_SIZE, UNIT_WEIGHT);
+                overlay_text(
+                    painter,
+                    unit,
+                    Rect::new(x, y, unit_w + 2.0, full_h),
+                    TextStyle::new(UNIT_SIZE, UNIT_WEIGHT, UNIT_COLOR, Align::Left),
+                    shadow,
+                )?;
+                x += unit_w;
+            }
         }
     }
-    Ok(width)
+    Ok(max_width)
 }
 
 #[cfg(test)]

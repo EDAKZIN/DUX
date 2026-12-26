@@ -7,15 +7,17 @@ pub mod panel;
 pub mod storage;
 pub use history::{HISTORY_LEN, History};
 pub use overlay::{
-    OVERLAY_HEIGHT, OverlayField, draw_overlay, draws_pill_background, overlay_bg_alpha,
-    overlay_fields, overlay_label, overlay_size,
+    OVERLAY_HEIGHT, OVERLAY_MAX_WIDTH, OVERLAY_ROW_GAP, OverlayField, draw_overlay,
+    draws_pill_background, layout_overlay_rows, overlay_bg_alpha, overlay_fields, overlay_label,
+    overlay_size,
 };
 pub use panel::{
     FPS_ERROR_MAX_CHARS, FpsSource, FpsUiState, HUD_BUTTON, HUD_POPOVER, METRIC_TOGGLE,
-    METRICS_BUTTON, MetricAlert, MetricGroup, OVERLAY_ANCHOR, OVERLAY_ANCHORS,
-    OVERLAY_LABELS_WHITE, OVERLAY_METRIC, OVERLAY_METRICS_BUTTON, OVERLAY_TOGGLE,
-    OVERLAY_TRANSPARENCIES, OVERLAY_TRANSPARENCY, PanelAction, PerformancePanel, VIEW_COMPACT,
-    VIEW_EXTENDED, fps_error_key, fps_failure_text, metric_alert, metric_group,
+    METRICS_BUTTON, MetricAlert, MetricGroup, OVERLAY_ADD, OVERLAY_ANCHOR, OVERLAY_ANCHORS,
+    OVERLAY_LABELS_WHITE, OVERLAY_METRIC, OVERLAY_METRICS_BUTTON, OVERLAY_ORDER_CLOSE,
+    OVERLAY_ORDER_POPUP, OVERLAY_ORDER_ROW, OVERLAY_REMOVE, OVERLAY_TOGGLE, OVERLAY_TRANSPARENCIES,
+    OVERLAY_TRANSPARENCY, PanelAction, PerformancePanel, VIEW_COMPACT, VIEW_EXTENDED,
+    fps_error_key, fps_failure_text, metric_alert, metric_group,
 };
 pub use storage::{
     STORAGE_ALERT_PERCENT, STORAGE_REFRESH, STORAGE_REFRESH_INTERVAL, STORAGE_ROW, StorageDrive,
@@ -175,7 +177,7 @@ pub fn default_unit(kind: MetricKind) -> &'static str {
     }
 }
 
-/// Deduplica y ordena según el catálogo.
+/// Deduplica y ordena según el catálogo (rejilla del panel).
 fn normalize_visible(kinds: impl IntoIterator<Item = MetricKind>) -> Vec<MetricKind> {
     let wanted: Vec<MetricKind> = kinds.into_iter().collect();
     METRIC_ORDER
@@ -183,6 +185,17 @@ fn normalize_visible(kinds: impl IntoIterator<Item = MetricKind>) -> Vec<MetricK
         .copied()
         .filter(|kind| wanted.contains(kind))
         .collect()
+}
+
+/// Deduplica preservando el orden de primera aparición (métricas de la superposición).
+fn normalize_overlay_visible(kinds: impl IntoIterator<Item = MetricKind>) -> Vec<MetricKind> {
+    let mut order = Vec::new();
+    for kind in kinds {
+        if !order.contains(&kind) {
+            order.push(kind);
+        }
+    }
+    order
 }
 
 fn serialize_visible<S: Serializer>(
@@ -201,6 +214,15 @@ fn deserialize_visible<'de, D: Deserializer<'de>>(
 ) -> Result<Vec<MetricKind>, D::Error> {
     let keys = Vec::<String>::deserialize(deserializer)?;
     Ok(normalize_visible(
+        keys.iter().filter_map(|key| metric_from_key(key)),
+    ))
+}
+
+fn deserialize_overlay_visible<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<MetricKind>, D::Error> {
+    let keys = Vec::<String>::deserialize(deserializer)?;
+    Ok(normalize_overlay_visible(
         keys.iter().filter_map(|key| metric_from_key(key)),
     ))
 }
@@ -259,10 +281,11 @@ pub struct PerformanceSettings {
     pub overlay: bool,
     /// Anclaje de la superposición en pantalla.
     pub overlay_anchor: OverlayAnchor,
-    /// Métricas visibles en la superposición; se guardan como nombres y en orden canónico.
+    /// Métricas visibles en la superposición en el orden elegido por el usuario; se guardan
+    /// como nombres y el HUD las dibuja en este mismo orden.
     #[serde(
         serialize_with = "serialize_visible",
-        deserialize_with = "deserialize_visible"
+        deserialize_with = "deserialize_overlay_visible"
     )]
     pub overlay_visible: Vec<MetricKind>,
     /// Opacidad interna del fondo de la superposición (0..=100 %): 0 = transparente,
@@ -312,11 +335,12 @@ impl PerformanceSettings {
         core_storage::save(path, &self.clone().normalized()).map_err(|error| error.to_string())
     }
 
-    /// Corrige los valores fuera de rango o fuera de orden.
+    /// Corrige los valores fuera de rango; ordena la rejilla y deduplica la superposición
+    /// conservando el orden elegido.
     pub fn normalize(&mut self) {
         self.refresh_ms = self.refresh_ms.clamp(MIN_REFRESH_MS, MAX_REFRESH_MS);
         self.visible = normalize_visible(self.visible.iter().copied());
-        self.overlay_visible = normalize_visible(self.overlay_visible.iter().copied());
+        self.overlay_visible = normalize_overlay_visible(self.overlay_visible.iter().copied());
         self.overlay_opacity = self
             .overlay_opacity
             .clamp(OVERLAY_OPACITY_MIN, OVERLAY_OPACITY_MAX);
@@ -374,19 +398,41 @@ impl PerformanceSettings {
         self.overlay && self.is_overlay_visible(MetricKind::Fps)
     }
 
-    /// Añade la métrica a la superposición en su posición canónica o la quita si ya estaba.
+    /// Añade la métrica al final de la superposición o la quita si ya estaba (el resto
+    /// conserva su orden).
     pub fn toggle_overlay_metric(&mut self, kind: MetricKind) {
         if let Some(index) = self.overlay_visible.iter().position(|item| *item == kind) {
             self.overlay_visible.remove(index);
         } else {
             self.overlay_visible.push(kind);
         }
-        self.overlay_visible = normalize_visible(self.overlay_visible.iter().copied());
     }
 
-    /// Reemplaza las métricas de la superposición, ordenadas, sin duplicados y sin desconocidas.
+    /// Reemplaza las métricas de la superposición conservando el orden recibido, sin
+    /// duplicados.
     pub fn set_overlay_visible(&mut self, kinds: Vec<MetricKind>) {
-        self.overlay_visible = normalize_visible(kinds);
+        self.overlay_visible = normalize_overlay_visible(kinds);
+    }
+
+    /// Alias de [`Self::set_overlay_visible`] para dejar claro que fija el orden del HUD.
+    pub fn set_overlay_order(&mut self, order: Vec<MetricKind>) {
+        self.set_overlay_visible(order);
+    }
+
+    /// Mueve una métrica de la superposición `delta` posiciones (negativo hacia arriba,
+    /// positivo hacia abajo), acotando en los extremos. Devuelve `true` si cambió de sitio.
+    pub fn move_overlay_metric(&mut self, kind: MetricKind, delta: i32) -> bool {
+        let Some(index) = self.overlay_visible.iter().position(|item| *item == kind) else {
+            return false;
+        };
+        let last = self.overlay_visible.len().saturating_sub(1) as i64;
+        let target = (index as i64 + i64::from(delta)).clamp(0, last) as usize;
+        if target == index {
+            return false;
+        }
+        let moved = self.overlay_visible.remove(index);
+        self.overlay_visible.insert(target, moved);
+        true
     }
 
     /// Fija la opacidad interna del fondo de la superposición (acotada a 0..=100 %; 0 es

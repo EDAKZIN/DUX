@@ -182,15 +182,15 @@ fn anclajes_de_la_superposicion_en_orden() {
 }
 
 #[test]
-fn metricas_de_superposicion_por_clic_y_persistencia() {
+fn vista_de_orden_se_abre_desde_el_popover_y_cierra_al_salir() {
     let path = temp_file("overlay-metricas");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
     let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
     assert_eq!(panel.overlay_visible(), crate::default_overlay_visible());
 
-    // El botón de métricas del HUD (ahora en el popover) abre el selector aunque la
-    // superposición esté apagada; un segundo clic lo cierra.
+    // El botón "Métricas de la superposición" del popover abre la vista "Orden del HUD"
+    // aunque la superposición esté apagada.
     panel.hits.add(
         OVERLAY_METRICS_BUTTON,
         Rect::new(10.0, 10.0, 120.0, 26.0),
@@ -198,6 +198,8 @@ fn metricas_de_superposicion_por_clic_y_persistencia() {
     );
     panel.click(20.0, 20.0);
     assert!(panel.show_overlay_metrics());
+    // Con la vista abierta, un clic en el botón de debajo (fuera de la tarjeta) la cierra
+    // sin activar nada.
     panel.hits.add(
         OVERLAY_METRICS_BUTTON,
         Rect::new(10.0, 10.0, 120.0, 26.0),
@@ -206,7 +208,7 @@ fn metricas_de_superposicion_por_clic_y_persistencia() {
     panel.click(20.0, 20.0);
     assert!(!panel.show_overlay_metrics());
 
-    // Botón Métricas abre el selector del panel; el del HUD lo cierra y abre el suyo.
+    // Botón Métricas abre el selector del panel; el del HUD lo cierra y abre la vista de orden.
     panel.set_overlay(true);
     panel
         .hits
@@ -223,92 +225,269 @@ fn metricas_de_superposicion_por_clic_y_persistencia() {
     assert!(!panel.show_metrics());
     assert_eq!(panel.overlay_visible(), crate::default_overlay_visible());
 
-    // El aspa de una métrica usa el índice de METRIC_ORDER y persiste.
-    let ram_index = METRIC_ORDER
-        .iter()
-        .position(|kind| *kind == MetricKind::RamUsage)
-        .unwrap() as u64;
-    panel.hits.add(
-        OVERLAY_METRIC,
-        Rect::new(10.0, 40.0, 200.0, 26.0),
-        ram_index,
-    );
-    panel.click(20.0, 50.0);
-    assert!(!panel.overlay_visible().contains(&MetricKind::RamUsage));
-    assert!(!panel.settings().is_overlay_visible(MetricKind::RamUsage));
-    assert!(!PerformanceSettings::load(&path).is_overlay_visible(MetricKind::RamUsage));
-    assert!(
-        panel.show_overlay_metrics(),
-        "el selector sigue abierto tras alternar"
-    );
+    // Apagar la superposición cierra la vista de orden.
+    panel.set_overlay(false);
+    assert!(!panel.show_overlay_metrics());
+}
 
-    // Un clic fuera cierra los selectores sin tocar los ajustes.
+/// Centro de una fila de la lista activa (zona de etiqueta, lejos del botón ×).
+fn row_center(panel: &PerformancePanel, index: usize) -> (f32, f32) {
+    let list = panel.order_list_rect;
+    let y = list.y - panel.order_scroll + index as f32 * ORDER_ROW_H + ORDER_ROW_H / 2.0;
+    (list.x + 60.0, y)
+}
+
+#[test]
+fn arrastre_en_orden_del_hud_confirma_orden_y_persiste() {
+    let path = temp_file("orden-drag");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
+    let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
+    panel.set_overlay(true);
+    panel.open_overlay_order();
+    let theme = Theme::dark();
+    let _ = render_panel(&mut panel, &theme, (628.0, 294.0), true).expect("bitmap");
+    let base = panel.overlay_visible().to_vec();
+    assert_eq!(base.len(), 9);
+    assert!(panel.order_list_rect.h > 0.0);
+
+    // Pulsar una fila inicia el arrastre sin cambiar el orden ni guardar.
+    let (x0, y0) = row_center(&panel, 0);
+    assert_eq!(panel.click(x0, y0), None);
+    assert!(panel.dragging());
+    assert!(!panel.drag.as_ref().unwrap().active);
+    assert_eq!(panel.overlay_visible(), base);
+    assert_eq!(PerformanceSettings::load(&path).overlay_visible, base);
+
+    // Movimiento por debajo del umbral: sigue pendiente y no cambia el orden.
+    let _ = panel.mouse_move(x0, y0 + DRAG_THRESHOLD - 1.0);
+    assert!(panel.dragging());
+    assert!(!panel.drag.as_ref().unwrap().active);
+    assert_eq!(panel.overlay_visible(), base);
+
+    // Mover sobre la fila 2 supera el umbral, fija destino 2 y pide repintar.
+    let (x2, y2) = row_center(&panel, 2);
+    assert!(panel.mouse_move(x2, y2));
+    assert!(panel.dragging());
+    let drag = panel.drag.as_ref().unwrap();
+    assert!(drag.active);
+    assert_eq!(drag.target, 2);
+    assert_eq!(drag.from, 0);
+    assert_eq!(drag.kind, base[0]);
+    // Mismo punto: no hay cambio que repintar.
+    assert!(!panel.mouse_move(x2, y2));
+    // El estado guardado aún no cambia, pero la lista/preview usan el orden provisional.
+    assert_eq!(panel.overlay_visible(), base);
+    assert_eq!(PerformanceSettings::load(&path).overlay_visible, base);
+    assert_eq!(panel.display_overlay_order(), drag_order(&base, 0, 2));
+
+    // Soltar confirma el orden, persiste y cierra el arrastre.
+    assert!(panel.mouse_up(x2, y2));
+    assert!(!panel.dragging());
+    let expected = drag_order(&base, 0, 2);
+    assert_eq!(
+        expected,
+        vec![
+            MetricKind::CpuTemperature,
+            MetricKind::CpuPower,
+            MetricKind::CpuUsage,
+            MetricKind::GpuUsage,
+            MetricKind::GpuTemperature,
+            MetricKind::GpuPower,
+            MetricKind::Fps,
+            MetricKind::RamUsage,
+            MetricKind::VramUsage,
+        ]
+    );
+    assert_eq!(panel.overlay_visible(), expected);
+    assert_eq!(PerformanceSettings::load(&path).overlay_visible, expected);
+    assert!(panel.show_overlay_metrics());
+    // Ya no hay arrastre: mouse_up/mouse_move sin drag no hacen nada.
+    assert!(!panel.mouse_up(x2, y2));
     assert_eq!(panel.click(500.0, 500.0), None);
     assert!(!panel.show_overlay_metrics());
+}
 
-    // Volver a activarla la reinserta en orden canónico.
-    panel.toggle_overlay_metric(MetricKind::RamUsage);
-    assert_eq!(panel.overlay_visible(), crate::default_overlay_visible());
-    assert!(PerformanceSettings::load(&path).is_overlay_visible(MetricKind::RamUsage));
+#[test]
+fn arrastre_cancelado_extremos_auto_scroll_y_fuera_del_panel() {
+    let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
+    let mut panel = PerformancePanel::new(monitor, None);
+    panel.open_overlay_order();
+    let theme = Theme::dark();
+    let _ = render_panel(&mut panel, &theme, (628.0, 294.0), true).expect("bitmap");
+    let base = panel.overlay_visible().to_vec();
+    let list = panel.order_list_rect;
 
-    // El extra de OVERLAY_METRIC es el índice en METRIC_ORDER: se prueba con métricas que
-    // no vienen activas por defecto y con una del conjunto por defecto.
-    for kind in [
-        MetricKind::GpuFan,
-        MetricKind::GpuClock,
-        MetricKind::DiskRead,
-        MetricKind::DiskWrite,
-        MetricKind::CpuFrequency,
-        MetricKind::SwapUsage,
-        MetricKind::DiskUsage,
-        MetricKind::NetDown,
-        MetricKind::NetUp,
-        MetricKind::Ping,
-        MetricKind::ProcessCount,
-        MetricKind::Battery,
-        MetricKind::Uptime,
-    ] {
-        let index = METRIC_ORDER.iter().position(|item| *item == kind).unwrap();
-        assert_eq!(METRIC_ORDER[index], kind);
-        let before = panel.settings().is_overlay_visible(kind);
-        panel.hits.add(
-            OVERLAY_METRIC,
-            Rect::new(10.0, 40.0, 200.0, 26.0),
-            index as u64,
-        );
-        panel.click(20.0, 50.0);
-        assert_eq!(
-            panel.settings().is_overlay_visible(kind),
-            !before,
-            "{kind:?}"
-        );
-        assert_eq!(
-            PerformanceSettings::load(&path).is_overlay_visible(kind),
-            !before
-        );
-        panel.hits.add(
-            OVERLAY_METRIC,
-            Rect::new(10.0, 40.0, 200.0, 26.0),
-            index as u64,
-        );
-        panel.click(20.0, 50.0);
-        assert_eq!(
-            panel.settings().is_overlay_visible(kind),
-            before,
-            "{kind:?}"
-        );
-        assert_eq!(panel.overlay_visible(), crate::default_overlay_visible());
+    // Soltar en la misma posición (aunque se active el umbral) no cambia nada.
+    let (x0, y0) = row_center(&panel, 0);
+    panel.click(x0, y0);
+    assert!(panel.mouse_move(x0, y0 + DRAG_THRESHOLD + 0.5));
+    assert!(panel.drag.as_ref().unwrap().active);
+    assert_eq!(panel.drag.as_ref().unwrap().target, 0);
+    assert!(panel.mouse_up(x0, y0 + DRAG_THRESHOLD + 0.5));
+    assert_eq!(panel.overlay_visible(), base);
+
+    // Soltar fuera del panel cancela un arrastre activo sin cambios.
+    let (x2, y2) = row_center(&panel, 2);
+    panel.click(x0, y0);
+    assert!(panel.mouse_move(x2, y2));
+    assert!(panel.mouse_up(-5.0, y2));
+    assert_eq!(panel.overlay_visible(), base);
+    assert!(panel.show_overlay_metrics());
+
+    // cancel_drag explícito (p. ej. holgura de captura/click derecho).
+    panel.click(x0, y0);
+    assert!(panel.mouse_move(x2, y2));
+    assert!(panel.cancel_drag());
+    assert!(!panel.cancel_drag());
+    assert!(!panel.dragging());
+    assert_eq!(panel.overlay_visible(), base);
+    assert!(panel.show_overlay_metrics());
+
+    // Escape durante el arrastre lo cancela sin cerrar la vista; el siguiente cierra.
+    panel.click(x0, y0);
+    assert!(panel.mouse_move(x2, y2));
+    assert!(panel.key(0x1B, false, false));
+    assert!(!panel.dragging());
+    assert!(panel.show_overlay_metrics());
+    assert_eq!(panel.overlay_visible(), base);
+    assert!(panel.key(0x1B, false, false));
+    assert!(!panel.show_overlay_metrics());
+
+    // Arrastrar la fila 2 por encima de la lista fija la primera visible y confirma.
+    panel.open_overlay_order();
+    let _ = render_panel(&mut panel, &theme, (628.0, 294.0), true).expect("bitmap");
+    let (xa, ya) = row_center(&panel, 2);
+    panel.click(xa, ya);
+    assert!(panel.mouse_move(xa, list.y - 20.0));
+    assert_eq!(panel.drag.as_ref().unwrap().target, 0);
+    assert!(panel.mouse_up(xa, list.y - 20.0));
+    assert_eq!(panel.overlay_visible()[0], base[2]);
+
+    // Arrastrar la primera al final: varios mouse_move por debajo de la lista hacen
+    // auto-scroll hasta la última fila visible, y soltar confirma.
+    let _ = render_panel(&mut panel, &theme, (628.0, 294.0), true).expect("bitmap");
+    let (xb, yb) = row_center(&panel, 0);
+    panel.click(xb, yb);
+    let below = list.y + list.h + 20.0;
+    assert!(below < 294.0, "el punto de soltar sigue dentro del panel");
+    for _ in 0..40 {
+        panel.mouse_move(xb, below);
     }
+    assert!(panel.order_scroll > 0.0, "auto-scroll activo");
+    let target = panel.drag.as_ref().unwrap().target;
+    assert_eq!(target, base.len() - 1);
+    assert!(panel.mouse_up(xb, below));
+    let order = panel.overlay_visible().to_vec();
+    assert_eq!(order.last().copied(), Some(base[2]));
+    assert_eq!(order.len(), base.len());
+}
 
-    // Apagar la superposición cierra su selector.
-    panel.hits.add(
-        OVERLAY_METRICS_BUTTON,
-        Rect::new(10.0, 10.0, 120.0, 26.0),
-        0,
+#[test]
+fn quitar_y_anadir_en_orden_del_hud_funcionan_con_clic_normal() {
+    let path = temp_file("orden-quitar-anadir");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut panel = PerformancePanel::new(full_monitor(), Some(path.clone()));
+    panel.open_overlay_order();
+    let theme = Theme::dark();
+    let size = (628.0, 294.0);
+    let regions = render_panel(&mut panel, &theme, size, true).expect("bitmap de pruebas");
+
+    // × de la fila 2 (extra = índice en overlay_visible) quita y persiste.
+    let remove = regions
+        .iter()
+        .find(|region| region.id == OVERLAY_REMOVE && region.extra == 2)
+        .expect("boton x de la fila 2");
+    let kind = panel.overlay_visible()[2];
+    assert_eq!(
+        panel.click(
+            remove.rect.x + remove.rect.w / 2.0,
+            remove.rect.y + remove.rect.h / 2.0
+        ),
+        None
     );
+    assert!(!panel.settings().is_overlay_visible(kind));
+    assert!(!PerformanceSettings::load(&path).is_overlay_visible(kind));
+    assert!(panel.show_overlay_metrics());
+    assert!(!panel.dragging());
+
+    // Un clic pendiente en una fila no bloquea el × siguiente: se descarta y quita.
+    let regions = render_panel(&mut panel, &theme, size, true).expect("bitmap de pruebas");
+    let row = regions
+        .iter()
+        .find(|region| region.id == OVERLAY_ORDER_ROW && region.extra == 0)
+        .expect("fila 0");
+    panel.click(row.rect.x + 40.0, row.rect.y + row.rect.h / 2.0);
+    assert!(panel.dragging());
+    let remove_next = regions
+        .iter()
+        .find(|region| region.id == OVERLAY_REMOVE && region.extra == 1)
+        .expect("boton x de la fila 1");
+    let kind_next = panel.overlay_visible()[1];
+    panel.click(
+        remove_next.rect.x + remove_next.rect.w / 2.0,
+        remove_next.rect.y + remove_next.rect.h / 2.0,
+    );
+    assert!(!panel.dragging());
+    assert!(!panel.settings().is_overlay_visible(kind_next));
+
+    // Añadir desde disponibles: extra = índice en METRIC_ORDER, se añade al final.
+    let regions = render_panel(&mut panel, &theme, size, true).expect("bitmap de pruebas");
+    let add = regions
+        .iter()
+        .find(|region| region.id == OVERLAY_ADD)
+        .expect("chip disponible");
+    let added = METRIC_ORDER[add.extra as usize];
+    assert!(!panel.settings().is_overlay_visible(added));
+    panel.click(add.rect.x + add.rect.w / 2.0, add.rect.y + add.rect.h / 2.0);
+    assert_eq!(panel.overlay_visible().last().copied(), Some(added));
+    assert_eq!(
+        PerformanceSettings::load(&path)
+            .overlay_visible
+            .last()
+            .copied(),
+        Some(added)
+    );
+    assert!(panel.show_overlay_metrics());
+
+    // Índices fuera de rango se ignoran sin tocar los ajustes.
+    let before = panel.overlay_visible().to_vec();
+    for (id, extra) in [
+        (OVERLAY_REMOVE, 99),
+        (OVERLAY_ADD, 99),
+        (OVERLAY_ORDER_ROW, 99),
+    ] {
+        panel.hits.add(id, Rect::new(10.0, 10.0, 60.0, 24.0), extra);
+        panel.click(20.0, 20.0);
+        assert_eq!(panel.overlay_visible(), before, "{id}");
+    }
+}
+
+#[test]
+fn orden_del_hud_escape_clic_fuera_y_cierre_por_boton() {
+    let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
+    let mut panel = PerformancePanel::new(monitor, None);
+
+    // Clic fuera cierra.
+    panel.open_overlay_order();
+    assert_eq!(panel.click(500.0, 500.0), None);
+    assert!(!panel.show_overlay_metrics());
+    // Clic en el fondo de la vista no la cierra.
+    panel.open_overlay_order();
+    panel
+        .hits
+        .add(OVERLAY_ORDER_POPUP, Rect::new(10.0, 10.0, 300.0, 200.0), 0);
     panel.click(20.0, 20.0);
     assert!(panel.show_overlay_metrics());
-    panel.set_overlay(false);
+    // Botón de cierre.
+    panel
+        .hits
+        .add(OVERLAY_ORDER_CLOSE, Rect::new(280.0, 20.0, 22.0, 22.0), 0);
+    panel.click(290.0, 30.0);
+    assert!(!panel.show_overlay_metrics());
+    // Escape cierra.
+    panel.open_overlay_order();
+    assert!(panel.key(0x1B, false, false));
     assert!(!panel.show_overlay_metrics());
 }
 
@@ -1200,6 +1379,395 @@ fn render_panel(
         })
         .ok()?;
     Some(hits.regions().to_vec())
+}
+
+fn full_monitor() -> Monitor {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let samples: Vec<MetricSample> = MetricKind::ALL
+        .iter()
+        .map(|kind| MetricSample::new(*kind, Some(10.0), crate::default_unit(*kind)))
+        .collect();
+    let mut settings = PerformanceSettings::default();
+    settings.set_refresh_ms(MAX_REFRESH_MS);
+    settings.set_overlay(true);
+    Monitor::new(Box::new(FakeProvider { calls, samples }), settings)
+}
+
+#[test]
+fn geometria_de_la_vista_de_orden_cabe_en_el_area_embebida() {
+    // Vista previa de HUD de una fila: 34 + padding (8) * 2 = 50 DIP de tarjeta.
+    let layout = order_popup_layout(true, 14.0, 600.0, 42.0, 294.0, 50.0);
+    assert_eq!(layout.rect.x, 14.0);
+    assert_eq!(layout.rect.y, 42.0);
+    assert_eq!(layout.rect.w, 600.0);
+    assert_eq!(layout.rect.h, 244.0);
+    assert!(layout.rect.y + layout.rect.h <= 294.0);
+    assert_eq!(layout.preview.h, 50.0);
+    assert_eq!(layout.preview.y, 84.0);
+    assert_eq!(layout.info.y, 137.0);
+    assert_eq!(layout.info.h, 14.0);
+    assert_eq!(layout.columns_header_y, 161.0);
+    assert_eq!(layout.list_y, 181.0);
+    assert_eq!(layout.list_h, 91.0);
+    assert!(layout.list_h / ORDER_ROW_H >= 3.0);
+    assert!((layout.left_x..layout.left_x + layout.left_w).contains(&layout.preview.x));
+    assert!(layout.right_x + layout.right_w <= layout.rect.x + layout.rect.w - 14.0 + 0.01);
+    assert!(layout.left_w > 240.0 && layout.right_w > 240.0);
+
+    // La vista previa más alta (HUD de 2 filas) crece y deja sitio a la lista.
+    let tall = order_popup_layout(true, 14.0, 600.0, 42.0, 294.0, 80.0);
+    assert_eq!(tall.preview.h, 80.0);
+    assert_eq!(tall.preview.y, 84.0);
+    assert!(tall.info.y > layout.info.y);
+    assert!(tall.list_h < layout.list_h);
+    assert!(tall.list_h >= ORDER_ROW_H * 2.0);
+
+    // `preview_fit`: 9 métricas caben a escala 1; un HUD ancho se reduce.
+    let (scale9, h9) = preview_fit(572.0, (491.0, 34.0));
+    assert_eq!(scale9, 1.0);
+    assert_eq!(h9, 34.0 + ORDER_PREVIEW_PAD * 2.0);
+    let (scale22, h22) = preview_fit(572.0, (860.0, 72.0));
+    assert!((scale22 - (572.0 - ORDER_PREVIEW_PAD * 2.0) / 860.0).abs() < 1e-4);
+    assert!((h22 - (72.0 * scale22).max(34.0) - ORDER_PREVIEW_PAD * 2.0).abs() < 1e-4);
+    assert!(h22 > h9);
+    // Un HUD de 2 filas más estrecho que la tarjeta no se amplía y la tarjeta crece a 72+pad.
+    let (scale_wide, h_wide) = preview_fit(572.0, (548.0, 72.0));
+    assert_eq!(scale_wide, 1.0);
+    assert_eq!(h_wide, 72.0 + ORDER_PREVIEW_PAD * 2.0);
+
+    // En ventana es algo más alta y ancha, y se centra.
+    let window = order_popup_layout(false, 24.0, 772.0, 120.0, 560.0, 50.0);
+    assert_eq!(window.rect.w, 640.0);
+    assert_eq!(window.rect.h, 276.0);
+    assert_eq!(window.rect.x, 24.0 + (772.0 - 640.0) / 2.0);
+    // En un área muy baja la tarjeta se acota sin desbordar.
+    let low = order_popup_layout(true, 14.0, 600.0, 42.0, 150.0, 120.0);
+    assert!(low.rect.h <= 150.0 - 42.0 - 6.0 + 0.01);
+    assert!(low.preview.h >= 50.0);
+}
+
+fn extras_of(regions: &[Region], id: &str) -> Vec<u64> {
+    let mut list: Vec<u64> = regions
+        .iter()
+        .filter(|region| region.id == id)
+        .map(|region| region.extra)
+        .collect();
+    list.sort_unstable();
+    list
+}
+
+fn assert_order_regions_en_popup(regions: &[Region], size: (f32, f32)) {
+    let popup = regions
+        .iter()
+        .find(|region| region.id == OVERLAY_ORDER_POPUP)
+        .expect("tarjeta de orden");
+    assert!(popup.rect.x >= 0.0 && popup.rect.y >= 0.0);
+    assert!(popup.rect.x + popup.rect.w <= size.0 && popup.rect.y + popup.rect.h <= size.1);
+    for region in regions {
+        if is_order_region(region.id) {
+            let r = region.rect;
+            assert!(r.w > 0.0 && r.h > 0.0, "{}", region.id);
+            assert!(
+                r.x >= popup.rect.x - 0.01 && r.y >= popup.rect.y - 0.01,
+                "{}",
+                region.id
+            );
+            assert!(
+                r.x + r.w <= popup.rect.x + popup.rect.w + 0.01
+                    && r.y + r.h <= popup.rect.y + popup.rect.h + 0.01,
+                "{}",
+                region.id
+            );
+            assert!(r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= size.0 && r.y + r.h <= size.1);
+        }
+        assert_ne!(region.id, OVERLAY_METRIC);
+        assert_ne!(region.id, "performance.overlay.move_up");
+        assert_ne!(region.id, "performance.overlay.move_down");
+    }
+    assert!(
+        regions
+            .iter()
+            .any(|region| region.id == OVERLAY_ORDER_CLOSE)
+    );
+}
+
+#[test]
+fn vista_de_orden_se_dibuja_con_9_activas_y_22_totales() {
+    let theme = Theme::dark();
+    let mut panel = PerformancePanel::new(full_monitor(), None);
+    assert_eq!(panel.overlay_visible().len(), 9);
+    panel.open_overlay_order();
+    let size = (628.0_f32, 294.0_f32);
+    let regions = render_panel(&mut panel, &theme, size, true).expect("bitmap de pruebas");
+    assert_order_regions_en_popup(&regions, size);
+
+    // 9 activas: filas visibles con su región de arrastre y su botón × (mismos índices);
+    // disponibles en chips con extra = índice en METRIC_ORDER.
+    let rows = extras_of(&regions, OVERLAY_ORDER_ROW);
+    let removes = extras_of(&regions, OVERLAY_REMOVE);
+    assert_eq!(rows, removes);
+    assert!(rows.len() >= 3);
+    assert_eq!(&rows[..3], &[0, 1, 2]);
+    assert!(rows.iter().all(|extra| (*extra as usize) < 9));
+    let adds = extras_of(&regions, OVERLAY_ADD);
+    assert!(adds.len() >= 6, "chips visibles: {}", adds.len());
+    let overlay = panel.overlay_visible().to_vec();
+    for &extra in &adds {
+        let kind = METRIC_ORDER[extra as usize];
+        assert!(!overlay.contains(&kind), "no debe ofrecer una ya activa");
+    }
+    let mut dedup = adds.clone();
+    dedup.dedup();
+    assert_eq!(dedup.len(), adds.len());
+
+    // Pulsar una fila inicia el arrastre sin cambiar el orden; mover a la fila 2 lo activa
+    // y pinta la fila fantasma/provisional sin registrar regiones de fila ni ×.
+    let (x0, y0) = row_center(&panel, 0);
+    assert_eq!(panel.click(x0, y0), None);
+    assert!(panel.dragging());
+    assert_eq!(panel.overlay_visible()[0], MetricKind::CpuUsage);
+    let (x2, y2) = row_center(&panel, 2);
+    assert!(panel.mouse_move(x2, y2));
+    let active_regions = render_panel(&mut panel, &theme, size, true).expect("bitmap drag");
+    assert_order_regions_en_popup(&active_regions, size);
+    assert!(
+        active_regions
+            .iter()
+            .all(|region| region.id != OVERLAY_ORDER_ROW && region.id != OVERLAY_REMOVE)
+    );
+    assert!(active_regions.iter().any(|region| region.id == OVERLAY_ADD));
+    assert_eq!(panel.overlay_visible()[0], MetricKind::CpuUsage);
+    assert_eq!(
+        panel.display_overlay_order(),
+        drag_order(panel.overlay_visible(), 0, 2)
+    );
+    assert!(panel.mouse_up(x2, y2));
+    assert_eq!(
+        panel.overlay_visible(),
+        &[
+            MetricKind::CpuTemperature,
+            MetricKind::CpuPower,
+            MetricKind::CpuUsage,
+            MetricKind::GpuUsage,
+            MetricKind::GpuTemperature,
+            MetricKind::GpuPower,
+            MetricKind::Fps,
+            MetricKind::RamUsage,
+            MetricKind::VramUsage,
+        ]
+    );
+
+    // Rueda: baja la lista activa 3 filas; al llegar al tope pasa el resto a disponibles.
+    let max_scroll = (9.0 * ORDER_ROW_H - panel.order_list_rect.h).max(0.0);
+    assert!(panel.wheel(-120));
+    assert_eq!(panel.order_scroll, 84.0_f32.min(max_scroll));
+    assert_eq!(panel.order_avail_scroll, 0.0);
+    assert!(panel.wheel(-120));
+    assert_eq!(panel.order_scroll, max_scroll);
+    assert!(panel.order_avail_scroll > 0.0);
+    let regions = render_panel(&mut panel, &theme, size, true).expect("bitmap de pruebas");
+    assert_order_regions_en_popup(&regions, size);
+    let rows = extras_of(&regions, OVERLAY_ORDER_ROW);
+    assert!(rows.contains(&7) && rows.contains(&8), "filas {rows:?}");
+    assert!(rows.iter().all(|extra| (*extra as usize) < 9));
+
+    // Quitar todas las activas deja la lista vacía y la vista previa con "Sin datos".
+    let all_active = panel.overlay_visible().to_vec();
+    for kind in all_active {
+        panel.toggle_overlay_metric(kind);
+    }
+    assert!(panel.overlay_visible().is_empty());
+    let regions = render_panel(&mut panel, &theme, size, true).expect("bitmap de pruebas");
+    assert_order_regions_en_popup(&regions, size);
+    assert!(
+        regions
+            .iter()
+            .any(|region| region.id == OVERLAY_ORDER_POPUP)
+    );
+    assert!(
+        regions
+            .iter()
+            .all(|region| region.id != OVERLAY_ORDER_ROW && region.id != OVERLAY_REMOVE)
+    );
+    // Sin activas, las 22 con dato quedan como disponibles en chips visibles.
+    let add_count = regions
+        .iter()
+        .filter(|region| region.id == OVERLAY_ADD)
+        .count();
+    assert_eq!(add_count, 8);
+    // Añadir desde la vista (extra = índice en METRIC_ORDER) la coloca al final.
+    let first_add = regions
+        .iter()
+        .find(|region| region.id == OVERLAY_ADD)
+        .expect("disponible");
+    assert_eq!(
+        panel.click(first_add.rect.x + 4.0, first_add.rect.y + 4.0),
+        None
+    );
+    let added = METRIC_ORDER[first_add.extra as usize];
+    assert_eq!(panel.overlay_visible(), vec![added]);
+    assert!(panel.show_overlay_metrics());
+}
+
+#[test]
+fn vista_previa_escala_con_9_y_22_metricas() {
+    let theme = Theme::dark();
+    // 9 activas con 7 campos con dato (como en un equipo sin temperatura/consumo de CPU):
+    // el HUD de una fila cabe a escala 1 en la tarjeta.
+    let samples: Vec<MetricSample> = MetricKind::ALL
+        .iter()
+        .map(|kind| {
+            let value = if matches!(kind, MetricKind::CpuTemperature | MetricKind::CpuPower) {
+                None
+            } else {
+                Some(10.0)
+            };
+            MetricSample::new(*kind, value, crate::default_unit(*kind))
+        })
+        .collect();
+    let mut settings = PerformanceSettings::default();
+    settings.set_refresh_ms(MAX_REFRESH_MS);
+    settings.set_overlay(true);
+    let monitor = Monitor::new(
+        Box::new(FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            samples,
+        }),
+        settings,
+    );
+    let mut panel = PerformancePanel::new(monitor, None);
+    panel.open_overlay_order();
+    let size = (628.0_f32, 294.0_f32);
+
+    // 9 activas: HUD de una fila; la preview no se amplía ni se recorta.
+    let settings9 = panel.settings().clone();
+    let (w9, h9) = overlay_size(panel.samples(), &settings9);
+    let fields9 = overlay_fields(panel.samples(), &settings9);
+    assert_eq!(fields9.len(), 7);
+    assert_eq!(h9, 34.0);
+    assert_eq!(layout_overlay_rows(&fields9, OVERLAY_MAX_WIDTH).len(), 1);
+    let card_w = 600.0 - ORDER_PAD * 2.0;
+    let (scale9, fit9) = preview_fit(card_w, (w9, h9));
+    assert_eq!(scale9, 1.0, "ancho HUD 9: {w9}");
+    assert_eq!(fit9, 34.0 + ORDER_PREVIEW_PAD * 2.0);
+    let regions = render_panel(&mut panel, &theme, size, true).expect("bitmap 9");
+    assert_order_regions_en_popup(&regions, size);
+
+    // 22 activas: el HUD se reparte en varias filas y la preview se escala (< 1) sin
+    // recortar, con la tarjeta más alta que con una sola fila.
+    panel.set_overlay_visible(METRIC_ORDER.to_vec());
+    let settings22 = panel.settings().clone();
+    let (w22, h22) = overlay_size(panel.samples(), &settings22);
+    let fields22 = overlay_fields(panel.samples(), &settings22);
+    let rows22 = layout_overlay_rows(&fields22, OVERLAY_MAX_WIDTH).len();
+    assert!(rows22 >= 2, "22 metricas en varias filas: {rows22}");
+    assert!(h22 > 34.0);
+    assert!(w22 > 0.0);
+    let (scale22, fit22) = preview_fit(card_w, (w22, h22));
+    assert!(scale22 < 1.0, "escala {scale22}, ancho {w22}");
+    assert!(scale22 > 0.0 && scale22 <= 1.0);
+    assert!(fit22 > fit9, "la preview crece: {fit22} vs {fit9}");
+    assert!((fit22 - ((h22 * scale22).max(34.0) + ORDER_PREVIEW_PAD * 2.0)).abs() < 0.001);
+    let regions = render_panel(&mut panel, &theme, size, true).expect("bitmap 22");
+    assert_order_regions_en_popup(&regions, size);
+    assert!(regions.iter().any(|region| region.id == OVERLAY_ORDER_ROW));
+
+    // También en ventana (tema claro) y con arrastre activo sobre 22 métricas.
+    let mut window_panel = PerformancePanel::new(full_monitor(), None);
+    window_panel.open_overlay_order();
+    window_panel.set_overlay_visible(METRIC_ORDER.to_vec());
+    let window_size = (820.0, 560.0);
+    let _ = render_panel(&mut window_panel, &Theme::light(), window_size, false)
+        .expect("bitmap ventana");
+    let (x0, y0) = row_center(&window_panel, 0);
+    window_panel.click(x0, y0);
+    let list = window_panel.order_list_rect;
+    let _ = window_panel.mouse_move(x0, list.y + 2.0 * ORDER_ROW_H + 12.0);
+    assert!(window_panel.dragging());
+    let regions = render_panel(&mut window_panel, &Theme::light(), window_size, false)
+        .expect("bitmap ventana drag");
+    assert_order_regions_en_popup(&regions, window_size);
+}
+
+#[test]
+fn vista_de_orden_tambien_se_dibuja_en_ventana() {
+    let theme = Theme::light();
+    let mut panel = PerformancePanel::new(full_monitor(), None);
+    panel.open_overlay_order();
+    let regions =
+        render_panel(&mut panel, &theme, (820.0, 560.0), false).expect("bitmap de pruebas");
+    let popup = regions
+        .iter()
+        .find(|region| region.id == OVERLAY_ORDER_POPUP)
+        .expect("tarjeta de orden");
+    assert!(popup.rect.x + popup.rect.w <= 820.0 && popup.rect.y + popup.rect.h <= 560.0);
+    for region in regions.iter().filter(|region| is_order_region(region.id)) {
+        assert!(region.rect.x >= popup.rect.x - 0.01 && region.rect.y >= popup.rect.y - 0.01);
+        assert!(
+            region.rect.x + region.rect.w <= popup.rect.x + popup.rect.w + 0.01
+                && region.rect.y + region.rect.h <= popup.rect.y + popup.rect.h + 0.01
+        );
+    }
+}
+
+/// Captura manual de la vista "Orden del HUD" (embebida 628×294): 9 métricas, arrastre
+/// activo, 22 métricas (preview escalada) y 22 con arrastre. Escribe `orden.png` (ruta de
+/// `DUX_ORDER_SNAPSHOT`) y `orden-arrastre.png`, `orden-22.png`, `orden-22-arrastre.png`
+/// junto a ella:
+/// `DUX_ORDER_SNAPSHOT=C:\ruta\orden.png cargo test -p dux-performance -- --ignored snapshot_de_orden_hud`.
+#[test]
+#[ignore = "captura manual con DUX_ORDER_SNAPSHOT"]
+fn snapshot_de_orden_hud() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use dux_ui::paint_target;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let Ok(path) = std::env::var("DUX_ORDER_SNAPSHOT") else {
+        return;
+    };
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let theme = Theme::dark();
+    let size = (628.0_f32, 294.0_f32);
+    let target = BitmapTarget::new(628, 294).expect("bitmap");
+    let dwrite = dwrite_factory().expect("dwrite");
+    let draw = |panel: &mut PerformancePanel, target: &BitmapTarget| {
+        target
+            .draw(|rt| {
+                paint_target(rt, &dwrite, 1.0, |painter| {
+                    painter.clear(theme.window);
+                    panel.draw_embedded(painter, &theme, size)
+                })
+            })
+            .expect("dibujo");
+    };
+    let save = |target: &BitmapTarget, name: &str| {
+        let file = std::path::Path::new(&path).with_file_name(name);
+        target.save_png(&file).expect("png");
+    };
+
+    let mut panel = PerformancePanel::new(full_monitor(), None);
+    panel.open_overlay_order();
+    // 1) 9 activas (orden por defecto).
+    draw(&mut panel, &target);
+    save(&target, "orden.png");
+    // 2) Arrastre activo: fila 2 sobre la fila 0 (orden provisional en preview y lista).
+    let (x2, y2) = row_center(&panel, 2);
+    panel.click(x2, y2);
+    let (x0, y0) = row_center(&panel, 0);
+    assert!(panel.mouse_move(x0, y0));
+    draw(&mut panel, &target);
+    save(&target, "orden-arrastre.png");
+    // 3) 22 métricas activas: HUD de varias filas y preview escalada.
+    panel.cancel_drag();
+    panel.set_overlay_visible(METRIC_ORDER.to_vec());
+    draw(&mut panel, &target);
+    save(&target, "orden-22.png");
+    // 4) 22 métricas con arrastre activo.
+    let (xa, ya) = row_center(&panel, 2);
+    panel.click(xa, ya);
+    let (xb, yb) = row_center(&panel, 0);
+    assert!(panel.mouse_move(xb, yb));
+    draw(&mut panel, &target);
+    save(&target, "orden-22-arrastre.png");
 }
 
 #[test]
