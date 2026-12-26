@@ -110,6 +110,8 @@ const TOP_MARGIN_DIP: f32 = 8.0;
 const BLINK_MS: u32 = 530;
 /// Cadencia fluida de Musica y cadencia normal del resto de paneles.
 const MUSIC_TICK_MS: u32 = 55;
+/// Cadencia de Herramientas mientras hay debounce automatico o una ejecucion en curso.
+const TOOLS_TICK_MS: u32 = 33;
 const MODULE_TICK_MS: u32 = 1000;
 /// Conmutador Resumen/Almacenamiento/Procesos dentro de la pestana Rendimiento.
 const PERF_SUB_OVERVIEW: &str = "perf.sub.overview";
@@ -131,6 +133,22 @@ enum PerfSection {
     Overview,
     Storage,
     Processes,
+}
+
+/// Cadencia del temporizador del modulo visible: Musica fluida, Herramientas a ~33 ms
+/// mientras hay debounce o ejecucion (para el debounce y el progreso) y el resto a 1 s.
+fn module_tick_ms(is_music: bool, is_tools: bool, wants_ticks: bool) -> Option<u32> {
+    if is_music {
+        Some(MUSIC_TICK_MS)
+    } else if wants_ticks {
+        Some(if is_tools {
+            TOOLS_TICK_MS
+        } else {
+            MODULE_TICK_MS
+        })
+    } else {
+        None
+    }
 }
 
 /// Margen superior de destino al expandir: normal desde la pill.
@@ -752,9 +770,9 @@ impl Module {
         }
     }
 
-    fn set_tool_result(&mut self, result: Result<ToolOutput, String>) {
+    fn set_tool_result(&mut self, run_id: u64, result: Result<ToolOutput, String>) {
         if let Module::Tools(panel) = self {
-            panel.set_result(result);
+            panel.set_result_for(run_id, result);
         }
     }
 
@@ -793,6 +811,8 @@ impl Module {
 struct ToolsRun {
     task_id: TaskId,
     receiver: Receiver<Result<ToolOutput, String>>,
+    /// Identificador de la peticion; los resultados de ejecuciones viejas se descartan.
+    run_id: u64,
 }
 
 /// Decision de la maquina de histeresis de presencia.
@@ -1181,6 +1201,7 @@ impl App {
             Event::DropFiles(paths) => self.drop_files(overlay, paths)?,
             Event::Timer(TIMER_MODULE) => {
                 let ticked = self.tick_active_module();
+                self.pump_tool_requests(overlay)?;
                 let fps_changed = self.sync_fps_capture(overlay.waker());
                 if ticked || fps_changed {
                     self.render(overlay)?;
@@ -1323,6 +1344,7 @@ impl App {
                 Module::Downloads(DownloadsPanel::new(engine, receiver))
             }
             TabId::Ports => Module::Ports(PortsPanel::new()),
+            TabId::Extras => return false,
         };
         self.tabs[index] = Some(module);
         if tab == TabId::Performance {
@@ -1627,6 +1649,9 @@ impl App {
                         .is_some_and(|module| module.paste(&text))
                 };
                 if changed {
+                    if self.active == TabId::Tools {
+                        self.pump_tool_requests(overlay)?;
+                    }
                     self.render(overlay)?;
                 }
             }
@@ -1685,6 +1710,9 @@ impl App {
             .module_mut(self.active)
             .and_then(|module| module.take_action());
         self.handle_action(overlay, action)?;
+        if self.active == TabId::Tools {
+            self.pump_tool_requests(overlay)?;
+        }
         self.render(overlay)?;
         Ok(())
     }
@@ -2664,6 +2692,7 @@ impl App {
             .is_some_and(|module| module.take_dropped_paths(paths));
         if accepted {
             self.sync_island_focus(overlay);
+            self.pump_tool_requests(overlay)?;
         }
         self.render(overlay)
     }
@@ -2769,6 +2798,17 @@ impl App {
     }
 
     fn after_module_interaction(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
+        self.pump_tool_requests(overlay)?;
+        self.launch_pending_probe(overlay.waker());
+        self.sync_fps_capture(overlay.waker());
+        self.sync_drag_capture(overlay);
+        self.arm_module_timer(overlay);
+        Ok(())
+    }
+
+    /// Atiende favoritos, cancelaciones y peticiones de ejecucion pendientes de Herramientas.
+    /// Se llama tras interactuar con el modulo y en cada tick del temporizador de Tools.
+    fn pump_tool_requests(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
         let favorites = self
             .module_mut(TabId::Tools)
             .and_then(|module| module.take_tool_favorites());
@@ -2784,21 +2824,18 @@ impl App {
                 )),
             }
         }
-        let request = self
-            .module_mut(TabId::Tools)
-            .and_then(|module| module.take_tool_run());
-        if let Some(request) = request {
-            self.start_tool_run(request);
-        }
         let cancel_requested = self
             .module_mut(TabId::Tools)
             .is_some_and(|module| module.take_cancel_request());
         if cancel_requested && let Some(run) = &self.tools_task {
             self.tasks.cancel(run.task_id);
         }
-        self.launch_pending_probe(overlay.waker());
-        self.sync_fps_capture(overlay.waker());
-        self.sync_drag_capture(overlay);
+        let request = self
+            .module_mut(TabId::Tools)
+            .and_then(|module| module.take_tool_run());
+        if let Some(request) = request {
+            self.start_tool_run(request);
+        }
         self.arm_module_timer(overlay);
         Ok(())
     }
@@ -2964,6 +3001,10 @@ impl App {
     }
 
     fn start_tool_run(&mut self, request: tools_panel::ToolRunRequest) {
+        // Una ejecucion nueva reemplaza a la anterior: se cancela si seguia viva.
+        if let Some(previous) = self.tools_task.take() {
+            self.tasks.cancel(previous.task_id);
+        }
         let (sender, receiver) = mpsc::channel();
         let registry = Arc::clone(&self.tools_registry);
         let work_dir = self.paths.data_dir().join("tools");
@@ -2975,6 +3016,7 @@ impl App {
         let tool_id = request.id;
         let title = request.title;
         let input = request.input;
+        let run_id = request.run_id;
         let task_id = self.tasks.spawn("tools", title, move |ctx| {
             let local = dux_tools::LocalContext::new(ctx, work_dir);
             let Some(tool) = registry.get(tool_id) else {
@@ -2998,7 +3040,11 @@ impl App {
                 }
             }
         });
-        self.tools_task = Some(ToolsRun { task_id, receiver });
+        self.tools_task = Some(ToolsRun {
+            task_id,
+            receiver,
+            run_id,
+        });
     }
 
     fn handle_tasks(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
@@ -3056,8 +3102,9 @@ impl App {
         }
         if tool_done {
             let result = finished_tool.unwrap_or_else(|| Err(i18n::t("tools.panel.error")));
-            if let Some(module) = self.module_mut(TabId::Tools) {
-                module.set_tool_result(result);
+            let run_id = self.tools_task.as_ref().map(|run| run.run_id);
+            if let (Some(run_id), Some(module)) = (run_id, self.module_mut(TabId::Tools)) {
+                module.set_tool_result(run_id, result);
             }
             self.tools_task = None;
         }
@@ -3167,15 +3214,12 @@ impl App {
                     .is_some_and(|panel| panel.wants_ticks())
                     .then_some(MODULE_TICK_MS),
             },
-            _ => self.active_module().and_then(|module| {
-                if module.is_music() {
-                    Some(MUSIC_TICK_MS)
-                } else if module.wants_ticks() {
-                    Some(MODULE_TICK_MS)
-                } else {
-                    None
-                }
-            }),
+            _ => {
+                let is_tools = self.active == TabId::Tools;
+                self.active_module().and_then(|module| {
+                    module_tick_ms(module.is_music(), is_tools, module.wants_ticks())
+                })
+            }
         }
     }
 
@@ -3353,6 +3397,7 @@ fn tab_title_key(tab: TabId) -> &'static str {
         TabId::Downloads => "downloads.title",
         TabId::ScreenTime => "screentime.title",
         TabId::Ports => "island.tabs.ports",
+        TabId::Extras => "island.tabs.extras",
     }
 }
 

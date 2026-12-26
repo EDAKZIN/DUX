@@ -63,7 +63,8 @@ pub fn tools() -> Vec<Box<dyn Tool>> {
     tools
 }
 
-/// Descriptor común con categoría fija y campos inicializados una sola vez.
+/// Descriptor común con categoría fija y campos inicializados una sola vez. Por defecto
+/// es `Manual`; las herramientas de solo lectura indican su modo como cuarto argumento.
 macro_rules! descriptor {
     ($id:literal, $categories:expr, $fields:expr) => {{
         static FIELDS: std::sync::OnceLock<Vec<dux_contracts::tool::ToolField>> =
@@ -75,6 +76,20 @@ macro_rules! descriptor {
             categories: $categories,
             fields: FIELDS.get_or_init($fields),
             custom_view: false,
+            run_mode: dux_contracts::tool::RunMode::Manual,
+        }
+    }};
+    ($id:literal, $categories:expr, $fields:expr, $mode:expr) => {{
+        static FIELDS: std::sync::OnceLock<Vec<dux_contracts::tool::ToolField>> =
+            std::sync::OnceLock::new();
+        dux_contracts::tool::ToolDescriptor {
+            id: $id,
+            name_key: concat!("tools.", $id, ".title"),
+            description_key: concat!("tools.", $id, ".description"),
+            categories: $categories,
+            fields: FIELDS.get_or_init($fields),
+            custom_view: false,
+            run_mode: $mode,
         }
     }};
 }

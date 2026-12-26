@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use dux_contracts::result::{KeyValueGroup, KeyValueRow, KeyValuesView, ResultView};
 use dux_contracts::tool::{
-    Category, Tool, ToolDescriptor, ToolError, ToolInput, ToolOutput, ToolRunContext,
+    Category, RunMode, Tool, ToolDescriptor, ToolError, ToolInput, ToolOutput, ToolRunContext,
 };
 use dux_core::i18n::t;
 use windows::Win32::Graphics::Gdi::HDC;
@@ -130,6 +130,7 @@ impl Tool for ScreenRuler {
             categories: &[Category::Misc],
             fields: &[],
             custom_view: false,
+            run_mode: RunMode::Manual,
         }
     }
 

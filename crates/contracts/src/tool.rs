@@ -130,8 +130,28 @@ impl ToolField {
     }
 }
 
+/// Cómo se ejecuta una herramienta desde el panel.
+///
+/// - `Manual`: solo al pulsar «Ejecutar» (tareas lentas o con efectos secundarios).
+/// - `Instant`: se ejecuta sola al cambiar un campo o elegir archivo, con espera corta.
+/// - `Live`: resultado local inmediato que se recalcula al teclear o cambiar un campo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RunMode {
+    #[default]
+    Manual,
+    Instant,
+    Live,
+}
+
+impl RunMode {
+    /// Verdadero si la herramienta se ejecuta sola (sin botón «Ejecutar»).
+    pub fn is_auto(self) -> bool {
+        !matches!(self, RunMode::Manual)
+    }
+}
+
 /// Descripción completa de una herramienta para el catálogo y el motor de formularios.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ToolDescriptor {
     pub id: &'static str,
     pub name_key: &'static str,
@@ -140,6 +160,8 @@ pub struct ToolDescriptor {
     pub fields: &'static [ToolField],
     /// Si es `true`, la herramienta necesita una vista propia en lugar del formulario genérico.
     pub custom_view: bool,
+    /// Modo de ejecución en el panel; por defecto `Manual`.
+    pub run_mode: RunMode,
 }
 
 /// Entrada de una herramienta: valores de texto indexados por la clave del campo.

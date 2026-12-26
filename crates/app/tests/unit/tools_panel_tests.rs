@@ -256,8 +256,9 @@ fn ejecutar_y_volver_al_catalogo() {
 #[test]
 fn cancelar_solo_se_pide_si_esta_soportado() {
     let mut panel = panel("cancel");
-    panel.open_tool("text.word_count");
+    panel.open_tool("network.speed_test");
     panel.execute_selected();
+    assert!(panel.is_running_view());
     assert!(!panel.take_cancel_request());
     panel.set_cancel_supported(true);
     panel.cancel_requested = true;
@@ -392,14 +393,17 @@ fn soltar_rutas_rellena_el_primer_campo_de_archivo() {
         panel.form.as_ref().unwrap().value("folder"),
         Some(r"C:\fotos")
     );
-    // Con resultado visible no se toca el formulario oculto.
+    // En la vista unica el formulario sigue visible con resultado: soltar otra ruta la
+    // sustituye y marca el resultado como desactualizado.
     panel.execute_selected();
     panel.set_result(Ok(ToolOutput::text("hecho")));
-    assert!(!panel.accept_dropped_paths(&paths));
+    assert!(panel.accept_dropped_paths(&paths));
     assert_eq!(
         panel.form.as_ref().unwrap().value("folder"),
-        Some(r"C:\fotos")
+        Some(r"C:\fotos\uno.png")
     );
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(panel.is_result_view());
 }
 
 fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
@@ -423,9 +427,11 @@ fn soltar_texto_carga_el_contenido_en_formateadores_y_texto() {
         panel.form.as_ref().unwrap().value("json"),
         Some("{\n  \"a\": 1\n}\n")
     );
-    // No se ejecuta la herramienta y los demas campos no se tocan.
+    // No se ejecuta al instante: programa la ejecucion automatica (Live) y los demas
+    // campos no se tocan.
     assert!(panel.take_run_request().is_none());
-    assert!(!panel.wants_ticks());
+    assert!(panel.wants_ticks());
+    assert!(panel.auto_deadline.is_some());
     assert_eq!(panel.form.as_ref().unwrap().value("indent"), Some("2"));
 
     let xml = temp_file("xml", b"<a><b>1</b></a>");
@@ -574,7 +580,8 @@ fn soltar_en_herramienta_sin_texto_binario_grande_o_en_resultado_no_cambia_nada(
     assert_eq!(panel.form.as_ref().unwrap().value("json"), Some(""));
     let _ = fs::remove_dir_all(&dir);
 
-    // Ejecutando y con resultado visible no se toca el formulario.
+    // La vista unica mantiene el formulario editable con resultado; un binario se sigue
+    // rechazando y otro texto valido sustituye el contenido.
     assert!(panel.accept_dropped_paths(&[path_string(&text)]));
     panel.execute_selected();
     assert!(panel.is_running_view());
@@ -585,13 +592,11 @@ fn soltar_en_herramienta_sin_texto_binario_grande_o_en_resultado_no_cambia_nada(
     );
     panel.set_result(Ok(ToolOutput::text("ok")));
     assert!(panel.is_result_view());
-    assert!(!panel.accept_dropped_paths(&[path_string(&text)]));
-    assert_eq!(
-        panel.form.as_ref().unwrap().value("json"),
-        Some("contenido")
-    );
+    let other = temp_file("reject-other", b"otro");
+    assert!(panel.accept_dropped_paths(&[path_string(&other)]));
+    assert_eq!(panel.form.as_ref().unwrap().value("json"), Some("otro"));
 
-    for file in [text, binary] {
+    for file in [text, binary, other] {
         let _ = fs::remove_file(file);
     }
 }
@@ -632,6 +637,7 @@ fn campo_de_contenido_prioriza_multilinea_y_excluye_rutas_y_claves_auxiliares() 
             ToolField::new("name", FieldKind::Text, "test.aux.name"),
         ])),
         custom_view: false,
+        run_mode: RunMode::Manual,
     };
     assert!(content_field(&auxiliar).is_none());
     let solo_texto = ToolDescriptor {
@@ -1078,7 +1084,7 @@ fn scroll_de_vistas_con_rueda_teclas_y_limites() {
     render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
     let max = panel.result_max_scroll;
     assert!(max > 300.0, "max: {max}");
-    assert!(panel.result_page > 80.0, "page: {}", panel.result_page);
+    assert!(panel.result_page > 50.0, "page: {}", panel.result_page);
     assert_eq!(panel.result_scroll, 0.0);
 
     // Rueda: 60 px por muesca; en el tope superior no cambia y devuelve false.
@@ -1121,31 +1127,17 @@ fn scroll_de_vistas_con_rueda_teclas_y_limites() {
     assert_eq!(panel.result_scroll, 0.0);
     assert_eq!(panel.result_max_scroll, 0.0);
     assert_eq!(panel.result_page, 0.0);
-
-    // Editar y Limpiar también reinician el scroll.
-    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
-    assert!(panel.wheel(-120));
-    assert!(panel.result_scroll > 0.0);
-    assert!(click_region(&mut panel, EDIT_ID).is_none());
-    assert!(!panel.is_result_view());
-    assert_eq!(panel.result_scroll, 0.0);
-    assert_eq!(panel.result_max_scroll, 0.0);
-
-    panel.set_result(Ok(ToolOutput::text("respaldo").with_view(view)));
-    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
-    assert!(panel.wheel(-120));
-    assert!(panel.result_scroll > 0.0);
-    assert!(click_region(&mut panel, CLEAR_ID).is_none());
-    assert!(!panel.is_result_view());
-    assert_eq!(panel.result_scroll, 0.0);
-    assert_eq!(panel.result_max_scroll, 0.0);
 }
 
 #[test]
 fn scroll_de_contenido_corto_no_se_mueve() {
     let mut panel = panel("scroll-short");
     assert!(panel.select_tool("text.word_count"));
-    panel.set_result(Ok(ToolOutput::text("Palabras: 5").with_view(sample_stats())));
+    // Una sola tarjeta hero cabe de sobra en la zona de resultado de la vista unica.
+    let small = ResultView::Stats(StatsView {
+        items: vec![StatItem::new("Palabras", "5").hero()],
+    });
+    panel.set_result(Ok(ToolOutput::text("Palabras: 5").with_view(small)));
     render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
     assert_eq!(panel.result_max_scroll, 0.0);
     assert!(!panel.wheel(-120));
@@ -1359,6 +1351,9 @@ fn vista_de_archivos_integra_enlaces_y_carpeta_clicables() {
         None,
     )
     .with_view(sample_files())));
+    render_panel(&mut extras, &Theme::dark(), 648.0, 342.0);
+    // La lista tiene scroll en la vista unica: Fin lleva al ultimo archivo (el extra).
+    assert!(extras.key(0x23, false, false));
     render_panel(&mut extras, &Theme::dark(), 648.0, 342.0);
     let last = extras
         .regions
@@ -1604,7 +1599,7 @@ fn rects_overlap(a: Rect, b: Rect) -> bool {
 }
 
 #[test]
-fn teclado_solo_en_calculadoras_y_solo_en_formulario() {
+fn teclado_solo_en_calculadoras_y_siempre_en_la_vista_unica() {
     for (tool_id, keys) in [("calc.basic", 22usize), ("calc.scientific", 35)] {
         let mut panel = panel("keypad-visible");
         assert!(panel.select_tool(tool_id));
@@ -1617,14 +1612,20 @@ fn teclado_solo_en_calculadoras_y_solo_en_formulario() {
             .collect();
         extras.sort_unstable();
         assert_eq!(extras, (0..keys as u64).collect::<Vec<_>>(), "{tool_id}");
+        // Live: no hay boton Ejecutar.
+        assert!(region_for(&panel, EXECUTE_ID).is_none(), "{tool_id}");
 
-        // Ejecutando y en resultado el teclado desaparece.
+        // Al ejecutar y con resultado, el teclado sigue en la misma vista.
+        panel.form.as_mut().unwrap().set_value("expression", "2+2");
+        panel.on_form_changed();
         panel.execute_selected();
         render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
-        assert_eq!(keypad_region_count(&panel), 0);
-        panel.set_result(Ok(ToolOutput::text("ok")));
+        assert_eq!(keypad_region_count(&panel), keys);
+        panel.set_result(Ok(ToolOutput::text("4")));
         render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
-        assert_eq!(keypad_region_count(&panel), 0);
+        assert_eq!(keypad_region_count(&panel), keys);
+        assert!(panel.is_result_view());
+        assert!(panel.form.is_some());
     }
 
     for tool_id in [
@@ -1643,9 +1644,11 @@ fn teclado_solo_en_calculadoras_y_solo_en_formulario() {
 #[test]
 fn teclado_basico_inserta_respeta_caret_borra_limpia_y_ejecuta() {
     let mut panel = panel("keypad-basic");
+    panel.set_cancel_supported(true);
     assert!(panel.select_tool("calc.basic"));
     render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
     assert_eq!(expression(&panel), Some(""));
+    assert!(region_for(&panel, EXECUTE_ID).is_none());
 
     // Insercion al final y foco en el campo de expresion.
     assert!(click_keypad(&mut panel, "calc.basic", "7").is_none());
@@ -1678,7 +1681,7 @@ fn teclado_basico_inserta_respeta_caret_borra_limpia_y_ejecuta() {
     assert_eq!(expression(&panel), Some(""));
     assert_eq!(panel.form.as_ref().unwrap().focused(), Some("expression"));
 
-    // Secuencia completa: 2 + 3 × 4 y "=" ejecuta igual que el boton Ejecutar.
+    // Secuencia completa: 2 + 3 × 4 y "=" ejecuta ya sin esperar al debounce.
     for label in ["2", "+", "3", "×", "4"] {
         assert!(click_keypad(&mut panel, "calc.basic", label).is_none());
     }
@@ -1689,38 +1692,25 @@ fn teclado_basico_inserta_respeta_caret_borra_limpia_y_ejecuta() {
     assert_eq!(request.input.text("expression"), "2+3×4");
     assert!(panel.is_running_view());
     assert!(panel.take_run_request().is_none());
-
-    // En resultado no hay teclado; Editar vuelve al formulario con teclado y valores.
-    panel.set_result(Ok(ToolOutput::text("14")));
     render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
-    assert_eq!(keypad_region_count(&panel), 0);
-    assert!(click_region(&mut panel, EDIT_ID).is_none());
+    assert!(region_for(&panel, CANCEL_ID).is_some());
+
+    // El resultado convive con el formulario y el teclado en la misma vista.
+    panel.set_result(Ok(ToolOutput::text("14")));
+    assert!(panel.is_result_view());
+    assert!(panel.form.is_some());
     render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
     assert_eq!(keypad_region_count(&panel), 22);
     assert_eq!(expression(&panel), Some("2+3×4"));
+    assert!(region_for(&panel, CANCEL_ID).is_none());
 
-    // El boton Ejecutar del pie sigue funcionando con el teclado visible.
-    assert!(click_region(&mut panel, EXECUTE_ID).is_none());
-    let request = panel.take_run_request().expect("peticion de Ejecutar");
-    assert_eq!(request.id, "calc.basic");
-    assert_eq!(request.input.text("expression"), "2+3×4");
-    panel.set_result(Ok(ToolOutput::text("14")));
-
-    // Limpiar desde el resultado vuelve al formulario limpio y con teclado.
-    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
-    assert!(click_region(&mut panel, CLEAR_ID).is_none());
+    // C limpia la expresion y, al quedar vacia, tambien el resultado (Live no ejecuta vacio).
+    assert!(click_keypad(&mut panel, "calc.basic", "C").is_none());
+    assert_eq!(expression(&panel), Some(""));
     assert!(!panel.is_result_view());
     render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
     assert_eq!(keypad_region_count(&panel), 22);
-    assert_eq!(expression(&panel), Some(""));
-    assert_eq!(panel.form.as_ref().unwrap().value("expression"), Some(""));
-
-    // Limpiar desde el formulario tambien reinicia la expresion.
-    assert!(click_keypad(&mut panel, "calc.basic", "5").is_none());
-    assert_eq!(expression(&panel), Some("5"));
-    assert!(click_region(&mut panel, CLEAR_ID).is_none());
-    assert_eq!(expression(&panel), Some(""));
-    // Y las teclas siguen respondiendo tras el reinicio.
+    // Las teclas siguen respondiendo tras limpiar.
     assert!(click_keypad(&mut panel, "calc.basic", "%").is_none());
     assert_eq!(expression(&panel), Some("%"));
     assert!(click_keypad(&mut panel, "calc.basic", "C").is_none());
@@ -1755,23 +1745,24 @@ fn teclado_cientifico_funciones_constantes_y_vista() {
     assert_eq!(output.text.as_deref(), Some("0.5"));
     panel.set_result(Ok(output));
     render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
-    assert_eq!(keypad_region_count(&panel), 0);
+    assert_eq!(keypad_region_count(&panel), 35);
+    assert_eq!(expression(&panel), Some("sin(30)"));
 
     // El toggle de vista del resultado (vista/texto) no interfiere con el teclado.
     assert!(region_for(&panel, RAW_TOGGLE_ID).is_some());
     assert!(click_region(&mut panel, RAW_TOGGLE_ID).is_none());
     assert!(panel.show_raw);
-    assert_eq!(keypad_region_count(&panel), 0);
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert_eq!(keypad_region_count(&panel), 35);
     assert!(click_region(&mut panel, RAW_TOGGLE_ID).is_none());
     assert!(!panel.show_raw);
 
-    // Editar devuelve el formulario con teclado y expresion intacta.
-    assert!(click_region(&mut panel, EDIT_ID).is_none());
+    // La expresion sigue intacta y C limpia el campo y el resultado.
     render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
-    assert_eq!(keypad_region_count(&panel), 35);
     assert_eq!(expression(&panel), Some("sin(30)"));
     assert!(click_keypad(&mut panel, "calc.scientific", "C").is_none());
     assert_eq!(expression(&panel), Some(""));
+    assert!(!panel.is_result_view());
 
     // Cada tecla Insert escribe exactamente el texto que espera el evaluador.
     let spec = keypad_spec("calc.scientific").expect("teclado cientifico");
@@ -1840,22 +1831,22 @@ fn teclado_cabe_sin_solapes_en_tamanos_embebidos() {
                     .collect();
                 assert_eq!(keypad.len(), expected, "{tool_id} {width}x{height}");
 
-                let header_bottom = CONTENT_TOP;
-                let footer_y = height - PAD - FOOTER_H;
-                let card_bottom = footer_y - 8.0;
+                // Live sin ejecucion no tiene pie: la tarjeta llega hasta el margen inferior.
+                let inner_top = CONTENT_TOP + 8.0;
+                let inner_bottom = height - PAD - 8.0;
                 let inner_left = PAD + 12.0;
                 let inner_right = width - PAD - 12.0;
+                assert!(region_for(&panel, EXECUTE_ID).is_none(), "{tool_id}");
                 for rect in &keypad {
                     assert!(rect.w >= 28.0, "{tool_id} {width}x{height}: {rect:?}");
                     assert!(rect.h >= 24.0, "{tool_id} {width}x{height}: {rect:?}");
                     assert!(rect.x >= inner_left - 0.5, "izquierda {rect:?}");
                     assert!(rect.x + rect.w <= inner_right + 0.5, "derecha {rect:?}");
-                    assert!(rect.y >= header_bottom + 8.0 - 0.5, "cabecera {rect:?}");
+                    assert!(rect.y >= inner_top - 0.5, "cabecera {rect:?}");
                     assert!(
-                        rect.y + rect.h <= card_bottom + 0.5,
-                        "pie/card {tool_id} {width}x{height}: {rect:?}"
+                        rect.y + rect.h <= inner_bottom + 0.5,
+                        "borde inferior {tool_id} {width}x{height}: {rect:?}"
                     );
-                    assert!(rect.y + rect.h <= footer_y - 8.0 + 0.5);
                 }
                 for (i, first) in keypad.iter().enumerate() {
                     for second in &keypad[i + 1..] {
@@ -1882,14 +1873,6 @@ fn teclado_cabe_sin_solapes_en_tamanos_embebidos() {
                         assert!(!rects_overlap(*field, *rect), "{tool_id} campo/tecla");
                     }
                 }
-
-                // Los botones del pie siguen fuera del teclado.
-                for id in [CLEAR_ID, EXECUTE_ID] {
-                    let button = region_for(&panel, id).expect("boton del pie");
-                    for rect in &keypad {
-                        assert!(!rects_overlap(button, *rect), "{id} sobre teclado");
-                    }
-                }
             }
         }
     }
@@ -1900,11 +1883,11 @@ fn teclado_cabe_sin_solapes_en_tamanos_embebidos() {
             let mut panel = panel("keypad-tiny");
             assert!(panel.select_tool(tool_id));
             render_panel(&mut panel, &Theme::dark(), width, height);
-            let footer_y = height - PAD - FOOTER_H;
+            let inner_bottom = height - PAD - 8.0;
             for region in panel.regions.iter().filter(|region| region.id == KEYPAD_ID) {
                 assert!(
-                    region.rect.y + region.rect.h <= footer_y - 8.0 + 0.5,
-                    "teclado sobre el pie en {tool_id} {width}x{height}: {:?}",
+                    region.rect.y + region.rect.h <= inner_bottom + 0.5,
+                    "teclado fuera de la tarjeta en {tool_id} {width}x{height}: {:?}",
                     region.rect
                 );
             }
@@ -2001,6 +1984,472 @@ fn tools_keypad_demo_capturas() {
             "2^3+pi",
             width,
             height,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flujo unico: modos de ejecucion, debounce, stale y resultado en la misma vista
+// ---------------------------------------------------------------------------
+
+fn set_field(panel: &mut ToolsPanel, key: &str, value: &str) {
+    panel
+        .form
+        .as_mut()
+        .expect("formulario")
+        .set_value(key, value);
+    panel.on_form_changed();
+}
+
+fn expire_auto_deadline(panel: &mut ToolsPanel) {
+    assert!(panel.auto_deadline.is_some(), "no hay debounce pendiente");
+    panel.auto_deadline = Some(Instant::now() - Duration::from_millis(1));
+}
+
+fn form_key(panel: &ToolsPanel) -> Option<u64> {
+    let descriptor = panel.selected_descriptor()?;
+    panel.current_key(&descriptor)
+}
+
+#[test]
+fn live_se_ejecuta_solo_tras_el_debounce_y_no_repite_la_misma_entrada() {
+    let mut live = panel("live-debounce");
+    assert!(live.select_tool("text.word_count"));
+    // Sin texto no se ejecuta ni programa nada.
+    assert!(!live.wants_ticks());
+    render_panel(&mut live, &Theme::dark(), 648.0, 342.0);
+    assert!(live.take_run_request().is_none());
+    assert!(region_for(&live, EXECUTE_ID).is_none());
+
+    set_field(&mut live, "text", "hola mundo");
+    assert!(live.wants_ticks());
+    assert!(live.auto_deadline.is_some());
+    // Antes de vencer el debounce no hay peticion aunque se llame a tick.
+    live.tick();
+    assert!(live.take_run_request().is_none());
+    assert!(!live.take_cancel_request());
+
+    expire_auto_deadline(&mut live);
+    live.tick();
+    let request = live.take_run_request().expect("peticion Live");
+    assert_eq!(request.id, "text.word_count");
+    assert_eq!(request.input.text("text"), "hola mundo");
+    assert!(live.is_running_view());
+    assert!(live.set_result_for(request.run_id, Ok(ToolOutput::text("Palabras: 2"))));
+    assert!(live.is_result_view());
+    assert!(!live.wants_ticks());
+    assert_eq!(live.result_text().as_deref(), Some("Palabras: 2"));
+
+    // La misma entrada no se vuelve a encolar ni a ejecutar.
+    set_field(&mut live, "text", "hola mundo");
+    assert!(!live.wants_ticks());
+    assert!(live.take_run_request().is_none());
+    live.tick();
+    assert!(live.take_run_request().is_none());
+
+    // Al cambiar el texto si se programa otra ejecucion.
+    set_field(&mut live, "text", "hola mundo dos");
+    assert!(live.wants_ticks());
+
+    // Escribir con el teclado fisico tambien programa el debounce.
+    let mut typed = panel("live-char");
+    assert!(typed.select_tool("text.word_count"));
+    assert!(typed.form.as_mut().unwrap().focus_field("text"));
+    assert!(typed.char_input('a'));
+    assert!(typed.auto_deadline.is_some());
+    assert!(typed.wants_ticks());
+
+    // Una Live con defaults validos arranca sola al abrirse.
+    let mut generator = panel("live-open");
+    assert!(generator.select_tool("dev.uuid.generate"));
+    assert!(generator.wants_ticks());
+    expire_auto_deadline(&mut generator);
+    generator.tick();
+    let request = generator.take_run_request().expect("uuid al abrir");
+    assert_eq!(request.id, "dev.uuid.generate");
+}
+
+#[test]
+fn live_ejecuta_en_tiempo_real_tras_el_debounce() {
+    let mut panel = panel("live-real");
+    assert!(panel.select_tool("dev.color.convert"));
+    set_field(&mut panel, "color", "#3b82f6");
+    assert!(panel.wants_ticks());
+    panel.tick();
+    assert!(panel.take_run_request().is_none());
+    std::thread::sleep(Duration::from_millis(190));
+    panel.tick();
+    let request = panel.take_run_request().expect("color Live tras 190 ms");
+    assert_eq!(request.id, "dev.color.convert");
+    assert_eq!(request.input.text("color"), "#3b82f6");
+}
+
+#[test]
+fn instant_se_ejecuta_al_elegir_archivo_o_cambiar_campo() {
+    let mut probe = panel("instant");
+    assert!(probe.select_tool("video.probe"));
+    assert!(!probe.wants_ticks());
+    render_panel(&mut probe, &Theme::dark(), 648.0, 342.0);
+    assert!(probe.take_run_request().is_none());
+    assert!(region_for(&probe, EXECUTE_ID).is_none());
+
+    set_field(&mut probe, "file", r"C:\videos\demo.mp4");
+    assert!(probe.auto_deadline.is_some());
+    assert!(probe.take_run_request().is_none());
+    expire_auto_deadline(&mut probe);
+    probe.tick();
+    let request = probe.take_run_request().expect("probe instant");
+    assert_eq!(request.id, "video.probe");
+    assert_eq!(request.input.text("file"), r"C:\videos\demo.mp4");
+    assert!(probe.is_running_view());
+    assert!(probe.set_result_for(request.run_id, Ok(ToolOutput::text("duración 10 s"))));
+    assert!(probe.is_result_view());
+
+    // Cambiar el archivo programa otra ejecucion con otro run_id.
+    set_field(&mut probe, "file", r"C:\videos\otro.mp4");
+    assert!(probe.auto_deadline.is_some());
+    expire_auto_deadline(&mut probe);
+    probe.tick();
+    let request2 = probe.take_run_request().expect("segundo probe");
+    assert_eq!(request2.input.text("file"), r"C:\videos\otro.mp4");
+    assert!(request2.run_id > request.run_id);
+    // El resultado viejo no pisa al nuevo.
+    assert!(!probe.set_result_for(request.run_id, Ok(ToolOutput::text("viejo"))));
+    assert!(probe.set_result_for(request2.run_id, Ok(ToolOutput::text("nuevo"))));
+    assert_eq!(probe.result_text().as_deref(), Some("nuevo"));
+
+    // Un campo Instant (no solo el archivo) tambien relanza al cambiar.
+    let mut palette = panel("instant-field");
+    assert!(palette.select_tool("image.palette"));
+    set_field(&mut palette, "file", r"C:\fotos\a.png");
+    expire_auto_deadline(&mut palette);
+    palette.tick();
+    let first = palette.take_run_request().expect("paleta inicial");
+    palette.set_result_for(first.run_id, Ok(ToolOutput::text("8 colores")));
+    set_field(&mut palette, "colors", "4");
+    expire_auto_deadline(&mut palette);
+    palette.tick();
+    let second = palette.take_run_request().expect("paleta con 4 colores");
+    assert_eq!(second.input.text("colors"), "4");
+}
+
+#[test]
+fn manual_no_se_ejecuta_solo_y_muestra_ejecutar_solo_si_es_valido() {
+    let mut panel = panel("manual-flow");
+    panel.set_cancel_supported(true);
+    assert!(panel.select_tool("image.compress"));
+    // Campos requeridos vacios: sin Ejecutar y sin ejecucion automatica.
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(panel.take_run_request().is_none());
+    assert!(!panel.wants_ticks());
+    assert!(region_for(&panel, EXECUTE_ID).is_none());
+
+    set_field(&mut panel, "file", r"C:\fotos\a.png");
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(
+        !panel.wants_ticks(),
+        "Manual no programa ejecucion automatica"
+    );
+    assert!(panel.auto_deadline.is_none());
+    panel.tick();
+    assert!(panel.take_run_request().is_none());
+    assert!(region_for(&panel, EXECUTE_ID).is_some());
+
+    // Clic en Ejecutar pide la ejecucion y mantiene la herramienta abierta.
+    assert!(click_region(&mut panel, EXECUTE_ID).is_none());
+    let request = panel.take_run_request().expect("peticion manual");
+    assert_eq!(request.id, "image.compress");
+    assert!(panel.is_running_view());
+    assert_eq!(panel.selected_id, Some("image.compress"));
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(region_for(&panel, EXECUTE_ID).is_none());
+    assert!(region_for(&panel, CANCEL_ID).is_some());
+
+    // El resultado aparece en la misma vista, con el formulario visible y sin estado aparte.
+    assert!(panel.set_result_for(
+        request.run_id,
+        Ok(ToolOutput::mixed(
+            Some("Ahorro: 62 %".into()),
+            vec![PathBuf::from(r"C:\fotos\a-comprimida.png")],
+            None,
+        ))
+    ));
+    assert!(panel.is_result_view());
+    assert!(panel.form.is_some());
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(panel.form_area.h > 0.0, "formulario visible con resultado");
+    assert!(
+        panel.result_area.h > 0.0,
+        "resultado visible en la misma vista"
+    );
+    assert!(region_for(&panel, EXECUTE_ID).is_some());
+    assert!(region_for(&panel, CANCEL_ID).is_none());
+    assert!(region_for(&panel, COPY_ID).is_some());
+
+    // Cambiar un campo deja el resultado como desactualizado sin borrarlo.
+    set_field(&mut panel, "quality", "70");
+    assert!(panel.is_result_view(), "se conserva el resultado anterior");
+    assert_eq!(panel.result_text().as_deref(), Some("Ahorro: 62 %"));
+    let result_key = panel.result.as_ref().and_then(|result| result.key);
+    assert_ne!(result_key, form_key(&panel), "resultado desactualizado");
+    assert!(!panel.wants_ticks());
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(region_for(&panel, EXECUTE_ID).is_some());
+
+    // Reejecutar sustituye el resultado; el de la ejecucion vieja se ignora.
+    assert!(click_region(&mut panel, EXECUTE_ID).is_none());
+    let request2 = panel.take_run_request().expect("reejecutar manual");
+    assert!(request2.run_id > request.run_id);
+    assert!(!panel.set_result_for(request.run_id, Ok(ToolOutput::text("viejo"))));
+    assert_eq!(panel.result_text().as_deref(), Some("Ahorro: 62 %"));
+    assert!(panel.set_result_for(request2.run_id, Ok(ToolOutput::text("nuevo"))));
+    assert_eq!(panel.result_text().as_deref(), Some("nuevo"));
+    assert_eq!(form_key(&panel), panel.result.as_ref().and_then(|r| r.key));
+}
+
+#[test]
+fn cambiar_campos_cancela_la_ejecucion_anterior_y_descarta_su_resultado() {
+    let mut panel = panel("cancel-auto");
+    assert!(panel.select_tool("calc.basic"));
+    set_field(&mut panel, "expression", "2+2");
+    expire_auto_deadline(&mut panel);
+    panel.tick();
+    let first = panel.take_run_request().expect("primera ejecucion");
+    assert_eq!(first.input.text("expression"), "2+2");
+    assert!(panel.is_running_view());
+
+    // Llega un cambio mientras la primera sigue en curso.
+    set_field(&mut panel, "expression", "3+3");
+    assert!(panel.take_cancel_request(), "se pide cancelar la anterior");
+    assert!(panel.wants_ticks());
+    // El resultado viejo (o cancelado) se ignora.
+    assert!(!panel.set_result_for(first.run_id, Ok(ToolOutput::text("4"))));
+    assert!(!panel.is_result_view());
+
+    // Al vencer el debounce se lanza la nueva.
+    expire_auto_deadline(&mut panel);
+    panel.tick();
+    let second = panel.take_run_request().expect("segunda ejecucion");
+    assert_eq!(second.input.text("expression"), "3+3");
+    assert!(second.run_id > first.run_id);
+    // Aunque llegue tarde el de la primera, no pisa el de la segunda.
+    assert!(!panel.set_result_for(first.run_id, Ok(ToolOutput::text("4"))));
+    assert!(panel.set_result_for(second.run_id, Ok(ToolOutput::text("6"))));
+    assert_eq!(panel.result_text().as_deref(), Some("6"));
+}
+
+#[test]
+fn campos_invalidos_o_vacios_no_disparan_ejecucion_automatica() {
+    let mut panel = panel("auto-invalid");
+    assert!(panel.select_tool("calc.discount"));
+    // price y discount son obligatorios: vacios no ejecutan.
+    assert!(!panel.wants_ticks());
+    set_field(&mut panel, "price", "100");
+    assert!(!panel.wants_ticks(), "falta discount");
+    set_field(&mut panel, "discount", "abc");
+    assert!(!panel.wants_ticks(), "discount no es un numero valido");
+    set_field(&mut panel, "discount", "20");
+    assert!(panel.auto_deadline.is_some());
+    expire_auto_deadline(&mut panel);
+    panel.tick();
+    let request = panel.take_run_request().expect("descuento valido");
+    assert!(panel.set_result_for(request.run_id, Ok(ToolOutput::text("80"))));
+    assert!(panel.is_result_view());
+
+    // Vaciar un obligatorio descarta el resultado y no lanza nada.
+    set_field(&mut panel, "price", "");
+    assert!(!panel.wants_ticks());
+    assert!(!panel.is_result_view());
+    panel.tick();
+    assert!(panel.take_run_request().is_none());
+
+    // Instant con File vacio (aunque el descriptor no lo marque requerido) no ejecuta.
+    assert!(panel.select_tool("system.qr_read"));
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(!panel.wants_ticks());
+    set_field(&mut panel, "file", "   ");
+    assert!(!panel.wants_ticks());
+
+    // Manual con numero invalido no muestra Ejecutar.
+    assert!(panel.select_tool("files.split"));
+    set_field(&mut panel, "file", r"C:\datos\a.bin");
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(region_for(&panel, EXECUTE_ID).is_none(), "falta part_size");
+    set_field(&mut panel, "part_size", "abc");
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(
+        region_for(&panel, EXECUTE_ID).is_none(),
+        "part_size invalido"
+    );
+    set_field(&mut panel, "part_size", "10");
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(region_for(&panel, EXECUTE_ID).is_some());
+}
+
+#[test]
+fn indicador_actualizando_y_resultado_en_la_misma_vista() {
+    let mut panel = panel("updating");
+    assert!(panel.select_tool("video.probe"));
+    set_field(&mut panel, "file", r"C:\videos\demo.mp4");
+    // Debounce pendiente sin resultado: se reserva la zona de resultado.
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(panel.form_area.h > 0.0);
+    assert!(panel.result_area.h > 0.0);
+    assert!(!panel.is_result_view());
+    // Ejecutando sin resultado: sigue la misma vista y aparece Cancelar.
+    panel.set_cancel_supported(true);
+    expire_auto_deadline(&mut panel);
+    panel.tick();
+    let request = panel.take_run_request().expect("probe");
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(panel.is_running_view());
+    assert!(region_for(&panel, CANCEL_ID).is_some());
+    assert!(panel.form_area.h > 0.0);
+    assert!(panel.result_area.h > 0.0);
+    // Con resultado, la vista de resultado queda dentro de la misma tarjeta.
+    panel.set_result_for(request.run_id, Ok(ToolOutput::text("duración 10 s")));
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(panel.is_result_view());
+    assert!(panel.form_area.h > 0.0);
+    assert!(panel.result_area.h > 0.0);
+    assert!(region_for(&panel, CANCEL_ID).is_none());
+    assert!(region_for(&panel, COPY_ID).is_some());
+}
+
+#[test]
+fn escape_vuelve_al_catalogo_y_en_el_catalogo_lo_deja_a_la_isla() {
+    let mut panel = panel("escape");
+    assert!(panel.select_tool("calc.basic"));
+    // Dentro de una herramienta Escape solo vuelve al catalogo (no cierra la isla).
+    assert!(panel.key(0x1B, false, false));
+    assert!(panel.selected_id.is_none());
+    // En el catalogo Tools no consume Escape: la app decide colapsar/cerrar.
+    assert!(!panel.key(0x1B, false, false));
+}
+
+#[test]
+#[ignore = "genera capturas del flujo en capturas-tools-r15/"]
+fn tools_flow_demo_capturas() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capturas-tools-r15");
+    fs::create_dir_all(&dir).expect("crear carpeta de capturas");
+    let ctx = dux_tools::SimpleContext::new(std::env::temp_dir());
+    let registry = ToolRegistry::with_builtin();
+
+    let save = |name: &str, theme: &Theme, panel: &mut ToolsPanel| {
+        let width = 648u32;
+        let height = 324u32;
+        let target = BitmapTarget::new(width, height).expect("bitmap panel");
+        let dwrite = dwrite_factory().expect("dwrite");
+        target
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, 1.0, |painter| {
+                    painter.rounded_rect(
+                        Rect::new(0.0, 0.0, width as f32, height as f32),
+                        0.0,
+                        theme.window,
+                    )?;
+                    painter.rounded_rect(
+                        Rect::new(0.0, 0.0, width as f32, height as f32),
+                        22.0,
+                        theme.surface_top,
+                    )?;
+                    panel.draw_embedded(painter, theme, (width as f32, height as f32))
+                })
+            })
+            .expect("pintar panel");
+        target
+            .save_png(&dir.join(name))
+            .expect("guardar captura del flujo");
+    };
+
+    for (suffix, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        // Catalogo.
+        let mut catalog = panel("cap-flow-catalog");
+        save(&format!("catalogo-{suffix}.png"), &theme, &mut catalog);
+
+        // Live: calculadora con resultado en la misma vista y sin boton Ejecutar.
+        let mut live = panel("cap-flow-live");
+        assert!(live.select_tool("calc.basic"));
+        set_field(&mut live, "expression", "2+3×4");
+        expire_auto_deadline(&mut live);
+        live.tick();
+        let request = live.take_run_request().expect("peticion calc.basic");
+        let output = registry
+            .get("calc.basic")
+            .expect("calculadora")
+            .run(&request.input, &ctx)
+            .expect("evaluar 2+3×4");
+        assert!(live.set_result_for(request.run_id, Ok(output)));
+        save(&format!("live-calculadora-{suffix}.png"), &theme, &mut live);
+
+        // Instant: probe con archivo elegido y metadatos en la misma vista.
+        let mut instant = panel("cap-flow-instant");
+        assert!(instant.select_tool("video.probe"));
+        set_field(&mut instant, "file", r"C:\videos\demo.mp4");
+        expire_auto_deadline(&mut instant);
+        instant.tick();
+        let request = instant.take_run_request().expect("peticion video.probe");
+        let output = ToolOutput::text(
+            "Contenedor: MP4 (H.264 + AAC)\nResolución: 1920 × 1080\nDuración: 00:01:34.20",
+        )
+        .with_view(sample_key_values());
+        assert!(instant.set_result_for(request.run_id, Ok(output)));
+        save(&format!("instant-probe-{suffix}.png"), &theme, &mut instant);
+
+        // Manual con resultado actual y boton Ejecutar.
+        let compress_output = || {
+            ToolOutput::mixed(
+                Some("Ahorro: 62 %\nOriginal: 2.4 MB\nFinal: 0.9 MB".into()),
+                vec![PathBuf::from(r"C:\fotos\foto-comprimida.jpg")],
+                None,
+            )
+            .with_view(ResultView::Stats(StatsView {
+                items: vec![
+                    StatItem::new("Ahorro", "62 %").hero(),
+                    StatItem::new("Original", "2.4 MB"),
+                    StatItem::new("Final", "0.9 MB"),
+                    StatItem::new("Calidad", "85"),
+                ],
+            }))
+        };
+        let mut manual = panel("cap-flow-manual");
+        manual.set_cancel_supported(true);
+        assert!(manual.select_tool("image.compress"));
+        set_field(&mut manual, "file", r"C:\fotos\foto.jpg");
+        set_field(&mut manual, "quality", "85");
+        manual.execute_selected();
+        let request = manual.take_run_request().expect("peticion manual");
+        assert!(manual.set_result_for(request.run_id, Ok(compress_output())));
+        save(
+            &format!("manual-resultado-{suffix}.png"),
+            &theme,
+            &mut manual,
+        );
+
+        // Manual con el resultado desactualizado tras cambiar la calidad.
+        set_field(&mut manual, "quality", "70");
+        save(
+            &format!("manual-desactualizado-{suffix}.png"),
+            &theme,
+            &mut manual,
+        );
+
+        // Manual ejecutando con Cancelar visible.
+        let mut running = panel("cap-flow-running");
+        running.set_cancel_supported(true);
+        assert!(running.select_tool("image.compress"));
+        set_field(&mut running, "file", r"C:\fotos\foto.jpg");
+        set_field(&mut running, "quality", "85");
+        running.execute_selected();
+        let _request = running.take_run_request().expect("peticion en curso");
+        running.set_progress(Some(0.42), Some("Comprimiendo imagen…".into()));
+        save(
+            &format!("manual-ejecutando-{suffix}.png"),
+            &theme,
+            &mut running,
         );
     }
 }

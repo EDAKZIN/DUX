@@ -10,7 +10,7 @@ use dux_contracts::result::{
     ColorView, KeyValueGroup, KeyValueRow, KeyValuesView, PaletteColor, PaletteView, ResultView,
 };
 use dux_contracts::tool::{
-    FieldKind, Tool, ToolError, ToolField, ToolInput, ToolOutput, ToolRunContext,
+    FieldKind, RunMode, Tool, ToolError, ToolField, ToolInput, ToolOutput, ToolRunContext,
 };
 use dux_core::i18n::t;
 use image::RgbaImage;
@@ -43,24 +43,28 @@ struct PickColor;
 
 impl Tool for PickColor {
     fn descriptor(&self) -> super::ToolDescriptor {
-        descriptor!("image.pick_color", || {
-            vec![
-                ToolField::new(
-                    "file",
-                    FieldKind::File(FILTER_IMAGES),
-                    "tools.image.pick_color.field.file",
-                )
-                .required(),
-                ToolField::new("x", FieldKind::Integer, "tools.image.pick_color.field.x")
-                    .required()
-                    .placeholder("tools.image.pick_color.field.x.placeholder")
-                    .hint("tools.image.pick_color.field.x.hint"),
-                ToolField::new("y", FieldKind::Integer, "tools.image.pick_color.field.y")
-                    .required()
-                    .placeholder("tools.image.pick_color.field.y.placeholder")
-                    .hint("tools.image.pick_color.field.y.hint"),
-            ]
-        })
+        descriptor!(
+            "image.pick_color",
+            || {
+                vec![
+                    ToolField::new(
+                        "file",
+                        FieldKind::File(FILTER_IMAGES),
+                        "tools.image.pick_color.field.file",
+                    )
+                    .required(),
+                    ToolField::new("x", FieldKind::Integer, "tools.image.pick_color.field.x")
+                        .required()
+                        .placeholder("tools.image.pick_color.field.x.placeholder")
+                        .hint("tools.image.pick_color.field.x.hint"),
+                    ToolField::new("y", FieldKind::Integer, "tools.image.pick_color.field.y")
+                        .required()
+                        .placeholder("tools.image.pick_color.field.y.placeholder")
+                        .hint("tools.image.pick_color.field.y.hint"),
+                ]
+            },
+            RunMode::Instant
+        )
     }
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
@@ -146,23 +150,27 @@ struct Palette;
 
 impl Tool for Palette {
     fn descriptor(&self) -> super::ToolDescriptor {
-        descriptor!("image.palette", || {
-            vec![
-                ToolField::new(
-                    "file",
-                    FieldKind::File(FILTER_IMAGES),
-                    "tools.image.palette.field.file",
-                )
-                .required(),
-                ToolField::new(
-                    "colors",
-                    FieldKind::Integer,
-                    "tools.image.palette.field.colors",
-                )
-                .default_value("8")
-                .hint("tools.image.palette.field.colors.hint"),
-            ]
-        })
+        descriptor!(
+            "image.palette",
+            || {
+                vec![
+                    ToolField::new(
+                        "file",
+                        FieldKind::File(FILTER_IMAGES),
+                        "tools.image.palette.field.file",
+                    )
+                    .required(),
+                    ToolField::new(
+                        "colors",
+                        FieldKind::Integer,
+                        "tools.image.palette.field.colors",
+                    )
+                    .default_value("8")
+                    .hint("tools.image.palette.field.colors.hint"),
+                ]
+            },
+            RunMode::Instant
+        )
     }
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
@@ -247,16 +255,20 @@ struct ExifView;
 
 impl Tool for ExifView {
     fn descriptor(&self) -> super::ToolDescriptor {
-        descriptor!("image.exif_view", || {
-            vec![
-                ToolField::new(
-                    "file",
-                    FieldKind::File(FILTER_IMAGES),
-                    "tools.image.exif_view.field.file",
-                )
-                .required(),
-            ]
-        })
+        descriptor!(
+            "image.exif_view",
+            || {
+                vec![
+                    ToolField::new(
+                        "file",
+                        FieldKind::File(FILTER_IMAGES),
+                        "tools.image.exif_view.field.file",
+                    )
+                    .required(),
+                ]
+            },
+            RunMode::Instant
+        )
     }
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {

@@ -8,7 +8,7 @@ use dux_contracts::result::{
     KeyValueGroup, KeyValueRow, KeyValuesView, ResultView, StatItem, StatsView,
 };
 use dux_contracts::tool::{
-    Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
+    Choice, FieldKind, RunMode, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
 };
 use dux_core::i18n::t;
@@ -144,6 +144,7 @@ impl Tool for DateCalc {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -249,6 +250,7 @@ impl Tool for AgeCalc {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -309,6 +311,7 @@ impl Tool for DateDiff {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -437,6 +440,7 @@ impl Tool for DurationCalc {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -534,6 +538,7 @@ impl Tool for TimezoneConvert {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -667,6 +672,7 @@ impl Tool for TimeFormatConvert {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 

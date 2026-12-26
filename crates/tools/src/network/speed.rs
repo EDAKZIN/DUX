@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use dux_contracts::result::{ResultView, SpeedTestView};
 use dux_contracts::tool::{
-    Category, Tool, ToolDescriptor, ToolError, ToolInput, ToolOutput, ToolRunContext,
+    Category, RunMode, Tool, ToolDescriptor, ToolError, ToolInput, ToolOutput, ToolRunContext,
 };
 use dux_core::i18n::t;
 
@@ -868,6 +868,7 @@ impl Tool for SpeedTest {
             categories: CATEGORIES,
             fields: &[],
             custom_view: false,
+            run_mode: RunMode::Manual,
         }
     }
 

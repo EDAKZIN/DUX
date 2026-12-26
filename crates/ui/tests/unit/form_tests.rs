@@ -56,6 +56,7 @@ fn build(fields: Vec<ToolField>) -> ToolDescriptor {
         categories: &[],
         fields,
         custom_view: false,
+        run_mode: Default::default(),
     }
 }
 

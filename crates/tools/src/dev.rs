@@ -12,8 +12,8 @@ use dux_contracts::result::{
     CodeView, ColorView, KeyValueGroup, KeyValueRow, KeyValuesView, ResultView, TableView,
 };
 use dux_contracts::tool::{
-    Category, Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
-    ToolRunContext,
+    Category, Choice, FieldKind, RunMode, Tool, ToolDescriptor, ToolError, ToolField, ToolInput,
+    ToolOutput, ToolRunContext,
 };
 use dux_core::i18n::t;
 use qrcode::QrCode;
@@ -119,6 +119,7 @@ impl Tool for JsonFormat {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -160,6 +161,7 @@ impl Tool for JsonToYaml {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -199,6 +201,7 @@ impl Tool for YamlToJson {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -287,6 +290,7 @@ impl Tool for JsonToCsv {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -379,6 +383,7 @@ impl Tool for CsvToJson {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -701,6 +706,7 @@ impl Tool for XmlFormat {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -737,6 +743,7 @@ impl Tool for Base64Encode {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -769,6 +776,7 @@ impl Tool for Base64Decode {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -817,6 +825,7 @@ impl Tool for UuidGenerate {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -879,6 +888,7 @@ impl Tool for Sha1Tool {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -908,6 +918,7 @@ impl Tool for Sha256Tool {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -1069,6 +1080,7 @@ impl Tool for ColorConvert {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -1155,6 +1167,7 @@ impl Tool for QrGenerate {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -1261,6 +1274,7 @@ impl Tool for BarcodeGenerate {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 

@@ -11,8 +11,8 @@ use std::sync::OnceLock;
 
 use dux_contracts::result::{CodeView, ResultView};
 use dux_contracts::tool::{
-    Category, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
-    ToolRunContext,
+    Category, FieldKind, RunMode, Tool, ToolDescriptor, ToolError, ToolField, ToolInput,
+    ToolOutput, ToolRunContext,
 };
 use dux_core::i18n::t;
 use image::imageops::FilterType;
@@ -119,6 +119,7 @@ impl Tool for QrRead {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Instant,
         }
     }
 

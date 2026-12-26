@@ -626,3 +626,16 @@ fn ajustes_pinta_tiempo_de_pantalla_con_apps_y_acciones() {
         );
     }
 }
+
+#[test]
+fn herramientas_usa_tick_rapido_solo_mientras_necesita_ticks() {
+    // El debounce de Live/Instant y la animacion de progreso usan ~33 ms.
+    assert_eq!(module_tick_ms(false, true, true), Some(TOOLS_TICK_MS));
+    assert_eq!(TOOLS_TICK_MS, 33);
+    // Sin ejecucion ni debounce no se arma temporizador.
+    assert_eq!(module_tick_ms(false, true, false), None);
+    // El resto de modulos mantiene 1 s y Musica su cadencia propia.
+    assert_eq!(module_tick_ms(false, false, true), Some(MODULE_TICK_MS));
+    assert_eq!(module_tick_ms(true, true, true), Some(MUSIC_TICK_MS));
+    assert_eq!(module_tick_ms(false, false, false), None);
+}

@@ -46,6 +46,8 @@ pub(crate) const FILTER_MD: &[FileFilter] = &[FileFilter {
     extensions: &["md", "markdown"],
 }];
 
+/// Descriptor común de PDF y documentos. Por defecto `Manual`; las herramientas de solo
+/// lectura indican su modo como tercer argumento.
 macro_rules! descriptor {
     ($id:literal, $fields:expr) => {{
         static FIELDS: std::sync::OnceLock<Vec<dux_contracts::tool::ToolField>> =
@@ -57,6 +59,20 @@ macro_rules! descriptor {
             categories: crate::documents::CATEGORIES,
             fields: FIELDS.get_or_init($fields),
             custom_view: false,
+            run_mode: dux_contracts::tool::RunMode::Manual,
+        }
+    }};
+    ($id:literal, $fields:expr, $mode:expr) => {{
+        static FIELDS: std::sync::OnceLock<Vec<dux_contracts::tool::ToolField>> =
+            std::sync::OnceLock::new();
+        dux_contracts::tool::ToolDescriptor {
+            id: $id,
+            name_key: concat!("tools.", $id, ".title"),
+            description_key: concat!("tools.", $id, ".description"),
+            categories: crate::documents::CATEGORIES,
+            fields: FIELDS.get_or_init($fields),
+            custom_view: false,
+            run_mode: $mode,
         }
     }};
 }

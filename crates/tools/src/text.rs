@@ -4,8 +4,8 @@ use std::sync::OnceLock;
 
 use dux_contracts::result::{CodeView, DiffView, ResultView, StatItem, StatsView};
 use dux_contracts::tool::{
-    Category, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
-    ToolRunContext,
+    Category, FieldKind, RunMode, Tool, ToolDescriptor, ToolError, ToolField, ToolInput,
+    ToolOutput, ToolRunContext,
 };
 use dux_core::i18n::t;
 use similar::{Algorithm, ChangeTag, TextDiff};
@@ -76,6 +76,7 @@ impl Tool for WordCount {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -108,6 +109,7 @@ impl Tool for CharCount {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -149,6 +151,7 @@ impl Tool for LineCount {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -181,6 +184,7 @@ impl Tool for ParagraphCount {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -224,6 +228,7 @@ impl Tool for Uppercase {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -256,6 +261,7 @@ impl Tool for Lowercase {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -314,6 +320,7 @@ impl Tool for FindReplace {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -423,6 +430,7 @@ impl Tool for Diff {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -515,6 +523,7 @@ impl Tool for LoremIpsum {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 

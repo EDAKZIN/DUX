@@ -11,6 +11,17 @@ fn categorias_tienen_clave_y_estan_todas_en_all() {
 }
 
 #[test]
+fn modo_de_ejecucion_por_defecto_es_manual() {
+    assert_eq!(RunMode::default(), RunMode::Manual);
+    assert!(!RunMode::Manual.is_auto());
+    assert!(RunMode::Instant.is_auto());
+    assert!(RunMode::Live.is_auto());
+    let descriptor = ToolDescriptor::default();
+    assert_eq!(descriptor.run_mode, RunMode::Manual);
+    assert!(!descriptor.custom_view);
+}
+
+#[test]
 fn constructor_de_campo_y_encadenadores() {
     let field = ToolField::new("lenguaje", FieldKind::Text, "tools.foo.language");
     assert!(!field.required);

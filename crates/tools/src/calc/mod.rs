@@ -10,8 +10,8 @@ use dux_contracts::result::{
     KeyValueGroup, KeyValueRow, KeyValuesView, ResultView, StatItem, StatsView,
 };
 use dux_contracts::tool::{
-    Category, Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
-    ToolRunContext,
+    Category, Choice, FieldKind, RunMode, Tool, ToolDescriptor, ToolError, ToolField, ToolInput,
+    ToolOutput, ToolRunContext,
 };
 use dux_core::i18n::t;
 
@@ -122,6 +122,7 @@ impl Tool for CalcBasic {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -177,6 +178,7 @@ impl Tool for CalcScientific {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -267,6 +269,7 @@ impl Tool for CalcPercentage {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -344,6 +347,7 @@ impl Tool for CalcDiscount {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -415,6 +419,7 @@ impl Tool for CalcRuleOfThree {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 

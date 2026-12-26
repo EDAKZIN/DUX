@@ -555,6 +555,7 @@ dependencies = [
  "dux-performance",
  "dux-platform",
  "dux-ports",
+ "dux-preview",
  "dux-screentime",
  "dux-search",
  "dux-sensors",
@@ -656,6 +657,20 @@ dependencies = [
  "dux-core",
  "dux-platform",
  "dux-ui",
+ "windows 0.101.0",
+]
+
+[[package]]
+name = "dux-preview"
+version = "1.0.0"
+dependencies = [
+ "dux-core",
+ "dux-platform",
+ "dux-ui",
+ "image",
+ "pdfium-render",
+ "serde_json",
+ "tempfile",
  "windows 0.101.0",
 ]
 

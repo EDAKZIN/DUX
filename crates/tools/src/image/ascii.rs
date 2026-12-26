@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use dux_contracts::result::{CodeView, ResultView};
 use dux_contracts::tool::{
-    Choice, FieldKind, Tool, ToolError, ToolField, ToolInput, ToolOutput, ToolRunContext,
+    Choice, FieldKind, RunMode, Tool, ToolError, ToolField, ToolInput, ToolOutput, ToolRunContext,
 };
 use image::imageops::FilterType;
 
@@ -37,39 +37,43 @@ struct ToAscii;
 
 impl Tool for ToAscii {
     fn descriptor(&self) -> super::ToolDescriptor {
-        descriptor!("image.to_ascii", || {
-            vec![
-                ToolField::new(
-                    "file",
-                    FieldKind::File(FILTER_IMAGES),
-                    "tools.image.to_ascii.field.file",
-                )
-                .required(),
-                ToolField::new(
-                    "width",
-                    FieldKind::Integer,
-                    "tools.image.to_ascii.field.width",
-                )
-                .default_value("80")
-                .hint("tools.image.to_ascii.field.width.hint"),
-                ToolField::new(
-                    "charset",
-                    FieldKind::Choice(CHARSETS),
-                    "tools.image.to_ascii.field.charset",
-                )
-                .default_value("detailed"),
-                ToolField::new(
-                    "invert",
-                    FieldKind::Bool,
-                    "tools.image.to_ascii.field.invert",
-                )
-                .default_value("false")
-                .hint("tools.image.to_ascii.field.invert.hint"),
-                ToolField::new("color", FieldKind::Bool, "tools.image.to_ascii.field.color")
+        descriptor!(
+            "image.to_ascii",
+            || {
+                vec![
+                    ToolField::new(
+                        "file",
+                        FieldKind::File(FILTER_IMAGES),
+                        "tools.image.to_ascii.field.file",
+                    )
+                    .required(),
+                    ToolField::new(
+                        "width",
+                        FieldKind::Integer,
+                        "tools.image.to_ascii.field.width",
+                    )
+                    .default_value("80")
+                    .hint("tools.image.to_ascii.field.width.hint"),
+                    ToolField::new(
+                        "charset",
+                        FieldKind::Choice(CHARSETS),
+                        "tools.image.to_ascii.field.charset",
+                    )
+                    .default_value("detailed"),
+                    ToolField::new(
+                        "invert",
+                        FieldKind::Bool,
+                        "tools.image.to_ascii.field.invert",
+                    )
                     .default_value("false")
-                    .hint("tools.image.to_ascii.field.color.hint"),
-            ]
-        })
+                    .hint("tools.image.to_ascii.field.invert.hint"),
+                    ToolField::new("color", FieldKind::Bool, "tools.image.to_ascii.field.color")
+                        .default_value("false")
+                        .hint("tools.image.to_ascii.field.color.hint"),
+                ]
+            },
+            RunMode::Instant
+        )
     }
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {

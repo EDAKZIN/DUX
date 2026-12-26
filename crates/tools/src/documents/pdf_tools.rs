@@ -7,7 +7,7 @@ use dux_contracts::result::{
     CodeView, KeyValueGroup, KeyValueRow, KeyValuesView, ResultView, StatItem,
 };
 use dux_contracts::tool::{
-    Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
+    Choice, FieldKind, RunMode, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
 };
 use dux_core::format::human_bytes;
@@ -444,30 +444,34 @@ struct ExtractText;
 
 impl Tool for ExtractText {
     fn descriptor(&self) -> ToolDescriptor {
-        descriptor!("pdf.extract_text", || {
-            vec![
-                ToolField::new(
-                    "file",
-                    FieldKind::File(FILTER_PDF),
-                    "tools.pdf.extract_text.field.file",
-                )
-                .required(),
-                ToolField::new(
-                    "pages",
-                    FieldKind::Text,
-                    "tools.pdf.extract_text.field.pages",
-                )
-                .placeholder("tools.pdf.extract_text.field.pages.placeholder")
-                .hint("tools.pdf.extract_text.field.pages.hint"),
-                ToolField::new(
-                    "page_breaks",
-                    FieldKind::Bool,
-                    "tools.pdf.extract_text.field.page_breaks",
-                )
-                .default_value("true")
-                .hint("tools.pdf.extract_text.field.page_breaks.hint"),
-            ]
-        })
+        descriptor!(
+            "pdf.extract_text",
+            || {
+                vec![
+                    ToolField::new(
+                        "file",
+                        FieldKind::File(FILTER_PDF),
+                        "tools.pdf.extract_text.field.file",
+                    )
+                    .required(),
+                    ToolField::new(
+                        "pages",
+                        FieldKind::Text,
+                        "tools.pdf.extract_text.field.pages",
+                    )
+                    .placeholder("tools.pdf.extract_text.field.pages.placeholder")
+                    .hint("tools.pdf.extract_text.field.pages.hint"),
+                    ToolField::new(
+                        "page_breaks",
+                        FieldKind::Bool,
+                        "tools.pdf.extract_text.field.page_breaks",
+                    )
+                    .default_value("true")
+                    .hint("tools.pdf.extract_text.field.page_breaks.hint"),
+                ]
+            },
+            RunMode::Instant
+        )
     }
 
     fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {

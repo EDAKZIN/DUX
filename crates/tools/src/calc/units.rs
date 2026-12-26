@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use dux_contracts::tool::{
-    Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
+    Choice, FieldKind, RunMode, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
 };
 
@@ -160,6 +160,7 @@ macro_rules! linear_converter {
                         ]
                     }),
                     custom_view: false,
+                    run_mode: RunMode::Live,
                 }
             }
 
@@ -282,6 +283,7 @@ impl Tool for Storage {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -368,6 +370,7 @@ impl Tool for Temperature {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -565,6 +568,7 @@ impl Tool for UnitConvert {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 
@@ -711,6 +715,7 @@ impl Tool for Roman {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Live,
         }
     }
 

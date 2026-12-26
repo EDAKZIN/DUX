@@ -8,15 +8,22 @@
 //! pequena en la tarjeta; el resto del panel sigue monocromo y de vidrio.
 //!
 //! Regiones propias: `tools.search`, `tools.search_clear`, `tools.chip` (categorias),
-//! `tools.item` (tarjetas), `tools.fav`, `tools.filters_clear`, `tools.back`, `tools.clear`,
-//! `tools.execute`, `tools.edit`, `tools.cancel`, `tools.copy`, `tools.save`, `tools.file`
+//! `tools.item` (tarjetas), `tools.fav`, `tools.filters_clear`, `tools.back`,
+//! `tools.execute`, `tools.cancel`, `tools.copy`, `tools.save`, `tools.file`
 //! y `tools.folder`. Las del formulario las registra `FormState` (`form.*`).
+//!
+//! Flujo unico: formulario arriba y resultado debajo en la misma vista. Las herramientas
+//! `Live`/`Instant` se ejecutan solas tras un debounce y no muestran «Ejecutar» ni
+//! «Limpiar»; las `Manual` muestran «Ejecutar» solo cuando el formulario es valido y
+//! atenuan el resultado anterior si se editan campos.
 
 use dux_contracts::result::{
     BarsView, CodeView, ColorView, DiffView, FilesView, KeyValuesView, PaletteView, ResultView,
     SpeedTestView, StatsView, TableView,
 };
-use dux_contracts::tool::{Category, FieldKind, ToolDescriptor, ToolField, ToolInput, ToolOutput};
+use dux_contracts::tool::{
+    Category, FieldKind, RunMode, ToolDescriptor, ToolField, ToolInput, ToolOutput,
+};
 use dux_core::{i18n, logging, storage};
 use dux_platform::dialog;
 use dux_tools::ToolRegistry;
@@ -29,6 +36,7 @@ use dux_ui::{Result, Rgba, Theme};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 
 pub const SEARCH_ID: &str = "tools.search";
@@ -38,8 +46,6 @@ pub const ITEM_ID: &str = "tools.item";
 pub const FAV_ID: &str = "tools.fav";
 pub const FILTERS_CLEAR_ID: &str = "tools.filters_clear";
 pub const EXECUTE_ID: &str = "tools.execute";
-pub const CLEAR_ID: &str = "tools.clear";
-pub const EDIT_ID: &str = "tools.edit";
 pub const CANCEL_ID: &str = "tools.cancel";
 pub const COPY_ID: &str = "tools.copy";
 pub const SAVE_ID: &str = "tools.save";
@@ -73,6 +79,31 @@ const MAX_WRAP_LINES: usize = 320;
 const RECENT_LIMIT: usize = 12;
 const MAX_LINKS: usize = 4;
 const TXT_FILTER: &[&str] = &["txt"];
+
+/// Debounce de las herramientas `Live` (teclear o cambiar un campo).
+const LIVE_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Debounce de las herramientas `Instant` (elegir archivo o cambiar un campo).
+const INSTANT_DEBOUNCE: Duration = Duration::from_millis(300);
+/// Separacion entre el formulario y el resultado en la vista unica.
+const SECTION_GAP: f32 = 8.0;
+/// Ancho minimo para repartir formulario (izquierda) y resultado (derecha) en dos columnas.
+const TWO_COL_MIN_W: f32 = 480.0;
+/// Alto minimo reservado al bloque de formulario cuando hay resultado.
+const FORM_PANE_MIN_H: f32 = 56.0;
+/// Alto minimo reservado al bloque de resultado cuando hay formulario.
+const RESULT_PANE_MIN_H: f32 = 64.0;
+/// Alto de la cabecera del resultado (insignia, titulo y acciones).
+const RESULT_HEADER_H: f32 = 30.0;
+/// Fraccion maxima del cuerpo que ocupa el formulario cuando ya hay resultado.
+const FORM_MAX_FRAC: f32 = 0.40;
+/// Medidas del layout vertical de `FormState` (para estimar su alto natural).
+const FORM_PAD_TOP: f32 = 4.0;
+const FORM_PAD_BOTTOM: f32 = 12.0;
+const FORM_LABEL_H: f32 = 18.0;
+const FORM_HINT_H: f32 = 16.0;
+const FORM_CONTROL_H: f32 = 38.0;
+const FORM_MULTILINE_H: f32 = 132.0;
+const FORM_FIELD_GAP: f32 = 12.0;
 
 // Medidas y textos del teclado en pantalla de las calculadoras (en DIP).
 /// Campo de expresion que edita el teclado.
@@ -445,19 +476,24 @@ pub struct ToolRunRequest {
     pub id: &'static str,
     pub title: String,
     pub input: ToolInput,
+    /// Numero de ejecucion; la app lo devuelve con el resultado para descartar los viejos.
+    pub run_id: u64,
 }
 
-enum RunStatus {
-    Idle,
-    Running {
-        tool_id: &'static str,
-        fraction: Option<f32>,
-        message: Option<String>,
-    },
-    Done {
-        tool_id: &'static str,
-        result: std::result::Result<ToolOutput, String>,
-    },
+/// Ultimo resultado completado de una herramienta, con la clave de la entrada que lo produjo.
+struct ToolResult {
+    tool_id: &'static str,
+    key: Option<u64>,
+    output: std::result::Result<ToolOutput, String>,
+}
+
+/// Ejecucion en curso en la app.
+struct RunningRun {
+    tool_id: &'static str,
+    run_id: u64,
+    key: Option<u64>,
+    fraction: Option<f32>,
+    message: Option<String>,
 }
 
 /// Estado del panel de Herramientas.
@@ -476,7 +512,18 @@ pub struct ToolsPanel {
     search_focused: bool,
     category_filter: Option<Category>,
     form: Option<FormState>,
-    status: RunStatus,
+    /// Ultimo resultado completado de la herramienta abierta.
+    result: Option<ToolResult>,
+    /// Ejecucion en curso.
+    running: Option<RunningRun>,
+    /// Siguiente numero de ejecucion.
+    run_seq: u64,
+    /// Momento en que vence el debounce de una herramienta automatica.
+    auto_deadline: Option<Instant>,
+    /// Clave de la entrada que se ejecutara al vencer `auto_deadline`.
+    pending_key: Option<u64>,
+    /// La ejecucion en curso quedo obsoleta por un cambio de campos (se ignora su resultado).
+    stale_running: bool,
     phase: f32,
     run_request: Option<ToolRunRequest>,
     cancel_requested: bool,
@@ -494,6 +541,7 @@ pub struct ToolsPanel {
     grid_rect: Rect,
     sidebar_rect: Rect,
     form_area: Rect,
+    result_area: Rect,
     pointer: (f32, f32),
     pointer_seen: bool,
 }
@@ -531,7 +579,12 @@ impl ToolsPanel {
             search_focused: false,
             category_filter: None,
             form: None,
-            status: RunStatus::Idle,
+            result: None,
+            running: None,
+            run_seq: 0,
+            auto_deadline: None,
+            pending_key: None,
+            stale_running: false,
             phase: 0.0,
             run_request: None,
             cancel_requested: false,
@@ -547,6 +600,7 @@ impl ToolsPanel {
             grid_rect: Rect::default(),
             sidebar_rect: Rect::default(),
             form_area: Rect::default(),
+            result_area: Rect::default(),
             pointer: (0.0, 0.0),
             pointer_seen: false,
         };
@@ -583,11 +637,12 @@ impl ToolsPanel {
     /// archivo debe ser de texto y de hasta 4 MiB ([`read_dropped_text`]); no se ejecuta la
     /// herramienta, solo se rellena el campo y el llamador repinta.
     ///
-    /// Devuelve `false` sin tocar nada si no llegan rutas, no hay herramienta abierta, esta
-    /// ejecutando o mostrando resultado, no hay campo de archivo ni de contenido, o el
-    /// archivo no se puede leer, es binario o supera el limite.
+    /// Devuelve `false` sin tocar nada si no llegan rutas, no hay herramienta abierta, no
+    /// hay campo de archivo ni de contenido, o el archivo no se puede leer, es binario o
+    /// supera el limite. Si la herramienta es automatica, el cambio programa su ejecucion;
+    /// si es manual, el resultado anterior queda marcado como desactualizado.
     pub fn accept_dropped_paths(&mut self, paths: &[String]) -> bool {
-        if paths.is_empty() || self.is_running_view() || self.is_result_view() {
+        if paths.is_empty() {
             return false;
         }
         let Some(descriptor) = self.selected_descriptor() else {
@@ -617,6 +672,7 @@ impl ToolsPanel {
                 return false;
             };
             form.set_value(field.key, value);
+            self.on_form_changed();
             return true;
         }
 
@@ -639,6 +695,7 @@ impl ToolsPanel {
             return false;
         };
         form.set_value(field.key, content);
+        self.on_form_changed();
         true
     }
 
@@ -671,40 +728,76 @@ impl ToolsPanel {
     }
 
     pub fn set_progress(&mut self, fraction: Option<f32>, message: Option<String>) {
-        if let RunStatus::Running {
-            fraction: current,
-            message: current_message,
-            ..
-        } = &mut self.status
-        {
-            *current = fraction.map(|value| value.clamp(0.0, 1.0));
+        if let Some(running) = &mut self.running {
+            running.fraction = fraction.map(|value| value.clamp(0.0, 1.0));
             if message.is_some() {
-                *current_message = message;
+                running.message = message;
             }
         }
     }
 
-    pub fn set_result(&mut self, result: std::result::Result<ToolOutput, String>) {
-        let tool_id = match &self.status {
-            RunStatus::Running { tool_id, .. } => *tool_id,
-            RunStatus::Done { tool_id, .. } => *tool_id,
-            RunStatus::Idle => match self.selected_id {
-                Some(id) => id,
-                None => return,
-            },
+    /// Cierra la ejecucion en curso solo si corresponde al `run_id` de la peticion viva.
+    /// Los resultados de ejecuciones antiguas o canceladas se ignoran y devuelve `false`.
+    pub fn set_result_for(
+        &mut self,
+        run_id: u64,
+        result: std::result::Result<ToolOutput, String>,
+    ) -> bool {
+        let Some(running) = self.running.as_ref() else {
+            return false;
         };
-        self.status = RunStatus::Done { tool_id, result };
+        if running.run_id != run_id {
+            return false;
+        }
+        let Some(running) = self.running.take() else {
+            return false;
+        };
+        if self.selected_id != Some(running.tool_id) {
+            return false;
+        }
+        // Un cambio de campos ya reemplazo esta entrada por otra pendiente: no pisar.
+        if self.stale_running
+            || self
+                .pending_key
+                .is_some_and(|pending| Some(pending) != running.key)
+        {
+            return false;
+        }
+        self.result = Some(ToolResult {
+            tool_id: running.tool_id,
+            key: running.key,
+            output: result,
+        });
         self.reset_result_scroll();
         self.show_raw = false;
+        true
+    }
+
+    /// Atajo de pruebas y vistas previas: completa la ejecucion en curso o, si no hay
+    /// ninguna, deja el resultado en la herramienta abierta. La app usa `set_result_for`.
+    #[allow(dead_code)]
+    pub fn set_result(&mut self, result: std::result::Result<ToolOutput, String>) -> bool {
+        if let Some(run_id) = self.running.as_ref().map(|running| running.run_id) {
+            return self.set_result_for(run_id, result);
+        }
+        let Some(descriptor) = self.selected_descriptor() else {
+            return false;
+        };
+        let key = self.current_key(&descriptor);
+        self.result = Some(ToolResult {
+            tool_id: descriptor.id,
+            key,
+            output: result,
+        });
+        self.reset_result_scroll();
+        self.show_raw = false;
+        true
     }
 
     /// Verdadero si hay un campo del formulario o la busqueda con foco de texto.
     pub fn is_typing(&self) -> bool {
         if self.search_focused && self.selected_id.is_none() {
             return true;
-        }
-        if self.is_result_view() || self.is_running_view() {
-            return false;
         }
         self.form
             .as_ref()
@@ -720,12 +813,32 @@ impl ToolsPanel {
     }
 
     pub fn wants_ticks(&self) -> bool {
-        matches!(self.status, RunStatus::Running { .. })
+        self.running.is_some() || self.auto_deadline.is_some()
     }
 
     pub fn tick(&mut self) {
-        if matches!(self.status, RunStatus::Running { .. }) {
+        if self.running.is_some() {
             self.phase = (self.phase + 0.12) % 1.0;
+        }
+        if let Some(deadline) = self.auto_deadline
+            && Instant::now() >= deadline
+        {
+            self.auto_deadline = None;
+            let Some(descriptor) = self.selected_descriptor() else {
+                return;
+            };
+            if descriptor.run_mode == RunMode::Manual {
+                self.pending_key = None;
+                return;
+            }
+            if self.stale_running {
+                // La ejecucion anterior ya no vale: se descarta su resultado.
+                self.running = None;
+                self.stale_running = false;
+            }
+            if !self.launch_run(true) {
+                self.pending_key = None;
+            }
         }
     }
 
@@ -749,21 +862,25 @@ impl ToolsPanel {
         let Some(id) = self.selected_id else {
             return false;
         };
-        matches!(&self.status, RunStatus::Done { tool_id, .. } if *tool_id == id)
+        self.result
+            .as_ref()
+            .is_some_and(|result| result.tool_id == id)
     }
 
     fn is_running_view(&self) -> bool {
         let Some(id) = self.selected_id else {
             return false;
         };
-        matches!(&self.status, RunStatus::Running { tool_id, .. } if *tool_id == id)
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.tool_id == id)
     }
 
     fn result_text(&self) -> Option<String> {
-        match &self.status {
-            RunStatus::Done {
-                result: Ok(output), ..
-            } => output.text.clone().filter(|text| !text.is_empty()),
+        match &self.result {
+            Some(ToolResult {
+                output: Ok(output), ..
+            }) => output.text.clone().filter(|text| !text.is_empty()),
             _ => None,
         }
     }
@@ -777,10 +894,10 @@ impl ToolsPanel {
 
     /// Vista tipada que se está pintando ahora (None si no hay o se muestra texto plano).
     fn active_view(&self) -> Option<&ResultView> {
-        match &self.status {
-            RunStatus::Done {
-                result: Ok(output), ..
-            } if !self.show_raw => output.view.as_ref(),
+        match &self.result {
+            Some(ToolResult {
+                output: Ok(output), ..
+            }) if !self.show_raw => output.view.as_ref(),
             _ => None,
         }
     }
@@ -873,35 +990,113 @@ impl ToolsPanel {
         }
     }
 
+    /// Clave de la entrada actual del formulario (None si no hay herramienta o formulario).
+    fn current_key(&self, descriptor: &ToolDescriptor) -> Option<u64> {
+        let form = self.form.as_ref()?;
+        let input = form.to_input(descriptor);
+        Some(input_key(descriptor, &input))
+    }
+
+    /// Reacciona a cualquier cambio de valores del formulario: en `Manual` deja el
+    /// resultado como desactualizado; en `Live`/`Instant` programa (o cancela) la
+    /// ejecucion automatica con su debounce.
+    fn on_form_changed(&mut self) {
+        let Some(descriptor) = self.selected_descriptor() else {
+            return;
+        };
+        let Some(form) = &self.form else {
+            return;
+        };
+        if descriptor.run_mode == RunMode::Manual {
+            self.auto_deadline = None;
+            self.pending_key = None;
+            return;
+        }
+        if !auto_form_valid(&descriptor, form) {
+            // Entrada vacia o invalida: no se ejecuta y se descarta lo anterior.
+            self.auto_deadline = None;
+            self.pending_key = None;
+            if self.running.is_some() {
+                self.cancel_requested = true;
+                self.running = None;
+            }
+            self.stale_running = false;
+            self.result = None;
+            self.reset_result_scroll();
+            self.show_raw = false;
+            return;
+        }
+        let Some(key) = self.current_key(&descriptor) else {
+            return;
+        };
+        let running_same =
+            self.running.as_ref().is_some_and(|running| {
+                running.tool_id == descriptor.id && running.key == Some(key)
+            }) && !self.stale_running;
+        let done_same = self
+            .result
+            .as_ref()
+            .is_some_and(|result| result.tool_id == descriptor.id && result.key == Some(key));
+        if running_same {
+            self.auto_deadline = None;
+            self.pending_key = None;
+            return;
+        }
+        if done_same && self.running.is_none() {
+            self.auto_deadline = None;
+            self.pending_key = None;
+            return;
+        }
+        let debounce = if descriptor.run_mode == RunMode::Live {
+            LIVE_DEBOUNCE
+        } else {
+            INSTANT_DEBOUNCE
+        };
+        self.auto_deadline = Some(Instant::now() + debounce);
+        self.pending_key = Some(key);
+        if self.is_running_view() && !self.stale_running {
+            // Cancela la ejecucion anterior; su resultado se ignorara al llegar.
+            self.cancel_requested = true;
+            self.stale_running = true;
+        }
+    }
+
     fn open_tool(&mut self, id: &'static str) {
         let Some(descriptor) = self.descriptor(id) else {
             return;
         };
-        // Un resultado ya visto de otra herramienta no se conserva al cambiar.
-        if let RunStatus::Done { tool_id, .. } = &self.status
-            && *tool_id != id
-        {
-            self.status = RunStatus::Idle;
+        if self.running.is_some() {
+            self.cancel_requested = true;
         }
+        self.running = None;
+        self.result = None;
+        self.auto_deadline = None;
+        self.pending_key = None;
+        self.stale_running = false;
         self.selected_id = Some(id);
         self.form = Some(FormState::new(&descriptor));
         self.search_focused = false;
         self.reset_result_scroll();
         self.show_raw = false;
+        // Las herramientas Live con valores por defecto validos arrancan solas.
+        self.on_form_changed();
     }
 
     /// Cierra la herramienta y vuelve al catalogo conservando busqueda y categoria.
     fn back_to_catalog(&mut self) {
+        if self.running.is_some() {
+            self.cancel_requested = true;
+        }
+        self.running = None;
+        self.result = None;
+        self.auto_deadline = None;
+        self.pending_key = None;
+        self.stale_running = false;
         self.selected_id = None;
         self.form = None;
         self.search_focused = false;
         self.reset_result_scroll();
         self.show_raw = false;
-        // Si seguia ejecutandose se conserva el estado para recibir el resultado;
-        // un resultado ya mostrado se descarta.
-        if matches!(self.status, RunStatus::Done { .. }) {
-            self.status = RunStatus::Idle;
-        }
     }
 
     fn toggle_favorite(&mut self, id: &'static str) {
@@ -925,33 +1120,87 @@ impl ToolsPanel {
         }
     }
 
+    /// Ejecuta ahora la herramienta abierta si su formulario es valido. En `Manual` es la
+    /// accion de «Ejecutar»; en `Live`/`Instant` fuerza la ejecucion sin esperar al debounce
+    /// (Enter, «=» del teclado o pruebas).
     fn execute_selected(&mut self) {
-        if self.is_running_view() || self.is_result_view() {
-            return;
-        }
         let Some(descriptor) = self.selected_descriptor() else {
             return;
         };
-        let Some(form) = &self.form else {
-            return;
+        self.launch_run(descriptor.run_mode.is_auto());
+    }
+
+    /// Lanza (o no) una ejecucion segun el modo; devuelve si se encolo una peticion.
+    fn launch_run(&mut self, auto: bool) -> bool {
+        let Some(descriptor) = self.selected_descriptor() else {
+            return false;
         };
-        let input = form.to_input(&descriptor);
+        let input = {
+            let Some(form) = &self.form else {
+                return false;
+            };
+            let valid = if auto {
+                auto_form_valid(&descriptor, form)
+            } else {
+                manual_form_valid(&descriptor, form)
+            };
+            if !valid {
+                return false;
+            }
+            form.to_input(&descriptor)
+        };
+        let key = input_key(&descriptor, &input);
+        if auto {
+            if self
+                .running
+                .as_ref()
+                .is_some_and(|running| running.tool_id == descriptor.id && running.key == Some(key))
+                && !self.stale_running
+            {
+                self.auto_deadline = None;
+                self.pending_key = None;
+                return false;
+            }
+            if self
+                .result
+                .as_ref()
+                .is_some_and(|result| result.tool_id == descriptor.id && result.key == Some(key))
+                && self.running.is_none()
+                && !self.stale_running
+            {
+                self.auto_deadline = None;
+                self.pending_key = None;
+                return false;
+            }
+        } else if self.is_running_view() {
+            return false;
+        }
         let title = i18n::t(descriptor.name_key);
+        self.run_seq += 1;
+        let run_id = self.run_seq;
         self.run_request = Some(ToolRunRequest {
             id: descriptor.id,
             title,
             input,
+            run_id,
         });
-        self.status = RunStatus::Running {
+        self.running = Some(RunningRun {
             tool_id: descriptor.id,
+            run_id,
+            key: Some(key),
             fraction: None,
             message: None,
-        };
+        });
+        self.auto_deadline = None;
+        self.pending_key = None;
+        self.stale_running = false;
+        self.cancel_requested = false;
         self.phase = 0.0;
         self.record_recent(descriptor.id);
         // Los recientes cambian el orden del catalogo; la herramienta abierta no se toca.
         self.refresh_filtered();
         self.search_focused = false;
+        true
     }
 
     fn register(&mut self, id: &'static str, rect: Rect, extra: u64) {
@@ -985,6 +1234,7 @@ impl ToolsPanel {
         self.grid_rect = Rect::default();
         self.sidebar_rect = Rect::default();
         self.form_area = Rect::default();
+        self.result_area = Rect::default();
         if width <= 0.0 || height <= 0.0 {
             return Ok(());
         }
@@ -1474,9 +1724,13 @@ impl ToolsPanel {
         let Some(key) = keypad_key_at(spec, index) else {
             return;
         };
-        if self.is_result_view() || self.is_running_view() {
+        if matches!(key.action, KeypadAction::Execute) {
+            self.execute_selected();
             return;
         }
+        let before = self
+            .selected_descriptor()
+            .and_then(|descriptor| self.current_key(&descriptor));
         self.search_focused = false;
         match key.action {
             KeypadAction::Insert(text) => {
@@ -1496,12 +1750,19 @@ impl ToolsPanel {
                     form.set_value(KEYPAD_FIELD, "");
                 }
             }
-            KeypadAction::Execute => self.execute_selected(),
+            KeypadAction::Execute => {}
+        }
+        let after = self
+            .selected_descriptor()
+            .and_then(|descriptor| self.current_key(&descriptor));
+        if before != after {
+            self.on_form_changed();
         }
     }
 
     /// Herramienta abierta: cabecera con volver, ficha, nombre, descripcion y estrella;
-    /// cuerpo con formulario, ejecucion o resultado; pie con acciones fijas.
+    /// cuerpo unico con formulario arriba y resultado debajo; pie con Ejecutar (Manual)
+    /// o Cancelar mientras hay una ejecucion en curso.
     fn draw_tool(
         &mut self,
         painter: &mut Painter<'_>,
@@ -1616,125 +1877,424 @@ impl ToolsPanel {
             theme.line,
         )?;
 
-        let footer_y = (height - PAD - FOOTER_H).max(0.0);
+        let mode = descriptor.run_mode;
+        let running = self.is_running_view();
+        let updating = mode.is_auto() && (self.auto_deadline.is_some() || running);
+        let show_footer = mode == RunMode::Manual || running;
+        let footer_y = if show_footer {
+            (height - PAD - FOOTER_H).max(0.0)
+        } else {
+            height - PAD
+        };
+        let card_bottom = if show_footer {
+            footer_y - 8.0
+        } else {
+            height - PAD
+        };
         let card = Rect::new(
             PAD,
             CONTENT_TOP,
             (width - PAD * 2.0).max(0.0),
-            (footer_y - 8.0 - CONTENT_TOP).max(0.0),
+            (card_bottom - CONTENT_TOP).max(0.0),
         );
         if card.w <= 40.0 || card.h <= 24.0 {
             return Ok(());
         }
+        widgets::glass_card(painter, theme, card, 16.0, None)?;
+        draw_card_accent(painter, card, accent)?;
+        let inner = Rect::new(
+            card.x + 12.0,
+            card.y + 8.0,
+            (card.w - 24.0).max(0.0),
+            (card.h - 16.0).max(0.0),
+        );
+        if inner.w <= 8.0 || inner.h <= 8.0 {
+            return Ok(());
+        }
 
-        let running =
-            matches!(&self.status, RunStatus::Running { tool_id, .. } if *tool_id == descriptor.id);
-        let result = match &self.status {
-            RunStatus::Done { tool_id, result } if *tool_id == descriptor.id => {
-                Some(result.clone())
-            }
-            _ => None,
+        let current_key = self.current_key(&descriptor);
+        let result = self
+            .result
+            .as_ref()
+            .filter(|result| result.tool_id == descriptor.id)
+            .map(|result| result.output.clone());
+        let has_result = result.is_some();
+        let result_is_current = self
+            .result
+            .as_ref()
+            .is_some_and(|item| item.tool_id == descriptor.id && item.key == current_key);
+        let stale = has_result && mode == RunMode::Manual && !result_is_current;
+        let show_result_pane =
+            has_result || running || (mode.is_auto() && self.auto_deadline.is_some());
+        let form_natural = if descriptor.fields.is_empty() {
+            84.0
+        } else {
+            form_content_height(&descriptor)
         };
 
-        if running {
-            let (fraction, message) = match &self.status {
-                RunStatus::Running {
-                    fraction, message, ..
-                } => (*fraction, message.clone()),
-                _ => (None, None),
-            };
-            self.draw_running(painter, theme, card, fraction, message.as_deref())?;
-            draw_card_accent(painter, card, accent)?;
-            if self.cancel_supported {
-                let label = i18n::t("common.cancel");
-                let w = (painter.measure_text(&label, 12.5, 600) + 36.0).max(96.0);
-                let rect = Rect::new((width - PAD - w).max(PAD), footer_y, w, FOOTER_H);
-                self.draw_footer_button(painter, theme, CANCEL_ID, rect, &label, false)?;
-            }
-        } else if let Some(result) = result {
-            self.draw_result(painter, theme, card, &result, accent)?;
-            let clear_label = i18n::t("tools.panel.clear");
-            let edit_label = i18n::t("tools.panel.edit");
-            let clear_w = (painter.measure_text(&clear_label, 12.5, 600) + 34.0).max(88.0);
-            let edit_w = (painter.measure_text(&edit_label, 12.5, 600) + 34.0).max(88.0);
-            let clear_rect = Rect::new(PAD, footer_y, clear_w, FOOTER_H);
-            let edit_rect = Rect::new((width - PAD - edit_w).max(PAD), footer_y, edit_w, FOOTER_H);
-            self.draw_footer_button(painter, theme, CLEAR_ID, clear_rect, &clear_label, false)?;
-            self.draw_footer_button(painter, theme, EDIT_ID, edit_rect, &edit_label, false)?;
-        } else {
-            widgets::glass_card(painter, theme, card, 16.0, None)?;
-            draw_card_accent(painter, card, accent)?;
-            let inner = Rect::new(
-                card.x + 12.0,
-                card.y + 8.0,
-                (card.w - 24.0).max(0.0),
-                (card.h - 16.0).max(0.0),
-            );
-            // Las calculadoras basicas y cientifica reservan sitio para su teclado en
-            // pantalla junto al campo de expresion (o debajo si el area es estrecha).
-            let keypad = keypad_spec(descriptor.id).map(|spec| (keypad_layout(spec, inner), spec));
-            let form_rect = keypad.map_or(inner, |(layout, _)| layout.form);
-            self.form_area = form_rect;
-            if descriptor.fields.is_empty() {
-                // Herramientas sin campos (overlays, acciones directas): descripcion completa
-                // envuelta para que se entienda como usarlas, no solo un aviso generico.
-                let description = i18n::t(descriptor.description_key);
-                let hint = i18n::t("tools.panel.no_fields");
-                draw_no_fields(
+        if let Some(spec) = keypad_spec(descriptor.id) {
+            let layout = keypad_layout(spec, inner);
+            if layout.beside {
+                // Teclado a la derecha; a la izquierda, formulario arriba y resultado debajo.
+                self.draw_keypad(painter, theme, inner, layout, spec)?;
+                let left = layout.form;
+                let (form_rect, result_rect) = if show_result_pane {
+                    let limit = (left.h - SECTION_GAP - 40.0).max(FORM_PANE_MIN_H.min(left.h));
+                    let max_form = (left.h * 0.45).max(FORM_PANE_MIN_H).min(limit);
+                    let form_h = form_natural.min(max_form).min(left.h);
+                    let form_rect = Rect::new(left.x, left.y, left.w, form_h);
+                    let result_rect = Rect::new(
+                        left.x,
+                        left.y + form_h + SECTION_GAP,
+                        left.w,
+                        (left.h - form_h - SECTION_GAP).max(0.0),
+                    );
+                    (form_rect, Some(result_rect))
+                } else {
+                    (left, None)
+                };
+                self.draw_form_pane(painter, theme, &field_theme, &descriptor, form_rect, accent)?;
+                if let Some(result_rect) = result_rect {
+                    self.draw_divider(
+                        painter,
+                        theme,
+                        left.x,
+                        form_rect.y + form_rect.h + SECTION_GAP / 2.0,
+                        left.w,
+                    )?;
+                    self.draw_result_pane(
+                        painter,
+                        theme,
+                        result_rect,
+                        &descriptor,
+                        mode,
+                        &result,
+                        has_result,
+                        running,
+                        updating,
+                        stale,
+                        accent,
+                    )?;
+                }
+            } else if show_result_pane {
+                // Estrecho: formulario y teclado arriba; resultado debajo.
+                let limit = (inner.h - RESULT_PANE_MIN_H - SECTION_GAP)
+                    .max(FORM_PANE_MIN_H)
+                    .min(inner.h);
+                let top_h = (form_natural + 130.0).min(inner.h * 0.62).min(limit);
+                let top = Rect::new(inner.x, inner.y, inner.w, top_h);
+                let top_layout = keypad_layout(spec, top);
+                self.draw_form_pane(
                     painter,
                     theme,
-                    form_rect,
-                    descriptor_icon(&descriptor),
+                    &field_theme,
+                    &descriptor,
+                    top_layout.form,
                     accent,
-                    &description,
-                    &hint,
                 )?;
-            } else if let Some(form) = &mut self.form {
-                form.draw(painter, &field_theme, &descriptor, form_rect, &|key| {
-                    i18n::t(key)
-                })?;
-            }
-            if let Some((layout, spec)) = keypad {
+                self.draw_keypad(painter, theme, top, top_layout, spec)?;
+                let result_rect = Rect::new(
+                    inner.x,
+                    inner.y + top_h + SECTION_GAP,
+                    inner.w,
+                    (inner.h - top_h - SECTION_GAP).max(0.0),
+                );
+                self.draw_divider(
+                    painter,
+                    theme,
+                    inner.x,
+                    inner.y + top_h + SECTION_GAP / 2.0,
+                    inner.w,
+                )?;
+                self.draw_result_pane(
+                    painter,
+                    theme,
+                    result_rect,
+                    &descriptor,
+                    mode,
+                    &result,
+                    has_result,
+                    running,
+                    updating,
+                    stale,
+                    accent,
+                )?;
+            } else {
+                self.draw_form_pane(
+                    painter,
+                    theme,
+                    &field_theme,
+                    &descriptor,
+                    layout.form,
+                    accent,
+                )?;
                 self.draw_keypad(painter, theme, inner, layout, spec)?;
             }
-            let clear_label = i18n::t("tools.panel.clear");
-            let execute_label = i18n::t("tools.panel.execute");
-            let clear_w = (painter.measure_text(&clear_label, 12.5, 600) + 34.0).max(88.0);
-            let execute_w = (painter.measure_text(&execute_label, 12.5, 600) + 38.0).max(104.0);
-            let clear_rect = Rect::new(PAD, footer_y, clear_w, FOOTER_H);
-            let execute_rect = Rect::new(
-                (width - PAD - execute_w).max(PAD),
-                footer_y,
-                execute_w,
-                FOOTER_H,
-            );
-            self.draw_footer_button(painter, theme, CLEAR_ID, clear_rect, &clear_label, false)?;
-            // Pista tenue de arrastrar y soltar entre los botones del pie cuando la
-            // herramienta acepta contenido de texto y el campo de contenido esta vacio.
-            let drop_hint = i18n::t("ui.form.drop_hint");
-            let empty_content = content_field(&descriptor).is_some_and(|field| {
-                self.form
-                    .as_ref()
-                    .and_then(|form| form.value(field.key))
-                    .is_none_or(|value| value.is_empty())
-            });
-            let hint_left = clear_rect.x + clear_rect.w + 8.0;
-            let hint_w = (execute_rect.x - 8.0 - hint_left).max(0.0);
-            if drop_hint != "ui.form.drop_hint" && empty_content && hint_w > 60.0 {
-                let hint = fit_text(painter, &drop_hint, 11.0, 500, hint_w);
-                painter.text(
-                    &hint,
-                    Rect::new(hint_left, footer_y, hint_w, FOOTER_H),
-                    TextStyle::new(11.0, 500, theme.muted_faint, Align::Center),
+        } else {
+            // Dos columnas si el ancho lo permite: formulario a la izquierda y resultado a
+            // la derecha. Las herramientas automaticas mantienen las columnas desde el
+            // inicio para que el resultado no desplace el formulario al aparecer.
+            let two_columns = inner.w >= TWO_COL_MIN_W && (mode.is_auto() || show_result_pane);
+            if two_columns {
+                let form_w = (inner.w * 0.40)
+                    .clamp(220.0, 280.0)
+                    .min((inner.w - SECTION_GAP - 160.0).max(120.0));
+                let form_rect = Rect::new(inner.x, inner.y, form_w, inner.h);
+                let result_rect = Rect::new(
+                    inner.x + form_w + SECTION_GAP,
+                    inner.y,
+                    (inner.w - form_w - SECTION_GAP).max(0.0),
+                    inner.h,
+                );
+                self.draw_form_pane(painter, theme, &field_theme, &descriptor, form_rect, accent)?;
+                if show_result_pane {
+                    self.draw_vdivider(
+                        painter,
+                        theme,
+                        inner.x + form_w + SECTION_GAP / 2.0,
+                        inner.y,
+                        inner.h,
+                    )?;
+                    self.draw_result_pane(
+                        painter,
+                        theme,
+                        result_rect,
+                        &descriptor,
+                        mode,
+                        &result,
+                        has_result,
+                        running,
+                        updating,
+                        stale,
+                        accent,
+                    )?;
+                }
+            } else if show_result_pane {
+                let fields_empty = descriptor.fields.is_empty();
+                let min_form = if fields_empty {
+                    56.0
+                } else {
+                    FORM_PANE_MIN_H + 8.0
+                };
+                let max_form = if fields_empty {
+                    92.0
+                } else {
+                    (inner.h * FORM_MAX_FRAC).max(FORM_PANE_MIN_H)
+                };
+                let limit = (inner.h - SECTION_GAP - RESULT_PANE_MIN_H).max(min_form.min(inner.h));
+                let form_h = form_natural
+                    .min(max_form)
+                    .max(min_form.min(inner.h))
+                    .min(limit)
+                    .min(inner.h);
+                let form_rect = Rect::new(inner.x, inner.y, inner.w, form_h);
+                let result_rect = Rect::new(
+                    inner.x,
+                    inner.y + form_h + SECTION_GAP,
+                    inner.w,
+                    (inner.h - form_h - SECTION_GAP).max(0.0),
+                );
+                self.draw_form_pane(painter, theme, &field_theme, &descriptor, form_rect, accent)?;
+                self.draw_divider(
+                    painter,
+                    theme,
+                    inner.x,
+                    inner.y + form_h + SECTION_GAP / 2.0,
+                    inner.w,
                 )?;
+                self.draw_result_pane(
+                    painter,
+                    theme,
+                    result_rect,
+                    &descriptor,
+                    mode,
+                    &result,
+                    has_result,
+                    running,
+                    updating,
+                    stale,
+                    accent,
+                )?;
+            } else {
+                self.draw_form_pane(painter, theme, &field_theme, &descriptor, inner, accent)?;
             }
-            self.draw_footer_button(
+        }
+
+        // Pie: Ejecutar solo en Manual con formulario valido; Cancelar mientras ejecuta.
+        if show_footer {
+            if running {
+                if self.cancel_supported {
+                    let label = i18n::t("common.cancel");
+                    let w = (painter.measure_text(&label, 12.5, 600) + 36.0).max(96.0);
+                    let rect = Rect::new((width - PAD - w).max(PAD), footer_y, w, FOOTER_H);
+                    self.draw_footer_button(painter, theme, CANCEL_ID, rect, &label, false)?;
+                }
+            } else if mode == RunMode::Manual {
+                let valid = self
+                    .form
+                    .as_ref()
+                    .is_some_and(|form| manual_form_valid(&descriptor, form));
+                let mut right = width - PAD;
+                if valid {
+                    let label = i18n::t("tools.panel.execute");
+                    let w = (painter.measure_text(&label, 12.5, 600) + 38.0).max(104.0);
+                    let rect = Rect::new((right - w).max(PAD), footer_y, w, FOOTER_H);
+                    self.draw_footer_button(painter, theme, EXECUTE_ID, rect, &label, true)?;
+                    right = rect.x - 8.0;
+                }
+                // Pista tenue de arrastrar y soltar cuando la herramienta acepta texto y el
+                // campo de contenido esta vacio.
+                let drop_hint = i18n::t("ui.form.drop_hint");
+                let empty_content = content_field(&descriptor).is_some_and(|field| {
+                    self.form
+                        .as_ref()
+                        .and_then(|form| form.value(field.key))
+                        .is_none_or(|value| value.is_empty())
+                });
+                let hint_w = (right - PAD).max(0.0);
+                if drop_hint != "ui.form.drop_hint" && empty_content && hint_w > 60.0 {
+                    let hint = fit_text(painter, &drop_hint, 11.0, 500, hint_w);
+                    painter.text(
+                        &hint,
+                        Rect::new(PAD, footer_y, hint_w, FOOTER_H),
+                        TextStyle::new(11.0, 500, theme.muted_faint, Align::Left),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Dibuja el formulario (o la descripcion de herramientas sin campos) en `rect`.
+    fn draw_form_pane(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        field_theme: &Theme,
+        descriptor: &ToolDescriptor,
+        rect: Rect,
+        accent: Rgba,
+    ) -> Result<()> {
+        self.form_area = rect;
+        if rect.w <= 4.0 || rect.h <= 4.0 {
+            return Ok(());
+        }
+        if descriptor.fields.is_empty() {
+            let description = i18n::t(descriptor.description_key);
+            let hint = i18n::t("tools.panel.no_fields");
+            draw_no_fields(
                 painter,
                 theme,
-                EXECUTE_ID,
-                execute_rect,
-                &execute_label,
-                true,
+                rect,
+                descriptor_icon(descriptor),
+                accent,
+                &description,
+                &hint,
+            )
+        } else if let Some(form) = &mut self.form {
+            form.draw(painter, field_theme, descriptor, rect, &|key| i18n::t(key))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn draw_divider(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        x: f32,
+        y: f32,
+        w: f32,
+    ) -> Result<()> {
+        if w > 4.0 {
+            painter.hline(x, y, w, 1.0, theme.line)?;
+        }
+        Ok(())
+    }
+
+    fn draw_vdivider(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        x: f32,
+        y: f32,
+        h: f32,
+    ) -> Result<()> {
+        if h > 4.0 {
+            painter.rounded_rect(Rect::new(x - 0.5, y, 1.0, h), 0.5, theme.line)?;
+        }
+        Ok(())
+    }
+
+    /// Pinta la zona de resultado: resultado (con etiquetas de desactualizado o
+    /// actualizando), progreso de una ejecucion manual o indicador sutil de actualizacion.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_result_pane(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        descriptor: &ToolDescriptor,
+        mode: RunMode,
+        result: &Option<std::result::Result<ToolOutput, String>>,
+        has_result: bool,
+        running: bool,
+        updating: bool,
+        stale: bool,
+        accent: Rgba,
+    ) -> Result<()> {
+        self.result_area = rect;
+        if rect.w <= 4.0 || rect.h <= 2.0 {
+            return Ok(());
+        }
+        if running && mode == RunMode::Manual {
+            let (fraction, message) = match &self.running {
+                Some(run) => (run.fraction, run.message.clone()),
+                None => (None, None),
+            };
+            return self.draw_running(painter, theme, rect, fraction, message.as_deref());
+        }
+        if let Some(result) = result
+            && has_result
+        {
+            return self.draw_result(painter, theme, rect, result, accent, stale, updating);
+        }
+        self.draw_updating_placeholder(painter, theme, rect)?;
+        let _ = descriptor;
+        Ok(())
+    }
+
+    /// Indicador sutil de «Actualizando…» cuando aun no hay resultado que mostrar.
+    fn draw_updating_placeholder(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+    ) -> Result<()> {
+        let label = translate_or("tools.panel.auto_updating", "Actualizando…");
+        let block_h = 40.0;
+        let top = rect.y + ((rect.h - block_h) / 2.0).max(4.0);
+        let fitted = fit_text(painter, &label, 12.5, 600, (rect.w - 8.0).max(0.0));
+        painter.text(
+            &fitted,
+            Rect::new(rect.x + 2.0, top, (rect.w - 4.0).max(0.0), 18.0),
+            TextStyle::new(12.5, 600, theme.muted, Align::Left),
+        )?;
+        let fraction = self.running.as_ref().and_then(|run| run.fraction);
+        let bar = Rect::new(rect.x + 2.0, top + 22.0, (rect.w - 4.0).min(240.0), 4.0);
+        widgets::progress(painter, theme, bar, fraction, self.phase)?;
+        if let Some(message) = self
+            .running
+            .as_ref()
+            .and_then(|run| run.message.as_deref())
+            .filter(|message| !message.is_empty())
+            && rect.h >= 58.0
+        {
+            let message = fit_text(painter, message, 11.0, 400, (rect.w - 8.0).max(0.0));
+            painter.text(
+                &message,
+                Rect::new(rect.x + 2.0, top + 30.0, (rect.w - 4.0).max(0.0), 14.0),
+                TextStyle::new(11.0, 400, theme.muted_faint, Align::Left),
             )?;
         }
         Ok(())
@@ -1744,44 +2304,72 @@ impl ToolsPanel {
         &mut self,
         painter: &mut Painter<'_>,
         theme: &Theme,
-        card: Rect,
+        rect: Rect,
         fraction: Option<f32>,
         message: Option<&str>,
     ) -> Result<()> {
-        widgets::glass_card(painter, theme, card, 16.0, None)?;
-        let pad = 22.0;
-        let inner_w = (card.w - pad * 2.0).max(0.0);
-        if inner_w <= 0.0 {
+        let inner_w = rect.w.max(0.0);
+        if inner_w <= 8.0 {
             return Ok(());
         }
-        let top = card.y + (card.h / 2.0 - 56.0).max(12.0);
+        let top = rect.y + 2.0;
         let label = i18n::t("tools.panel.running");
         painter.text(
             &label,
-            Rect::new(card.x + pad, top, inner_w, 24.0),
-            TextStyle::new(15.0, 600, theme.text, Align::Left),
+            Rect::new(rect.x, top, inner_w, 22.0),
+            TextStyle::new(14.5, 600, theme.text, Align::Left),
         )?;
         if let Some(message) = message.filter(|text| !text.is_empty()) {
             let message = fit_text(painter, message, 12.0, 400, inner_w);
             painter.text(
                 &message,
-                Rect::new(card.x + pad, top + 26.0, inner_w, 18.0),
+                Rect::new(rect.x, top + 22.0, inner_w, 18.0),
                 TextStyle::new(12.0, 400, theme.muted, Align::Left),
             )?;
         }
-        let bar = Rect::new(card.x + pad, top + 56.0, inner_w.min(440.0), 8.0);
-        widgets::progress(painter, theme, bar, fraction, self.phase)?;
-        if let Some(value) = fraction {
+        let bar = Rect::new(rect.x, top + 46.0, inner_w.min(440.0), 7.0);
+        if bar.y + bar.h <= rect.y + rect.h + 0.5 {
+            widgets::progress(painter, theme, bar, fraction, self.phase)?;
+        }
+        if let Some(value) = fraction
+            && bar.y + bar.h + 16.0 <= rect.y + rect.h + 0.5
+        {
             let pct = format!("{}%", (value.clamp(0.0, 1.0) * 100.0).round() as i32);
             painter.text(
                 &pct,
-                Rect::new(card.x + pad, top + 70.0, inner_w, 16.0),
-                TextStyle::new(11.5, 600, theme.muted, Align::Right),
+                Rect::new(rect.x, bar.y + bar.h + 2.0, inner_w, 14.0),
+                TextStyle::new(11.0, 600, theme.muted, Align::Right),
             )?;
         }
         Ok(())
     }
 
+    /// Etiqueta pequena de estado del resultado (desactualizado / actualizando).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_result_tag(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        x: f32,
+        y: f32,
+        available: f32,
+        text: &str,
+        color: Rgba,
+    ) -> Result<f32> {
+        let text_w = painter.measure_text(text, 10.5, 600);
+        let width = text_w + 14.0;
+        if width > available || available < 24.0 {
+            return Ok(0.0);
+        }
+        let rect = Rect::new(x, y, width, 18.0);
+        painter.rounded_rect(rect, 9.0, color.with_alpha(28))?;
+        painter.round_rect_stroke(rect, 9.0, 1.0, color.with_alpha(72))?;
+        painter.text(text, rect, TextStyle::new(10.5, 600, color, Align::Center))?;
+        let _ = theme;
+        Ok(width)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_result(
         &mut self,
         painter: &mut Painter<'_>,
@@ -1789,12 +2377,12 @@ impl ToolsPanel {
         card: Rect,
         result: &std::result::Result<ToolOutput, String>,
         accent: Rgba,
+        stale: bool,
+        updating: bool,
     ) -> Result<()> {
-        widgets::glass_card(painter, theme, card, 16.0, None)?;
         let field_theme = glass_field_theme(theme);
         let is_error = result.is_err();
         let accent = if is_error { theme.danger } else { accent };
-        draw_card_accent(painter, card, accent)?;
         let heading = i18n::t(if is_error {
             "tools.panel.error"
         } else {
@@ -1819,7 +2407,29 @@ impl ToolsPanel {
         self.result_max_scroll = 0.0;
         self.result_page = 0.0;
 
-        let badge = Rect::new(card.x + 12.0, card.y + 11.0, 24.0, 24.0);
+        // En columnas estrechas (resultado a la derecha o ventana pequena) las acciones
+        // bajan a una segunda fila para que el titulo y las etiquetas quepan.
+        let narrow = card.w < 460.0;
+        let (badge_y, button_y, title_y, tag_y, sep_y, body_top) = if narrow {
+            (
+                card.y + 1.0,
+                card.y + 27.0,
+                card.y + 1.0,
+                card.y + 4.0,
+                card.y + 55.0,
+                card.y + 59.0,
+            )
+        } else {
+            (
+                card.y + 3.0,
+                card.y + 2.0,
+                card.y + 2.0,
+                card.y + 6.0,
+                card.y + RESULT_HEADER_H + 2.0,
+                card.y + RESULT_HEADER_H + 6.0,
+            )
+        };
+        let badge = Rect::new(card.x + 2.0, badge_y, 24.0, 24.0);
         draw_badge(
             painter,
             badge,
@@ -1830,7 +2440,7 @@ impl ToolsPanel {
 
         // Acciones del resultado: Copiar (primaria) y Guardar como (secundaria). Un error
         // se muestra en la caja de texto, pero no se copia ni se guarda.
-        let mut buttons_left = card.x + card.w - 12.0;
+        let mut buttons_left = card.x + card.w - 2.0;
         if can_toggle {
             let (key, fallback) = if self.show_raw {
                 ("tools.panel.view_toggle", "Ver como vista")
@@ -1839,7 +2449,7 @@ impl ToolsPanel {
             };
             let label = translate_or(key, fallback);
             let toggle_w = (painter.measure_text(&label, 11.5, 600) + 16.0).max(76.0);
-            let toggle = Rect::new(buttons_left - toggle_w, card.y + 10.0, toggle_w, 26.0);
+            let toggle = Rect::new(buttons_left - toggle_w, button_y, toggle_w, 26.0);
             buttons_left = toggle.x;
             let hover = self.is_hovered(toggle);
             if hover {
@@ -1864,8 +2474,8 @@ impl ToolsPanel {
             let copy_label = i18n::t("tools.panel.copy");
             let save_w = (painter.measure_text(&save_label, 11.5, 600) + 26.0).max(100.0);
             let copy_w = (painter.measure_text(&copy_label, 11.5, 600) + 26.0).max(72.0);
-            let save = Rect::new(buttons_left - save_w, card.y + 10.0, save_w, 26.0);
-            let copy = Rect::new(save.x - 6.0 - copy_w, card.y + 10.0, copy_w, 26.0);
+            let save = Rect::new(buttons_left - save_w, button_y, save_w, 26.0);
+            let copy = Rect::new(save.x - 6.0 - copy_w, button_y, copy_w, 26.0);
             buttons_left = copy.x;
             draw_pill(
                 painter,
@@ -1886,12 +2496,19 @@ impl ToolsPanel {
             )?;
             self.register(COPY_ID, copy, 0);
         }
-        let heading_x = card.x + 44.0;
-        let heading_w = (buttons_left - 8.0 - heading_x).max(0.0);
+        let heading_x = card.x + 34.0;
+        let heading_right = if narrow {
+            card.x + card.w - 2.0
+        } else {
+            buttons_left - 8.0
+        };
+        let heading_w = (heading_right - heading_x).max(0.0);
+        let heading_full_w = painter.measure_text(&heading, 14.0, 600);
+        let heading_fit_w = heading_full_w.min(heading_w);
         let heading_fit = fit_text(painter, &heading, 14.0, 600, heading_w);
         painter.text(
             &heading_fit,
-            Rect::new(heading_x, card.y + 10.0, heading_w, 26.0),
+            Rect::new(heading_x, title_y, heading_w, 26.0),
             TextStyle::new(
                 14.0,
                 600,
@@ -1899,25 +2516,40 @@ impl ToolsPanel {
                 Align::Left,
             ),
         )?;
-        painter.hline(
-            card.x + 12.0,
-            card.y + 44.0,
-            (card.w - 24.0).max(0.0),
-            1.0,
-            theme.line,
-        )?;
-
-        let body_top = card.y + 50.0;
-        let body_bottom = card.y + card.h - 12.0;
+        // Etiquetas de estado junto al titulo: resultado anterior o actualizando.
+        let mut tag_x = heading_x + heading_fit_w + 8.0;
+        let tag_right = heading_right;
+        if updating {
+            let label = translate_or("tools.panel.auto_updating", "Actualizando…");
+            let used = self.draw_result_tag(
+                painter,
+                theme,
+                tag_x,
+                tag_y,
+                tag_right - tag_x,
+                &label,
+                accent,
+            )?;
+            tag_x += used + 6.0;
+        }
+        if stale {
+            let label = translate_or("tools.panel.result_stale", "Resultado anterior");
+            let _ = self.draw_result_tag(
+                painter,
+                theme,
+                tag_x,
+                tag_y,
+                tag_right - tag_x,
+                &label,
+                theme.muted,
+            )?;
+        }
+        painter.hline(card.x, sep_y, card.w.max(0.0), 1.0, theme.line)?;
+        let body_bottom = card.y + card.h - 2.0;
         if body_top >= body_bottom {
             return Ok(());
         }
-        let body = Rect::new(
-            card.x + 12.0,
-            body_top,
-            (card.w - 24.0).max(0.0),
-            body_bottom - body_top,
-        );
+        let body = Rect::new(card.x, body_top, card.w.max(0.0), body_bottom - body_top);
 
         // Resultado con vista propia. La lista de archivos integra sus propios enlaces.
         if show_view && let Some(view) = view {
@@ -1980,9 +2612,9 @@ impl ToolsPanel {
                 (links_y - 6.0).max(body_top)
             };
             let box_rect = Rect::new(
-                card.x + 12.0,
+                card.x,
                 body_top,
-                (card.w - 24.0).max(0.0),
+                card.w.max(0.0),
                 (box_bottom - body_top).max(0.0),
             );
             if box_rect.h > 16.0 {
@@ -2066,12 +2698,12 @@ impl ToolsPanel {
             };
             painter.text(
                 &label,
-                Rect::new(card.x + 14.0, links_y, (card.w - 28.0).max(0.0), 14.0),
+                Rect::new(card.x + 2.0, links_y, (card.w - 4.0).max(0.0), 14.0),
                 TextStyle::new(10.5, 600, theme.muted, Align::Left),
             )?;
             let mut y = links_y + 16.0;
             for (id, glyph, target) in links.into_iter().take(shown) {
-                let row = Rect::new(card.x + 12.0, y, (card.w - 24.0).max(0.0), LINK_H);
+                let row = Rect::new(card.x, y, card.w.max(0.0), LINK_H);
                 let hover = self.is_hovered(row);
                 painter.rounded_rect(
                     row,
@@ -2114,7 +2746,7 @@ impl ToolsPanel {
             if hidden > 0 {
                 painter.text(
                     &format!("+{hidden}"),
-                    Rect::new(card.x + 14.0, y, (card.w - 28.0).max(0.0), 14.0),
+                    Rect::new(card.x + 2.0, y, (card.w - 4.0).max(0.0), 14.0),
                     TextStyle::new(10.5, 500, theme.muted_faint, Align::Left),
                 )?;
             }
@@ -2917,31 +3549,10 @@ impl ToolsPanel {
                 }
                 BACK_ID => self.back_to_catalog(),
                 EXECUTE_ID => self.execute_selected(),
-                KEYPAD_ID => {
-                    if !self.is_result_view() && !self.is_running_view() {
-                        self.press_keypad(region.extra as usize);
-                    }
-                }
+                KEYPAD_ID => self.press_keypad(region.extra as usize),
                 CANCEL_ID => {
                     if self.cancel_supported && self.is_running_view() {
                         self.cancel_requested = true;
-                    }
-                }
-                CLEAR_ID => {
-                    if let Some(descriptor) = self.selected_descriptor()
-                        && let Some(form) = &mut self.form
-                    {
-                        form.reset(&descriptor);
-                    }
-                    self.status = RunStatus::Idle;
-                    self.reset_result_scroll();
-                    self.show_raw = false;
-                }
-                EDIT_ID => {
-                    if self.is_result_view() {
-                        self.status = RunStatus::Idle;
-                        self.reset_result_scroll();
-                        self.show_raw = false;
                     }
                 }
                 RAW_TOGGLE_ID => {
@@ -2972,13 +3583,12 @@ impl ToolsPanel {
             return None;
         }
 
-        // Formulario.
-        if self.selected_id.is_some()
-            && !self.is_result_view()
-            && !self.is_running_view()
-            && self.form_area.contains(x, y)
-        {
+        // Formulario (siempre editable en la vista unica, tambien con resultado visible).
+        if self.selected_id.is_some() && self.form_area.contains(x, y) {
             self.search_focused = false;
+            let before = self
+                .selected_descriptor()
+                .and_then(|descriptor| self.current_key(&descriptor));
             let action = self.form.as_mut().and_then(|form| form.click(x, y));
             match action {
                 Some(FormAction::PickPath { field, kind }) => self.pick_path(field, kind),
@@ -2989,6 +3599,12 @@ impl ToolsPanel {
                     }
                 }
                 _ => {}
+            }
+            let after = self
+                .selected_descriptor()
+                .and_then(|descriptor| self.current_key(&descriptor));
+            if before != after {
+                self.on_form_changed();
             }
             return None;
         }
@@ -3053,6 +3669,31 @@ impl ToolsPanel {
         if self.selected_id.is_none() {
             return self.catalog_key(vk, ctrl, shift);
         }
+        let Some(descriptor) = self.selected_descriptor() else {
+            return false;
+        };
+        let before = self.current_key(&descriptor);
+        let form_handled = self
+            .form
+            .as_mut()
+            .is_some_and(|form| form.key(vk, ctrl, shift));
+        if form_handled {
+            let after = self.current_key(&descriptor);
+            if before != after {
+                self.on_form_changed();
+            }
+            return true;
+        }
+        let focused = self.form.as_ref().and_then(|form| form.focused());
+        if vk == 0x1B {
+            // Escape sin desplegable abierto vuelve al catalogo.
+            self.back_to_catalog();
+            return true;
+        }
+        if vk == 0x0D && !ctrl && form_focused_can_submit(&descriptor, focused) {
+            self.execute_selected();
+            return true;
+        }
         if self.is_result_view() {
             match vk {
                 0x26 => return self.scroll_result_by(-self.result_line_step()),
@@ -3061,35 +3702,8 @@ impl ToolsPanel {
                 0x22 => return self.scroll_result_by(self.result_page_step()),
                 0x24 => return self.scroll_result_to(0.0),
                 0x23 => return self.scroll_result_to(self.result_max_scroll),
-                0x1B => {
-                    self.status = RunStatus::Idle;
-                    self.reset_result_scroll();
-                    self.show_raw = false;
-                    return true;
-                }
-                _ => return false,
+                _ => {}
             }
-        }
-        if self.is_running_view() {
-            return false;
-        }
-        let Some(descriptor) = self.selected_descriptor() else {
-            return false;
-        };
-        let Some(form) = &mut self.form else {
-            return false;
-        };
-        if form.key(vk, ctrl, shift) {
-            return true;
-        }
-        let focused = form.focused();
-        if vk == 0x1B && focused.is_none() {
-            self.back_to_catalog();
-            return true;
-        }
-        if vk == 0x0D && !ctrl && form_focused_can_submit(&descriptor, focused) {
-            self.execute_selected();
-            return true;
         }
         false
     }
@@ -3103,10 +3717,18 @@ impl ToolsPanel {
             }
             return changed;
         }
-        if self.is_result_view() || self.is_running_view() {
+        let Some(descriptor) = self.selected_descriptor() else {
             return false;
+        };
+        let before = self.current_key(&descriptor);
+        let changed = self.form.as_mut().is_some_and(|form| form.char_input(ch));
+        if changed {
+            let after = self.current_key(&descriptor);
+            if before != after {
+                self.on_form_changed();
+            }
         }
-        self.form.as_mut().is_some_and(|form| form.char_input(ch))
+        changed
     }
 
     pub fn wheel(&mut self, delta: i32) -> bool {
@@ -3117,6 +3739,12 @@ impl ToolsPanel {
             }
             return self.scroll_catalog(delta);
         }
+        if self.form_area.h > 0.0 && self.form_area.contains(px, py) {
+            return self
+                .form
+                .as_mut()
+                .is_some_and(|form| form.wheel(delta, self.form_area.h));
+        }
         if self.is_result_view() {
             let step = if self.result_is_line_view() {
                 (delta as f32 / 120.0 * 3.0).round() * kit::CODE_LINE_H
@@ -3126,9 +3754,6 @@ impl ToolsPanel {
                 delta as f32 / 120.0 * LINE_H * 3.0
             };
             return self.scroll_result_by(-step);
-        }
-        if self.is_running_view() {
-            return false;
         }
         if self.form_area.h > 0.0
             && let Some(form) = &mut self.form
@@ -3155,21 +3780,120 @@ impl ToolsPanel {
             }
             return changed;
         }
-        if self.is_result_view() || self.is_running_view() {
+        let Some(descriptor) = self.selected_descriptor() else {
             return false;
+        };
+        let before = self.current_key(&descriptor);
+        let changed = self.form.as_mut().is_some_and(|form| form.paste(text));
+        if changed {
+            let after = self.current_key(&descriptor);
+            if before != after {
+                self.on_form_changed();
+            }
         }
-        self.form.as_mut().is_some_and(|form| form.paste(text))
+        changed
     }
 
     pub fn copy(&self) -> Option<String> {
-        if self.is_result_view() {
-            return self.result_text();
-        }
         if self.search_focused && self.selected_id.is_none() {
             return self.search.edit.copy();
         }
-        self.form.as_ref().and_then(|form| form.copy())
+        if let Some(form) = &self.form
+            && let Some(text) = form.copy()
+        {
+            return Some(text);
+        }
+        if self.is_result_view() {
+            return self.result_text();
+        }
+        None
     }
+}
+
+/// Hash FNV-1a 64 de la herramienta y todos sus valores: identifica una entrada para no
+/// repetir ejecuciones automaticas ni confundir resultados viejos con nuevos.
+fn input_key(descriptor: &ToolDescriptor, input: &ToolInput) -> u64 {
+    fn push(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    push(&mut hash, descriptor.id.as_bytes());
+    for field in descriptor.fields {
+        push(&mut hash, field.key.as_bytes());
+        push(&mut hash, &[0x1f]);
+        push(&mut hash, input.text(field.key).as_bytes());
+        push(&mut hash, &[0x1e]);
+    }
+    hash
+}
+
+/// Verdadero si el campo incumple el formulario (obligatorio vacio o valor mal formado).
+fn field_invalid(field: &ToolField, value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return field.required;
+    }
+    match field.kind {
+        FieldKind::Number => trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite())
+            .is_none(),
+        FieldKind::Integer => trimmed.parse::<i64>().is_err(),
+        FieldKind::Choice(choices) => !choices.iter().any(|choice| choice.value == trimmed),
+        _ => false,
+    }
+}
+
+/// Validez para pulsar «Ejecutar» (Manual): obligatorios completos y numeros bien formados.
+fn manual_form_valid(descriptor: &ToolDescriptor, form: &FormState) -> bool {
+    descriptor.fields.iter().all(|field| {
+        let value = form.value(field.key).unwrap_or("");
+        !field_invalid(field, value)
+    })
+}
+
+/// Validez para la ejecucion automatica (Live/Instant): ademas exige que la herramienta
+/// tenga campos, que no haya rutas vacias y que al menos un campo tenga contenido.
+fn auto_form_valid(descriptor: &ToolDescriptor, form: &FormState) -> bool {
+    if descriptor.fields.is_empty() {
+        return false;
+    }
+    let mut any_value = false;
+    for field in descriptor.fields {
+        let value = form.value(field.key).unwrap_or("");
+        if field_invalid(field, value) {
+            return false;
+        }
+        let trimmed = value.trim();
+        if is_path_field(field.kind) && trimmed.is_empty() {
+            return false;
+        }
+        if !trimmed.is_empty() {
+            any_value = true;
+        }
+    }
+    any_value
+}
+
+/// Alto natural del formulario (mismo reparto vertical que `FormState`), para reservar
+/// solo lo necesario en la vista unica.
+fn form_content_height(descriptor: &ToolDescriptor) -> f32 {
+    let mut height = FORM_PAD_TOP;
+    for field in descriptor.fields {
+        height += FORM_LABEL_H;
+        if field.hint_key.is_some_and(|key| !key.is_empty()) {
+            height += FORM_HINT_H;
+        }
+        height += match field.kind {
+            FieldKind::Multiline => FORM_MULTILINE_H,
+            _ => FORM_CONTROL_H,
+        } + FORM_FIELD_GAP;
+    }
+    height + FORM_PAD_BOTTOM
 }
 
 /// Orden y filtro del catalogo: favoritos, recientes y el resto; filtra por categoria y

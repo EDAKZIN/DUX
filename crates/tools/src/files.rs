@@ -8,8 +8,8 @@ use std::sync::OnceLock;
 
 use dux_contracts::result::{FileItemView, FilesView, ResultView, TableView};
 use dux_contracts::tool::{
-    Category, Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
-    ToolRunContext,
+    Category, Choice, FieldKind, RunMode, Tool, ToolDescriptor, ToolError, ToolField, ToolInput,
+    ToolOutput, ToolRunContext,
 };
 use dux_core::format::human_bytes;
 use dux_core::i18n::t;
@@ -86,6 +86,7 @@ impl Tool for FileSplit {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Manual,
         }
     }
 
@@ -251,6 +252,7 @@ impl Tool for FileJoin {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Manual,
         }
     }
 
@@ -655,6 +657,7 @@ impl Tool for BulkRename {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Manual,
         }
     }
 
@@ -804,6 +807,7 @@ impl Tool for ChangeExtension {
                 ]
             }),
             custom_view: false,
+            run_mode: RunMode::Manual,
         }
     }
 

@@ -1,5 +1,6 @@
 use dux_contracts::tool::{
-    Category, FieldKind, Tool, ToolDescriptor, ToolError, ToolInput, ToolOutput, ToolRunContext,
+    Category, FieldKind, RunMode, Tool, ToolDescriptor, ToolError, ToolInput, ToolOutput,
+    ToolRunContext,
 };
 use dux_core::i18n::translate;
 
@@ -25,6 +26,7 @@ impl Tool for Dummy {
             categories: &[Category::Misc],
             fields: &[],
             custom_view: false,
+            run_mode: RunMode::Manual,
         }
     }
 
@@ -182,6 +184,79 @@ fn catalogo_integrado_tiene_las_herramientas_y_respeta_la_nomenclatura() {
         ids.len(),
         48 + image_count + media_count + documents_count + network_count + system_count
     );
+}
+
+#[test]
+fn modos_de_ejecucion_por_categoria_y_excepciones() {
+    let registry = ToolRegistry::with_builtin();
+    let descriptors = registry.descriptors();
+    let mut live = Vec::new();
+    let mut instant = Vec::new();
+    let mut manual = 0usize;
+    for descriptor in &descriptors {
+        match descriptor.run_mode {
+            RunMode::Live => live.push(descriptor.id),
+            RunMode::Instant => instant.push(descriptor.id),
+            RunMode::Manual => manual += 1,
+        }
+        // Las herramientas automaticas tienen campos y no escriben archivos ni carpetas.
+        if descriptor.run_mode.is_auto() {
+            assert!(!descriptor.fields.is_empty(), "{}", descriptor.id);
+            for field in descriptor.fields {
+                assert!(
+                    !matches!(field.kind, FieldKind::Folder | FieldKind::SaveFile(_)),
+                    "{} tiene un campo de escritura",
+                    descriptor.id
+                );
+            }
+        }
+        if descriptor.run_mode == RunMode::Live {
+            assert!(
+                descriptor.fields.iter().all(|field| !matches!(
+                    field.kind,
+                    FieldKind::File(_)
+                        | FieldKind::Files(_)
+                        | FieldKind::Folder
+                        | FieldKind::SaveFile(_)
+                )),
+                "{} es Live pero usa archivos",
+                descriptor.id
+            );
+        }
+    }
+    // Texto (9), Desarrollo (14), Calculadoras (20) y misc.random_names.
+    assert_eq!(live.len(), 44);
+    // Solo lectura: analisis rapido al elegir archivo o cambiar un campo.
+    let mut expected_instant = vec![
+        "image.exif_view",
+        "image.palette",
+        "image.pick_color",
+        "image.to_ascii",
+        "pdf.extract_text",
+        "system.qr_read",
+        "video.probe",
+    ];
+    instant.sort_unstable();
+    expected_instant.sort_unstable();
+    assert_eq!(instant, expected_instant);
+    assert_eq!(live.len() + instant.len() + manual, descriptors.len());
+    assert_eq!(manual, 65);
+    let mode = |id: &str| {
+        descriptors
+            .iter()
+            .find(|descriptor| descriptor.id == id)
+            .expect("herramienta")
+            .run_mode
+    };
+    // El test de velocidad y los overlays de captura no tienen campos: Manual.
+    assert_eq!(mode("network.speed_test"), RunMode::Manual);
+    assert_eq!(mode("system.color_picker"), RunMode::Manual);
+    assert_eq!(mode("system.screen_ruler"), RunMode::Manual);
+    assert_eq!(mode("system.pixel_meter"), RunMode::Manual);
+    // pdf.metadata escribe un PDF de salida y docx_to_txt un .txt: Manual.
+    assert_eq!(mode("pdf.metadata"), RunMode::Manual);
+    assert_eq!(mode("doc.docx_to_txt"), RunMode::Manual);
+    assert_eq!(mode("misc.random_names"), RunMode::Live);
 }
 
 #[test]

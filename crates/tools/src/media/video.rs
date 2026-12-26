@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use dux_contracts::result::{KeyValueGroup, KeyValueRow, KeyValuesView, ResultView};
 use dux_contracts::tool::{
-    Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
+    Choice, FieldKind, RunMode, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
 };
 use dux_core::i18n::t;
@@ -1810,16 +1810,21 @@ struct Probe;
 
 impl Tool for Probe {
     fn descriptor(&self) -> ToolDescriptor {
-        descriptor!("video.probe", VIDEO_CATEGORIES, || {
-            vec![
-                ToolField::new(
-                    "file",
-                    FieldKind::File(FILTER_VIDEO),
-                    "tools.video.probe.field.file",
-                )
-                .required(),
-            ]
-        })
+        descriptor!(
+            "video.probe",
+            VIDEO_CATEGORIES,
+            || {
+                vec![
+                    ToolField::new(
+                        "file",
+                        FieldKind::File(FILTER_VIDEO),
+                        "tools.video.probe.field.file",
+                    )
+                    .required(),
+                ]
+            },
+            RunMode::Instant
+        )
     }
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
