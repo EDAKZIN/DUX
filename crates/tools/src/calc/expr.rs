@@ -9,9 +9,16 @@ pub(crate) struct EvalOptions {
 }
 
 /// Evalúa una expresión aritmética con + - * / % ^, paréntesis y signos unarios.
+/// Acepta `x`/`X`, `×` y `·` como multiplicación; `÷` y `:` como división; y `−` como menos.
 pub(crate) fn evaluate(expression: &str, options: EvalOptions) -> Result<f64, ToolError> {
     // En español es habitual escribir decimales con coma; no hay comas con otro uso.
-    let normalized = expression.trim().replace(',', ".");
+    // Los operadores Unicode se normalizan a su equivalente ASCII antes de tokenizar.
+    let normalized = expression
+        .trim()
+        .replace(',', ".")
+        .replace(['×', '·'], "*")
+        .replace('÷', "/")
+        .replace('−', "-");
     if normalized.is_empty() {
         return Err(ToolError::invalid("escribe una expresión"));
     }
@@ -90,11 +97,13 @@ impl Parser<'_> {
         loop {
             self.skip_whitespace();
             match self.peek() {
-                Some(b'*') => {
+                // `x`/`X` solo actúa aquí como operador binario: los identificadores
+                // (funciones y constantes) se consumen completos en `parse_primary`.
+                Some(b'*' | b'x' | b'X') => {
                     self.pos += 1;
                     value *= self.parse_unary()?;
                 }
-                Some(b'/') => {
+                Some(b'/' | b':') => {
                     self.pos += 1;
                     let divisor = self.parse_unary()?;
                     if divisor == 0.0 {

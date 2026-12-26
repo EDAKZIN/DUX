@@ -291,3 +291,138 @@ fn regla_de_tres() {
         Err(ToolError::Invalid(_))
     ));
 }
+
+#[test]
+fn vistas_de_las_calculadoras_simples() {
+    // Básica: héroe con la cifra y detalle con la expresión.
+    let basic = run(&CalcBasic, ToolInput::new().with("expression", "2 + 3 * 4")).unwrap();
+    assert_eq!(basic.text.as_deref(), Some("14"));
+    let Some(ResultView::Stats(stats)) = &basic.view else {
+        panic!("calc.basic debe devolver Stats");
+    };
+    assert_eq!(stats.items.len(), 1);
+    assert!(stats.items[0].hero);
+    assert_eq!(stats.items[0].label, es("tools.calc.out.result"));
+    assert_eq!(stats.items[0].value, "14");
+    assert_eq!(
+        stats.items[0].detail.as_deref(),
+        Some(format!("{}: 2 + 3 * 4", es("tools.calc.basic.field.expression")).as_str())
+    );
+
+    // Científica: mismo patrón.
+    let scientific = run(
+        &CalcScientific,
+        ToolInput::new().with("expression", "sin(30)"),
+    )
+    .unwrap();
+    assert_eq!(scientific.text.as_deref(), Some("0.5"));
+    let Some(ResultView::Stats(stats)) = &scientific.view else {
+        panic!("calc.scientific debe devolver Stats");
+    };
+    assert_eq!(stats.items[0].label, es("tools.calc.out.result"));
+    assert_eq!(stats.items[0].value, "0.5");
+    assert!(stats.items[0].hero);
+    assert_eq!(
+        stats.items[0].detail.as_deref(),
+        Some(format!("{}: sin(30)", es("tools.calc.scientific.field.expression")).as_str())
+    );
+
+    // Porcentaje: héroe con el resultado y detalle con X e Y.
+    let percent = run(
+        &CalcPercentage,
+        ToolInput::new()
+            .with("mode", "of")
+            .with("x", "15")
+            .with("y", "200"),
+    )
+    .unwrap();
+    assert_eq!(percent.text.as_deref(), Some("30"));
+    let Some(ResultView::Stats(stats)) = &percent.view else {
+        panic!("calc.percentage debe devolver Stats");
+    };
+    assert_eq!(stats.items.len(), 1);
+    assert!(stats.items[0].hero);
+    assert_eq!(stats.items[0].label, es("tools.calc.out.result"));
+    assert_eq!(stats.items[0].value, "30");
+    let expected_detail = format!(
+        "{} = 15 · {} = 200",
+        es("tools.calc.percentage.field.x"),
+        es("tools.calc.percentage.field.y")
+    );
+    assert_eq!(
+        stats.items[0].detail.as_deref(),
+        Some(expected_detail.as_str())
+    );
+    // El modo "is" conserva el símbolo % en el valor héroe.
+    let percent_is = run(
+        &CalcPercentage,
+        ToolInput::new()
+            .with("mode", "is")
+            .with("x", "30")
+            .with("y", "200"),
+    )
+    .unwrap();
+    assert_eq!(percent_is.text.as_deref(), Some("15%"));
+    let Some(ResultView::Stats(stats)) = &percent_is.view else {
+        panic!("calc.percentage debe devolver Stats");
+    };
+    assert_eq!(stats.items[0].value, "15%");
+
+    // Descuento: héroe precio final + items compactos de ahorro e impuesto.
+    let discount = run(
+        &CalcDiscount,
+        ToolInput::new()
+            .with("price", "100")
+            .with("discount", "20")
+            .with("tax", "10"),
+    )
+    .unwrap();
+    let expected_text = format!(
+        "{}: 88\n{}: 20\n{}: 8",
+        es("tools.calc.discount.out.final"),
+        es("tools.calc.discount.out.saving"),
+        es("tools.calc.discount.out.tax")
+    );
+    assert_eq!(discount.text.as_deref(), Some(expected_text.as_str()));
+    let Some(ResultView::Stats(stats)) = &discount.view else {
+        panic!("calc.discount debe devolver Stats");
+    };
+    assert_eq!(stats.items.len(), 3);
+    assert!(stats.items[0].hero);
+    assert_eq!(stats.items[0].label, es("tools.calc.discount.out.final"));
+    assert_eq!(stats.items[0].value, "88");
+    assert_eq!(stats.items[1].label, es("tools.calc.discount.out.saving"));
+    assert_eq!(stats.items[1].value, "20");
+    assert!(!stats.items[1].hero);
+    assert_eq!(stats.items[2].label, es("tools.calc.discount.out.tax"));
+    assert_eq!(stats.items[2].value, "8");
+    assert!(!stats.items[2].hero);
+
+    // Regla de tres: héroe con X y detalle con A, B y C.
+    let rule = run(
+        &CalcRuleOfThree,
+        ToolInput::new()
+            .with("a", "2")
+            .with("b", "3")
+            .with("c", "4"),
+    )
+    .unwrap();
+    assert_eq!(rule.text.as_deref(), Some("6"));
+    let Some(ResultView::Stats(stats)) = &rule.view else {
+        panic!("calc.rule_of_three debe devolver Stats");
+    };
+    assert_eq!(stats.items.len(), 1);
+    assert!(stats.items[0].hero);
+    assert_eq!(stats.items[0].label, es("tools.calc.out.result"));
+    assert_eq!(stats.items[0].value, "6");
+    let expected_detail = format!(
+        "{} = 2 · {} = 3 · {} = 4",
+        es("tools.calc.rule_of_three.field.a"),
+        es("tools.calc.rule_of_three.field.b"),
+        es("tools.calc.rule_of_three.field.c")
+    );
+    assert_eq!(
+        stats.items[0].detail.as_deref(),
+        Some(expected_detail.as_str())
+    );
+}

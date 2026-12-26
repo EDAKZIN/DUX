@@ -7,7 +7,7 @@ use dux_contracts::tool::{
     ToolRunContext,
 };
 
-use super::{CATEGORIES, format_number};
+use super::{CATEGORIES, conversion_view, format_number, mono_kv};
 
 pub(super) fn tools() -> Vec<Box<dyn Tool>> {
     vec![
@@ -103,6 +103,7 @@ fn convert_linear(
     table: &[Unit],
     default_from: &str,
     default_to: &str,
+    value_label_key: &str,
 ) -> Result<ToolOutput, ToolError> {
     let value = value_input(input)?;
     let from = find_unit(
@@ -112,11 +113,13 @@ fn convert_linear(
     )?;
     let to = find_unit(table, input.choice("to").unwrap_or(default_to), "destino")?;
     let result = value * from.factor / to.factor;
-    Ok(ToolOutput::text(&format!(
-        "{} {}",
-        format_number(result),
-        to.symbol
-    )))
+    let result_text = format!("{} {}", format_number(result), to.symbol);
+    let view = conversion_view(
+        value_label_key,
+        format!("{} {}", format_number(value), from.symbol),
+        result_text.clone(),
+    );
+    Ok(ToolOutput::text(&result_text).with_view(view))
 }
 
 /// Genera un conversor lineal con los campos `value`, `from` y `to`.
@@ -165,7 +168,13 @@ macro_rules! linear_converter {
                 input: &ToolInput,
                 _ctx: &dyn ToolRunContext,
             ) -> Result<ToolOutput, ToolError> {
-                convert_linear(input, $table, $default_from, $default_to)
+                convert_linear(
+                    input,
+                    $table,
+                    $default_from,
+                    $default_to,
+                    concat!("tools.calc.", $id, ".field.value"),
+                )
             }
         }
     };
@@ -295,11 +304,13 @@ impl Tool for Storage {
         let from_power = exponent(from_code)?;
         let to_power = exponent(to_code)?;
         let result = value * base.powi(from_power as i32) / base.powi(to_power as i32);
-        Ok(ToolOutput::text(&format!(
-            "{} {}",
-            format_number(result),
-            storage_symbol(to_code)
-        )))
+        let result_text = format!("{} {}", format_number(result), storage_symbol(to_code));
+        let view = conversion_view(
+            "tools.calc.storage.field.value",
+            format!("{} {}", format_number(value), storage_symbol(from_code)),
+            result_text.clone(),
+        );
+        Ok(ToolOutput::text(&result_text).with_view(view))
     }
 }
 
@@ -364,10 +375,10 @@ impl Tool for Temperature {
         let value = value_input(input)?;
         let from = input.choice("from").unwrap_or("c");
         let to = input.choice("to").unwrap_or("f");
-        let celsius = match from {
-            "c" => value,
-            "f" => (value - 32.0) * 5.0 / 9.0,
-            "k" => value - 273.15,
+        let (celsius, from_symbol) = match from {
+            "c" => (value, "°C"),
+            "f" => ((value - 32.0) * 5.0 / 9.0, "°F"),
+            "k" => (value - 273.15, "K"),
             other => {
                 return Err(ToolError::invalid(format!(
                     "unidad de origen no válida: {other}"
@@ -384,11 +395,13 @@ impl Tool for Temperature {
                 )));
             }
         };
-        Ok(ToolOutput::text(&format!(
-            "{} {}",
-            format_number(result),
-            symbol
-        )))
+        let result_text = format!("{} {}", format_number(result), symbol);
+        let view = conversion_view(
+            "tools.calc.temperature.field.value",
+            format!("{} {}", format_number(value), from_symbol),
+            result_text.clone(),
+        );
+        Ok(ToolOutput::text(&result_text).with_view(view))
     }
 }
 
@@ -587,11 +600,13 @@ impl Tool for UnitConvert {
             };
             let result = value * base.powi(exponent(from_code)? as i32)
                 / base.powi(exponent(to_code)? as i32);
-            return Ok(ToolOutput::text(&format!(
-                "{} {}",
-                format_number(result),
-                storage_symbol(to_code)
-            )));
+            let result_text = format!("{} {}", format_number(result), storage_symbol(to_code));
+            let view = conversion_view(
+                "tools.calc.unit_convert.field.value",
+                format!("{} {}", format_number(value), storage_symbol(from_code)),
+                result_text.clone(),
+            );
+            return Ok(ToolOutput::text(&result_text).with_view(view));
         }
         let lookup = |code: &str| -> Result<&Unit, ToolError> {
             table.iter().find(|unit| unit.value == code).ok_or_else(|| {
@@ -603,11 +618,13 @@ impl Tool for UnitConvert {
         let from = lookup(from_code)?;
         let to = lookup(to_code)?;
         let result = value * from.factor / to.factor;
-        Ok(ToolOutput::text(&format!(
-            "{} {}",
-            format_number(result),
-            to.symbol
-        )))
+        let result_text = format!("{} {}", format_number(result), to.symbol);
+        let view = conversion_view(
+            "tools.calc.unit_convert.field.value",
+            format!("{} {}", format_number(value), from.symbol),
+            result_text.clone(),
+        );
+        Ok(ToolOutput::text(&result_text).with_view(view))
     }
 }
 
@@ -706,10 +723,14 @@ impl Tool for Roman {
             if !(1..=3999).contains(&number) {
                 return Err(ToolError::invalid("el número debe estar entre 1 y 3999"));
             }
-            return Ok(ToolOutput::text(&to_roman(number as u32)));
+            let roman = to_roman(number as u32);
+            let view = mono_kv("tools.calc.roman.out.roman", roman.clone());
+            return Ok(ToolOutput::text(&roman).with_view(view));
         }
         if let Some(number) = from_roman(raw) {
-            return Ok(ToolOutput::text(&number.to_string()));
+            let arabic = number.to_string();
+            let view = mono_kv("tools.calc.roman.out.arabic", arabic.clone());
+            return Ok(ToolOutput::text(&arabic).with_view(view));
         }
         if raw.chars().all(|ch| ch.is_ascii_alphabetic()) {
             return Err(ToolError::invalid(format!(

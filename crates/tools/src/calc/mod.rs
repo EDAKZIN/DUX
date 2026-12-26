@@ -6,6 +6,9 @@ mod units;
 
 use std::sync::OnceLock;
 
+use dux_contracts::result::{
+    KeyValueGroup, KeyValueRow, KeyValuesView, ResultView, StatItem, StatsView,
+};
 use dux_contracts::tool::{
     Category, Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
@@ -58,6 +61,29 @@ pub(crate) fn format_rounded(value: f64, decimals: usize) -> String {
     text
 }
 
+/// Vista clave/valor de una sola fila con el valor en monoespaciada.
+pub(super) fn mono_kv(label_key: &str, value: impl Into<String>) -> ResultView {
+    ResultView::KeyValues(KeyValuesView {
+        groups: vec![KeyValueGroup {
+            title: String::new(),
+            rows: vec![KeyValueRow::new(t(label_key), value).mono()],
+        }],
+    })
+}
+
+/// Vista clave/valor de una conversión: valor de entrada y resultado, ambos en monoespaciada.
+pub(super) fn conversion_view(value_label_key: &str, from: String, result: String) -> ResultView {
+    ResultView::KeyValues(KeyValuesView {
+        groups: vec![KeyValueGroup {
+            title: String::new(),
+            rows: vec![
+                KeyValueRow::new(t(value_label_key), from).mono(),
+                KeyValueRow::new(t("tools.calc.out.result"), result).mono(),
+            ],
+        }],
+    })
+}
+
 fn required_expression(input: &ToolInput) -> Result<&str, ToolError> {
     let expression = input.text("expression").trim();
     if expression.is_empty() {
@@ -108,7 +134,16 @@ impl Tool for CalcBasic {
                 degrees: false,
             },
         )?;
-        Ok(ToolOutput::text(&format_number(value)))
+        let result = format_number(value);
+        let detail = format!("{}: {expression}", t("tools.calc.basic.field.expression"));
+        let view = ResultView::Stats(StatsView {
+            items: vec![
+                StatItem::new(t("tools.calc.out.result"), result.clone())
+                    .detail(detail)
+                    .hero(),
+            ],
+        });
+        Ok(ToolOutput::text(&result).with_view(view))
     }
 }
 
@@ -163,7 +198,19 @@ impl Tool for CalcScientific {
                 degrees,
             },
         )?;
-        Ok(ToolOutput::text(&format_number(value)))
+        let result = format_number(value);
+        let detail = format!(
+            "{}: {expression}",
+            t("tools.calc.scientific.field.expression")
+        );
+        let view = ResultView::Stats(StatsView {
+            items: vec![
+                StatItem::new(t("tools.calc.out.result"), result.clone())
+                    .detail(detail)
+                    .hero(),
+            ],
+        });
+        Ok(ToolOutput::text(&result).with_view(view))
     }
 }
 
@@ -247,7 +294,21 @@ impl Tool for CalcPercentage {
             }
             other => return Err(ToolError::invalid(format!("modo no válido: {other}"))),
         };
-        Ok(ToolOutput::text(&output))
+        let detail = format!(
+            "{} = {} · {} = {}",
+            t("tools.calc.percentage.field.x"),
+            input.text("x").trim(),
+            t("tools.calc.percentage.field.y"),
+            input.text("y").trim(),
+        );
+        let view = ResultView::Stats(StatsView {
+            items: vec![
+                StatItem::new(t("tools.calc.out.result"), output.clone())
+                    .detail(detail)
+                    .hero(),
+            ],
+        });
+        Ok(ToolOutput::text(&output).with_view(view))
     }
 }
 
@@ -307,16 +368,26 @@ impl Tool for CalcDiscount {
         let taxed_base = price - saving;
         let tax_amount = taxed_base * tax / 100.0;
         let final_price = taxed_base + tax_amount;
+        let final_text = format_number(final_price);
+        let saving_text = format_number(saving);
+        let tax_text = format_number(tax_amount);
         let output = format!(
             "{}: {}\n{}: {}\n{}: {}",
             t("tools.calc.discount.out.final"),
-            format_number(final_price),
+            final_text,
             t("tools.calc.discount.out.saving"),
-            format_number(saving),
+            saving_text,
             t("tools.calc.discount.out.tax"),
-            format_number(tax_amount),
+            tax_text,
         );
-        Ok(ToolOutput::text(&output))
+        let view = ResultView::Stats(StatsView {
+            items: vec![
+                StatItem::new(t("tools.calc.discount.out.final"), final_text).hero(),
+                StatItem::new(t("tools.calc.discount.out.saving"), saving_text),
+                StatItem::new(t("tools.calc.discount.out.tax"), tax_text),
+            ],
+        });
+        Ok(ToolOutput::text(&output).with_view(view))
     }
 }
 
@@ -355,7 +426,24 @@ impl Tool for CalcRuleOfThree {
             return Err(ToolError::invalid("A no puede ser 0"));
         }
         // a / b = c / x  =>  x = b * c / a
-        Ok(ToolOutput::text(&format_number(b * c / a)))
+        let output = format_number(b * c / a);
+        let detail = format!(
+            "{} = {} · {} = {} · {} = {}",
+            t("tools.calc.rule_of_three.field.a"),
+            input.text("a").trim(),
+            t("tools.calc.rule_of_three.field.b"),
+            input.text("b").trim(),
+            t("tools.calc.rule_of_three.field.c"),
+            input.text("c").trim(),
+        );
+        let view = ResultView::Stats(StatsView {
+            items: vec![
+                StatItem::new(t("tools.calc.out.result"), output.clone())
+                    .detail(detail)
+                    .hero(),
+            ],
+        });
+        Ok(ToolOutput::text(&output).with_view(view))
     }
 }
 

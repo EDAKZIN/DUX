@@ -1,5 +1,6 @@
 use super::*;
 use crate::SimpleContext;
+use dux_contracts::result::ResultView;
 
 fn run(tool: &dyn Tool, input: ToolInput) -> Result<ToolOutput, ToolError> {
     let ctx = SimpleContext::new(std::env::temp_dir());
@@ -8,6 +9,10 @@ fn run(tool: &dyn Tool, input: ToolInput) -> Result<ToolOutput, ToolError> {
 
 fn text_of(tool: &dyn Tool, input: ToolInput) -> String {
     run(tool, input).unwrap().text.unwrap()
+}
+
+fn es(key: &str) -> String {
+    dux_core::i18n::translate("es", key)
 }
 
 /// Comprueba que cada tabla tenga una opción por unidad y en el mismo orden.
@@ -486,4 +491,122 @@ fn numeros_romanos_en_ambos_sentidos() {
         run(&tool, ToolInput::new().with("value", "  ")),
         Err(ToolError::Invalid(_))
     ));
+}
+
+#[test]
+fn vistas_de_conversores_y_romano() {
+    // Conversor lineal: grupo clave/valor con entrada y resultado en monoespaciada.
+    let weight = run(
+        &Weight,
+        ToolInput::new()
+            .with("value", "1")
+            .with("from", "kg")
+            .with("to", "g"),
+    )
+    .unwrap();
+    assert_eq!(weight.text.as_deref(), Some("1000 g"));
+    let Some(ResultView::KeyValues(kv)) = &weight.view else {
+        panic!("calc.weight debe devolver KeyValues");
+    };
+    assert_eq!(kv.groups.len(), 1);
+    let rows = &kv.groups[0].rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].key, es("tools.calc.weight.field.value"));
+    assert_eq!(rows[0].value, "1 kg");
+    assert!(rows[0].mono);
+    assert_eq!(rows[1].key, es("tools.calc.out.result"));
+    assert_eq!(rows[1].value, "1000 g");
+    assert!(rows[1].mono);
+
+    // Temperatura: la unidad de origen y la de destino se conservan en cada fila.
+    let temperature = run(
+        &Temperature,
+        ToolInput::new()
+            .with("value", "0")
+            .with("from", "c")
+            .with("to", "f"),
+    )
+    .unwrap();
+    assert_eq!(temperature.text.as_deref(), Some("32 °F"));
+    let Some(ResultView::KeyValues(kv)) = &temperature.view else {
+        panic!("calc.temperature debe devolver KeyValues");
+    };
+    let rows = &kv.groups[0].rows;
+    assert_eq!(rows[0].value, "0 °C");
+    assert_eq!(rows[1].value, "32 °F");
+    assert!(rows.iter().all(|row| row.mono));
+
+    // Almacenamiento: valor y resultado con sus símbolos.
+    let storage = run(
+        &Storage,
+        ToolInput::new()
+            .with("value", "1")
+            .with("from", "mb")
+            .with("to", "kb"),
+    )
+    .unwrap();
+    assert_eq!(storage.text.as_deref(), Some("1024 KB"));
+    let Some(ResultView::KeyValues(kv)) = &storage.view else {
+        panic!("calc.storage debe devolver KeyValues");
+    };
+    assert_eq!(kv.groups[0].rows[0].value, "1 MB");
+    assert_eq!(kv.groups[0].rows[1].value, "1024 KB");
+
+    // Conversor general: longitud y almacenamiento comparten vista clave/valor.
+    let length = run(
+        &UnitConvert,
+        ToolInput::new()
+            .with("category", "length")
+            .with("value", "1")
+            .with("from", "km")
+            .with("to", "m"),
+    )
+    .unwrap();
+    assert_eq!(length.text.as_deref(), Some("1000 m"));
+    let Some(ResultView::KeyValues(kv)) = &length.view else {
+        panic!("calc.unit_convert debe devolver KeyValues");
+    };
+    assert_eq!(
+        kv.groups[0].rows[0].key,
+        es("tools.calc.unit_convert.field.value")
+    );
+    assert_eq!(kv.groups[0].rows[0].value, "1 km");
+    assert_eq!(kv.groups[0].rows[1].key, es("tools.calc.out.result"));
+    assert_eq!(kv.groups[0].rows[1].value, "1000 m");
+    let data = run(
+        &UnitConvert,
+        ToolInput::new()
+            .with("category", "storage")
+            .with("value", "1")
+            .with("from", "gb")
+            .with("to", "mb"),
+    )
+    .unwrap();
+    assert_eq!(data.text.as_deref(), Some("1024 MB"));
+    let Some(ResultView::KeyValues(kv)) = &data.view else {
+        panic!("calc.unit_convert debe devolver KeyValues");
+    };
+    assert_eq!(kv.groups[0].rows[0].value, "1 GB");
+    assert_eq!(kv.groups[0].rows[1].value, "1024 MB");
+
+    // Números romanos: una fila mono con la etiqueta según el sentido de la conversión.
+    let to_roman = run(&Roman, ToolInput::new().with("value", "2026")).unwrap();
+    assert_eq!(to_roman.text.as_deref(), Some("MMXXVI"));
+    let Some(ResultView::KeyValues(kv)) = &to_roman.view else {
+        panic!("calc.roman debe devolver KeyValues");
+    };
+    assert_eq!(kv.groups.len(), 1);
+    assert_eq!(kv.groups[0].rows.len(), 1);
+    assert_eq!(kv.groups[0].rows[0].key, es("tools.calc.roman.out.roman"));
+    assert_eq!(kv.groups[0].rows[0].value, "MMXXVI");
+    assert!(kv.groups[0].rows[0].mono);
+    let to_arabic = run(&Roman, ToolInput::new().with("value", "MMXXVI")).unwrap();
+    assert_eq!(to_arabic.text.as_deref(), Some("2026"));
+    let Some(ResultView::KeyValues(kv)) = &to_arabic.view else {
+        panic!("calc.roman debe devolver KeyValues");
+    };
+    assert_eq!(kv.groups[0].rows.len(), 1);
+    assert_eq!(kv.groups[0].rows[0].key, es("tools.calc.roman.out.arabic"));
+    assert_eq!(kv.groups[0].rows[0].value, "2026");
+    assert!(kv.groups[0].rows[0].mono);
 }

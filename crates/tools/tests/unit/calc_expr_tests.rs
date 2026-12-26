@@ -84,6 +84,33 @@ fn funciones_cientificas_y_modo_de_angulo() {
 }
 
 #[test]
+fn operadores_alternativos_de_multiplicacion_y_division() {
+    assert_eq!(basic("2x3").unwrap(), 6.0);
+    assert_eq!(basic("2 x 3").unwrap(), 6.0);
+    assert_eq!(basic("2X3").unwrap(), 6.0);
+    assert_eq!(basic("(2+3)x4").unwrap(), 20.0);
+    assert_eq!(basic("2x(3+4)").unwrap(), 14.0);
+    assert_eq!(basic("4×5").unwrap(), 20.0);
+    assert_eq!(basic("10·2").unwrap(), 20.0);
+    assert_eq!(basic("8÷2").unwrap(), 4.0);
+    assert_eq!(basic("8:2").unwrap(), 4.0);
+    assert_eq!(basic("5−2").unwrap(), 3.0);
+    assert_eq!(basic("−2x3").unwrap(), -6.0);
+    // Precedencia y signos se conservan con los operadores alternativos.
+    assert_eq!(basic("-2x3").unwrap(), -6.0);
+    assert_eq!(basic("2+3x4").unwrap(), 14.0);
+    assert_eq!(basic("2×3−4").unwrap(), 2.0);
+    assert_eq!(basic("1,5x2").unwrap(), 3.0);
+    // `x` dentro de funciones y constantes sigue formando parte del identificador.
+    assert_eq!(scientific("sqrt(16)x3", false).unwrap(), 12.0);
+    assert_eq!(scientific("2x3^2", false).unwrap(), 18.0);
+    assert_eq!(scientific("exp(0)x2", false).unwrap(), 2.0);
+    assert!(matches!(basic("2x"), Err(ToolError::Invalid(_))));
+    assert!(matches!(basic("x2"), Err(ToolError::Invalid(_))));
+    assert!(matches!(basic("8:x"), Err(ToolError::Invalid(_))));
+}
+
+#[test]
 fn errores_de_dominio_y_funciones() {
     for expression in [
         "sqrt(-1)",

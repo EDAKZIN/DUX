@@ -4,13 +4,16 @@ use std::sync::OnceLock;
 
 use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveDateTime, TimeZone, Weekday};
 use chrono_tz::Tz;
+use dux_contracts::result::{
+    KeyValueGroup, KeyValueRow, KeyValuesView, ResultView, StatItem, StatsView,
+};
 use dux_contracts::tool::{
     Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
 };
 use dux_core::i18n::t;
 
-use super::{CATEGORIES, format_rounded};
+use super::{CATEGORIES, format_rounded, mono_kv};
 
 pub(super) fn tools() -> Vec<Box<dyn Tool>> {
     vec![
@@ -176,14 +179,20 @@ impl Tool for DateCalc {
         .ok_or_else(|| {
             ToolError::invalid("la fecha resultante está fuera del calendario válido")
         })?;
+        let date_text = result.format("%Y-%m-%d").to_string();
+        let weekday_text = t(weekday_key(result.weekday()));
         let output = format!(
-            "{}: {}\n{}: {}",
+            "{}: {date_text}\n{}: {weekday_text}",
             t("tools.calc.dates.out.date"),
-            result.format("%Y-%m-%d"),
             t("tools.calc.dates.out.weekday"),
-            t(weekday_key(result.weekday())),
         );
-        Ok(ToolOutput::text(&output))
+        let view = ResultView::Stats(StatsView {
+            items: vec![
+                StatItem::new(t("tools.calc.dates.out.date"), date_text).hero(),
+                StatItem::new(t("tools.calc.dates.out.weekday"), weekday_text),
+            ],
+        });
+        Ok(ToolOutput::text(&output).with_view(view))
     }
 }
 
@@ -262,7 +271,14 @@ impl Tool for AgeCalc {
             t("tools.calc.age.out.months"),
             t("tools.calc.age.out.days"),
         );
-        Ok(ToolOutput::text(&output))
+        let view = ResultView::Stats(StatsView {
+            items: vec![
+                StatItem::new(t("tools.calc.age.out.years"), years.to_string()).hero(),
+                StatItem::new(t("tools.calc.age.out.months"), months.to_string()),
+                StatItem::new(t("tools.calc.age.out.days"), days.to_string()),
+            ],
+        });
+        Ok(ToolOutput::text(&output).with_view(view))
     }
 }
 
@@ -305,15 +321,26 @@ impl Tool for DateDiff {
         let extra_days = days % 7;
         // Mes medio del calendario gregoriano (365,2425 / 12).
         let approximate_months = days as f64 / 30.4375;
+        let months_text = format_rounded(approximate_months, 2);
         let output = format!(
-            "{}: {days}\n{}: {weeks}\n{}: {extra_days}\n{}: {}",
+            "{}: {days}\n{}: {weeks}\n{}: {extra_days}\n{}: {months_text}",
             t("tools.calc.date_diff.out.total_days"),
             t("tools.calc.date_diff.out.weeks"),
             t("tools.calc.date_diff.out.extra_days"),
             t("tools.calc.date_diff.out.approx_months"),
-            format_rounded(approximate_months, 2),
         );
-        Ok(ToolOutput::text(&output))
+        let view = ResultView::Stats(StatsView {
+            items: vec![
+                StatItem::new(t("tools.calc.date_diff.out.total_days"), days.to_string()).hero(),
+                StatItem::new(t("tools.calc.date_diff.out.weeks"), weeks.to_string()),
+                StatItem::new(
+                    t("tools.calc.date_diff.out.extra_days"),
+                    extra_days.to_string(),
+                ),
+                StatItem::new(t("tools.calc.date_diff.out.approx_months"), months_text),
+            ],
+        });
+        Ok(ToolOutput::text(&output).with_view(view))
     }
 }
 
@@ -423,15 +450,22 @@ impl Tool for DurationCalc {
             other => return Err(ToolError::invalid(format!("operación no válida: {other}"))),
         }
         .ok_or_else(|| ToolError::invalid("el resultado está fuera de rango"))?;
+        let total_hms = format_hms(total);
+        let minutes_text = format_rounded(total as f64 / 60.0, 4);
         let output = format!(
-            "{}: {}\n{}: {}\n{}: {total}",
+            "{}: {total_hms}\n{}: {minutes_text}\n{}: {total}",
             t("tools.calc.time.out.total"),
-            format_hms(total),
             t("tools.calc.time.out.minutes"),
-            format_rounded(total as f64 / 60.0, 4),
             t("tools.calc.time.out.seconds"),
         );
-        Ok(ToolOutput::text(&output))
+        let view = ResultView::Stats(StatsView {
+            items: vec![
+                StatItem::new(t("tools.calc.time.out.total"), total_hms).hero(),
+                StatItem::new(t("tools.calc.time.out.minutes"), minutes_text),
+                StatItem::new(t("tools.calc.time.out.seconds"), total.to_string()),
+            ],
+        });
+        Ok(ToolOutput::text(&output).with_view(view))
     }
 }
 
@@ -519,16 +553,26 @@ impl Tool for TimezoneConvert {
             }
         };
         let target = source.with_timezone(&to_tz);
+        let source_text = source.format("%Y-%m-%d %H:%M %:z").to_string();
+        let target_text = target.format("%Y-%m-%d %H:%M %:z").to_string();
+        let iso_text = target.format("%Y-%m-%dT%H:%M:%S%:z").to_string();
         let output = format!(
-            "{}: {}\n{}: {}\n{}: {}",
+            "{}: {source_text}\n{}: {target_text}\n{}: {iso_text}",
             t("tools.calc.timezone.out.from"),
-            source.format("%Y-%m-%d %H:%M %:z"),
             t("tools.calc.timezone.out.to"),
-            target.format("%Y-%m-%d %H:%M %:z"),
             t("tools.calc.timezone.out.to_iso"),
-            target.format("%Y-%m-%dT%H:%M:%S%:z"),
         );
-        Ok(ToolOutput::text(&output))
+        let view = ResultView::KeyValues(KeyValuesView {
+            groups: vec![KeyValueGroup {
+                title: String::new(),
+                rows: vec![
+                    KeyValueRow::new(t("tools.calc.timezone.out.from"), source_text).mono(),
+                    KeyValueRow::new(t("tools.calc.timezone.out.to"), target_text).mono(),
+                    KeyValueRow::new(t("tools.calc.timezone.out.to_iso"), iso_text).mono(),
+                ],
+            }],
+        });
+        Ok(ToolOutput::text(&output).with_view(view))
     }
 }
 
@@ -627,7 +671,16 @@ impl Tool for TimeFormatConvert {
     }
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
-        Ok(ToolOutput::text(&convert_time_format(input.text("time"))?))
+        let raw = input.text("time");
+        let converted = convert_time_format(raw)?;
+        let upper = raw.trim().to_ascii_uppercase();
+        // Si la entrada trae AM/PM el resultado es de 24 h; si no, de 12 h.
+        let label_key = if upper.ends_with("AM") || upper.ends_with("PM") {
+            "tools.calc.time_format.out.to_24"
+        } else {
+            "tools.calc.time_format.out.to_12"
+        };
+        Ok(ToolOutput::text(&converted).with_view(mono_kv(label_key, converted)))
     }
 }
 

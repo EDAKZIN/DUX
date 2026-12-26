@@ -388,3 +388,184 @@ fn formatos_de_hora_24h_y_12h() {
         );
     }
 }
+
+#[test]
+fn vistas_de_fechas_edad_diferencia_duracion_zonas_y_hora() {
+    // Calculadora de fechas: fecha resultante héroe + día de la semana compacto.
+    let dates = run(
+        &DateCalc,
+        ToolInput::new()
+            .with("date", "2026-12-24")
+            .with("operation", "add")
+            .with("amount", "10")
+            .with("unit", "days"),
+    )
+    .unwrap();
+    let expected_dates = format!(
+        "{}: 2027-01-03\n{}: {}",
+        es("tools.calc.dates.out.date"),
+        es("tools.calc.dates.out.weekday"),
+        es("tools.calc.dates.out.weekday.sunday")
+    );
+    assert_eq!(dates.text.as_deref(), Some(expected_dates.as_str()));
+    let Some(ResultView::Stats(stats)) = &dates.view else {
+        panic!("calc.dates debe devolver Stats");
+    };
+    assert_eq!(stats.items.len(), 2);
+    assert!(stats.items[0].hero);
+    assert_eq!(stats.items[0].label, es("tools.calc.dates.out.date"));
+    assert_eq!(stats.items[0].value, "2027-01-03");
+    assert!(!stats.items[1].hero);
+    assert_eq!(stats.items[1].label, es("tools.calc.dates.out.weekday"));
+    assert_eq!(
+        stats.items[1].value,
+        es("tools.calc.dates.out.weekday.sunday")
+    );
+
+    // Edad: años héroe y meses/días compactos.
+    let age = run(
+        &AgeCalc,
+        ToolInput::new()
+            .with("birth_date", "1990-05-15")
+            .with("today", "2026-12-24"),
+    )
+    .unwrap();
+    let expected_age = format!(
+        "{}: 36\n{}: 7\n{}: 9",
+        es("tools.calc.age.out.years"),
+        es("tools.calc.age.out.months"),
+        es("tools.calc.age.out.days")
+    );
+    assert_eq!(age.text.as_deref(), Some(expected_age.as_str()));
+    let Some(ResultView::Stats(stats)) = &age.view else {
+        panic!("calc.age debe devolver Stats");
+    };
+    assert_eq!(stats.items.len(), 3);
+    assert!(stats.items[0].hero);
+    assert_eq!(stats.items[0].label, es("tools.calc.age.out.years"));
+    assert_eq!(stats.items[0].value, "36");
+    assert_eq!(stats.items[1].label, es("tools.calc.age.out.months"));
+    assert_eq!(stats.items[1].value, "7");
+    assert_eq!(stats.items[2].label, es("tools.calc.age.out.days"));
+    assert_eq!(stats.items[2].value, "9");
+
+    // Diferencia entre fechas: días totales héroe + resto de métricas.
+    let diff = run(
+        &DateDiff,
+        ToolInput::new()
+            .with("start", "2026-12-01")
+            .with("end", "2026-12-31"),
+    )
+    .unwrap();
+    let expected_diff = format!(
+        "{}: 30\n{}: 4\n{}: 2\n{}: 0.99",
+        es("tools.calc.date_diff.out.total_days"),
+        es("tools.calc.date_diff.out.weeks"),
+        es("tools.calc.date_diff.out.extra_days"),
+        es("tools.calc.date_diff.out.approx_months")
+    );
+    assert_eq!(diff.text.as_deref(), Some(expected_diff.as_str()));
+    let Some(ResultView::Stats(stats)) = &diff.view else {
+        panic!("calc.date_diff debe devolver Stats");
+    };
+    assert_eq!(stats.items.len(), 4);
+    assert!(stats.items[0].hero);
+    assert_eq!(
+        stats.items[0].label,
+        es("tools.calc.date_diff.out.total_days")
+    );
+    assert_eq!(stats.items[0].value, "30");
+    assert_eq!(stats.items[1].label, es("tools.calc.date_diff.out.weeks"));
+    assert_eq!(stats.items[1].value, "4");
+    assert_eq!(
+        stats.items[2].label,
+        es("tools.calc.date_diff.out.extra_days")
+    );
+    assert_eq!(stats.items[2].value, "2");
+    assert_eq!(
+        stats.items[3].label,
+        es("tools.calc.date_diff.out.approx_months")
+    );
+    assert_eq!(stats.items[3].value, "0.99");
+
+    // Duración: total héroe + minutos y segundos compactos.
+    let duration = run(
+        &DurationCalc,
+        ToolInput::new().with("a", "1:30:00").with("b", "0:45:30"),
+    )
+    .unwrap();
+    let expected_duration = format!(
+        "{}: 2:15:30\n{}: 135.5\n{}: 8130",
+        es("tools.calc.time.out.total"),
+        es("tools.calc.time.out.minutes"),
+        es("tools.calc.time.out.seconds")
+    );
+    assert_eq!(duration.text.as_deref(), Some(expected_duration.as_str()));
+    let Some(ResultView::Stats(stats)) = &duration.view else {
+        panic!("calc.time debe devolver Stats");
+    };
+    assert_eq!(stats.items.len(), 3);
+    assert!(stats.items[0].hero);
+    assert_eq!(stats.items[0].label, es("tools.calc.time.out.total"));
+    assert_eq!(stats.items[0].value, "2:15:30");
+    assert_eq!(stats.items[1].label, es("tools.calc.time.out.minutes"));
+    assert_eq!(stats.items[1].value, "135.5");
+    assert_eq!(stats.items[2].label, es("tools.calc.time.out.seconds"));
+    assert_eq!(stats.items[2].value, "8130");
+
+    // Zonas horarias: grupo clave/valor con horas en monoespaciada.
+    let zone = run(
+        &TimezoneConvert,
+        ToolInput::new()
+            .with("datetime", "2026-01-15 12:00")
+            .with("from_tz", "Europe/Madrid")
+            .with("to_tz", "America/New_York"),
+    )
+    .unwrap();
+    let expected_zone = format!(
+        "{}: 2026-01-15 12:00 +01:00\n{}: 2026-01-15 06:00 -05:00\n{}: 2026-01-15T06:00:00-05:00",
+        es("tools.calc.timezone.out.from"),
+        es("tools.calc.timezone.out.to"),
+        es("tools.calc.timezone.out.to_iso"),
+    );
+    assert_eq!(zone.text.as_deref(), Some(expected_zone.as_str()));
+    let Some(ResultView::KeyValues(kv)) = &zone.view else {
+        panic!("calc.timezone debe devolver KeyValues");
+    };
+    assert_eq!(kv.groups.len(), 1);
+    let rows = &kv.groups[0].rows;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].key, es("tools.calc.timezone.out.from"));
+    assert_eq!(rows[0].value, "2026-01-15 12:00 +01:00");
+    assert_eq!(rows[1].key, es("tools.calc.timezone.out.to"));
+    assert_eq!(rows[1].value, "2026-01-15 06:00 -05:00");
+    assert_eq!(rows[2].key, es("tools.calc.timezone.out.to_iso"));
+    assert_eq!(rows[2].value, "2026-01-15T06:00:00-05:00");
+    assert!(rows.iter().all(|row| row.mono));
+
+    // Formatos de hora: una fila mono con la etiqueta del formato de salida.
+    let to_12 = run(&TimeFormatConvert, ToolInput::new().with("time", "18:30")).unwrap();
+    assert_eq!(to_12.text.as_deref(), Some("6:30 PM"));
+    let Some(ResultView::KeyValues(kv)) = &to_12.view else {
+        panic!("calc.time_format debe devolver KeyValues");
+    };
+    assert_eq!(kv.groups[0].rows.len(), 1);
+    assert_eq!(
+        kv.groups[0].rows[0].key,
+        es("tools.calc.time_format.out.to_12")
+    );
+    assert_eq!(kv.groups[0].rows[0].value, "6:30 PM");
+    assert!(kv.groups[0].rows[0].mono);
+    let to_24 = run(&TimeFormatConvert, ToolInput::new().with("time", "6:30 PM")).unwrap();
+    assert_eq!(to_24.text.as_deref(), Some("18:30"));
+    let Some(ResultView::KeyValues(kv)) = &to_24.view else {
+        panic!("calc.time_format debe devolver KeyValues");
+    };
+    assert_eq!(kv.groups[0].rows.len(), 1);
+    assert_eq!(
+        kv.groups[0].rows[0].key,
+        es("tools.calc.time_format.out.to_24")
+    );
+    assert_eq!(kv.groups[0].rows[0].value, "18:30");
+    assert!(kv.groups[0].rows[0].mono);
+}
