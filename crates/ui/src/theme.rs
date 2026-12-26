@@ -4,6 +4,12 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgba(pub u8, pub u8, pub u8, pub u8);
 
+impl Default for Rgba {
+    fn default() -> Self {
+        Self::TRANSPARENT
+    }
+}
+
 impl Rgba {
     pub const WHITE: Self = Self(255, 255, 255, 255);
     pub const BLACK: Self = Self(0, 0, 0, 255);
@@ -11,6 +17,48 @@ impl Rgba {
 
     pub const fn with_alpha(self, alpha: u8) -> Self {
         Self(self.0, self.1, self.2, alpha)
+    }
+
+    /// Interpola linealmente entre dos colores (`t` 0 = self, 1 = other; se limita a 0..=1).
+    /// Un `t` no finito devuelve `self`.
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        if !t.is_finite() {
+            return self;
+        }
+        let t = t.clamp(0.0, 1.0);
+        let mix = |a: u8, b: u8| -> u8 {
+            (a as f32 + (b as f32 - a as f32) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Self(
+            mix(self.0, other.0),
+            mix(self.1, other.1),
+            mix(self.2, other.2),
+            mix(self.3, other.3),
+        )
+    }
+
+    /// Luminancia relativa sRGB (0 = negro, 1 = blanco); ignora el alfa.
+    pub fn luminance(self) -> f32 {
+        fn channel(value: u8) -> f32 {
+            let c = value as f32 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(self.0) + 0.7152 * channel(self.1) + 0.0722 * channel(self.2)
+    }
+
+    /// Color de texto legible sobre este color de fondo: tinta oscura si es claro, blanca si no.
+    pub fn readable_ink(self) -> Self {
+        if self.luminance() > 0.42 {
+            Self(17, 19, 24, 255)
+        } else {
+            Self(255, 255, 255, 255)
+        }
     }
 }
 
@@ -135,6 +183,29 @@ impl Theme {
         self.accent_soft = accent.with_alpha(ACCENT_SOFT_ALPHA);
         self
     }
+
+    /// Color de éxito legible sobre el tema (pastel en oscuro, tinta oscurecida en claro).
+    pub const fn success(&self) -> Rgba {
+        if self.is_light {
+            accents::ink_on_light(accents::SUCCESS)
+        } else {
+            accents::SUCCESS
+        }
+    }
+
+    /// Color de aviso legible sobre el tema (pastel en oscuro, tinta oscurecida en claro).
+    pub const fn warning(&self) -> Rgba {
+        if self.is_light {
+            accents::ink_on_light(accents::WARNING)
+        } else {
+            accents::WARNING
+        }
+    }
+
+    /// Color informativo (azul de carga) legible sobre el tema.
+    pub const fn info(&self) -> Rgba {
+        self.load
+    }
 }
 
 /// Acentos por módulo y por métrica, con su tinta legible en tema claro.
@@ -178,7 +249,7 @@ pub mod accents {
     pub const ERROR: Rgba = Rgba(0xF8, 0x71, 0x71, 0xFF);
 
     /// Oscurece un color al 70 % para usarlo como texto o icono sobre fondo claro.
-    const fn ink_on_light(color: Rgba) -> Rgba {
+    pub(crate) const fn ink_on_light(color: Rgba) -> Rgba {
         Rgba(
             (color.0 as u16 * 58 / 100) as u8,
             (color.1 as u16 * 58 / 100) as u8,

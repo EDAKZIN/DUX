@@ -5,12 +5,19 @@
 
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::E_OUTOFMEMORY;
-use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F, D2D1_GRADIENT_STOP};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_F, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
+    D2D1_GRADIENT_STOP,
+};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE,
-    D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, ID2D1Geometry,
-    ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
+    D2D1_DASH_STYLE_CUSTOM, D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
+    D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, ID2D1Geometry, ID2D1PathGeometry, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
@@ -65,6 +72,10 @@ pub enum Align {
     Right,
 }
 
+/// Familia monoespaciada para código, tablas y valores numéricos.
+/// Consolas existe en todas las ediciones de Windows 10/11, así que el avance es estable.
+pub const MONO_FONT: &str = "Consolas";
+
 /// Estilo de una línea de texto.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextStyle {
@@ -74,6 +85,8 @@ pub struct TextStyle {
     pub weight: u16,
     pub color: Rgba,
     pub align: Align,
+    /// Usa la fuente monoespaciada (`MONO_FONT`) en lugar de Segoe UI.
+    pub mono: bool,
 }
 
 impl TextStyle {
@@ -83,7 +96,25 @@ impl TextStyle {
             weight,
             color,
             align,
+            mono: false,
         }
+    }
+
+    /// Igual que [`TextStyle::new`], pero con la fuente monoespaciada.
+    pub const fn mono(size: f32, weight: u16, color: Rgba, align: Align) -> Self {
+        Self {
+            size,
+            weight,
+            color,
+            align,
+            mono: true,
+        }
+    }
+
+    /// Devuelve el estilo con la fuente monoespaciada activada.
+    pub const fn with_mono(mut self) -> Self {
+        self.mono = true;
+        self
     }
 }
 
@@ -143,6 +174,15 @@ fn d2d_color(color: Rgba) -> D2D1_COLOR_F {
         b: color.2 as f32 / 255.0,
         a: color.3 as f32 / 255.0,
     }
+}
+
+/// Punto de la circunferencia a `angle_degrees` (0° = derecha, positivo horario).
+pub fn arc_point(center: (f32, f32), radius: f32, angle_degrees: f32) -> (f32, f32) {
+    let angle = angle_degrees.to_radians();
+    (
+        center.0 + radius * angle.cos(),
+        center.1 + radius * angle.sin(),
+    )
 }
 
 /// Cadena UTF-16 terminada en cero para nombres de fuente.
@@ -421,9 +461,232 @@ impl<'a> Painter<'a> {
         Ok(())
     }
 
+    /// Dibuja un arco de circunferencia con grosor y extremos redondeados.
+    ///
+    /// `start_angle` y `sweep_angle` van en grados: 0° apunta a la derecha (las 3 en punto),
+    /// los ángulos positivos giran en sentido horario (eje Y hacia abajo) y un barrido
+    /// negativo gira en sentido antihorario. Un barrido de ±360° cierra el círculo.
+    pub fn arc(
+        &mut self,
+        center: (f32, f32),
+        radius: f32,
+        start_angle: f32,
+        sweep_angle: f32,
+        thickness: f32,
+        color: Rgba,
+    ) -> Result<()> {
+        if !radius.is_finite()
+            || !thickness.is_finite()
+            || !start_angle.is_finite()
+            || !sweep_angle.is_finite()
+            || radius <= 0.0
+            || thickness <= 0.0
+        {
+            return Ok(());
+        }
+        let sweep = sweep_angle.clamp(-360.0, 360.0);
+        if sweep.abs() < 0.05 {
+            // Sin recorrido útil: un punto redondo del grosor del trazo.
+            let point = arc_point(center, radius, start_angle);
+            return self.dot(point, thickness, color);
+        }
+        let start = arc_point(center, radius, start_angle);
+        let end = arc_point(center, radius, start_angle + sweep);
+        let (geometry, sink) = unsafe {
+            let factory = self.target.GetFactory()?;
+            let geometry = factory.CreatePathGeometry()?;
+            let sink = geometry.Open()?;
+            (geometry, sink)
+        };
+        let clockwise = sweep >= 0.0;
+        let arc_size = if sweep.abs() > 180.0 {
+            D2D1_ARC_SIZE_LARGE
+        } else {
+            D2D1_ARC_SIZE_SMALL
+        };
+        let segment = D2D1_ARC_SEGMENT {
+            point: Vector2 { x: end.0, y: end.1 },
+            size: D2D_SIZE_F {
+                width: radius,
+                height: radius,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: if clockwise {
+                D2D1_SWEEP_DIRECTION_CLOCKWISE
+            } else {
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE
+            },
+            arcSize: arc_size,
+        };
+        unsafe {
+            sink.BeginFigure(
+                Vector2 {
+                    x: start.0,
+                    y: start.1,
+                },
+                D2D1_FIGURE_BEGIN_HOLLOW,
+            );
+            sink.AddArc(&segment);
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+        }
+        let style = self.stroke_style(None)?;
+        self.draw_geometry(&geometry, thickness, color, Some(&style))
+    }
+
+    /// Dibuja una polilínea abierta con vértices y extremos redondeados.
+    /// Con menos de dos puntos dibuja un punto del grosor indicado.
+    pub fn polyline(&mut self, points: &[(f32, f32)], thickness: f32, color: Rgba) -> Result<()> {
+        if !thickness.is_finite() || thickness <= 0.0 || points.is_empty() {
+            return Ok(());
+        }
+        if points.iter().any(|(x, y)| !x.is_finite() || !y.is_finite()) {
+            return Ok(());
+        }
+        let first = points[0];
+        if points.len() == 1 {
+            return self.dot(first, thickness, color);
+        }
+        let factory = unsafe { self.target.GetFactory() }?;
+        let geometry = unsafe { factory.CreatePathGeometry()? };
+        let sink = unsafe { geometry.Open()? };
+        let rest: Vec<Vector2> = points[1..].iter().map(|&(x, y)| Vector2 { x, y }).collect();
+        unsafe {
+            sink.BeginFigure(
+                Vector2 {
+                    x: first.0,
+                    y: first.1,
+                },
+                D2D1_FIGURE_BEGIN_HOLLOW,
+            );
+            sink.AddLines(&rest);
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+        }
+        let style = self.stroke_style(None)?;
+        self.draw_geometry(&geometry, thickness, color, Some(&style))
+    }
+
+    /// Línea discontinua entre dos puntos; `dash` y `gap` en DIPs (si no son válidos
+    /// dibuja una línea sólida). Extremos redondeados.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dashed_line(
+        &mut self,
+        from: (f32, f32),
+        to: (f32, f32),
+        thickness: f32,
+        dash: f32,
+        gap: f32,
+        color: Rgba,
+    ) -> Result<()> {
+        if !thickness.is_finite() || thickness <= 0.0 {
+            return Ok(());
+        }
+        if [from.0, from.1, to.0, to.1].iter().any(|v| !v.is_finite()) {
+            return Ok(());
+        }
+        let factory = unsafe { self.target.GetFactory() }?;
+        let geometry = unsafe { factory.CreatePathGeometry()? };
+        let sink = unsafe { geometry.Open()? };
+        unsafe {
+            sink.BeginFigure(
+                Vector2 {
+                    x: from.0,
+                    y: from.1,
+                },
+                D2D1_FIGURE_BEGIN_HOLLOW,
+            );
+            sink.AddLine(Vector2 { x: to.0, y: to.1 });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+        }
+        let custom = if dash.is_finite() && gap.is_finite() && dash > 0.0 && gap > 0.0 {
+            Some([dash / thickness, gap / thickness])
+        } else {
+            None
+        };
+        let style = self.stroke_style(custom.as_ref().map(|dashes| dashes.as_slice()))?;
+        self.draw_geometry(&geometry, thickness, color, Some(&style))
+    }
+
+    /// Línea horizontal discontinua centrada en `y` (guiones y huecos de 4 DIP).
+    pub fn dashed_hline(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        thickness: f32,
+        color: Rgba,
+    ) -> Result<()> {
+        if !width.is_finite() || width <= 0.0 {
+            return Ok(());
+        }
+        self.dashed_line((x, y), (x + width, y), thickness, 4.0, 4.0, color)
+    }
+
+    /// Pincel del color indicado, reutilizando el del pintor.
+    fn set_brush(&mut self, color: Rgba) {
+        unsafe {
+            self.brush.SetColor(&d2d_color(color));
+        }
+    }
+
+    /// Punto cuadrado con esquinas redondeadas (círculo) centrado en `point`.
+    fn dot(&mut self, point: (f32, f32), diameter: f32, color: Rgba) -> Result<()> {
+        let half = diameter / 2.0;
+        self.rounded_rect(
+            Rect::new(point.0 - half, point.1 - half, diameter, diameter),
+            half,
+            color,
+        )
+    }
+
+    /// Estilo de trazo con extremos y uniones redondeados; `dashes` opcional en múltiplos
+    /// del grosor (convención de Direct2D).
+    fn stroke_style(&self, dashes: Option<&[f32]>) -> Result<ID2D1StrokeStyle> {
+        let factory = unsafe { self.target.GetFactory() }?;
+        let dashed = dashes.is_some();
+        let properties = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            dashCap: if dashed {
+                D2D1_CAP_STYLE_FLAT
+            } else {
+                D2D1_CAP_STYLE_ROUND
+            },
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            miterLimit: 10.0,
+            dashStyle: if dashed {
+                D2D1_DASH_STYLE_CUSTOM
+            } else {
+                D2D1_DASH_STYLE_SOLID
+            },
+            dashOffset: 0.0,
+        };
+        unsafe { factory.CreateStrokeStyle(&properties, dashes) }
+    }
+
+    /// Traza una geometría abierta con el color, grosor y estilo indicados.
+    fn draw_geometry(
+        &mut self,
+        geometry: &ID2D1PathGeometry,
+        thickness: f32,
+        color: Rgba,
+        style: Option<&ID2D1StrokeStyle>,
+    ) -> Result<()> {
+        self.set_brush(color);
+        unsafe {
+            self.target
+                .DrawGeometry(geometry, &self.brush, thickness, style);
+        }
+        Ok(())
+    }
+
     /// Texto de una línea, centrado verticalmente en `rect` y alineado según `style`.
+    /// Con `style.mono` usa la fuente monoespaciada.
     pub fn text(&mut self, text: &str, rect: Rect, style: TextStyle) -> Result<()> {
-        self.text_in_font(text, rect, "Segoe UI", style)
+        let font = if style.mono { MONO_FONT } else { "Segoe UI" };
+        self.text_in_font(text, rect, font, style)
     }
 
     /// Glifo de icono de una línea con la fuente de iconos del sistema (Fluent en Windows 11,
@@ -543,9 +806,25 @@ impl<'a> Painter<'a> {
 
     /// Ancho en DIPs que ocuparía `text` en una línea, con la misma fuente que `text`.
     pub fn measure_text(&self, text: &str, size: f32, weight: u16) -> f32 {
+        self.measure_text_with(text, size, weight, false)
+    }
+
+    /// Ancho en DIPs que ocuparía `text` en una línea con la fuente monoespaciada.
+    /// Devuelve el ancho de avance natural (suma de avances de glifos, incluido el
+    /// espaciado entre ellos), el mismo que usa DirectWrite al dibujar con `TextStyle::mono`.
+    pub fn measure_text_mono(&self, text: &str, size: f32, weight: u16) -> f32 {
+        self.measure_text_with(text, size, weight, true)
+    }
+
+    /// Ancho de avance de `text` en una línea con la fuente indicada (`mono` = Consolas).
+    /// Para alinear columnas de ancho fijo con monoespaciada, cada carácter ASCII ocupa
+    /// el mismo avance: `avance = measure_text_mono("0", size, weight)`.
+    pub fn measure_text_with(&self, text: &str, size: f32, weight: u16, mono: bool) -> f32 {
+        let family = if mono { MONO_FONT } else { "Segoe UI" };
+        let family_wide = wide_null(family);
         unsafe {
             let Ok(format) = self.dwrite.CreateTextFormat(
-                w!("Segoe UI"),
+                PCWSTR(family_wide.as_ptr()),
                 None,
                 DWRITE_FONT_WEIGHT(weight as i32),
                 DWRITE_FONT_STYLE_NORMAL,
