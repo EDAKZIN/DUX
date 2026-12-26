@@ -117,8 +117,7 @@ impl Tool for CalcBasic {
                         "tools.calc.basic.field.expression",
                     )
                     .required()
-                    .placeholder("tools.calc.basic.field.expression.placeholder")
-                    .hint("tools.calc.basic.field.expression.hint"),
+                    .placeholder("tools.calc.basic.field.expression.placeholder"),
                 ]
             }),
             custom_view: false,
@@ -166,8 +165,7 @@ impl Tool for CalcScientific {
                         "tools.calc.scientific.field.expression",
                     )
                     .required()
-                    .placeholder("tools.calc.scientific.field.expression.placeholder")
-                    .hint("tools.calc.scientific.field.expression.hint"),
+                    .placeholder("tools.calc.scientific.field.expression.placeholder"),
                     ToolField::new(
                         "angle",
                         FieldKind::Choice(ANGLE_CHOICES),

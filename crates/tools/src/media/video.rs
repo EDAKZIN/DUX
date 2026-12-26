@@ -428,8 +428,7 @@ impl Tool for Trim {
                     .placeholder("tools.video.trim.field.end.placeholder")
                     .hint("tools.video.trim.field.end.hint"),
                 ToolField::new("copy", FieldKind::Bool, "tools.video.trim.field.copy")
-                    .default_value("false")
-                    .hint("tools.video.trim.field.copy.hint"),
+                    .default_value("false"),
                 ToolField::new(
                     "output",
                     FieldKind::SaveFile(FILTER_VIDEO),
@@ -511,8 +510,7 @@ impl Tool for Split {
                     .placeholder("tools.video.split.field.cuts.placeholder")
                     .hint("tools.video.split.field.cuts.hint"),
                 ToolField::new("copy", FieldKind::Bool, "tools.video.split.field.copy")
-                    .default_value("false")
-                    .hint("tools.video.split.field.copy.hint"),
+                    .default_value("false"),
                 ToolField::new(
                     "output_folder",
                     FieldKind::Folder,

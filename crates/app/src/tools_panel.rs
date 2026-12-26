@@ -9,8 +9,9 @@
 //!
 //! Regiones propias: `tools.search`, `tools.search_clear`, `tools.chip` (categorias),
 //! `tools.item` (tarjetas), `tools.fav`, `tools.filters_clear`, `tools.back`,
-//! `tools.execute`, `tools.cancel`, `tools.copy`, `tools.save`, `tools.file`
-//! y `tools.folder`. Las del formulario las registra `FormState` (`form.*`).
+//! `tools.execute`, `tools.cancel`, `tools.preview`, `tools.copy`, `tools.open`,
+//! `tools.raw_toggle`, `tools.file` y `tools.folder`. Las del formulario las registra
+//! `FormState` (`form.*`).
 //!
 //! Flujo unico: formulario arriba y resultado debajo en la misma vista. Las herramientas
 //! `Live`/`Instant` se ejecutan solas tras un debounce y no muestran «Ejecutar» ni
@@ -49,28 +50,32 @@ pub const FILTERS_CLEAR_ID: &str = "tools.filters_clear";
 pub const EXECUTE_ID: &str = "tools.execute";
 pub const CANCEL_ID: &str = "tools.cancel";
 pub const COPY_ID: &str = "tools.copy";
-pub const SAVE_ID: &str = "tools.save";
+/// Accion primaria del resultado: abre el archivo o la carpeta de salida.
+pub const OPEN_ID: &str = "tools.open";
 pub const BACK_ID: &str = "tools.back";
 pub const FILE_ID: &str = "tools.file";
 pub const FOLDER_ID: &str = "tools.folder";
-/// Enlace discreto de la cabecera del resultado para alternar entre vista y texto plano.
+/// Conmutador `Vista | Texto` de la cabecera del resultado.
 pub const RAW_TOGGLE_ID: &str = "tools.raw_toggle";
 /// Region clicable de cada tecla del teclado en pantalla; `extra` es el índice de la tecla.
 pub const KEYPAD_ID: &str = "tools.keypad";
-/// Boton "Vista previa" del pie: abre la ventana externa de vista previa visual.
+/// Boton "Vista previa" de la barra de acciones: abre la ventana externa de vista previa.
 pub const PREVIEW_ID: &str = "tools.preview";
 
 const PAD: f32 = 12.0;
 const HEADER_Y: f32 = 8.0;
 const HEADER_H: f32 = 34.0;
 const CONTENT_TOP: f32 = 52.0;
+/// Espacio extra bajo la cabecera cuando se muestra la barra con "Vista previa".
+const PREVIEW_BAR_H: f32 = 34.0;
+const PREVIEW_BAR_BTN_H: f32 = 30.0;
 const FOOTER_H: f32 = 34.0;
 const SEARCH_W: f32 = 252.0;
 const SIDEBAR_W: f32 = 136.0;
 const SIDEBAR_GAP: f32 = 10.0;
 const SIDEBAR_ITEM_H: f32 = 23.0;
 const CARD_MIN_W: f32 = 196.0;
-const CARD_H: f32 = 56.0;
+const CARD_H: f32 = 64.0;
 const CARD_GAP: f32 = 8.0;
 const SCROLLBAR_W: f32 = 8.0;
 const LINK_H: f32 = 24.0;
@@ -81,7 +86,13 @@ const MAX_RESULT_LINES: usize = 8;
 const MAX_WRAP_LINES: usize = 320;
 const RECENT_LIMIT: usize = 12;
 const MAX_LINKS: usize = 4;
-const TXT_FILTER: &[&str] = &["txt"];
+/// Alto de los botones de la cabecera del resultado (abrir, copiar y conmutador).
+const RESULT_BUTTON_H: f32 = 26.0;
+/// Alto del boton de icono (copiar compacto).
+const RESULT_ICON_BTN: f32 = 28.0;
+/// Ancho del glifo y separacion glifo-texto en los botones del resultado.
+const RESULT_ICON_W: f32 = 12.0;
+const RESULT_ICON_GAP: f32 = 5.0;
 
 /// Debounce de las herramientas `Live` (teclear o cambiar un campo).
 const LIVE_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -434,6 +445,14 @@ const ICON_STAR: &str = "\u{E734}";
 const ICON_STAR_FILLED: &str = "\u{E735}";
 const ICON_FILE: &str = "\u{E8A5}";
 const ICON_FOLDER: &str = "\u{E8B7}";
+/// Ojo abierto: boton "Vista previa".
+const ICON_EYE: &str = "\u{E890}";
+/// Abrir archivo (mismo glifo que usan otros paneles para "Abrir").
+const ICON_OPEN: &str = "\u{E8A7}";
+/// Carpeta abierta: "Abrir carpeta".
+const ICON_FOLDER_OPEN: &str = "\u{E838}";
+/// Copiar al portapapeles.
+const ICON_COPY: &str = "\u{E8C8}";
 const ICON_CHECK: &str = "\u{E73E}";
 const ICON_ERROR: &str = "\u{E783}";
 const ICON_TEXT: &str = "\u{E8D2}";
@@ -499,6 +518,34 @@ struct RunningRun {
     message: Option<String>,
 }
 
+/// Ultimo recuento de paginas PDF calculado, junto a la ruta y su fecha de
+/// modificacion. Evita recargar el motor PDF en cada repintado si el archivo no cambia.
+#[derive(Default)]
+struct PageCountCache {
+    entry: Option<(PathBuf, Option<u64>, Option<usize>)>,
+}
+
+impl PageCountCache {
+    /// Devuelve el recuento guardado para `path` si la ruta y `mtime` coinciden; si no,
+    /// lo calcula con `compute` (tambien cachea el fallo como `None`).
+    fn page_count(
+        &mut self,
+        path: &Path,
+        mtime: Option<u64>,
+        compute: impl FnOnce(&Path) -> Option<usize>,
+    ) -> Option<usize> {
+        if let Some((cached_path, cached_mtime, count)) = &self.entry
+            && cached_path == path
+            && *cached_mtime == mtime
+        {
+            return *count;
+        }
+        let count = compute(path);
+        self.entry = Some((path.to_path_buf(), mtime, count));
+        count
+    }
+}
+
 /// Estado del panel de Herramientas.
 pub struct ToolsPanel {
     descriptors: Vec<ToolDescriptor>,
@@ -531,6 +578,8 @@ pub struct ToolsPanel {
     run_request: Option<ToolRunRequest>,
     /// Peticion de vista previa pendiente (la app abre la ventana externa).
     preview_request: Option<PreviewRequest>,
+    /// Recuento de paginas PDF cacheado por ruta y fecha de modificacion.
+    page_count_cache: PageCountCache,
     cancel_requested: bool,
     cancel_supported: bool,
     regions: Vec<Region>,
@@ -593,6 +642,7 @@ impl ToolsPanel {
             phase: 0.0,
             run_request: None,
             preview_request: None,
+            page_count_cache: PageCountCache::default(),
             cancel_requested: false,
             cancel_supported: false,
             regions: Vec::new(),
@@ -914,9 +964,25 @@ impl ToolsPanel {
         }
     }
 
-    pub fn mouse_move(&mut self, x: f32, y: f32) {
+    /// Registra la posicion del puntero y devuelve `true` si cambio la region bajo
+    /// el puntero (para que la app repinte el hover). Usa las regiones del ultimo dibujo.
+    pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
+        let before = self.hover_region();
         self.pointer = (x, y);
         self.pointer_seen = true;
+        self.hover_region() != before
+    }
+
+    /// Region mas superficial bajo el puntero segun el ultimo dibujo.
+    fn hover_region(&self) -> Option<Region> {
+        if !self.pointer_seen {
+            return None;
+        }
+        self.regions
+            .iter()
+            .rev()
+            .find(|region| region.rect.contains(self.pointer.0, self.pointer.1))
+            .copied()
     }
 
     fn descriptor(&self, id: &str) -> Option<ToolDescriptor> {
@@ -1648,22 +1714,27 @@ impl ToolsPanel {
         let name = fit_text(painter, &i18n::t(descriptor.name_key), 12.5, 600, name_w);
         painter.text(
             &name,
-            Rect::new(text_x, card.y + 8.0, name_w, 18.0),
+            Rect::new(text_x, card.y + 9.0, name_w, 18.0),
             TextStyle::new(12.5, 600, theme.text, Align::Left),
         )?;
+        // Descripcion en hasta dos lineas; si no cabe, termina en puntos suspensivos.
         let desc_w = (card.w - 48.0 - 10.0).max(0.0);
-        let description = fit_text(
-            painter,
-            &i18n::t(descriptor.description_key),
-            10.5,
-            400,
-            desc_w,
-        );
-        painter.text(
-            &description,
-            Rect::new(text_x, card.y + 27.0, desc_w, 14.0),
-            TextStyle::new(10.5, 400, theme.muted, Align::Left),
-        )?;
+        if desc_w > 12.0 {
+            let description = i18n::t(descriptor.description_key);
+            let (mut lines, truncated) = wrap_lines(&description, desc_w, 2, &|candidate| {
+                painter.measure_text(candidate, 10.5, 400)
+            });
+            if truncated && let Some(last) = lines.last_mut() {
+                *last = fit_text(painter, &format!("{last}…"), 10.5, 400, desc_w);
+            }
+            for (index, line) in lines.iter().enumerate() {
+                painter.text(
+                    line,
+                    Rect::new(text_x, card.y + 29.0 + index as f32 * 14.0, desc_w, 14.0),
+                    TextStyle::new(10.5, 400, theme.muted, Align::Left),
+                )?;
+            }
+        }
         // Estrella de favorito en la esquina; se registra despues de la tarjeta para ganar el clic.
         let star = Rect::new(card.x + card.w - 30.0, card.y + 7.0, 24.0, 24.0);
         let favorite = self.is_favorite(id);
@@ -1832,7 +1903,8 @@ impl ToolsPanel {
         }
     }
 
-    /// Herramienta abierta: cabecera con volver, ficha, nombre, descripcion y estrella;
+    /// Herramienta abierta: cabecera con volver, ficha, nombre (20/700) y estrella; si hay
+    /// un archivo previsualizable, barra de acciones con "Vista previa" bajo la cabecera;
     /// cuerpo unico con formulario arriba y resultado debajo; pie con Ejecutar (Manual)
     /// o Cancelar mientras hay una ejecucion en curso.
     fn draw_tool(
@@ -1882,29 +1954,17 @@ impl ToolsPanel {
         )?;
         self.register(BACK_ID, back, 0);
 
-        // Ficha, nombre, descripcion y estrella de favorito.
+        // Ficha, nombre y estrella de favorito (sin descripcion: vive en el catalogo).
         let star = Rect::new((width - PAD - 32.0).max(0.0), HEADER_Y + 1.0, 32.0, 32.0);
         let badge = Rect::new(back.x + back.w + 10.0, HEADER_Y - 2.0, 36.0, 36.0);
         let text_x = badge.x + badge.w + 10.0;
         let text_w = (star.x - 10.0 - text_x).max(0.0);
         draw_badge(painter, badge, descriptor_icon(&descriptor), accent, 16.0)?;
-        let name = fit_text(painter, &i18n::t(descriptor.name_key), 17.0, 700, text_w);
+        let name = fit_text(painter, &i18n::t(descriptor.name_key), 20.0, 700, text_w);
         painter.text(
             &name,
-            Rect::new(text_x, HEADER_Y - 1.0, text_w, 22.0),
-            TextStyle::new(17.0, 700, theme.text, Align::Left),
-        )?;
-        let description = fit_text(
-            painter,
-            &i18n::t(descriptor.description_key),
-            11.5,
-            400,
-            text_w,
-        );
-        painter.text(
-            &description,
-            Rect::new(text_x, HEADER_Y + 19.0, text_w, 15.0),
-            TextStyle::new(11.5, 400, theme.muted, Align::Left),
+            Rect::new(text_x, HEADER_Y - 2.0, text_w, 38.0),
+            TextStyle::new(20.0, 700, theme.text, Align::Left),
         )?;
         let star_hover = self.is_hovered(star);
         if favorite {
@@ -1949,6 +2009,77 @@ impl ToolsPanel {
             theme.line,
         )?;
 
+        // Barra de acciones bajo la cabecera: "Vista previa" junto al archivo elegido.
+        // Se ofrece en cualquier modo (Manual, Instant o Live) si la herramienta admite
+        // vista previa y hay archivo; si no, la barra no existe y la tarjeta sube.
+        let preview = match self.form.as_ref() {
+            Some(form) => preview_request_for(&descriptor, form, &mut self.page_count_cache),
+            None => None,
+        };
+        let mut content_top = CONTENT_TOP;
+        if let Some(request) = &preview {
+            let bar_y = CONTENT_TOP - 4.0;
+            let label = translate_or("tools.panel.preview", "Vista previa");
+            let btn_w = (painter.measure_text(&label, 12.5, 600) + 14.0 + 6.0 + 28.0).max(112.0);
+            let button = Rect::new(PAD, bar_y, btn_w, PREVIEW_BAR_BTN_H);
+            let hover = self.is_hovered(button);
+            let radius = PREVIEW_BAR_BTN_H / 2.0;
+            painter.rounded_rect(
+                button,
+                radius,
+                if hover {
+                    theme.glass_hover
+                } else {
+                    theme.glass_strong
+                },
+            )?;
+            painter.round_rect_stroke(
+                button,
+                radius,
+                1.0,
+                if hover {
+                    accent.with_alpha(150)
+                } else {
+                    theme.border
+                },
+            )?;
+            painter.icon(
+                ICON_EYE,
+                Rect::new(button.x + 13.0, button.y, 14.0, button.h),
+                14.0,
+                if hover { theme.text } else { accent },
+                Align::Left,
+            )?;
+            painter.text(
+                &label,
+                Rect::new(
+                    button.x + 33.0,
+                    button.y,
+                    (button.w - 43.0).max(0.0),
+                    button.h,
+                ),
+                TextStyle::new(12.5, 600, theme.text, Align::Left),
+            )?;
+            self.register(PREVIEW_ID, button, 0);
+            // Nombre del archivo a la derecha del boton, si sobra sitio.
+            let file_name = request
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let name_x = button.x + button.w + 10.0;
+            let name_w = (width - PAD - name_x).max(0.0);
+            if !file_name.is_empty() && name_w > 60.0 {
+                let fitted = fit_text(painter, &file_name, 11.5, 500, name_w);
+                painter.text(
+                    &fitted,
+                    Rect::new(name_x, bar_y, name_w, PREVIEW_BAR_BTN_H),
+                    TextStyle::new(11.5, 500, theme.muted, Align::Left),
+                )?;
+            }
+            content_top = CONTENT_TOP + PREVIEW_BAR_H;
+        }
+
         let mode = descriptor.run_mode;
         let running = self.is_running_view();
         let updating = mode.is_auto() && (self.auto_deadline.is_some() || running);
@@ -1965,9 +2096,9 @@ impl ToolsPanel {
         };
         let card = Rect::new(
             PAD,
-            CONTENT_TOP,
+            content_top,
             (width - PAD * 2.0).max(0.0),
-            (card_bottom - CONTENT_TOP).max(0.0),
+            (card_bottom - content_top).max(0.0),
         );
         if card.w <= 40.0 || card.h <= 24.0 {
             return Ok(());
@@ -2214,20 +2345,6 @@ impl ToolsPanel {
                     self.draw_footer_button(painter, theme, EXECUTE_ID, rect, &label, true)?;
                     right = rect.x - 8.0;
                 }
-                // Boton "Vista previa" a la izquierda si hay archivo previsualizable.
-                let preview_w = if self
-                    .form
-                    .as_ref()
-                    .is_some_and(|form| preview_request_for(&descriptor, form).is_some())
-                {
-                    let label = translate_or("tools.panel.preview", "Vista previa");
-                    let w = (painter.measure_text(&label, 12.5, 600) + 38.0).max(104.0);
-                    let rect = Rect::new(PAD, footer_y, w, FOOTER_H);
-                    self.draw_footer_button(painter, theme, PREVIEW_ID, rect, &label, false)?;
-                    w + 8.0
-                } else {
-                    0.0
-                };
                 // Pista tenue de arrastrar y soltar cuando la herramienta acepta texto y el
                 // campo de contenido esta vacio.
                 let drop_hint = i18n::t("ui.form.drop_hint");
@@ -2237,12 +2354,12 @@ impl ToolsPanel {
                         .and_then(|form| form.value(field.key))
                         .is_none_or(|value| value.is_empty())
                 });
-                let hint_w = (right - PAD - preview_w).max(0.0);
+                let hint_w = (right - PAD).max(0.0);
                 if drop_hint != "ui.form.drop_hint" && empty_content && hint_w > 60.0 {
                     let hint = fit_text(painter, &drop_hint, 11.0, 500, hint_w);
                     painter.text(
                         &hint,
-                        Rect::new(PAD + preview_w, footer_y, hint_w, FOOTER_H),
+                        Rect::new(PAD, footer_y, hint_w, FOOTER_H),
                         TextStyle::new(11.0, 500, theme.muted_faint, Align::Left),
                     )?;
                 }
@@ -2524,63 +2641,146 @@ impl ToolsPanel {
             12.0,
         )?;
 
-        // Acciones del resultado: Copiar (primaria) y Guardar como (secundaria). Un error
-        // se muestra en la caja de texto, pero no se copia ni se guarda.
-        let mut buttons_left = card.x + card.w - 2.0;
-        if can_toggle {
-            let (key, fallback) = if self.show_raw {
-                ("tools.panel.view_toggle", "Ver como vista")
+        // Acciones del resultado, de derecha a izquierda: abrir archivo/carpeta (primaria),
+        // copiar (secundaria) y el conmutador Vista | Texto. Un error no tiene acciones.
+        // Si el resultado esta desactualizado o hay otra ejecucion en curso, las acciones
+        // del resultado anterior se atenuan y "Ejecutar" queda como unica primaria.
+        let dimmed = result_actions_dimmed(stale, updating);
+        let open = if is_error {
+            None
+        } else {
+            primary_open_target(output, view)
+        };
+        let view_label = translate_or("tools.panel.view_tab", "Vista");
+        let text_label = translate_or("tools.panel.text_tab", "Texto");
+        let view_w = (painter.measure_text(&view_label, 11.0, 600) + 16.0).max(46.0);
+        let text_w = (painter.measure_text(&text_label, 11.0, 600) + 16.0).max(46.0);
+        let toggle_w = view_w + text_w + 4.0;
+        let show_copy = has_text && !is_error;
+        let copy_label = i18n::t("tools.panel.copy");
+        let copy_label_w =
+            (painter.measure_text(&copy_label, 11.5, 600) + RESULT_ICON_W + RESULT_ICON_GAP + 22.0)
+                .max(72.0);
+        let open_label = open.as_ref().map(|(_, is_folder)| {
+            if *is_folder {
+                translate_or("tools.panel.open_folder", "Abrir carpeta")
             } else {
-                ("tools.panel.raw_toggle", "Ver como texto")
-            };
-            let label = translate_or(key, fallback);
-            let toggle_w = (painter.measure_text(&label, 11.5, 600) + 16.0).max(76.0);
-            let toggle = Rect::new(buttons_left - toggle_w, button_y, toggle_w, 26.0);
-            buttons_left = toggle.x;
-            let hover = self.is_hovered(toggle);
-            if hover {
-                painter.rounded_rect(toggle, 13.0, theme.glass_hover)?;
+                translate_or("tools.panel.open", "Abrir")
             }
-            let fitted = fit_text(painter, &label, 11.5, 600, (toggle_w - 10.0).max(0.0));
-            painter.text(
-                &fitted,
-                toggle,
-                TextStyle::new(
-                    11.5,
-                    600,
-                    if hover { theme.text } else { theme.muted },
-                    Align::Center,
-                ),
-            )?;
-            self.register(RAW_TOGGLE_ID, toggle, 0);
-            buttons_left -= 6.0;
+        });
+        let open_w = open_label
+            .as_ref()
+            .map(|label| {
+                (painter.measure_text(label, 11.5, 600) + RESULT_ICON_W + RESULT_ICON_GAP + 22.0)
+                    .max(64.0)
+            })
+            .unwrap_or(0.0);
+        // Si los botones no caben en una fila, "Copiar" pasa a solo icono.
+        let heading_measure_w = painter.measure_text(&heading, 14.0, 600);
+        let row_available = if narrow {
+            (card.w - 4.0).max(0.0)
+        } else {
+            (card.w - 36.0 - heading_measure_w - 10.0).max(0.0)
+        };
+        let button_count =
+            usize::from(can_toggle) + usize::from(show_copy) + usize::from(open.is_some());
+        let gaps = button_count.saturating_sub(1) as f32 * 6.0;
+        let fixed_w = (if can_toggle { toggle_w } else { 0.0 }) + open_w + gaps;
+        let copy_w = if show_copy && fixed_w + copy_label_w > row_available {
+            RESULT_ICON_BTN
+        } else {
+            copy_label_w
+        };
+        let copy_with_label = show_copy && copy_w > RESULT_ICON_BTN;
+        let mut buttons_left = card.x + card.w - 2.0;
+
+        // Primaria: abrir el archivo o la carpeta de salida.
+        if let (Some((target, is_folder)), Some(label)) = (open, open_label.as_deref()) {
+            let rect = Rect::new(buttons_left - open_w, button_y, open_w, RESULT_BUTTON_H);
+            buttons_left = rect.x - 6.0;
+            let kind = if dimmed {
+                ResultButtonKind::Dimmed
+            } else {
+                ResultButtonKind::Primary
+            };
+            let glyph = if is_folder {
+                ICON_FOLDER_OPEN
+            } else {
+                ICON_OPEN
+            };
+            let hovered = !dimmed && self.is_hovered(rect);
+            draw_result_button(painter, theme, rect, label, glyph, kind, hovered)?;
+            let extra = self.link_targets.len() as u64;
+            self.link_targets.push(target);
+            self.register(OPEN_ID, rect, extra);
         }
-        if has_text && !is_error {
-            let save_label = i18n::t("tools.panel.save");
-            let copy_label = i18n::t("tools.panel.copy");
-            let save_w = (painter.measure_text(&save_label, 11.5, 600) + 26.0).max(100.0);
-            let copy_w = (painter.measure_text(&copy_label, 11.5, 600) + 26.0).max(72.0);
-            let save = Rect::new(buttons_left - save_w, button_y, save_w, 26.0);
-            let copy = Rect::new(save.x - 6.0 - copy_w, button_y, copy_w, 26.0);
-            buttons_left = copy.x;
-            draw_pill(
-                painter,
-                theme,
-                save,
-                &save_label,
-                false,
-                self.is_hovered(save),
+        // Secundaria: copiar el texto del resultado (ghost; solo icono si falta sitio).
+        if show_copy {
+            let rect = Rect::new(buttons_left - copy_w, button_y, copy_w, RESULT_BUTTON_H);
+            buttons_left = rect.x - 6.0;
+            let hovered = !dimmed && self.is_hovered(rect);
+            if copy_with_label {
+                let kind = if dimmed {
+                    ResultButtonKind::Dimmed
+                } else {
+                    ResultButtonKind::Ghost
+                };
+                draw_result_button(painter, theme, rect, &copy_label, ICON_COPY, kind, hovered)?;
+            } else {
+                draw_result_glyph_button(painter, theme, rect, ICON_COPY, dimmed, hovered)?;
+            }
+            self.register(COPY_ID, rect, 0);
+        }
+        // Conmutador Vista | Texto: solo con vista tipada y texto plano.
+        if can_toggle {
+            let rect = Rect::new(buttons_left - toggle_w, button_y, toggle_w, RESULT_BUTTON_H);
+            let hovered = self.is_hovered(rect);
+            painter.rounded_rect(rect, 8.0, theme.glass)?;
+            painter.round_rect_stroke(
+                rect,
+                8.0,
+                1.0,
+                if hovered {
+                    theme.text.with_alpha(64)
+                } else {
+                    theme.border
+                },
             )?;
-            self.register(SAVE_ID, save, 0);
-            draw_pill(
-                painter,
-                theme,
-                copy,
-                &copy_label,
-                true,
-                self.is_hovered(copy),
+            let view_rect = Rect::new(rect.x + 2.0, rect.y + 2.0, view_w, RESULT_BUTTON_H - 4.0);
+            let text_rect = Rect::new(
+                view_rect.x + view_w,
+                rect.y + 2.0,
+                text_w,
+                RESULT_BUTTON_H - 4.0,
+            );
+            let (active_rect, active_label, inactive_rect, inactive_label) = if self.show_raw {
+                (
+                    text_rect,
+                    text_label.as_str(),
+                    view_rect,
+                    view_label.as_str(),
+                )
+            } else {
+                (
+                    view_rect,
+                    view_label.as_str(),
+                    text_rect,
+                    text_label.as_str(),
+                )
+            };
+            painter.rounded_rect(active_rect, 6.0, theme.accent_soft)?;
+            painter.round_rect_stroke(active_rect, 6.0, 1.0, accent.with_alpha(130))?;
+            painter.text(
+                active_label,
+                active_rect,
+                TextStyle::new(11.0, 600, theme.text, Align::Center),
             )?;
-            self.register(COPY_ID, copy, 0);
+            painter.text(
+                inactive_label,
+                inactive_rect,
+                TextStyle::new(11.0, 500, theme.muted, Align::Center),
+            )?;
+            self.register(RAW_TOGGLE_ID, rect, 0);
         }
         let heading_x = card.x + 34.0;
         let heading_right = if narrow {
@@ -2640,7 +2840,7 @@ impl ToolsPanel {
         // Resultado con vista propia. La lista de archivos integra sus propios enlaces.
         if show_view && let Some(view) = view {
             if matches!(view, ResultView::Files(_)) {
-                self.draw_result_view(painter, theme, body, view, output)?;
+                self.draw_result_view(painter, theme, body, view, output, dimmed)?;
             } else {
                 let total_links = files.len() + usize::from(folder.is_some());
                 let links_h = result_links_height(total_links, MAX_LINKS);
@@ -2650,12 +2850,14 @@ impl ToolsPanel {
                     body
                 };
                 if view_rect.h > 0.0 {
-                    self.draw_result_view(painter, theme, view_rect, view, output)?;
+                    self.draw_result_view(painter, theme, view_rect, view, output, dimmed)?;
                 }
                 if links_h > 0.0 && body.h > 0.0 {
                     let links_y = body.y + body.h - links_h;
                     let area = Rect::new(body.x, links_y, body.w, links_h);
-                    self.draw_result_links(painter, theme, area, output, accent, MAX_LINKS)?;
+                    self.draw_result_links(
+                        painter, theme, area, output, accent, MAX_LINKS, dimmed,
+                    )?;
                 }
             }
             return Ok(());
@@ -2790,7 +2992,7 @@ impl ToolsPanel {
             let mut y = links_y + 16.0;
             for (id, glyph, target) in links.into_iter().take(shown) {
                 let row = Rect::new(card.x, y, card.w.max(0.0), LINK_H);
-                let hover = self.is_hovered(row);
+                let hover = !dimmed && self.is_hovered(row);
                 painter.rounded_rect(
                     row,
                     7.0,
@@ -2804,17 +3006,24 @@ impl ToolsPanel {
                     row,
                     7.0,
                     1.0,
-                    if hover {
+                    if dimmed {
+                        theme.line
+                    } else if hover {
                         theme.text.with_alpha(52)
                     } else {
                         theme.border
                     },
                 )?;
+                let (glyph_color, text_color) = if dimmed {
+                    (theme.muted_faint, theme.muted)
+                } else {
+                    (accent, theme.text)
+                };
                 painter.icon(
                     glyph,
                     Rect::new(row.x + 8.0, row.y, 14.0, row.h),
                     12.0,
-                    accent,
+                    glyph_color,
                     Align::Left,
                 )?;
                 let path_w = (row.w - 32.0).max(0.0);
@@ -2822,7 +3031,7 @@ impl ToolsPanel {
                 painter.text(
                     &fitted,
                     Rect::new(row.x + 26.0, row.y, path_w, row.h),
-                    TextStyle::new(11.5, 500, theme.text, Align::Left),
+                    TextStyle::new(11.5, 500, text_color, Align::Left),
                 )?;
                 let extra = self.link_targets.len() as u64;
                 self.link_targets.push(target);
@@ -2841,6 +3050,7 @@ impl ToolsPanel {
     }
 
     /// Dibuja el resultado de una vista tipada sobre `rect` y actualiza el scroll máximo.
+    /// `dimmed` atenúa las acciones/lista de un resultado desactualizado o en actualización.
     fn draw_result_view(
         &mut self,
         painter: &mut Painter<'_>,
@@ -2848,6 +3058,7 @@ impl ToolsPanel {
         rect: Rect,
         view: &ResultView,
         output: Option<&ToolOutput>,
+        dimmed: bool,
     ) -> Result<()> {
         if rect.w <= 1.0 || rect.h <= 1.0 {
             self.result_scroll = 0.0;
@@ -2863,7 +3074,9 @@ impl ToolsPanel {
             ResultView::Table(view) => self.draw_table_view(painter, theme, rect, view),
             ResultView::Code(view) => self.draw_code_result_view(painter, theme, rect, view),
             ResultView::Diff(view) => self.draw_diff_result_view(painter, theme, rect, view),
-            ResultView::Files(view) => self.draw_files_view(painter, theme, rect, view, output),
+            ResultView::Files(view) => {
+                self.draw_files_view(painter, theme, rect, view, output, dimmed)
+            }
             ResultView::Color(view) => self.draw_color_view(painter, theme, rect, view),
             ResultView::Palette(view) => self.draw_palette_view(painter, theme, rect, view),
         }
@@ -3146,6 +3359,7 @@ impl ToolsPanel {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_files_view(
         &mut self,
         painter: &mut Painter<'_>,
@@ -3153,6 +3367,7 @@ impl ToolsPanel {
         rect: Rect,
         view: &FilesView,
         output: Option<&ToolOutput>,
+        dimmed: bool,
     ) -> Result<()> {
         let output_files: &[PathBuf] = output.map(|item| item.files.as_slice()).unwrap_or(&[]);
         let extras: Vec<String> = output_files
@@ -3200,13 +3415,26 @@ impl ToolsPanel {
         list_rect.h = (rect.h - folder_h).max(0.0);
         let content_h = rows.len() as f32 * kit::FILE_ROW_H;
         let scroll = kit::clamp_scroll(self.result_scroll, content_h, list_rect.h);
-        let hover = if self.pointer_seen && list_rect.contains(self.pointer.0, self.pointer.1) {
-            let index = ((self.pointer.1 - list_rect.y + scroll) / kit::FILE_ROW_H).floor();
-            (index >= 0.0 && (index as usize) < rows.len()).then_some(index as usize)
+        let hover =
+            if !dimmed && self.pointer_seen && list_rect.contains(self.pointer.0, self.pointer.1) {
+                let index = ((self.pointer.1 - list_rect.y + scroll) / kit::FILE_ROW_H).floor();
+                (index >= 0.0 && (index as usize) < rows.len()).then_some(index as usize)
+            } else {
+                None
+            };
+        // Resultado atenuado (desactualizado o actualizando): lista en tono apagado.
+        let list_theme = if dimmed {
+            let mut derived = *theme;
+            derived.text = theme.muted;
+            derived.muted = theme.muted_faint;
+            derived.accent = theme.muted;
+            derived.accent_soft = theme.glass;
+            derived
         } else {
-            None
+            *theme
         };
-        let layout = kit::draw_file_list_state(painter, theme, list_rect, &rows, scroll, hover)?;
+        let layout =
+            kit::draw_file_list_state(painter, &list_theme, list_rect, &rows, scroll, hover)?;
 
         // Cada fila que corresponde a un archivo de salida abre ese archivo al pulsarla.
         let clickable = output_files.len().min(rows.len());
@@ -3235,7 +3463,7 @@ impl ToolsPanel {
                 FILES_FOLDER_H,
             );
             if row.w > 8.0 && row.h > 4.0 {
-                let hovered = self.is_hovered(row);
+                let hovered = !dimmed && self.is_hovered(row);
                 painter.rounded_rect(
                     row,
                     8.0,
@@ -3249,17 +3477,24 @@ impl ToolsPanel {
                     row,
                     8.0,
                     1.0,
-                    if hovered {
+                    if dimmed {
+                        theme.line
+                    } else if hovered {
                         theme.text.with_alpha(52)
                     } else {
                         theme.border
                     },
                 )?;
+                let (folder_icon, folder_label, folder_text) = if dimmed {
+                    (theme.muted_faint, theme.muted_faint, theme.muted)
+                } else {
+                    (theme.muted, theme.muted, theme.text)
+                };
                 painter.icon(
                     ICON_FOLDER,
                     Rect::new(row.x + 8.0, row.y, 16.0, row.h),
                     13.0,
-                    theme.muted,
+                    folder_icon,
                     Align::Left,
                 )?;
                 let label = i18n::t("tools.panel.folder");
@@ -3269,7 +3504,7 @@ impl ToolsPanel {
                 painter.text(
                     &fitted_label,
                     Rect::new(row.x + 30.0, row.y, label_w, row.h),
-                    TextStyle::new(11.5, 500, theme.muted, Align::Left),
+                    TextStyle::new(11.5, 500, folder_label, Align::Left),
                 )?;
                 let path_x = row.x + 30.0 + label_w + 8.0;
                 let path_w = (row.x + row.w - 10.0 - path_x).max(0.0);
@@ -3278,7 +3513,7 @@ impl ToolsPanel {
                     painter.text(
                         &fitted_path,
                         Rect::new(path_x, row.y, path_w, row.h),
-                        TextStyle::new(11.5, 500, theme.text, Align::Left),
+                        TextStyle::new(11.5, 500, folder_text, Align::Left),
                     )?;
                 }
                 let extra = self.link_targets.len() as u64;
@@ -3421,6 +3656,7 @@ impl ToolsPanel {
     }
 
     /// Pinta la lista de enlaces a archivos/carpeta de un resultado dentro de `area`.
+    #[allow(clippy::too_many_arguments)]
     fn draw_result_links(
         &mut self,
         painter: &mut Painter<'_>,
@@ -3429,6 +3665,7 @@ impl ToolsPanel {
         output: Option<&ToolOutput>,
         accent: Rgba,
         max_shown: usize,
+        dimmed: bool,
     ) -> Result<()> {
         let files: &[PathBuf] = output.map(|item| item.files.as_slice()).unwrap_or(&[]);
         let folder: Option<&PathBuf> = output.and_then(|item| item.folder.as_ref());
@@ -3462,7 +3699,7 @@ impl ToolsPanel {
         let mut y = area.y + 16.0;
         for (id, glyph, target) in links.into_iter().take(shown) {
             let row = Rect::new(area.x, y, area.w, LINK_H);
-            let hover = self.is_hovered(row);
+            let hover = !dimmed && self.is_hovered(row);
             painter.rounded_rect(
                 row,
                 7.0,
@@ -3476,17 +3713,24 @@ impl ToolsPanel {
                 row,
                 7.0,
                 1.0,
-                if hover {
+                if dimmed {
+                    theme.line
+                } else if hover {
                     theme.text.with_alpha(52)
                 } else {
                     theme.border
                 },
             )?;
+            let (glyph_color, text_color) = if dimmed {
+                (theme.muted_faint, theme.muted)
+            } else {
+                (accent, theme.text)
+            };
             painter.icon(
                 glyph,
                 Rect::new(row.x + 8.0, row.y, 14.0, row.h),
                 12.0,
-                accent,
+                glyph_color,
                 Align::Left,
             )?;
             let path_w = (row.w - 32.0).max(0.0);
@@ -3494,7 +3738,7 @@ impl ToolsPanel {
             painter.text(
                 &fitted,
                 Rect::new(row.x + 26.0, row.y, path_w, row.h),
-                TextStyle::new(11.5, 500, theme.text, Align::Left),
+                TextStyle::new(11.5, 500, text_color, Align::Left),
             )?;
             let extra = self.link_targets.len() as u64;
             self.link_targets.push(target);
@@ -3559,27 +3803,6 @@ impl ToolsPanel {
         }
     }
 
-    fn save_result(&mut self) {
-        let Some(text) = self.result_text() else {
-            return;
-        };
-        let title = i18n::t("tools.panel.save_title");
-        let filter_name = i18n::t("tools.panel.save_filter");
-        let specs: [(&str, &[&str]); 1] = [(&filter_name, TXT_FILTER)];
-        let default_name = format!("{}.txt", i18n::t("tools.panel.save_filename"));
-        let Some(path) = dialog::save_file(self.owner, &title, &specs, Some(&default_name)) else {
-            return;
-        };
-        if let Err(error) = fs::write(&path, text.as_bytes()) {
-            logging::warn(&format!(
-                "tools: no se pudo guardar el resultado en {}: {error}",
-                path.display()
-            ));
-        } else {
-            logging::info(&format!("tools: resultado guardado en {}", path.display()));
-        }
-    }
-
     pub fn click(&mut self, x: f32, y: f32) -> Option<ToolsAction> {
         self.pointer = (x, y);
         self.pointer_seen = true;
@@ -3636,10 +3859,14 @@ impl ToolsPanel {
                 BACK_ID => self.back_to_catalog(),
                 EXECUTE_ID => self.execute_selected(),
                 PREVIEW_ID => {
-                    if let (Some(descriptor), Some(form)) =
-                        (self.selected_descriptor(), self.form.as_ref())
-                    {
-                        self.preview_request = preview_request_for(&descriptor, form);
+                    if let Some(descriptor) = self.selected_descriptor() {
+                        let request = match self.form.as_ref() {
+                            Some(form) => {
+                                preview_request_for(&descriptor, form, &mut self.page_count_cache)
+                            }
+                            None => None,
+                        };
+                        self.preview_request = request;
                     }
                 }
                 KEYPAD_ID => self.press_keypad(region.extra as usize),
@@ -3661,12 +3888,7 @@ impl ToolsPanel {
                         return Some(ToolsAction::Copy(text));
                     }
                 }
-                SAVE_ID => {
-                    if self.is_result_view() {
-                        self.save_result();
-                    }
-                }
-                FILE_ID | FOLDER_ID => {
+                OPEN_ID | FILE_ID | FOLDER_ID => {
                     if let Some(target) = self.link_targets.get(region.extra as usize) {
                         return Some(ToolsAction::Open(target.clone()));
                     }
@@ -4365,6 +4587,155 @@ fn draw_pill(
     painter.text(label, rect, TextStyle::new(font, 600, color, Align::Center))
 }
 
+/// Estado visual de los botones de accion del resultado.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultButtonKind {
+    /// Accion principal: acento solido (abrir archivo o carpeta).
+    Primary,
+    /// Accion secundaria fantasma: vidrio y borde discretos (copiar).
+    Ghost,
+    /// Resultado desactualizado o en actualizacion: sin acento y en tono apagado.
+    Dimmed,
+}
+
+/// Las acciones del resultado anterior se atenuan si esta desactualizado (Manual tras
+/// editar) o si hay una actualizacion o ejecucion en curso; "Ejecutar" queda como unica
+/// accion primaria.
+fn result_actions_dimmed(stale: bool, updating: bool) -> bool {
+    stale || updating
+}
+
+/// Boton de accion con glifo y etiqueta para la cabecera del resultado.
+fn draw_result_button(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    label: &str,
+    glyph: &str,
+    kind: ResultButtonKind,
+    hovered: bool,
+) -> Result<()> {
+    if rect.w <= 1.0 || rect.h <= 1.0 {
+        return Ok(());
+    }
+    let radius = rect.h / 2.0;
+    let color = match kind {
+        ResultButtonKind::Primary => {
+            painter.rounded_rect(rect, radius, theme.accent)?;
+            theme.on_accent
+        }
+        ResultButtonKind::Ghost => {
+            let fill = if hovered {
+                theme.glass_hover
+            } else {
+                theme.glass
+            };
+            painter.rounded_rect(rect, radius, fill)?;
+            painter.round_rect_stroke(
+                rect,
+                radius,
+                1.0,
+                if hovered {
+                    theme.text.with_alpha(64)
+                } else {
+                    theme.border
+                },
+            )?;
+            theme.text
+        }
+        ResultButtonKind::Dimmed => {
+            painter.rounded_rect(rect, radius, theme.glass)?;
+            painter.round_rect_stroke(rect, radius, 1.0, theme.line)?;
+            theme.muted_faint
+        }
+    };
+    let label_w = painter.measure_text(label, 11.5, 600);
+    let content_w = (RESULT_ICON_W + RESULT_ICON_GAP + label_w).min((rect.w - 22.0).max(0.0));
+    let x = rect.x + ((rect.w - content_w) / 2.0).max(6.0);
+    if content_w > RESULT_ICON_W + RESULT_ICON_GAP + 8.0 {
+        painter.icon(
+            glyph,
+            Rect::new(x, rect.y, RESULT_ICON_W, rect.h),
+            12.0,
+            color,
+            Align::Left,
+        )?;
+        let label_x = x + RESULT_ICON_W + RESULT_ICON_GAP;
+        let label_space = (rect.x + rect.w - label_x - 8.0).max(0.0);
+        let fitted = fit_text(painter, label, 11.5, 600, label_space);
+        painter.text(
+            &fitted,
+            Rect::new(label_x, rect.y, label_space, rect.h),
+            TextStyle::new(11.5, 600, color, Align::Left),
+        )?;
+    } else {
+        painter.icon(glyph, rect, 12.0, color, Align::Center)?;
+    }
+    Ok(())
+}
+
+/// Boton compacto solo con icono (Copiar cuando no cabe la etiqueta).
+fn draw_result_glyph_button(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    glyph: &str,
+    dimmed: bool,
+    hovered: bool,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Ok(());
+    }
+    let radius = (rect.h * 0.3).min(8.0);
+    let (fill, stroke, color) = if dimmed {
+        (theme.glass, theme.line, theme.muted_faint)
+    } else if hovered {
+        (theme.glass_hover, theme.text.with_alpha(64), theme.text)
+    } else {
+        (theme.glass, theme.border, theme.muted)
+    };
+    painter.rounded_rect(rect, radius, fill)?;
+    painter.round_rect_stroke(rect, radius, 1.0, stroke)?;
+    painter.icon(glyph, rect, 13.0, color, Align::Center)
+}
+
+/// Destino de la accion primaria "Abrir" del resultado: la carpeta de salida si existe
+/// (tambien la de la vista `Files`), el archivo si es unico, o la carpeta del primer
+/// archivo si son varios. Devuelve la ruta y si es carpeta.
+fn primary_open_target(
+    output: Option<&ToolOutput>,
+    view: Option<&ResultView>,
+) -> Option<(String, bool)> {
+    let files = output.map(|item| item.files.as_slice()).unwrap_or(&[]);
+    let folder = output
+        .and_then(|item| item.folder.as_ref())
+        .map(|path| path.to_string_lossy().into_owned())
+        .or_else(|| match view {
+            Some(ResultView::Files(files)) => files
+                .folder
+                .clone()
+                .filter(|folder| !folder.trim().is_empty()),
+            _ => None,
+        });
+    if let Some(folder) = folder {
+        return Some((folder, true));
+    }
+    match files {
+        [] => None,
+        [single] => Some((single.to_string_lossy().into_owned(), false)),
+        [first, ..] => {
+            let first = first.to_string_lossy().into_owned();
+            match Path::new(&first)
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                Some(parent) => Some((parent.to_string_lossy().into_owned(), true)),
+                None => Some((first, false)),
+            }
+        }
+    }
+}
+
 /// Tema para campos de texto dentro de tarjetas de vidrio: relleno opaco derivado del
 /// vidrio fuerte sobre la ventana para tapar el borde de foco pintado debajo.
 fn glass_field_theme(theme: &Theme) -> Theme {
@@ -4507,56 +4878,76 @@ fn map_edit_key(vk: u32) -> Option<Key> {
     })
 }
 
-/// Traduce `key`; si no está en los locales devuelve `fallback`.
-/// Tipo de vista previa visual según el primer filtro del campo `file` de la herramienta.
-fn preview_kind_for(descriptor: &ToolDescriptor) -> Option<PreviewKind> {
-    let field = descriptor.fields.iter().find(|field| field.key == "file")?;
-    let FieldKind::File(filters) = field.kind else {
-        return None;
-    };
-    let has = |extension: &str| {
-        filters.iter().any(|filter| {
-            filter
-                .extensions
-                .iter()
-                .any(|item| item.eq_ignore_ascii_case(extension))
-        })
-    };
-    if ["mp4", "mkv", "mov", "webm", "avi", "m4v"]
-        .iter()
-        .any(|ext| has(ext))
-    {
-        Some(PreviewKind::Video)
-    } else if ["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus"]
-        .iter()
-        .any(|ext| has(ext))
-    {
-        Some(PreviewKind::Audio)
-    } else if has("pdf") {
-        descriptor
-            .id
-            .starts_with("pdf.")
-            .then_some(PreviewKind::Pdf)
-    } else if ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"]
-        .iter()
-        .any(|ext| has(ext))
-    {
-        Some(PreviewKind::Image)
-    } else {
-        None
+/// Campo del formulario que aporta el archivo para la vista previa y su ruta: primero
+/// `file`, luego `video` (para `video.add_audio`) y, si no hay, el primer archivo no vacío
+/// de `files` (que puede ser `Files` o un `Multiline` con una ruta por línea). Con `files`
+/// solo se previsualiza el primer archivo; la vista previa de varios a la vez queda pendiente.
+fn preview_source(form: &FormState) -> Option<&str> {
+    for key in ["file", "video"] {
+        if let Some(value) = form
+            .value(key)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return Some(value);
+        }
     }
+    form.value("files")?
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+}
+
+/// Tipo de vista previa visual según la extensión del archivo elegido. Los PDF solo se
+/// abren en herramientas de PDF y en `image.pdf_extract` (entrada PDF); SVG, DOCX, TXT,
+/// Markdown y demás formatos sin visor devuelven `None`.
+fn preview_kind_for(descriptor: &ToolDescriptor, path: &str) -> Option<PreviewKind> {
+    let extension = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" => Some(PreviewKind::Video),
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "wma" | "aif" | "aiff" => {
+            Some(PreviewKind::Audio)
+        }
+        "pdf" if descriptor.id.starts_with("pdf.") || descriptor.id == "image.pdf_extract" => {
+            Some(PreviewKind::Pdf)
+        }
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff" => {
+            Some(PreviewKind::Image)
+        }
+        _ => None,
+    }
+}
+
+/// Fecha de modificación de `path` en nanosegundos desde la época UNIX (`None` si no se
+/// puede leer, por ejemplo si el archivo no existe).
+fn file_mtime_nanos(path: &Path) -> Option<u64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// Recuento de páginas PDF cacheado por ruta y fecha de modificación: mientras el archivo
+/// no cambie no se vuelve a cargar el motor PDF.
+fn cached_pdf_page_count(cache: &mut PageCountCache, path: &Path) -> Option<usize> {
+    let mtime = file_mtime_nanos(path);
+    cache.page_count(path, mtime, |candidate| {
+        dux_preview::pdf_page_count(candidate).ok()
+    })
 }
 
 /// Petición de vista previa para la herramienta abierta, si tiene un archivo elegido y
 /// admite vista previa visual. Las herramientas de recorte/organización llevan sus
-/// valores actuales como `initial`; el resto abre solo como visor.
-fn preview_request_for(descriptor: &ToolDescriptor, form: &FormState) -> Option<PreviewRequest> {
-    let file = form
-        .value("file")
-        .map(str::trim)
-        .filter(|v| !v.is_empty())?;
+/// valores actuales como `initial`; el resto abre solo como visor (`PreviewValues::None`).
+fn preview_request_for(
+    descriptor: &ToolDescriptor,
+    form: &FormState,
+    cache: &mut PageCountCache,
+) -> Option<PreviewRequest> {
+    let file = preview_source(form)?;
+    let kind = preview_kind_for(descriptor, file)?;
     let path = PathBuf::from(file);
-    let kind = preview_kind_for(descriptor)?;
     let initial = match kind {
         PreviewKind::Image => {
             if descriptor.id == "image.crop" {
@@ -4580,21 +4971,24 @@ fn preview_request_for(descriptor: &ToolDescriptor, form: &FormState) -> Option<
                 PreviewValues::None
             }
         }
-        PreviewKind::Video | PreviewKind::Audio => {
-            let start = form.value("start").and_then(parse_preview_ms);
-            let end = form.value("end").and_then(parse_preview_ms);
-            if start.is_none() && end.is_none() {
-                PreviewValues::None
-            } else {
-                PreviewValues::TimeRange {
-                    start_ms: start.unwrap_or(0),
-                    end_ms: end.unwrap_or(0),
+        PreviewKind::Video | PreviewKind::Audio => match descriptor.id {
+            "video.trim" | "video.to_gif" | "audio.trim" => {
+                let start = form.value("start").and_then(parse_preview_ms);
+                let end = form.value("end").and_then(parse_preview_ms);
+                if start.is_none() && end.is_none() {
+                    PreviewValues::None
+                } else {
+                    PreviewValues::TimeRange {
+                        start_ms: start.unwrap_or(0),
+                        end_ms: end.unwrap_or(0),
+                    }
                 }
             }
-        }
+            _ => PreviewValues::None,
+        },
         PreviewKind::Pdf => match descriptor.id {
             "pdf.extract_pages" | "pdf.remove_pages" | "pdf.reorder_pages" => {
-                let total = dux_preview::pdf_page_count(&path).ok()?;
+                let total = cached_pdf_page_count(cache, &path)?;
                 if total == 0 {
                     return None;
                 }

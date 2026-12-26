@@ -1197,9 +1197,10 @@ fn toggle_entre_vista_y_texto_respeta_acciones_y_reinicia_scroll() {
     panel.set_result(Ok(ToolOutput::text(backup).with_view(sample_table(20))));
     render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
 
-    // Acciones existentes intactas con vista.
+    // Acciones existentes: copiar (secundaria) y conmutar; "Guardar como" ya no existe.
     assert!(region_for(&panel, COPY_ID).is_some());
-    assert!(region_for(&panel, SAVE_ID).is_some());
+    assert!(region_for(&panel, OPEN_ID).is_none());
+    assert!(panel.regions.iter().all(|region| region.id != "tools.save"));
     assert_eq!(panel.copy(), Some(backup.to_string()));
 
     let toggle = region_for(&panel, RAW_TOGGLE_ID).expect("enlace Ver como texto");
@@ -2591,4 +2592,665 @@ fn vista_previa_de_pdf_organiza_y_aplica_paginas() {
         reorder.form.as_ref().expect("formulario").value("order"),
         Some("3, 1, 2")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Ronda 16: barra de Vista previa, cache de paginas, acciones y hover
+// ---------------------------------------------------------------------------
+
+/// Descriptor sintetico para probar combinaciones que ninguna herramienta real tiene.
+fn synthetic_descriptor(
+    id: &'static str,
+    fields: &'static [ToolField],
+    run_mode: RunMode,
+) -> ToolDescriptor {
+    ToolDescriptor {
+        id,
+        name_key: "test.name",
+        description_key: "test.description",
+        categories: &[Category::Misc],
+        fields,
+        custom_view: false,
+        run_mode,
+    }
+}
+
+#[test]
+fn vista_previa_aparece_junto_al_archivo_en_manual_instant_y_live() {
+    let theme = Theme::dark();
+
+    // Manual: sin archivo no hay boton; con archivo aparece en la barra bajo la cabecera
+    // y no tapa el formulario (648x324, 460 estrecho y 680x398).
+    let mut manual = panel("prev-manual");
+    assert!(manual.select_tool("image.compress"));
+    assert!(render_panel(&mut manual, &theme, 648.0, 324.0));
+    assert!(region_for(&manual, PREVIEW_ID).is_none());
+    set_field(&mut manual, "file", r"C:\fotos\paisaje.png");
+    assert!(render_panel(&mut manual, &theme, 648.0, 324.0));
+    let preview = region_for(&manual, PREVIEW_ID).expect("Vista previa en Manual");
+    assert_eq!(preview.h, PREVIEW_BAR_BTN_H);
+    assert!(
+        preview.y + preview.h < manual.form_area.y,
+        "la barra de vista previa queda sobre la tarjeta del formulario"
+    );
+    assert!(!rects_overlap(preview, manual.form_area));
+    assert!(render_panel(&mut manual, &theme, 460.0, 342.0));
+    let preview = region_for(&manual, PREVIEW_ID).expect("Vista previa estrecha");
+    assert!(!rects_overlap(preview, manual.form_area));
+    assert!(render_panel(&mut manual, &theme, 680.0, 398.0));
+    assert!(region_for(&manual, PREVIEW_ID).is_some());
+
+    // Instant: video.probe abre visor de video sin valores aplicables.
+    let mut probe = panel("prev-probe");
+    assert!(probe.select_tool("video.probe"));
+    assert!(render_panel(&mut probe, &theme, 648.0, 324.0));
+    assert!(region_for(&probe, PREVIEW_ID).is_none());
+    set_field(&mut probe, "file", r"C:\videos\demo.mp4");
+    assert!(render_panel(&mut probe, &theme, 648.0, 324.0));
+    assert!(region_for(&probe, PREVIEW_ID).is_some());
+    let _ = click_region(&mut probe, PREVIEW_ID);
+    let request = probe
+        .take_preview_request()
+        .expect("peticion de video.probe");
+    assert_eq!(request.kind, PreviewKind::Video);
+    assert_eq!(request.path, PathBuf::from(r"C:\videos\demo.mp4"));
+    assert_eq!(request.initial, PreviewValues::None);
+
+    // Instant: image.exif_view abre visor de imagen sin valores aplicables.
+    let mut exif = panel("prev-exif");
+    assert!(exif.select_tool("image.exif_view"));
+    assert!(render_panel(&mut exif, &theme, 648.0, 324.0));
+    assert!(region_for(&exif, PREVIEW_ID).is_none());
+    set_field(&mut exif, "file", r"C:\fotos\foto.jpg");
+    assert!(render_panel(&mut exif, &theme, 648.0, 324.0));
+    assert!(region_for(&exif, PREVIEW_ID).is_some());
+    let _ = click_region(&mut exif, PREVIEW_ID);
+    let request = exif.take_preview_request().expect("peticion de exif");
+    assert_eq!(request.kind, PreviewKind::Image);
+    assert_eq!(request.initial, PreviewValues::None);
+
+    // Resto de lectores Instant con archivo: visor sin valores aplicables.
+    for (id, path, kind) in [
+        ("image.palette", r"C:\fotos\foto.png", PreviewKind::Image),
+        ("image.pick_color", r"C:\fotos\foto.png", PreviewKind::Image),
+        ("image.to_ascii", r"C:\fotos\foto.png", PreviewKind::Image),
+        ("pdf.extract_text", r"C:\docs\doc.pdf", PreviewKind::Pdf),
+        ("system.qr_read", r"C:\fotos\qr.png", PreviewKind::Image),
+    ] {
+        let mut reader = panel("prev-instant");
+        assert!(reader.select_tool(id), "{id}");
+        assert!(render_panel(&mut reader, &theme, 648.0, 324.0));
+        assert!(
+            region_for(&reader, PREVIEW_ID).is_none(),
+            "{id} sin archivo"
+        );
+        set_field(&mut reader, "file", path);
+        assert!(render_panel(&mut reader, &theme, 648.0, 324.0), "{id}");
+        assert!(
+            region_for(&reader, PREVIEW_ID).is_some(),
+            "{id} con archivo ofrece Vista previa"
+        );
+        let _ = click_region(&mut reader, PREVIEW_ID);
+        let request = reader
+            .take_preview_request()
+            .unwrap_or_else(|| panic!("{id} sin peticion"));
+        assert_eq!(request.kind, kind, "{id}");
+        assert_eq!(request.initial, PreviewValues::None, "{id}");
+    }
+
+    // Live con archivo (descriptor sintetico): la barra no depende del modo.
+    let fields: &'static [ToolField] = Box::leak(Box::new([ToolField::new(
+        "file",
+        FieldKind::File(&[]),
+        "test.field.file",
+    )]));
+    let mut live = panel("prev-live");
+    live.descriptors.push(synthetic_descriptor(
+        "test.live_file",
+        fields,
+        RunMode::Live,
+    ));
+    assert!(live.select_tool("test.live_file"));
+    assert!(render_panel(&mut live, &theme, 648.0, 324.0));
+    assert!(region_for(&live, PREVIEW_ID).is_none());
+    set_field(&mut live, "file", r"C:\fotos\foto.png");
+    assert!(render_panel(&mut live, &theme, 648.0, 324.0));
+    assert!(region_for(&live, PREVIEW_ID).is_some());
+    let _ = click_region(&mut live, PREVIEW_ID);
+    let request = live.take_preview_request().expect("peticion live");
+    assert_eq!(request.kind, PreviewKind::Image);
+    assert_eq!(request.path, PathBuf::from(r"C:\fotos\foto.png"));
+    assert_eq!(request.initial, PreviewValues::None);
+}
+
+#[test]
+fn vista_previa_reconoce_pdf_y_el_primer_archivo_de_files() {
+    let theme = Theme::dark();
+
+    // image.pdf_extract (entrada PDF) abre visor PDF.
+    let mut extractor = panel("prev-pdf-extract");
+    assert!(extractor.select_tool("image.pdf_extract"));
+    set_field(&mut extractor, "file", r"C:\docs\libro.pdf");
+    assert!(render_panel(&mut extractor, &theme, 648.0, 324.0));
+    assert!(region_for(&extractor, PREVIEW_ID).is_some());
+    let _ = click_region(&mut extractor, PREVIEW_ID);
+    let request = extractor
+        .take_preview_request()
+        .expect("peticion pdf_extract");
+    assert_eq!(request.kind, PreviewKind::Pdf);
+    assert_eq!(request.initial, PreviewValues::None);
+
+    // pdf.rotate_pages: visor PDF sin valores aplicables (el giro no se aplica).
+    let mut rotate = panel("prev-pdf-rotate");
+    assert!(rotate.select_tool("pdf.rotate_pages"));
+    set_field(&mut rotate, "file", r"C:\docs\libro.pdf");
+    assert!(render_panel(&mut rotate, &theme, 648.0, 324.0));
+    assert!(region_for(&rotate, PREVIEW_ID).is_some());
+    let _ = click_region(&mut rotate, PREVIEW_ID);
+    let request = rotate.take_preview_request().expect("peticion rotate");
+    assert_eq!(request.kind, PreviewKind::Pdf);
+    assert_eq!(request.initial, PreviewValues::None);
+
+    // SVG y herramientas de documentos (DOCX/TXT/MD) no tienen visor.
+    let mut svg = panel("prev-svg");
+    assert!(svg.select_tool("image.svg_to_png"));
+    set_field(&mut svg, "file", r"C:\graficos\logo.svg");
+    assert!(render_panel(&mut svg, &theme, 648.0, 324.0));
+    assert!(
+        region_for(&svg, PREVIEW_ID).is_none(),
+        "SVG no tiene vista previa"
+    );
+    for (id, path) in [
+        ("doc.word_to_pdf", r"C:\docs\carta.docx"),
+        ("doc.docx_to_txt", r"C:\docs\carta.docx"),
+        ("doc.txt_to_pdf", r"C:\docs\notas.txt"),
+        ("doc.markdown_to_pdf", r"C:\docs\notas.md"),
+    ] {
+        let mut doc = panel("prev-doc");
+        assert!(doc.select_tool(id), "{id}");
+        set_field(&mut doc, "file", path);
+        assert!(render_panel(&mut doc, &theme, 648.0, 324.0), "{id}");
+        assert!(
+            region_for(&doc, PREVIEW_ID).is_none(),
+            "{id} no tiene vista previa"
+        );
+    }
+
+    // Campo files: se usa solo el primer archivo como visor.
+    let mut merge = panel("prev-pdf-merge");
+    assert!(merge.select_tool("pdf.merge"));
+    set_field(&mut merge, "files", "C:\\docs\\uno.pdf\nC:\\docs\\dos.pdf");
+    assert!(render_panel(&mut merge, &theme, 648.0, 324.0));
+    assert!(region_for(&merge, PREVIEW_ID).is_some());
+    let _ = click_region(&mut merge, PREVIEW_ID);
+    let request = merge.take_preview_request().expect("peticion merge");
+    assert_eq!(request.kind, PreviewKind::Pdf);
+    assert_eq!(request.path, PathBuf::from(r"C:\docs\uno.pdf"));
+    assert_eq!(request.initial, PreviewValues::None);
+
+    let mut concat = panel("prev-video-concat");
+    assert!(concat.select_tool("video.concat"));
+    set_field(&mut concat, "files", "C:\\videos\\a.mp4\nC:\\videos\\b.mp4");
+    assert!(render_panel(&mut concat, &theme, 648.0, 324.0));
+    assert!(region_for(&concat, PREVIEW_ID).is_some());
+    let _ = click_region(&mut concat, PREVIEW_ID);
+    let request = concat.take_preview_request().expect("peticion concat");
+    assert_eq!(request.kind, PreviewKind::Video);
+    assert_eq!(request.path, PathBuf::from(r"C:\videos\a.mp4"));
+    assert_eq!(request.initial, PreviewValues::None);
+
+    // video.add_audio: el archivo sale del campo video y abre visor de video.
+    let mut add_audio = panel("prev-add-audio");
+    assert!(add_audio.select_tool("video.add_audio"));
+    set_field(&mut add_audio, "video", r"C:\videos\clip.mp4");
+    assert!(render_panel(&mut add_audio, &theme, 648.0, 324.0));
+    assert!(region_for(&add_audio, PREVIEW_ID).is_some());
+    let _ = click_region(&mut add_audio, PREVIEW_ID);
+    let request = add_audio
+        .take_preview_request()
+        .expect("peticion add_audio");
+    assert_eq!(request.kind, PreviewKind::Video);
+    assert_eq!(request.path, PathBuf::from(r"C:\videos\clip.mp4"));
+    assert_eq!(request.initial, PreviewValues::None);
+}
+
+#[test]
+fn cache_de_paginas_pdf_no_repita_calculo_si_no_cambia_ruta_ni_fecha() {
+    use std::cell::Cell;
+    let mut cache = PageCountCache::default();
+    let calls = Cell::new(0usize);
+    let compute = |path: &Path| {
+        calls.set(calls.get() + 1);
+        (path == Path::new(r"C:\docs\a.pdf")).then_some(5)
+    };
+
+    // Primer calculo.
+    assert_eq!(
+        cache.page_count(Path::new(r"C:\docs\a.pdf"), Some(100), compute),
+        Some(5)
+    );
+    assert_eq!(calls.get(), 1);
+    // Misma ruta y misma fecha: se reutiliza la cache sin llamar al calculo.
+    assert_eq!(
+        cache.page_count(Path::new(r"C:\docs\a.pdf"), Some(100), |_| {
+            panic!("no debe recalcularse con la misma ruta y fecha")
+        }),
+        Some(5)
+    );
+    assert_eq!(calls.get(), 1);
+    // Cambia la fecha de modificacion: se recalcula.
+    assert_eq!(
+        cache.page_count(Path::new(r"C:\docs\a.pdf"), Some(200), compute),
+        Some(5)
+    );
+    assert_eq!(calls.get(), 2);
+    // Cambia la ruta: se recalcula (y el fallo tambien se cachea).
+    assert_eq!(
+        cache.page_count(Path::new(r"C:\docs\b.pdf"), Some(200), compute),
+        None
+    );
+    assert_eq!(calls.get(), 3);
+    assert_eq!(
+        cache.page_count(Path::new(r"C:\docs\b.pdf"), Some(200), |_| {
+            panic!("no debe recalcularse un fallo cacheado con la misma ruta y fecha")
+        }),
+        None
+    );
+    // Volver a la primera ruta: la cache era de la otra, se recalcula.
+    assert_eq!(
+        cache.page_count(Path::new(r"C:\docs\a.pdf"), Some(100), compute),
+        Some(5)
+    );
+    assert_eq!(calls.get(), 4);
+}
+
+#[test]
+fn acciones_del_resultado_abren_copian_conmutan_y_sin_guardar_como() {
+    let theme = Theme::dark();
+
+    // Un error no tiene acciones.
+    let mut error = panel("actions-error");
+    assert!(error.select_tool("dev.json.format"));
+    error.set_result(Err("fallo controlado".into()));
+    assert!(render_panel(&mut error, &theme, 648.0, 342.0));
+    assert!(region_for(&error, OPEN_ID).is_none());
+    assert!(region_for(&error, COPY_ID).is_none());
+    assert!(region_for(&error, RAW_TOGGLE_ID).is_none());
+
+    // Un archivo y vista: "Abrir" primario, "Copiar" fantasma y conmutador Vista | Texto.
+    let mut one = panel("actions-one");
+    assert!(one.select_tool("image.compress"));
+    one.set_result(Ok(ToolOutput::mixed(
+        Some("Ahorro: 62 %".into()),
+        vec![PathBuf::from(r"C:\fotos\foto-comprimida.jpg")],
+        None,
+    )
+    .with_view(sample_stats())));
+    assert!(render_panel(&mut one, &theme, 648.0, 342.0));
+    let open = region_for(&one, OPEN_ID).expect("boton Abrir");
+    let copy = region_for(&one, COPY_ID).expect("boton Copiar");
+    let toggle = region_for(&one, RAW_TOGGLE_ID).expect("conmutador Vista | Texto");
+    assert!(
+        one.regions.iter().all(|region| region.id != "tools.save"),
+        "Guardar como ya no existe"
+    );
+    assert!(!rects_overlap(open, copy));
+    assert!(!rects_overlap(copy, toggle));
+    assert!(!rects_overlap(open, toggle));
+    assert!(copy.h <= 26.0 && copy.w <= 90.0);
+    assert_eq!(
+        click_region(&mut one, OPEN_ID),
+        Some(ToolsAction::Open(r"C:\fotos\foto-comprimida.jpg".into()))
+    );
+    assert_eq!(
+        click_region(&mut one, COPY_ID),
+        Some(ToolsAction::Copy("Ahorro: 62 %".into()))
+    );
+    // El conmutador alterna vista y texto.
+    assert!(!one.show_raw);
+    assert!(click_region(&mut one, RAW_TOGGLE_ID).is_none());
+    assert!(one.show_raw);
+    assert!(click_region(&mut one, RAW_TOGGLE_ID).is_none());
+    assert!(!one.show_raw);
+
+    // Con carpeta de salida: "Abrir carpeta" abre la carpeta.
+    let mut folder = panel("actions-folder");
+    assert!(folder.select_tool("files.change_extension"));
+    folder.set_result(Ok(ToolOutput::mixed(
+        Some("Listo".into()),
+        vec![
+            PathBuf::from(r"C:\salida\a.png"),
+            PathBuf::from(r"C:\salida\b.png"),
+        ],
+        Some(PathBuf::from(r"C:\salida")),
+    )));
+    assert!(render_panel(&mut folder, &theme, 648.0, 342.0));
+    assert!(region_for(&folder, OPEN_ID).is_some());
+    assert_eq!(
+        click_region(&mut folder, OPEN_ID),
+        Some(ToolsAction::Open(r"C:\salida".into()))
+    );
+
+    // Varios archivos sin carpeta: abre la carpeta del primero.
+    let mut several = panel("actions-several");
+    assert!(several.select_tool("files.change_extension"));
+    several.set_result(Ok(ToolOutput::mixed(
+        None,
+        vec![
+            PathBuf::from(r"C:\salida\a.png"),
+            PathBuf::from(r"C:\salida\b.png"),
+        ],
+        None,
+    )));
+    assert!(render_panel(&mut several, &theme, 648.0, 342.0));
+    assert_eq!(
+        click_region(&mut several, OPEN_ID),
+        Some(ToolsAction::Open(r"C:\salida".into()))
+    );
+
+    // Destino primario (funcion pura).
+    assert_eq!(primary_open_target(None, None), None);
+    let folder_view = sample_files();
+    assert_eq!(
+        primary_open_target(None, Some(&folder_view)),
+        Some((r"C:\salida".into(), true))
+    );
+    let solo = ToolOutput::files(vec![PathBuf::from(r"C:\x\unico.png")]);
+    assert_eq!(
+        primary_open_target(Some(&solo), None),
+        Some((r"C:\x\unico.png".into(), false))
+    );
+
+    // Atenuacion: desactualizado o actualizando; nunca con el resultado al dia.
+    assert!(!result_actions_dimmed(false, false));
+    assert!(result_actions_dimmed(true, false));
+    assert!(result_actions_dimmed(false, true));
+    assert!(result_actions_dimmed(true, true));
+
+    // Manual desactualizado tras editar: sigue habiendo Ejecutar (primaria) y las
+    // acciones del resultado anterior quedan atenuadas.
+    let mut stale = panel("actions-stale");
+    assert!(stale.select_tool("image.compress"));
+    set_field(&mut stale, "file", r"C:\fotos\foto.jpg");
+    stale.set_result(Ok(ToolOutput::mixed(
+        Some("Ahorro: 62 %".into()),
+        vec![PathBuf::from(r"C:\fotos\foto-comprimida.jpg")],
+        None,
+    )
+    .with_view(sample_stats())));
+    assert!(render_panel(&mut stale, &theme, 648.0, 342.0));
+    assert!(
+        stale
+            .result
+            .as_ref()
+            .is_some_and(|result| result.key == form_key(&stale))
+    );
+    set_field(&mut stale, "quality", "70");
+    assert!(render_panel(&mut stale, &theme, 648.0, 342.0));
+    assert!(region_for(&stale, EXECUTE_ID).is_some());
+    assert!(region_for(&stale, OPEN_ID).is_some());
+    assert!(region_for(&stale, COPY_ID).is_some());
+    let stale_flag = stale
+        .result
+        .as_ref()
+        .is_some_and(|result| result.key != form_key(&stale));
+    assert!(stale_flag);
+    assert!(result_actions_dimmed(stale_flag, false));
+}
+
+#[test]
+fn estado_ejecutando_muestra_cancelar_y_atenua_el_resultado_anterior() {
+    // Manual: al ejecutar se pinta el progreso y Cancelar; no hay acciones del resultado.
+    let mut running = panel("running-actions");
+    running.set_cancel_supported(true);
+    assert!(running.select_tool("image.compress"));
+    set_field(&mut running, "file", r"C:\fotos\foto.jpg");
+    running.execute_selected();
+    let _request = running.take_run_request().expect("peticion manual");
+    assert!(render_panel(&mut running, &Theme::dark(), 648.0, 324.0));
+    assert!(running.is_running_view());
+    assert!(region_for(&running, CANCEL_ID).is_some());
+    assert!(region_for(&running, OPEN_ID).is_none());
+    assert!(region_for(&running, COPY_ID).is_none());
+
+    // Instant: mientras se actualiza, el resultado anterior sigue visible y atenuado.
+    let mut palette = panel("running-auto");
+    assert!(palette.select_tool("image.palette"));
+    set_field(&mut palette, "file", r"C:\fotos\foto.png");
+    expire_auto_deadline(&mut palette);
+    palette.tick();
+    let first = palette.take_run_request().expect("primera paleta");
+    assert!(palette.set_result_for(
+        first.run_id,
+        Ok(ToolOutput::mixed(
+            Some("4 colores".into()),
+            vec![PathBuf::from(r"C:\fotos\paleta.png")],
+            None,
+        ))
+    ));
+    set_field(&mut palette, "colors", "12");
+    expire_auto_deadline(&mut palette);
+    palette.tick();
+    let _second = palette.take_run_request().expect("segunda paleta");
+    assert!(palette.is_running_view());
+    assert!(render_panel(&mut palette, &Theme::dark(), 648.0, 342.0));
+    assert!(
+        palette.is_result_view(),
+        "el resultado anterior sigue visible mientras actualiza"
+    );
+    assert!(region_for(&palette, OPEN_ID).is_some());
+    assert!(region_for(&palette, COPY_ID).is_some());
+    // Actualizando => acciones del resultado anterior atenuadas.
+    assert!(result_actions_dimmed(false, true));
+}
+
+#[test]
+fn mouse_move_avisa_cuando_cambia_la_region_bajo_el_puntero() {
+    let mut hover = panel("hover");
+    assert!(hover.select_tool("image.compress"));
+    assert!(render_panel(&mut hover, &Theme::dark(), 648.0, 324.0));
+    let back = region_for(&hover, BACK_ID).expect("Volver");
+    let favorite = region_for(&hover, FAV_ID).expect("estrella");
+
+    // Primer movimiento sobre una region: cambia el hover (no habia puntero).
+    assert!(hover.mouse_move(back.x + back.w / 2.0, back.y + back.h / 2.0));
+    // Moverse dentro de la misma region no pide repintar.
+    assert!(!hover.mouse_move(back.x + back.w / 2.0 + 2.0, back.y + back.h / 2.0));
+    // Pasar a otra region si.
+    assert!(hover.mouse_move(favorite.x + favorite.w / 2.0, favorite.y + favorite.h / 2.0));
+    // Salir de toda region (margen superior izquierdo) cambia el hover.
+    assert!(hover.mouse_move(1.0, 1.0));
+    // Seguir fuera no.
+    assert!(!hover.mouse_move(2.0, 1.0));
+}
+
+#[test]
+#[ignore = "genera capturas de la ronda 16 en capturas-tools-r16/"]
+fn tools_r16_demo_capturas() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capturas-tools-r16");
+    fs::create_dir_all(&dir).expect("crear carpeta de capturas");
+
+    let save = |name: &str, theme: &Theme, panel: &mut ToolsPanel, width: u32, height: u32| {
+        let target = BitmapTarget::new(width, height).expect("bitmap panel");
+        let dwrite = dwrite_factory().expect("dwrite");
+        target
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, 1.0, |painter| {
+                    painter.rounded_rect(
+                        Rect::new(0.0, 0.0, width as f32, height as f32),
+                        0.0,
+                        theme.window,
+                    )?;
+                    painter.rounded_rect(
+                        Rect::new(0.0, 0.0, width as f32, height as f32),
+                        22.0,
+                        theme.surface_top,
+                    )?;
+                    panel.draw_embedded(painter, theme, (width as f32, height as f32))
+                })
+            })
+            .expect("pintar panel");
+        target
+            .save_png(&dir.join(name))
+            .expect("guardar captura r16");
+    };
+
+    for (suffix, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        // Catalogo con descripciones en dos lineas.
+        let mut catalog = panel("cap-r16-catalog");
+        save(
+            &format!("00-catalogo-{suffix}.png"),
+            &theme,
+            &mut catalog,
+            648,
+            324,
+        );
+
+        // Manual con archivo: cabecera limpia (sin descripcion) y barra con Vista previa.
+        let mut manual = panel("cap-r16-manual");
+        manual.set_cancel_supported(true);
+        assert!(manual.select_tool("image.compress"));
+        set_field(&mut manual, "file", r"C:\fotos\foto.jpg");
+        set_field(&mut manual, "quality", "85");
+        save(
+            &format!("01-manual-archivo-{suffix}.png"),
+            &theme,
+            &mut manual,
+            648,
+            324,
+        );
+        save(
+            &format!("09-manual-archivo-680x398-{suffix}.png"),
+            &theme,
+            &mut manual,
+            680,
+            398,
+        );
+
+        // Manual con resultado: Abrir primario, Copiar fantasma, Vista | Texto.
+        manual.execute_selected();
+        let request = manual.take_run_request().expect("peticion manual");
+        let output = ToolOutput::mixed(
+            Some("Ahorro: 62 %\nOriginal: 2.4 MB\nFinal: 0.9 MB".into()),
+            vec![PathBuf::from(r"C:\fotos\foto-comprimida.jpg")],
+            None,
+        )
+        .with_view(sample_stats());
+        assert!(manual.set_result_for(request.run_id, Ok(output)));
+        save(
+            &format!("02-manual-resultado-{suffix}.png"),
+            &theme,
+            &mut manual,
+            648,
+            324,
+        );
+        save(
+            &format!("10-manual-resultado-680x398-{suffix}.png"),
+            &theme,
+            &mut manual,
+            680,
+            398,
+        );
+
+        // Manual desactualizado: acciones atenuadas y Ejecutar como unica primaria.
+        set_field(&mut manual, "quality", "70");
+        save(
+            &format!("03-manual-desactualizado-{suffix}.png"),
+            &theme,
+            &mut manual,
+            648,
+            324,
+        );
+
+        // Manual ejecutando: progreso y Cancelar.
+        let mut running = panel("cap-r16-running");
+        running.set_cancel_supported(true);
+        assert!(running.select_tool("image.compress"));
+        set_field(&mut running, "file", r"C:\fotos\foto.jpg");
+        set_field(&mut running, "quality", "85");
+        running.execute_selected();
+        let _request = running.take_run_request().expect("peticion en curso");
+        running.set_progress(Some(0.42), Some("Comprimiendo imagen…".into()));
+        save(
+            &format!("04-manual-ejecutando-{suffix}.png"),
+            &theme,
+            &mut running,
+            648,
+            324,
+        );
+
+        // Instant video.probe con archivo y ficha: barra de Vista previa + resultado.
+        let mut probe = panel("cap-r16-probe");
+        assert!(probe.select_tool("video.probe"));
+        set_field(&mut probe, "file", r"C:\videos\demo.mp4");
+        // Resultado ya disponible: sin debounce pendiente (no es "Actualizando…").
+        probe.auto_deadline = None;
+        probe.pending_key = None;
+        probe.set_result(Ok(ToolOutput::text(
+            "Contenedor: MP4 (H.264 + AAC)\nResolución: 1920 × 1080\nDuración: 00:01:34.20",
+        )
+        .with_view(sample_key_values())));
+        save(
+            &format!("05-instant-video-probe-{suffix}.png"),
+            &theme,
+            &mut probe,
+            648,
+            324,
+        );
+
+        // Instant image.to_ascii con archivo y vista de codigo: barra + toggle.
+        let mut ascii = panel("cap-r16-ascii");
+        assert!(ascii.select_tool("image.to_ascii"));
+        set_field(&mut ascii, "file", r"C:\fotos\paisaje.png");
+        ascii.auto_deadline = None;
+        ascii.pending_key = None;
+        ascii.set_result(Ok(ToolOutput::text(
+            "@@@@@@@@\n@@@##@@@\n@@#..@@@\n@@@##@@@\n@@@@@@@@",
+        )
+        .with_view(sample_code(6))));
+        save(
+            &format!("06-instant-image-to-ascii-{suffix}.png"),
+            &theme,
+            &mut ascii,
+            648,
+            324,
+        );
+
+        // Manual image.pdf_extract con PDF elegido: barra de Vista previa (visor PDF).
+        let mut pdf = panel("cap-r16-pdf");
+        assert!(pdf.select_tool("image.pdf_extract"));
+        set_field(&mut pdf, "file", r"C:\docs\libro.pdf");
+        save(
+            &format!("07-manual-image-pdf-extract-{suffix}.png"),
+            &theme,
+            &mut pdf,
+            648,
+            324,
+        );
+
+        // Resultado con archivos y carpeta: Abrir carpeta + Copiar + enlaces en el cuerpo.
+        let mut folder = panel("cap-r16-folder");
+        assert!(folder.select_tool("files.change_extension"));
+        set_field(&mut folder, "folder", r"C:\fotos");
+        set_field(&mut folder, "from_ext", "png");
+        set_field(&mut folder, "to_ext", "webp");
+        folder.set_result(Ok(ToolOutput::mixed(
+            Some("Cambiados 3 archivos".into()),
+            vec![
+                PathBuf::from(r"C:\fotos\banner.webp"),
+                PathBuf::from(r"C:\fotos\hero.webp"),
+            ],
+            Some(PathBuf::from(r"C:\fotos")),
+        )));
+        save(
+            &format!("08-manual-abrir-carpeta-{suffix}.png"),
+            &theme,
+            &mut folder,
+            648,
+            324,
+        );
+    }
 }
