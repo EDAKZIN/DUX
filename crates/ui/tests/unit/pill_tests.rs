@@ -19,6 +19,22 @@ fn formas_base() {
 }
 
 #[test]
+fn cota_maxima_cubre_todas_las_formas() {
+    for tab in TABS {
+        let shape = Shape::for_tab(*tab);
+        assert!(
+            shape.width <= MAX_WIDTH_DIP && shape.height <= MAX_HEIGHT_DIP,
+            "{tab:?} excede la cota: {}x{}",
+            shape.width,
+            shape.height
+        );
+    }
+    for shape in [Shape::COLLAPSED, Shape::EXPANDED, Shape::SLIM, Shape::NOTCH] {
+        assert!(shape.width <= MAX_WIDTH_DIP && shape.height <= MAX_HEIGHT_DIP);
+    }
+}
+
+#[test]
 fn shape_for_tab_usa_la_tabla_y_minimos() {
     let esperados = [
         (TabId::Home, 460.0, 288.0),

@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use windows::Foundation::Numerics::Vector2;
+use windows::Foundation::Numerics::{Vector2, Vector3};
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionStretch, CompositionSurfaceBrush, ContainerVisual, SpriteVisual,
@@ -17,7 +17,8 @@ use windows::UI::Composition::{
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ValidateRect,
+    CreateRectRgn, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, SetWindowRgn, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{IDropTarget, OleInitialize, OleUninitialize, RevokeDragDrop};
@@ -42,7 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{Interface, PCWSTR, Result, w};
+use windows::core::{Error, Interface, PCWSTR, Result, w};
 
 use crate::drop::{self, DropSink, EventQueue};
 use crate::foreground::{self, WM_APP_FOREGROUND};
@@ -57,6 +58,80 @@ pub const WM_APP_PANEL: u32 = WM_APP + 3;
 pub const WM_APP_TASKS: u32 = WM_APP + 4;
 /// Margen superior por defecto entre el área de trabajo y la ventana, en DIPs.
 const TOP_MARGIN: f32 = 8.0;
+
+/// Redondea una longitud en DIPs a píxeles enteros del monitor.
+pub fn round_px(dip: f32, scale: f32) -> i32 {
+    if dip.is_finite() && scale.is_finite() && scale > 0.0 {
+        (dip * scale).round() as i32
+    } else {
+        0
+    }
+}
+
+/// Redondea un ancho en DIPs al número par de píxeles más cercano (mínimo 2). Las regiones
+/// y el contenido de ancho par se centran en la misma columna de píxeles sin medios píxeles.
+pub fn even_px(dip: f32, scale: f32) -> i32 {
+    let half = (round_px(dip, scale) as f32 / 2.0).round() as i32;
+    (half * 2).max(2)
+}
+
+/// Posición entera (px) que centra algo de ancho `width_px` en un viewport de ancho `view_px`.
+/// Con ambos anchos pares coincide exactamente con el centro y nunca hay medios píxeles.
+pub fn center_in_view_px(view_px: i32, width_px: i32) -> i32 {
+    (view_px - width_px).div_euclid(2)
+}
+
+/// `true` si el punto cae dentro del rectángulo (x, y, ancho, alto) ampliado `slack` px.
+pub fn point_in_rect_px(rect: (i32, i32, i32, i32), x: i32, y: i32, slack: i32) -> bool {
+    let (rx, ry, rw, rh) = rect;
+    x >= rx - slack && x < rx + rw + slack && y >= ry - slack && y < ry + rh + slack
+}
+
+fn normalize_margin(dip: f32) -> f32 {
+    if dip.is_finite() {
+        dip.max(0.0)
+    } else {
+        TOP_MARGIN
+    }
+}
+
+/// Rectángulo de pantalla del viewport fijo: centrado arriba en el monitor primario.
+fn viewport_rect_for(width_px: i32, height_px: i32) -> (i32, i32, i32, i32) {
+    unsafe {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let work = info.rcWork;
+            (
+                work.left + (work.right - work.left - width_px).div_euclid(2),
+                work.top,
+                width_px,
+                height_px,
+            )
+        } else {
+            (0, 0, width_px, height_px)
+        }
+    }
+}
+
+/// Aplica a la ventana una región rectangular (coordenadas locales). La región recorta lo
+/// que se ve y lo que recibe clics: fuera de ella la ventana es transparente y atravesable.
+fn apply_region(hwnd: HWND, (x, y, w, h): (i32, i32, i32, i32)) -> Result<()> {
+    unsafe {
+        let region = CreateRectRgn(x, y, x + w, y + h);
+        if region.is_invalid() {
+            return Err(Error::from_thread());
+        }
+        if SetWindowRgn(hwnd, Some(region), true) == 0 {
+            let _ = DeleteObject(region.into());
+            return Err(Error::from_thread());
+        }
+    }
+    Ok(())
+}
 
 /// Sucesos que la ventana entrega al manejador de la app.
 #[derive(Clone, Debug, PartialEq)]
@@ -188,8 +263,28 @@ pub struct Overlay {
     surface: Surface,
     device: Arc<Device>,
     state: Box<WindowState>,
-    size_px: (u32, u32),
+    /// Superficie asignada actualmente (viewport completo: solo crece).
+    surface_px: (u32, u32),
+    /// Tamaño lógico pedido para el viewport fijo (DIPs), p. ej. la cota máxima de la isla.
+    viewport_dip: (f32, f32),
+    /// Tamaño del viewport aplicado a la ventana (px).
+    viewport_px: (i32, i32),
+    /// Rectángulo de pantalla del viewport fijo (x, y, ancho, alto en px).
+    viewport_rect: Option<(i32, i32, i32, i32)>,
+    /// Región visible actual de la ventana (coordenadas locales, px): el rectángulo de la
+    /// isla en cada fotograma. Recorta el dibujo y los clics.
+    region: Option<(i32, i32, i32, i32)>,
+    /// Último tamaño de isla y de contenido pedidos (DIPs), para reaplicar el margen.
     size_dip: (f32, f32),
+    content_dip: (f32, f32),
+    /// Rectángulo visible actual de la isla en píxeles.
+    size_px: (i32, i32),
+    /// Tamaño del contenido dibujado en la superficie, en píxeles.
+    content_px: (i32, i32),
+    /// Origen del contenido dentro del viewport (ventana), en píxeles.
+    origin_px: (i32, i32),
+    /// Clave de la última disposición aplicada para no repetir cambios innecesarios.
+    layout_key: Option<(i32, i32, i32, i32, u32, u32)>,
     /// Separación superior respecto al área de trabajo del monitor primario, en DIPs.
     top_margin: f32,
     /// Referencia viva del destino OLE registrado con `RegisterDragDrop`.
@@ -287,8 +382,17 @@ impl Overlay {
                 surface,
                 device,
                 state,
-                size_px: (1, 1),
+                surface_px: (1, 1),
+                viewport_dip: (720.0, 420.0),
+                viewport_px: (0, 0),
+                viewport_rect: None,
+                region: None,
                 size_dip: (0.0, 0.0),
+                content_dip: (0.0, 0.0),
+                size_px: (1, 1),
+                content_px: (1, 1),
+                origin_px: (0, 0),
+                layout_key: None,
                 top_margin: TOP_MARGIN,
                 drop_target,
                 ole_initialized,
@@ -410,16 +514,136 @@ impl Overlay {
         }
     }
 
-    /// Ajusta ventana y superficie al tamaño lógico (DIPs) y recentra arriba del monitor principal.
+    /// Fija el tamaño del viewport fijo de la isla (DIPs), p. ej. la cota máxima de cualquier
+    /// forma. La ventana mantiene siempre ese tamaño y posición (centrada arriba del monitor);
+    /// lo que cambia entre fotogramas es solo su región visible, que recorta dibujo y clics
+    /// sin tocar la geometría de la ventana. Así el compositor nunca presenta un tamaño de
+    /// ventana desfasado del contenido.
+    pub fn set_viewport(&mut self, width_dip: f32, height_dip: f32) -> Result<()> {
+        if width_dip.is_finite() && height_dip.is_finite() && width_dip > 0.0 && height_dip > 0.0 {
+            self.viewport_dip = (width_dip, height_dip);
+            self.layout_key = None;
+            if self.size_dip.0 > 0.0 {
+                let (window, content, margin) = (self.size_dip, self.content_dip, self.top_margin);
+                return self.set_layout(window, content, margin);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ajusta la isla con ventana y contenido iguales (azúcar sobre `set_layout`).
     pub fn set_size(&mut self, width_dip: f32, height_dip: f32) -> Result<()> {
-        let scale = self.scale();
-        let width_px = (width_dip * scale).round().max(1.0) as u32;
-        let height_px = (height_dip * scale).round().max(1.0) as u32;
-        if (width_px, height_px) == self.size_px && (width_dip, height_dip) == self.size_dip {
+        self.set_layout(
+            (width_dip, height_dip),
+            (width_dip, height_dip),
+            self.top_margin,
+        )
+    }
+
+    /// Prepara un fotograma: la isla visible mide `window` (DIPs), el contenido dibujado mide
+    /// `content` (DIPs) y queda a `margin` DIPs del borde superior del área de trabajo. El
+    /// contenido se dibuja en la esquina de la superficie y el visual se centra en el
+    /// viewport en píxeles enteros; la región de la ventana (centrada arriba, del tamaño de
+    /// `window`) recorta y recibe los clics. Durante un morph el contenido no cambia y solo
+    /// cambia la región: si el recorte se aplica un fotograma antes o después, se ve un
+    /// estado intermedio válido y nunca un salto de posición.
+    pub fn set_layout(
+        &mut self,
+        window: (f32, f32),
+        content: (f32, f32),
+        margin: f32,
+    ) -> Result<()> {
+        let scale = self.scale().max(0.01);
+        let win_w = even_px(window.0, scale).max(2);
+        let win_h = round_px(window.1, scale).max(1);
+        let content_w = even_px(content.0, scale).max(2);
+        let content_h = round_px(content.1, scale).max(1);
+        let margin = normalize_margin(margin);
+        let margin_px = round_px(margin, scale).max(0);
+        let key = (
+            win_w,
+            win_h,
+            content_w,
+            content_h,
+            margin.to_bits(),
+            scale.to_bits(),
+        );
+        if self.layout_key == Some(key) {
             return Ok(());
         }
-        // Superficie nueva en cada tamaño: es el patrón estable del compositor para redimensionar.
-        let surface = self.device.create_surface(width_px, height_px)?;
+        self.size_dip = window;
+        self.content_dip = content;
+        self.top_margin = margin;
+        let (mut view_w, mut view_h) = (
+            even_px(self.viewport_dip.0, scale).max(2),
+            round_px(self.viewport_dip.1, scale).max(1),
+        );
+        // Si el contenido o la isla no caben en el viewport reservado, se amplía una vez.
+        let need_w = content_w.max(win_w);
+        let need_h = (content_h + margin_px).max(win_h + margin_px);
+        if need_w > view_w || need_h > view_h {
+            view_w = view_w.max(need_w);
+            view_h = view_h.max(need_h);
+            self.viewport_dip = (view_w as f32 / scale, view_h as f32 / scale);
+        }
+        self.apply_viewport(view_w, view_h)?;
+        let (ox, oy) = (center_in_view_px(view_w, content_w), margin_px);
+        self._visual.SetSize(Vector2 {
+            x: content_w as f32,
+            y: content_h as f32,
+        })?;
+        self._visual.SetOffset(Vector3 {
+            x: ox as f32,
+            y: oy as f32,
+            z: 0.0,
+        })?;
+        let region = (center_in_view_px(view_w, win_w), margin_px, win_w, win_h);
+        if self.region != Some(region) {
+            apply_region(self.state.hwnd, region)?;
+            self.region = Some(region);
+        }
+        self.layout_key = Some(key);
+        self.size_px = (win_w, win_h);
+        self.content_px = (content_w, content_h);
+        self.origin_px = (ox, oy);
+        Ok(())
+    }
+
+    /// Aplica el tamaño del viewport a la ventana (solo cuando cambia: arranque o DPI) y
+    /// reserva la superficie para que quepa entera. No se llama en cada fotograma del morph.
+    fn apply_viewport(&mut self, view_w: i32, view_h: i32) -> Result<()> {
+        if self.viewport_px == (view_w, view_h) && self.viewport_rect.is_some() {
+            return Ok(());
+        }
+        self.ensure_surface(view_w as u32, view_h as u32)?;
+        let (x, y, w, h) = viewport_rect_for(view_w, view_h);
+        unsafe {
+            let _ = SetWindowPos(
+                self.state.hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE,
+            );
+        }
+        self.viewport_px = (view_w, view_h);
+        self.viewport_rect = Some((x, y, w, h));
+        // La región depende del viewport: se reaplica en `set_layout` con las coordenadas nuevas.
+        self.region = None;
+        Ok(())
+    }
+
+    /// Crea una superficie nueva (más grande que la actual) y la enlaza al visual. El área
+    /// sobrante queda transparente y la región de la ventana nunca la deja ver.
+    fn ensure_surface(&mut self, width_px: u32, height_px: u32) -> Result<()> {
+        if width_px <= self.surface_px.0 && height_px <= self.surface_px.1 {
+            return Ok(());
+        }
+        let alloc_w = width_px.max(self.surface_px.0);
+        let alloc_h = height_px.max(self.surface_px.1);
+        let surface = self.device.create_surface(alloc_w, alloc_h)?;
         let brush = self
             .device
             .compositor()
@@ -429,59 +653,45 @@ impl Overlay {
         brush.SetHorizontalAlignmentRatio(0.0)?;
         brush.SetVerticalAlignmentRatio(0.0)?;
         self._visual.SetBrush(&brush)?;
-        self._visual.SetSize(Vector2 {
-            x: width_px as f32,
-            y: height_px as f32,
-        })?;
         self._brush = brush;
         self.surface = surface;
-        self.place(width_px as i32, height_px as i32);
-        self.size_px = (width_px, height_px);
-        self.size_dip = (width_dip, height_dip);
+        self.surface_px = (alloc_w, alloc_h);
         Ok(())
     }
 
-    /// Cambia el margen superior respecto al área de trabajo (DIPs) y recoloca la ventana.
-    /// Con 0.0 la ventana queda pegada al borde superior del área de trabajo.
-    pub fn set_top_margin(&mut self, dip: f32) {
-        let dip = if dip.is_finite() {
-            dip.max(0.0)
-        } else {
-            TOP_MARGIN
+    /// Origen del contenido (esquina superior izquierda de la superficie) respecto a la
+    /// ventana, en DIPs. Se descuenta al convertir clics y punteros a coordenadas del contenido.
+    pub fn content_origin(&self) -> (f32, f32) {
+        let scale = self.scale().max(0.01);
+        (
+            self.origin_px.0 as f32 / scale,
+            self.origin_px.1 as f32 / scale,
+        )
+    }
+
+    /// `true` si el punto de pantalla cae en el rectángulo visible actual de la isla (su
+    /// región, no el viewport fijo), con 2 px de margen. Si aún no hay región, se considera
+    /// dentro para no colapsar por error.
+    pub fn point_in_visible(&self, x: i32, y: i32) -> bool {
+        let (Some((vx, vy, _, _)), Some((rx, ry, rw, rh))) = (self.viewport_rect, self.region)
+        else {
+            return true;
         };
+        point_in_rect_px((vx + rx, vy + ry, rw, rh), x, y, 2)
+    }
+
+    /// Cambia el margen superior respecto al área de trabajo (DIPs) y reaplica la isla.
+    /// Con 0.0 la isla queda pegada al borde superior del área de trabajo.
+    pub fn set_top_margin(&mut self, dip: f32) {
+        let dip = normalize_margin(dip);
         if dip == self.top_margin {
             return;
         }
         self.top_margin = dip;
-        self.place(self.size_px.0 as i32, self.size_px.1 as i32);
-    }
-
-    fn place(&self, width_px: i32, height_px: i32) {
-        unsafe {
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            let (x, y) = if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                let work = info.rcWork;
-                let margin = (self.top_margin * self.scale()).round() as i32;
-                (
-                    work.left + (work.right - work.left - width_px) / 2,
-                    work.top + margin,
-                )
-            } else {
-                (0, (self.top_margin * self.scale()).round() as i32)
-            };
-            let _ = SetWindowPos(
-                self.state.hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                width_px,
-                height_px,
-                SWP_NOACTIVATE,
-            );
+        if self.size_dip.0 > 0.0 {
+            self.layout_key = None;
+            let (window, content) = (self.size_dip, self.content_dip);
+            let _ = self.set_layout(window, content, dip);
         }
     }
 

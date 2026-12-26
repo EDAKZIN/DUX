@@ -1,19 +1,29 @@
 use super::*;
+use dux_platform::overlay::{center_in_view_px, point_in_rect_px};
 
 #[test]
-fn auto_colapso_solo_con_otra_app_y_sin_escritura() {
-    // isla abierta, sin escribir, sin foco y el primer plano paso a otra app.
-    assert!(should_auto_collapse(true, false, false, false, true));
-    // la misma app que ya estaba delante al abrir la isla no la colapsa.
-    assert!(!should_auto_collapse(true, false, false, false, false));
-    // colapsada no hace nada.
-    assert!(!should_auto_collapse(false, false, false, false, true));
-    // escribiendo no se colapsa.
-    assert!(!should_auto_collapse(true, true, false, false, true));
-    // el overlay conserva el foco (teclado).
-    assert!(!should_auto_collapse(true, false, true, false, true));
-    // el primer plano es una ventana nuestra (Ajustes u otra).
-    assert!(!should_auto_collapse(true, false, false, true, true));
+fn la_superposicion_arranca_apagada_en_la_sesion() {
+    let settings = PerformanceSettings {
+        overlay: true,
+        ..Default::default()
+    };
+    let session = session_performance_settings(settings.clone());
+    assert!(!session.overlay);
+    // El resto de ajustes de la sesión se conservan intactos.
+    assert_eq!(session.overlay_visible, settings.overlay_visible);
+    assert_eq!(session.overlay_anchor, settings.overlay_anchor);
+    assert_eq!(session.overlay_opacity, settings.overlay_opacity);
+    assert_eq!(session.refresh_ms, settings.refresh_ms);
+    assert_eq!(session.visible, settings.visible);
+    // Con la superposición apagada no se capturan FPS al arrancar aunque FPS siga entre
+    // las métricas del HUD; con la superposición activa y FPS visible sí se piden.
+    assert!(!session.wants_fps_capture());
+    let mut with_overlay = settings.clone();
+    assert!(with_overlay.wants_fps_capture());
+    with_overlay.overlay = false;
+    assert!(!with_overlay.wants_fps_capture());
+    // El helper es puro: no modifica el original (el archivo no se toca al arrancar).
+    assert!(settings.overlay);
 }
 
 #[test]
@@ -119,39 +129,106 @@ fn conmutador_de_rendimiento_resuelve_region_y_cabe() {
 }
 
 #[test]
-fn morph_centra_el_contenido_y_lo_ancla_arriba() {
-    // Abriendo de pill 96 a Home 460: el contenido se corre a la izquierda para que su
-    // centro caiga en el centro de la ventana actual.
-    let (dx, dy) = morph_offset(96.0, 460.0);
-    assert_eq!(dy, 0.0);
-    assert!((dx + 182.0).abs() < 0.001);
-    assert!((dx + 460.0 / 2.0 - 96.0 / 2.0).abs() < 0.001);
-    // En un intermedio el centro sigue coincidiendo y nunca hay desplazamiento vertical.
-    let (dx, dy) = morph_offset(200.0, 460.0);
-    assert!((dx + 460.0 / 2.0 - 200.0 / 2.0).abs() < 0.001);
-    assert_eq!(dy, 0.0);
-    // Cerrando de Home 460 a pill 96: el contenido final (pill) queda centrado.
-    let (dx, dy) = morph_offset(300.0, 96.0);
-    assert!((dx - 102.0).abs() < 0.001);
-    assert!((dx + 96.0 / 2.0 - 300.0 / 2.0).abs() < 0.001);
-    assert_eq!(dy, 0.0);
-    // En los extremos el desplazamiento es 0 (sin morph).
-    assert_eq!(morph_offset(460.0, 460.0), (0.0, 0.0));
-    assert_eq!(morph_offset(96.0, 96.0), (0.0, 0.0));
-    // Trayectoria congruente: el mismo ancho intermedio mantiene el centro en ambos sentidos.
-    for step in 0..=10 {
-        let t = step as f32 / 10.0;
-        let width = 96.0 + (460.0 - 96.0) * t;
-        let (open, open_y) = morph_offset(width, 460.0);
-        let (close, close_y) = morph_offset(width, 96.0);
-        assert!((open + 230.0 - width / 2.0).abs() < 0.001);
-        assert!((close + 48.0 - width / 2.0).abs() < 0.001);
-        assert_eq!(open_y, 0.0);
-        assert_eq!(close_y, 0.0);
+fn morph_centra_el_contenido_en_pixeles_enteros() {
+    // Viewport fijo de 704 px (par): isla y contenido se centran en la misma columna de
+    // píxeles (352), que con el viewport en x=608 es el píxel 960 de la pantalla.
+    let view_w = 704;
+    let view_left = 960 - view_w / 2;
+    for width in [96, 460, 660, 700] {
+        let origin = center_in_view_px(view_w, width);
+        assert_eq!(origin % 2, 0, "origen impar para ancho {width}");
+        assert_eq!(view_left + origin + width / 2, 960);
     }
-    // Valores no finitos no desplazan.
-    assert_eq!(morph_offset(f32::NAN, 460.0), (0.0, 0.0));
-    assert_eq!(morph_offset(300.0, f32::INFINITY), (0.0, 0.0));
+    // Apertura cuantizada por fotograma: la región visible crece simétrica alrededor del
+    // centro fijo y el contenido (tarjeta destino) no se desplaza entre fotogramas.
+    let content_w = even_px(quantize_shape(Shape::for_tab(TabId::Home), 1.5).width, 1.5);
+    let content_x = center_in_view_px(view_w, content_w);
+    let mut prev = None;
+    for step in 0..=240 {
+        let t = ease_out_cubic(step as f32 / 240.0);
+        let shape = Shape::lerp(Shape::SLIM, Shape::for_tab(TabId::Home), t);
+        let win_w = even_px(quantize_shape(shape, 1.5).width, 1.5);
+        let region_x = center_in_view_px(view_w, win_w);
+        assert_eq!(region_x + win_w / 2, view_w / 2, "paso {step}");
+        assert_eq!(content_x + content_w / 2, view_w / 2, "paso {step}");
+        if win_w <= content_w {
+            // El contenido cae centrado dentro de la región: recorte simétrico.
+            let left_in_region = content_x - region_x;
+            assert_eq!(
+                left_in_region * 2 + content_w,
+                win_w,
+                "recorte asimetrico en el paso {step}"
+            );
+        }
+        let center = view_left + content_x + content_w / 2;
+        assert_eq!(center, 960, "paso {step}");
+        if let Some(prev) = prev {
+            assert_eq!(center, prev, "salto en el paso {step}");
+        }
+        prev = Some(center);
+    }
+    // Cierre: mismo viewport; la región se recoge simétrica sobre el contenido fijo (pill).
+    let content_w_px = even_px(quantize_shape(Shape::SLIM, 1.5).width, 1.5);
+    let content_x = center_in_view_px(view_w, content_w_px);
+    for step in 0..=240 {
+        let t = ease_out_cubic(step as f32 / 240.0);
+        let shape = Shape::lerp(Shape::for_tab(TabId::Home), Shape::SLIM, t);
+        let win_w = even_px(quantize_shape(shape, 1.5).width, 1.5);
+        let region_x = center_in_view_px(view_w, win_w);
+        assert_eq!(region_x + win_w / 2, view_w / 2, "cierre paso {step}");
+        assert_eq!(
+            content_x + content_w_px / 2,
+            view_w / 2,
+            "cierre paso {step}"
+        );
+        if win_w >= content_w_px {
+            // La pill queda centrada dentro de la región en todos los fotogramas.
+            let left_in_region = content_x - region_x;
+            assert_eq!(
+                left_in_region * 2 + content_w_px,
+                win_w,
+                "pill descentrada al cerrar en el paso {step}"
+            );
+        }
+    }
+    // La comprobación de clic fuera usa la región visible con 2 px de margen.
+    assert!(point_in_rect_px((912, 8, 96, 24), 960, 12, 2));
+    assert!(point_in_rect_px((912, 8, 96, 24), 910, 8, 2));
+    assert!(!point_in_rect_px((912, 8, 96, 24), 900, 8, 2));
+    assert!(!point_in_rect_px((912, 8, 96, 24), 960, 40, 2));
+}
+
+#[test]
+fn formas_se_cuantizan_a_pixeles_enteros() {
+    // A escala 1 el ancho par se conserva y el alto y el radio quedan enteros.
+    assert_eq!(
+        quantize_shape(Shape::SLIM, 1.0),
+        Shape::new(96.0, 24.0, 12.0)
+    );
+    // Un ancho impar se lleva al par más cercano; el alto y el radio se redondean.
+    assert_eq!(
+        quantize_shape(Shape::new(101.0, 24.4, 12.6), 1.0),
+        Shape::new(102.0, 24.0, 13.0)
+    );
+    // Cualquier forma queda en un número par de píxeles de ancho y entero en alto.
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        for dip in [84.0, 96.0, 97.3, 150.0, 460.0, 628.0, 700.0] {
+            for height in [10.0, 24.3, 288.0, 398.7] {
+                let shape = quantize_shape(Shape::new(dip, height, 28.0), scale);
+                let px_w = (shape.width * scale).round() as i32;
+                let px_h = (shape.height * scale).round() as i32;
+                assert_eq!(px_w % 2, 0, "ancho {dip} @ {scale} -> {px_w}");
+                assert!(px_h >= 1, "alto {height} @ {scale}");
+                assert!((shape.width - dip).abs() <= 1.0, "ancho {dip} @ {scale}");
+                assert!(
+                    (shape.height - height).abs() <= 0.75,
+                    "alto {height} @ {scale}"
+                );
+            }
+        }
+    }
+    // Escala inválida se trata como 1.
+    assert_eq!(quantize_shape(Shape::SLIM, f32::NAN), Shape::SLIM);
 }
 
 #[test]
@@ -162,17 +239,12 @@ fn ease_out_cubico_es_monotono_y_termina_en_uno() {
     assert_eq!(ease_out_cubic(-2.0), 0.0);
     assert_eq!(ease_out_cubic(3.0), 1.0);
     let mut prev = 0.0;
-    for step in 0..=240 {
+    for step in 0..240 {
         let value = ease_out_cubic(step as f32 / 240.0);
         assert!(value >= prev, "no monótona en {step}");
         assert!((0.0..=1.0).contains(&value));
         prev = value;
     }
-    assert_eq!(lerp_f32(8.0, 0.0, 0.0), 8.0);
-    assert_eq!(lerp_f32(8.0, 0.0, 0.5), 4.0);
-    assert_eq!(lerp_f32(8.0, 0.0, 1.0), 0.0);
-    assert_eq!(lerp_f32(8.0, 0.0, -1.0), 8.0);
-    assert_eq!(lerp_f32(8.0, 0.0, 4.0), 0.0);
 }
 
 #[test]

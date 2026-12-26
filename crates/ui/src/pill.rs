@@ -88,6 +88,10 @@ const MIN_TAB_WIDTH: f32 = 460.0;
 const MIN_TAB_HEIGHT: f32 = 278.0;
 /// Radio de la isla expandida.
 const TAB_RADIUS: f32 = 28.0;
+/// Cota superior (ancho, alto) en DIPs de cualquier forma de la isla: la app la usa para
+/// reservar una sola vez la superficie del overlay y no recrearla entre morphs.
+pub const MAX_WIDTH_DIP: f32 = 700.0;
+pub const MAX_HEIGHT_DIP: f32 = 398.0;
 
 /// Pestañas de la isla en el orden de la fila superior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

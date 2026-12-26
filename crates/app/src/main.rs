@@ -35,6 +35,7 @@ use dux_performance::{
 };
 use dux_platform::gfx::{BitmapTarget, Device, dwrite_factory};
 use dux_platform::hud::{Anchor, Hud};
+use dux_platform::overlay::{even_px, round_px};
 use dux_platform::tray::{self, MenuEntry, Tray};
 use dux_platform::window::{Panel, PanelEvent};
 use dux_platform::{
@@ -281,17 +282,27 @@ fn should_collapse_on_click(expanded: bool, was_down: bool, down: bool, inside: 
     expanded && !was_down && down && !inside
 }
 
-/// Decide si la isla abierta debe colapsarse al pasar el primer plano a otra app.
-/// `foreground_changed` distingue un cambio real de primer plano de la app que ya
-/// estaba delante al abrir la isla (en ese caso no hay que colapsar).
-fn should_auto_collapse(
-    expanded: bool,
-    typing: bool,
-    owns_focus: bool,
-    foreground_is_ours: bool,
-    foreground_changed: bool,
-) -> bool {
-    expanded && !typing && !owns_focus && !foreground_is_ours && foreground_changed
+/// Cuantiza una forma a la rejilla de píxeles del monitor: ancho par, alto y radio enteros,
+/// de vuelta a DIPs. Así la ventana y el contenido se centran en píxeles exactos por frame.
+fn quantize_shape(shape: Shape, scale: f32) -> Shape {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    Shape {
+        width: even_px(shape.width, scale) as f32 / scale,
+        height: round_px(shape.height, scale).max(1) as f32 / scale,
+        radius: round_px(shape.radius, scale).max(0) as f32 / scale,
+    }
+}
+
+/// Ajustes de Rendimiento de esta sesión: la superposición empieza siempre apagada aunque
+/// el archivo de la sesión anterior la dejara activa. No se escribe el archivo: el usuario
+/// puede volver a activarla en el panel y al reiniciar DUX vuelve a estar apagada.
+fn session_performance_settings(mut settings: PerformanceSettings) -> PerformanceSettings {
+    settings.overlay = false;
+    settings
 }
 
 /// Progreso 0..=1 de la animacion del titulo con ease-out cubico.
@@ -303,25 +314,6 @@ fn title_progress(elapsed_ms: u64) -> f32 {
 fn ease_out_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
-}
-
-/// Interpolacion lineal entre dos valores con progreso 0..=1.
-fn lerp_f32(from: f32, to: f32, t: f32) -> f32 {
-    from + (to - from) * t.clamp(0.0, 1.0)
-}
-
-/// Desplazamiento con el que se dibuja el contenido destino durante el morph: se ubica
-/// a su tamano final pero con el centro horizontal en el de la ventana actual y pegado
-/// a su borde superior. Asi el ancho se recorta o revela por ambos lados y el alto se
-/// revela de arriba hacia abajo al abrir y se recoge de abajo hacia arriba al cerrar,
-/// sin que el contenido parezca entrar o salir de un costado.
-fn morph_offset(current_width: f32, to_width: f32) -> (f32, f32) {
-    let dx = if current_width.is_finite() && to_width.is_finite() {
-        (current_width - to_width) / 2.0
-    } else {
-        0.0
-    };
-    (dx, 0.0)
 }
 
 /// Forma en reposo (isla cerrada) según la presencia.
@@ -399,14 +391,15 @@ struct Toast {
     until: Instant,
 }
 
-/// Transicion animada de forma y margen de la ventana entre modos de la isla.
+/// Transicion animada de forma entre modos de la isla. El margen no se interpola: se fija
+/// al destino al empezar, para que la región visible solo cambie de tamaño y no de anclaje.
 #[derive(Clone, Copy, Debug)]
 struct Morph {
     from: Shape,
     to: Shape,
-    from_margin: f32,
-    to_margin: f32,
     start: Instant,
+    /// El contenido visible durante el morph es la tarjeta expandida (abrir o cerrar).
+    content_expanded: bool,
 }
 
 struct SettingsWindow {
@@ -871,8 +864,9 @@ struct App {
     perf_section: PerfSection,
     title_anim: f32,
     title_anim_start: Option<Instant>,
-    /// Ventana en primer plano al abrir la isla; colapsar solo si cambia a otra ajena.
-    fg_at_expand: isize,
+    /// Origen del contenido respecto a la ventana en DIPs (desplazamiento del morph); se
+    /// descuenta al convertir clics y punteros a coordenadas del contenido.
+    content_origin: (f32, f32),
     blink_on: bool,
     blink_armed: bool,
     module_timer: Option<u32>,
@@ -951,7 +945,7 @@ impl App {
             perf_section: PerfSection::Overview,
             title_anim: 1.0,
             title_anim_start: None,
-            fg_at_expand: 0,
+            content_origin: (0.0, 0.0),
             blink_on: true,
             blink_armed: false,
             module_timer: None,
@@ -1004,9 +998,18 @@ impl App {
         )
     }
 
-    /// Anima forma, radio y margen hasta el destino; si ya coincide, corta el morph y repinta.
-    fn animate_to(&mut self, overlay: &mut Overlay, to: Shape, to_margin: f32) -> AnyResult<()> {
-        if self.shape == to && self.margin == to_margin {
+    /// Anima la forma hasta el destino; `content_expanded` indica que durante el morph se
+    /// dibuja la tarjeta expandida (abrir hacia una pestaña o cerrar desde ella). El margen
+    /// se fija al destino desde el primer fotograma; si la forma ya coincide, corta y repinta.
+    fn animate_to(
+        &mut self,
+        overlay: &mut Overlay,
+        to: Shape,
+        to_margin: f32,
+        content_expanded: bool,
+    ) -> AnyResult<()> {
+        self.margin = to_margin;
+        if self.shape == to {
             self.morph = None;
             overlay.clear_timer(TIMER_ANIM);
             return self.render(overlay);
@@ -1014,9 +1017,8 @@ impl App {
         self.morph = Some(Morph {
             from: self.shape,
             to,
-            from_margin: self.margin,
-            to_margin,
             start: Instant::now(),
+            content_expanded,
         });
         overlay.clear_timer(TIMER_ANIM);
         overlay.set_timer(TIMER_ANIM, MORPH_TICK_MS);
@@ -1033,10 +1035,8 @@ impl App {
         let t = (elapsed as f32 / MORPH_MS as f32).clamp(0.0, 1.0);
         let eased = ease_out_cubic(t);
         self.shape = Shape::lerp(morph.from, morph.to, eased);
-        self.margin = lerp_f32(morph.from_margin, morph.to_margin, eased);
         if t >= 1.0 {
             self.shape = morph.to;
-            self.margin = morph.to_margin;
             self.morph = None;
             overlay.clear_timer(TIMER_ANIM);
         } else {
@@ -1067,13 +1067,12 @@ impl App {
             Event::ContextMenu | Event::TrayMenu => self.open_menu(overlay)?,
             Event::TaskbarCreated => self.tray.readd(),
             Event::ForegroundChanged => {
-                // Si otra app toma el primer plano, se colapsa sin esperar al asentamiento.
-                self.auto_collapse_if_needed(overlay)?;
+                // Solo reevalua la presencia (ocultar o muesca); la isla abierta no se colapsa
+                // por cambiar el primer plano: se cierra con X, Escape o clic fuera.
                 overlay.set_timer(TIMER_FOREGROUND, FOREGROUND_SETTLE_MS);
             }
             Event::Timer(TIMER_FOREGROUND) => {
                 overlay.clear_timer(TIMER_FOREGROUND);
-                self.auto_collapse_if_needed(overlay)?;
                 let scale = overlay.scale();
                 // Solo la isla abierta bloquea el cambio de modo; si esta cerrada se
                 // reevalua aunque el sistema haya cedido el foco al overlay al cerrar
@@ -1284,7 +1283,7 @@ impl App {
                         return false;
                     }
                 };
-                let settings = PerformanceSettings::load(&path);
+                let settings = session_performance_settings(PerformanceSettings::load(&path));
                 let monitor = Monitor::new(Box::new(sensors), settings);
                 let mut panel = PerformancePanel::new(monitor, Some(path));
                 // Al arrancar no se captura FPS; si ya hubiera una captura viva, se refleja.
@@ -1388,27 +1387,6 @@ impl App {
         overlay.set_timer(TIMER_TITLE, TITLE_TICK_MS);
     }
 
-    /// Colapsa la isla si el primer plano paso a otra app y no se esta escribiendo.
-    fn auto_collapse_if_needed(&mut self, overlay: &mut Overlay) -> AnyResult<bool> {
-        let current = foreground::foreground_window();
-        if !should_auto_collapse(
-            self.expanded,
-            self.active_is_typing(),
-            overlay.owns_focus(),
-            foreground::foreground_is_ours(),
-            current != self.fg_at_expand,
-        ) {
-            return Ok(false);
-        }
-        self.expanded = false;
-        self.hover_tab = None;
-        self.drop.reset();
-        let shape = rest_shape(self.presence);
-        let margin = target_margin(self.presence);
-        self.animate_to(overlay, shape, margin)?;
-        Ok(true)
-    }
-
     /// Abre la isla en la pestana activa: desde la pill compacta o, si el ajuste lo
     /// permite, desde la muesca. Mientras esta abierta la presencia no cambia.
     fn expand(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
@@ -1427,9 +1405,8 @@ impl App {
         }
         self.expanded = true;
         self.hover_tab = None;
-        self.fg_at_expand = foreground::foreground_window();
         self.left_was_down = input::left_button_down();
-        self.animate_to(overlay, Shape::for_tab(self.active), margin)?;
+        self.animate_to(overlay, Shape::for_tab(self.active), margin, true)?;
         self.sync_island_focus(overlay);
         Ok(())
     }
@@ -1448,7 +1425,7 @@ impl App {
         overlay.set_timer(TIMER_FOREGROUND, FOREGROUND_SETTLE_MS);
         let shape = rest_shape(self.presence);
         let margin = target_margin(self.presence);
-        self.animate_to(overlay, shape, margin)
+        self.animate_to(overlay, shape, margin, true)
     }
 
     /// Fija la forma de la pestaña sin animar el tamaño: evita el temblequeo al cambiar de sección.
@@ -1476,7 +1453,14 @@ impl App {
         Ok(())
     }
 
+    /// Convierte coordenadas de la ventana a coordenadas del contenido (descuenta el
+    /// desplazamiento del morph; fuera del morph el origen es cero).
+    fn content_point(&self, x: f32, y: f32) -> (f32, f32) {
+        (x - self.content_origin.0, y - self.content_origin.1)
+    }
+
     fn click_island(&mut self, overlay: &mut Overlay, x: f32, y: f32) -> AnyResult<()> {
+        let (x, y) = self.content_point(x, y);
         self.pointer = Some((x, y));
         let hit = self.hits.hit_region(x, y);
         if !self.expanded {
@@ -1731,6 +1715,7 @@ impl App {
     }
 
     fn mouse_move_island(&mut self, overlay: &mut Overlay, x: f32, y: f32) -> AnyResult<()> {
+        let (x, y) = self.content_point(x, y);
         self.pointer = Some((x, y));
         if !self.expanded {
             return Ok(());
@@ -1791,6 +1776,7 @@ impl App {
         {
             return Ok(());
         }
+        let (x, y) = self.content_point(x, y);
         let (rel_x, rel_y) = (x - pill::CONTENT_X, y - pill::CONTENT_Y - PERF_CONTENT_Y);
         let changed = self
             .module_mut(TabId::Performance)
@@ -1880,7 +1866,7 @@ impl App {
             && down
             && let Some((x, y)) = input::cursor_position()
         {
-            inside = input::point_in_window(overlay.hwnd(), x, y);
+            inside = overlay.point_in_visible(x, y);
         }
         if should_collapse_on_click(self.expanded, self.left_was_down, down, inside) {
             self.collapse(overlay)?;
@@ -1939,6 +1925,26 @@ impl App {
         self.render(overlay)
     }
 
+    /// Forma del contenido que se dibuja en este fotograma, cuantizada a píxeles: durante
+    /// un morph de apertura o cierre es la tarjeta expandida (destino al abrir, origen al
+    /// cerrar); el resto del tiempo, la forma actual de la isla.
+    fn content_shape(&self, scale: f32) -> Shape {
+        let morph = self.morph.as_ref();
+        let content_expanded = self.expanded || morph.is_some_and(|m| m.content_expanded);
+        let shape = if content_expanded {
+            if self.expanded {
+                morph.map(|m| m.to).unwrap_or(self.shape)
+            } else {
+                Shape::for_tab(self.active)
+            }
+        } else if let Some(m) = morph {
+            m.to
+        } else {
+            self.shape
+        };
+        quantize_shape(shape, scale)
+    }
+
     fn render(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
         let items = task_items(&self.tasks);
         let has_tasks = !items.is_empty();
@@ -1974,14 +1980,20 @@ impl App {
         {
             self.ensure_storage();
         }
-        // La ventana está visible en muesca y pill compacta; solo se oculta en pantalla completa.
-        overlay.set_top_margin(self.margin);
+        // La isla se dibuja en un viewport fijo y lo que cambia por fotograma es solo su
+        // región visible (recorte y zona clicable): durante un morph la tarjeta expandida es
+        // el contenido fijo (destino al abrir, origen al cerrar) y la región crece o se
+        // recoge simétrica desde arriba; el contenido no se recoloca ni salta de sitio.
+        let scale = overlay.scale();
+        let window_shape = quantize_shape(self.shape, scale);
+        let content_shape = self.content_shape(scale);
         overlay
-            .set_size(self.shape.width, self.shape.height)
-            .map_err(|error| format!("tamaño de ventana: {error}"))?;
-        if !overlay.is_visible() {
-            overlay.set_visible(true);
-        }
+            .set_layout(
+                (window_shape.width, window_shape.height),
+                (content_shape.width, content_shape.height),
+                self.margin,
+            )
+            .map_err(|error| format!("ventana de la isla: {error}"))?;
 
         let config = self.config.current();
         let show_clock = config.island.show_clock;
@@ -2036,18 +2048,12 @@ impl App {
             ..home_view
         };
         let expanded = self.expanded;
+        // Durante el morph de apertura o cierre se sigue dibujando la tarjeta expandida.
+        let content_expanded = expanded || self.morph.as_ref().is_some_and(|m| m.content_expanded);
         let active = self.active;
         let theme = self.theme;
-        // Durante el morph se dibuja al tamaño destino y la ventana (interpolada) recorta:
-        // el contenido no se recoloca en cada fotograma.
-        let shape = self.morph.as_ref().map(|m| m.to).unwrap_or(self.shape);
-        // Con morph activo el contenido destino se centra en la ventana actual y se
-        // ancla arriba; el desplazamiento es 0 el resto del tiempo.
-        let morph_shift = self
-            .morph
-            .as_ref()
-            .map(|m| morph_offset(self.shape.width, m.to.width));
-        let content = pill_content(self.presence, expanded);
+        let shape = content_shape;
+        let content = pill_content(self.presence, content_expanded);
         let hover = if expanded { self.hover_tab } else { None };
         let title_text = tab_title(active);
         let title_anim = self.title_anim;
@@ -2056,30 +2062,34 @@ impl App {
         let storage_label = text_or("performance.section.storage", "Almacenamiento");
         let processes_label = text_or("performance.section.processes", "Procesos");
         let content_theme = theme.with_accent(active.accent(theme.is_light));
-        let module = if expanded && !matches!(active, TabId::Home | TabId::Running) {
+        let module = if content_expanded && !matches!(active, TabId::Home | TabId::Running) {
             tab_index(active).and_then(|index| self.tabs[index].as_mut())
         } else {
             None
         };
-        let taskmanager =
-            if expanded && active == TabId::Performance && perf_section == PerfSection::Processes {
-                self.taskmanager.as_mut()
-            } else {
-                None
-            };
-        let storage =
-            if expanded && active == TabId::Performance && perf_section == PerfSection::Storage {
-                self.storage.as_mut()
-            } else {
-                None
-            };
+        let taskmanager = if content_expanded
+            && active == TabId::Performance
+            && perf_section == PerfSection::Processes
+        {
+            self.taskmanager.as_mut()
+        } else {
+            None
+        };
+        let storage = if content_expanded
+            && active == TabId::Performance
+            && perf_section == PerfSection::Storage
+        {
+            self.storage.as_mut()
+        } else {
+            None
+        };
         let hits = dux_ui::paint(
             overlay.surface(),
             overlay.dwrite(),
             overlay.scale(),
             |painter| {
                 let draw_content = |painter: &mut dux_ui::Painter<'_>| -> dux_ui::Result<()> {
-                    if !expanded {
+                    if !content_expanded {
                         return pill::draw(painter, &theme, shape, content, &home_view);
                     }
                     let shell = ShellView {
@@ -2151,17 +2161,15 @@ impl App {
                     painter.pop_clip();
                     result
                 };
-                // Durante el morph el contenido destino se traslada para quedar centrado
-                // en la ventana actual y pegado a su borde superior: el recorte es
-                // simetrico en horizontal y de arriba hacia abajo en vertical.
-                match morph_shift {
-                    Some((dx, dy)) => painter.with_translate(dx, dy, draw_content),
-                    None => draw_content(painter),
-                }
+                draw_content(painter)
             },
         )
         .map_err(|error| format!("dibujo: {error}"))?;
         self.hits = hits;
+        self.content_origin = overlay.content_origin();
+        if !overlay.is_visible() {
+            overlay.set_visible(true);
+        }
         self.arm_module_timer(overlay);
         self.sync_hud(false)?;
         self.arm_hud_timer(overlay);
@@ -2257,6 +2265,7 @@ impl App {
             return Ok(());
         }
         let was_hidden = self.presence == Presence::Hidden;
+        let was_expanded = self.expanded;
         // Una isla abierta desde la pill se cierra al confirmarse muesca u ocultar;
         // la abierta desde la muesca no pasa por aqui (su presencia no cambia) y sigue
         // abierta hasta que el usuario la cierre; al colapsar se reevalua.
@@ -2286,7 +2295,11 @@ impl App {
             self.margin = margin;
             return self.render(overlay);
         }
-        self.animate_to(overlay, shape, margin)
+        // Si habia una tarjeta abierta (o se estaba cerrando), el morph sigue mostrandola
+        // mientras la region la recorta; entre formas de reposo se dibuja el destino.
+        let content_expanded =
+            was_expanded || self.morph.as_ref().is_some_and(|m| m.content_expanded);
+        self.animate_to(overlay, shape, margin, content_expanded)
     }
     /// Relee config.toml si cambió en disco y aplica los valores nuevos.
     fn check_config(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
@@ -2678,9 +2691,13 @@ impl App {
         if was_expanded {
             self.snap_to_tab(overlay, TabId::Performance)?;
         } else {
-            self.fg_at_expand = foreground::foreground_window();
             self.left_was_down = input::left_button_down();
-            self.animate_to(overlay, Shape::for_tab(TabId::Performance), TOP_MARGIN_DIP)?;
+            self.animate_to(
+                overlay,
+                Shape::for_tab(TabId::Performance),
+                TOP_MARGIN_DIP,
+                true,
+            )?;
         }
         self.sync_island_focus(overlay);
         Ok(())
@@ -3492,6 +3509,16 @@ fn run(smoke: bool, demo: bool, initial_tab: Option<TabId>) -> AnyResult<u8> {
 
     let _queue = startup::ui_thread().map_err(|e| format!("hilo de UI: {e}"))?;
     let mut overlay = Overlay::create().map_err(|e| format!("ventana overlay: {e}"))?;
+    // Ventana de la isla con un viewport fijo de la cota máxima: la superficie se reserva
+    // una sola vez y los morphs solo cambian la región visible, sin recrear superficies ni
+    // redimensionar la ventana (nada de fotogramas en blanco ni saltos de posición).
+    if let Err(error) =
+        overlay.set_viewport(pill::MAX_WIDTH_DIP, pill::MAX_HEIGHT_DIP + TOP_MARGIN_DIP)
+    {
+        logging::warn(&format!(
+            "no se pudo preparar el viewport de la isla: {error}"
+        ));
+    }
 
     // Las tareas corren en hilos propios; este hilo solo despierta a la UI cuando hay eventos.
     let (tasks, receiver) = TaskManager::new();
@@ -3543,10 +3570,6 @@ fn run(smoke: bool, demo: bool, initial_tab: Option<TabId>) -> AnyResult<u8> {
         app.active = tab;
         app.expanded = true;
         app.shape = Shape::for_tab(tab);
-    }
-    if PerformanceSettings::load(&paths.module_file("performance")).overlay {
-        // Si la superposicion estaba activa, se recrea al arrancar aunque la isla este cerrada.
-        app.ensure_module(&overlay, TabId::Performance);
     }
 
     let mut failed = false;
