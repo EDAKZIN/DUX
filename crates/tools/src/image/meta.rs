@@ -6,6 +6,9 @@ use std::io::{BufReader, Cursor};
 use std::path::Path;
 
 use auto_palette::{Algorithm, ImageData, Palette as AutoPalette};
+use dux_contracts::result::{
+    ColorView, KeyValueGroup, KeyValueRow, KeyValuesView, PaletteColor, PaletteView, ResultView,
+};
 use dux_contracts::tool::{
     FieldKind, Tool, ToolError, ToolField, ToolInput, ToolOutput, ToolRunContext,
 };
@@ -19,8 +22,8 @@ use img_parts::{Bytes, ImageEXIF, ImageICC};
 
 use super::{
     FILTER_IMAGES, ImgFormat, REENCODE_QUALITY, decode_image, descriptor, detect_format,
-    encode_image, load_image_file, output_format, read_input_bytes, required_integer,
-    required_path, resolve_output_suffixed, rgb_hex, write_output,
+    encode_image, file_item, files_view, load_image_file, output_format, read_input_bytes,
+    required_integer, required_path, resolve_output_suffixed, rgb_hex, write_output,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -74,17 +77,65 @@ impl Tool for PickColor {
         }
         let rgba = image.to_rgba8();
         let pixel = rgba.get_pixel(x as u32, y as u32).0;
+        let color = [pixel[0], pixel[1], pixel[2]];
+        let hex = rgb_hex(color);
+        let rgb = format!("rgb({}, {}, {})", pixel[0], pixel[1], pixel[2]);
         let text = format!(
-            "{}: {}\n{}: rgb({}, {}, {})",
+            "{}: {hex}\n{}: {rgb}",
             t("tools.image.pick_color.out.hex"),
-            rgb_hex([pixel[0], pixel[1], pixel[2]]),
             t("tools.image.pick_color.out.rgb"),
-            pixel[0],
-            pixel[1],
-            pixel[2],
         );
-        Ok(ToolOutput::text(&text))
+        let view = ResultView::Color(ColorView {
+            red: pixel[0],
+            green: pixel[1],
+            blue: pixel[2],
+            hex,
+            rgb,
+            hsl: Some(hsl_text(color)),
+            extra: vec![
+                KeyValueRow::new(
+                    t("tools.image.pick_color.out.position"),
+                    format!("({x}, {y})"),
+                )
+                .mono(),
+            ],
+        });
+        Ok(ToolOutput::text(&text).with_view(view))
     }
+}
+
+/// Convierte RGB (0..255) a HSL: tono en grados [0, 360), saturación y luminosidad en %.
+fn rgb_to_hsl(rgb: [u8; 3]) -> (f64, f64, f64) {
+    let red = f64::from(rgb[0]) / 255.0;
+    let green = f64::from(rgb[1]) / 255.0;
+    let blue = f64::from(rgb[2]) / 255.0;
+    let max = red.max(green).max(blue);
+    let min = red.min(green).min(blue);
+    let lightness = (max + min) / 2.0;
+    let delta = max - min;
+    if delta.abs() < f64::EPSILON {
+        return (0.0, 0.0, lightness * 100.0);
+    }
+    let saturation = delta / (1.0 - (2.0 * lightness - 1.0).abs());
+    let hue = if max == red {
+        60.0 * (((green - blue) / delta).rem_euclid(6.0))
+    } else if max == green {
+        60.0 * ((blue - red) / delta + 2.0)
+    } else {
+        60.0 * ((red - green) / delta + 4.0)
+    };
+    (hue.rem_euclid(360.0), saturation * 100.0, lightness * 100.0)
+}
+
+/// HSL en el mismo formato que el conversor de color: `hsl(h, s%, l%)`.
+fn hsl_text(rgb: [u8; 3]) -> String {
+    let (hue, saturation, lightness) = rgb_to_hsl(rgb);
+    format!(
+        "hsl({}, {}%, {}%)",
+        hue.round() as i64 % 360,
+        saturation.round() as i64,
+        lightness.round() as i64,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -131,7 +182,18 @@ impl Tool for Palette {
             .map(|(color, percent)| format!("{} {percent:.1}%", rgb_hex(*color)))
             .collect::<Vec<_>>()
             .join("\n");
-        Ok(ToolOutput::text(&text))
+        let view = ResultView::Palette(PaletteView {
+            title: None,
+            colors: palette
+                .iter()
+                .map(|(color, percent)| PaletteColor {
+                    hex: rgb_hex(*color),
+                    rgb: *color,
+                    percent: *percent as f32,
+                })
+                .collect(),
+        });
+        Ok(ToolOutput::text(&text).with_view(view))
     }
 }
 
@@ -231,28 +293,51 @@ impl Tool for ExifView {
             let mut reader = BufReader::new(file);
             exif::Reader::new().read_from_container(&mut reader).ok()
         };
-        let fields: Vec<String> = exif
-            .as_ref()
-            .map(|exif| {
-                exif.fields()
-                    .filter(|field| field.ifd_num == exif::In::PRIMARY)
-                    .map(|field| {
-                        let mut value = field.display_value().with_unit(exif).to_string();
-                        if value.chars().count() > 200 {
-                            value = value.chars().take(200).collect::<String>() + "…";
-                        }
-                        format!("{}: {value}", field.tag)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut fields: Vec<String> = Vec::new();
+        let mut exif_rows: Vec<KeyValueRow> = Vec::new();
+        if let Some(exif) = exif.as_ref() {
+            for field in exif
+                .fields()
+                .filter(|field| field.ifd_num == exif::In::PRIMARY)
+            {
+                let mut value = field.display_value().with_unit(exif).to_string();
+                if value.chars().count() > 200 {
+                    value = value.chars().take(200).collect::<String>() + "…";
+                }
+                exif_rows.push(KeyValueRow::new(field.tag.to_string(), value.clone()).mono());
+                fields.push(format!("{}: {value}", field.tag));
+            }
+        }
         if fields.is_empty() {
             lines.push(t("tools.image.exif_view.out.no_exif"));
         } else {
             lines.push(format!("{}:", t("tools.image.exif_view.out.exif")));
             lines.extend(fields);
         }
-        Ok(ToolOutput::text(&lines.join("\n")))
+        let mut groups = vec![KeyValueGroup {
+            title: String::new(),
+            rows: vec![
+                KeyValueRow::new(t("tools.image.exif_view.out.format"), format.name()).mono(),
+                KeyValueRow::new(
+                    t("tools.image.exif_view.out.dimensions"),
+                    format!("{width} x {height}"),
+                )
+                .mono(),
+            ],
+        }];
+        if exif_rows.is_empty() {
+            groups.push(KeyValueGroup {
+                title: t("tools.image.exif_view.out.exif"),
+                rows: vec![KeyValueRow::new(t("tools.image.exif_view.out.no_exif"), "")],
+            });
+        } else {
+            groups.push(KeyValueGroup {
+                title: t("tools.image.exif_view.out.exif"),
+                rows: exif_rows,
+            });
+        }
+        let view = ResultView::KeyValues(KeyValuesView { groups });
+        Ok(ToolOutput::text(&lines.join("\n")).with_view(view))
     }
 }
 
@@ -300,7 +385,8 @@ impl Tool for StripMetadata {
             "-sin-metadatos",
         )?;
         write_output(&output, &stripped)?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = files_view(vec![file_item(&output, target_format.name())]);
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 

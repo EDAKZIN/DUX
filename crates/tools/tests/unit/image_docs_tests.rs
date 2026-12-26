@@ -2,11 +2,23 @@ use super::*;
 use crate::image::test_util::{
     gradient_jpeg, gradient_png, load_rgba, path_text, rgba_png, run, save_jpeg, temp_dir,
 };
+use dux_contracts::result::{FileItemView, ResultView};
+use dux_core::format::human_bytes;
 use image::GenericImageView;
 use std::io::BufReader;
 
 fn tool_input(path: &Path) -> ToolInput {
     ToolInput::new().with("file", path_text(path))
+}
+
+fn view_items(output: &ToolOutput) -> Vec<FileItemView> {
+    match output.view.as_ref() {
+        Some(ResultView::Files(view)) => {
+            assert_eq!(view.folder, None);
+            view.items.clone()
+        }
+        other => panic!("se esperaba vista Files, hay {other:?}"),
+    }
 }
 
 const MINIMAL_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="#ff0000"/></svg>"##;
@@ -20,6 +32,17 @@ fn svg_a_png_con_tamano_fondo_y_errores() {
     let result = run(&SvgToPng, tool_input(&svg)).unwrap();
     let out = dir.path().join("logo.png");
     assert_eq!(result.files, vec![out.clone()]);
+    let items = view_items(&result);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "logo.png");
+    assert!(items[0].detail.contains("PNG"));
+    assert!(
+        items[0]
+            .detail
+            .contains(&human_bytes(fs::metadata(&out).unwrap().len()))
+    );
+    assert!(items[0].detail.ends_with("20×10"));
+    assert_eq!(items[0].glyph, None);
     let image = load_rgba(&out);
     assert_eq!((image.width(), image.height()), (20, 10));
     assert_eq!(image.get_pixel(10, 5).0, [255, 0, 0, 255]);
@@ -92,6 +115,16 @@ fn png_a_ico_con_tamanos_personalizados() {
     let result = run(&PngToIco, tool_input(&png)).unwrap();
     let out = dir.path().join("logo.ico");
     assert_eq!(result.files, vec![out.clone()]);
+    let items = view_items(&result);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "logo.ico");
+    assert!(items[0].detail.contains("ICO"));
+    assert!(
+        items[0]
+            .detail
+            .contains(&human_bytes(fs::metadata(&out).unwrap().len()))
+    );
+    assert_eq!(items[0].glyph, None);
     let icon = ico::IconDir::read(BufReader::new(fs::File::open(&out).unwrap())).unwrap();
     let sizes: Vec<u32> = icon.entries().iter().map(|entry| entry.width()).collect();
     assert_eq!(sizes, vec![16, 32, 48, 64, 128, 256]);
@@ -146,6 +179,21 @@ fn imagenes_a_pdf_y_extraer_de_vuelta() {
     )
     .unwrap();
     assert_eq!(result.files, vec![pdf.clone()]);
+    let items = view_items(&result);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "album.pdf");
+    assert!(items[0].detail.contains("PDF"));
+    assert!(
+        items[0]
+            .detail
+            .contains(&human_bytes(fs::metadata(&pdf).unwrap().len()))
+    );
+    assert!(
+        items[0]
+            .detail
+            .contains(&format!("{}: 2", t("tools.image.to_pdf.out.pages")))
+    );
+    assert_eq!(items[0].glyph, None);
     assert!(
         result
             .text
@@ -210,6 +258,17 @@ fn imagenes_a_pdf_y_extraer_de_vuelta() {
         image::open(&output.files[1]).unwrap().dimensions(),
         (20, 10)
     );
+    let items = view_items(&output);
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["image_001.png", "image_002.jpg"]
+    );
+    assert!(items[0].detail.contains("PNG"));
+    assert!(items[1].detail.contains("JPG"));
+    assert!(items.iter().all(|item| item.glyph.is_none()));
     let text = output.text.unwrap();
     assert!(text.contains(&format!(
         "{}: 2",
@@ -241,6 +300,10 @@ fn imagenes_a_pdf_por_carpeta_y_errores() {
     let result = run(&ToPdf, ToolInput::new().with("folder", path_text(&folder))).unwrap();
     let expected = folder.join("a-imagenes.pdf");
     assert_eq!(result.files, vec![expected.clone()]);
+    let items = view_items(&result);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "a-imagenes.pdf");
+    assert!(items[0].detail.contains("PDF"));
     assert_eq!(Document::load(&expected).unwrap().get_pages().len(), 2);
 
     // Una sola imagen: nombre por defecto <nombre>.pdf.
@@ -329,6 +392,10 @@ fn pdf_extract_omite_formatos_no_admitidos_y_valida_entrada() {
     .unwrap();
     assert_eq!(result.files.len(), 1);
     assert_eq!(result.files[0].file_name().unwrap(), "image_001.png");
+    let items = view_items(&result);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "image_001.png");
+    assert!(items[0].detail.contains("PNG"));
     assert_eq!(image::open(&result.files[0]).unwrap().dimensions(), (4, 4));
     let text = result.text.unwrap();
     assert!(text.contains(&format!(
@@ -361,6 +428,7 @@ fn pdf_extract_omite_formatos_no_admitidos_y_valida_entrada() {
     )
     .unwrap();
     assert!(result.files.is_empty());
+    assert!(view_items(&result).is_empty());
     assert!(result.text.unwrap().contains(&format!(
         "{}: 0",
         t("tools.image.pdf_extract.out.extracted")

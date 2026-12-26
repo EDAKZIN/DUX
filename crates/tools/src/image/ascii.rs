@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use dux_contracts::result::{CodeView, ResultView};
 use dux_contracts::tool::{
     Choice, FieldKind, Tool, ToolError, ToolField, ToolInput, ToolOutput, ToolRunContext,
 };
@@ -94,7 +95,11 @@ impl Tool for ToAscii {
         let invert = input.bool("invert");
         let color = input.bool("color");
         let art = to_ascii(&image.to_rgba8(), columns, charset, invert, color);
-        Ok(ToolOutput::text(&art))
+        let view = ResultView::Code(CodeView {
+            title: None,
+            source: art.clone(),
+        });
+        Ok(ToolOutput::text(&art).with_view(view))
     }
 }
 

@@ -1,5 +1,6 @@
 use super::*;
 use crate::image::test_util::{gradient_png, path_text, run, save_png, temp_dir};
+use dux_contracts::result::{FileItemView, ResultView};
 use std::io::BufReader;
 
 fn names(files: &[std::path::PathBuf]) -> Vec<String> {
@@ -7,6 +8,16 @@ fn names(files: &[std::path::PathBuf]) -> Vec<String> {
         .iter()
         .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
         .collect()
+}
+
+fn view_items(output: &ToolOutput) -> Vec<FileItemView> {
+    match output.view.as_ref() {
+        Some(ResultView::Files(view)) => {
+            assert_eq!(view.folder, None);
+            view.items.clone()
+        }
+        other => panic!("se esperaba vista Files, hay {other:?}"),
+    }
 }
 
 #[test]
@@ -23,8 +34,12 @@ fn favicon_genera_ico_y_png() {
     )
     .unwrap();
     assert_eq!(result.folder, Some(out.clone()));
+    let items = view_items(&result);
     assert_eq!(
-        names(&result.files),
+        items
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>(),
         vec![
             "favicon.ico",
             "favicon-16x16.png",
@@ -32,6 +47,15 @@ fn favicon_genera_ico_y_png() {
             "favicon-48x48.png"
         ]
     );
+    assert!(items[0].detail.contains("ICO"));
+    assert!(items[1..].iter().all(|item| item.detail.contains("PNG")));
+    assert!(items.iter().all(|item| item.glyph.is_none()));
+    for (item, path) in items.iter().zip(result.files.iter()) {
+        assert!(
+            item.detail
+                .contains(&human_bytes(fs::metadata(path).unwrap().len()))
+        );
+    }
     for (path, size) in result.files[1..].iter().zip([16u32, 32, 48]) {
         let image = image::open(path).unwrap();
         assert_eq!((image.width(), image.height()), (size, size));
@@ -96,6 +120,17 @@ fn iconos_de_aplicacion_generan_png_y_app_ico() {
     let mut expected = expected_png.to_vec();
     expected.push("app.ico");
     assert_eq!(names(&result.files), expected);
+    let items = view_items(&result);
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert!(items[..7].iter().all(|item| item.detail.contains("PNG")));
+    assert!(items[7].detail.contains("ICO"));
+    assert!(items.iter().all(|item| item.glyph.is_none()));
     for (path, size) in result.files[..7].iter().zip(APP_ICON_SIZES) {
         let image = image::open(path).unwrap();
         assert_eq!((image.width(), image.height()), (size, size));

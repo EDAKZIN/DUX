@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use dux_contracts::result::{ResultView, StatItem, StatsView};
 use dux_contracts::tool::{
     FieldKind, Tool, ToolError, ToolField, ToolInput, ToolOutput, ToolRunContext,
 };
@@ -13,9 +14,10 @@ use image::DynamicImage;
 
 use super::{
     BATCH_FORMAT_CHOICES, FILTER_IMAGES, FORMAT_CHOICES, ImgFormat, REENCODE_QUALITY,
-    RESIZE_FILTERS, decode_image, descriptor, detect_format, encode_image, load_image_file,
-    optional_integer, optional_number, output_format, read_input_bytes, required_integer,
-    required_path, resize_filter, resolve_output, same_existing_file, write_output,
+    RESIZE_FILTERS, decode_image, descriptor, detect_format, encode_image, file_item,
+    file_item_note, files_view, load_image_file, optional_integer, optional_number, output_format,
+    read_input_bytes, required_integer, required_path, resize_filter, resolve_output,
+    same_existing_file, write_output,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -98,7 +100,12 @@ impl Tool for Convert {
             "-convertido",
         )?;
         write_output(&output, &bytes)?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = files_view(vec![file_item_note(
+            &output,
+            format.name(),
+            &format!("{}×{}", image.width(), image.height()),
+        )]);
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -201,7 +208,17 @@ impl Tool for Compress {
             human_bytes(after),
             t("tools.image.compress.out.saved"),
         );
-        Ok(ToolOutput::mixed(Some(text), vec![output], None))
+        let view = ResultView::Stats(StatsView {
+            items: vec![
+                StatItem::new(t("tools.image.compress.out.saved"), format!("{percent:.1}"))
+                    .unit("%")
+                    .detail(saved_text)
+                    .hero(),
+                StatItem::new(t("tools.image.compress.out.before"), human_bytes(before)),
+                StatItem::new(t("tools.image.compress.out.after"), human_bytes(after)),
+            ],
+        });
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }
 
@@ -308,7 +325,12 @@ impl Tool for Resize {
             "-redimensionado",
         )?;
         write_output(&output, &bytes)?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = files_view(vec![file_item_note(
+            &output,
+            target_format.name(),
+            &format!("{new_width}×{new_height}"),
+        )]);
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -389,7 +411,12 @@ impl Tool for Crop {
             "-recortado",
         )?;
         write_output(&output, &bytes)?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = files_view(vec![file_item_note(
+            &output,
+            target_format.name(),
+            &format!("{width}×{height}"),
+        )]);
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -498,7 +525,13 @@ impl Tool for BatchConvert {
         } else {
             Some(PathBuf::from(explicit_folder))
         };
-        Ok(ToolOutput::mixed(Some(text), created, folder))
+        let view = files_view(
+            created
+                .iter()
+                .map(|path| file_item(path, format.name()))
+                .collect(),
+        );
+        Ok(ToolOutput::mixed(Some(text), created, folder).with_view(view))
     }
 }
 

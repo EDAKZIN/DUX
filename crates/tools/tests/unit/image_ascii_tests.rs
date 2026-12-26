@@ -1,5 +1,6 @@
 use super::*;
 use crate::image::test_util::{path_text, rgba_png, run, solid_png, temp_dir};
+use dux_contracts::result::ResultView;
 
 #[test]
 fn ascii_blanco_y_negro_respeta_proporcion_e_inversion() {
@@ -16,7 +17,7 @@ fn ascii_blanco_y_negro_respeta_proporcion_e_inversion() {
         }
     }
     rgba_png(&png, 40, 40, &pixels);
-    let out = run(
+    let result = run(
         &ToAscii,
         ToolInput::new()
             .with("file", path_text(&png))
@@ -24,9 +25,15 @@ fn ascii_blanco_y_negro_respeta_proporcion_e_inversion() {
             .with("invert", "false")
             .with("color", "false"),
     )
-    .unwrap()
-    .text
     .unwrap();
+    match result.view.as_ref().expect("vista ASCII") {
+        ResultView::Code(code) => {
+            assert!(code.title.is_none());
+            assert_eq!(code.source, result.text.as_deref().unwrap());
+        }
+        other => panic!("se esperaba vista Code, hay {other:?}"),
+    }
+    let out = result.text.unwrap();
     let lines: Vec<&str> = out.lines().collect();
     // 40 columnas y proporción 2:1 sobre una imagen cuadrada -> 20 filas.
     assert_eq!(lines.len(), 20);
@@ -75,16 +82,22 @@ fn ascii_con_color_ansi_y_errores() {
     let dir = temp_dir("ascii-color");
     let red = dir.path().join("rojo.png");
     solid_png(&red, 20, 20, [255, 0, 0, 255]);
-    let out = run(
+    let result = run(
         &ToAscii,
         ToolInput::new()
             .with("file", path_text(&red))
             .with("width", "20")
             .with("color", "true"),
     )
-    .unwrap()
-    .text
     .unwrap();
+    match result.view.as_ref().expect("vista ASCII") {
+        ResultView::Code(code) => {
+            assert_eq!(code.source, result.text.as_deref().unwrap());
+            assert!(code.source.contains("\x1b[38;2;255;0;0m"));
+        }
+        other => panic!("se esperaba vista Code, hay {other:?}"),
+    }
+    let out = result.text.unwrap();
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 10);
     for line in &lines {

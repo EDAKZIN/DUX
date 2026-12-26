@@ -13,9 +13,9 @@ use lopdf::{Dictionary, Document, Object, Stream, dictionary};
 
 use super::{
     FILTER_ICO, FILTER_IMAGES, FILTER_PDF, FILTER_PNG, FILTER_SVG, ImgFormat, center_square,
-    decode_image, descriptor, detect_format, encode_image, flatten_rgb8, load_image_file,
-    parse_hex_color, read_input_bytes, required_path, resolve_output, resolve_output_folder,
-    same_existing_file, write_output,
+    decode_image, descriptor, detect_format, encode_image, file_item, file_item_note, file_kind,
+    files_view, flatten_rgb8, load_image_file, parse_hex_color, read_input_bytes, required_path,
+    resolve_output, resolve_output_folder, same_existing_file, write_output,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -155,7 +155,12 @@ impl Tool for SvgToPng {
             .map_err(|error| ToolError::failed(format!("no se pudo codificar el PNG: {error}")))?;
         let output = resolve_output(&source, input.text("output"), "png", "-convertido")?;
         write_output(&output, &png)?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = files_view(vec![file_item_note(
+            &output,
+            "PNG",
+            &format!("{target_width}×{target_height}"),
+        )]);
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -255,7 +260,8 @@ impl Tool for PngToIco {
         let ico_bytes = build_ico(&square, &sizes)?;
         let output = resolve_output(&source, input.text("output"), "ico", "-icono")?;
         write_output(&output, &ico_bytes)?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = files_view(vec![file_item(&output, "ICO")]);
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -453,7 +459,12 @@ impl Tool for ToPdf {
             t("tools.image.to_pdf.out.output"),
             output.display()
         );
-        Ok(ToolOutput::mixed(Some(text), vec![output], None))
+        let view = files_view(vec![file_item_note(
+            &output,
+            "PDF",
+            &format!("{}: {}", t("tools.image.to_pdf.out.pages"), page_ids.len()),
+        )]);
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }
 
@@ -548,7 +559,13 @@ impl Tool for PdfExtract {
             t("tools.image.pdf_extract.out.folder"),
             folder.display()
         );
-        Ok(ToolOutput::mixed(Some(text), extracted, Some(folder)))
+        let view = files_view(
+            extracted
+                .iter()
+                .map(|path| file_item(path, &file_kind(path)))
+                .collect(),
+        );
+        Ok(ToolOutput::mixed(Some(text), extracted, Some(folder)).with_view(view))
     }
 }
 

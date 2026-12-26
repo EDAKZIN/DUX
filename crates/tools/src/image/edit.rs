@@ -11,9 +11,9 @@ use dux_core::i18n::t;
 use image::{DynamicImage, Rgba, RgbaImage};
 
 use super::{
-    FILTER_IMAGES, FILTER_PNG, ImgFormat, REENCODE_QUALITY, encode_image, load_image_file,
-    optional_number, output_format, parse_hex_color, required_path, resolve_output_suffixed,
-    rgb_hex, write_output,
+    FILTER_IMAGES, FILTER_PNG, ImgFormat, REENCODE_QUALITY, encode_image, file_item_note,
+    files_view, load_image_file, optional_number, output_format, parse_hex_color, required_path,
+    resolve_output_suffixed, rgb_hex, write_output,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -94,7 +94,12 @@ impl Tool for Rotate {
             "-rotado",
         )?;
         write_output(&output, &bytes)?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = files_view(vec![file_item_note(
+            &output,
+            target_format.name(),
+            &format!("{}×{}", rotated.width(), rotated.height()),
+        )]);
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -167,7 +172,12 @@ impl Tool for Flip {
             "-volteado",
         )?;
         write_output(&output, &bytes)?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = files_view(vec![file_item_note(
+            &output,
+            target_format.name(),
+            &format!("{}×{}", flipped.width(), flipped.height()),
+        )]);
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -405,7 +415,12 @@ impl Tool for Watermark {
             "-marca",
         )?;
         write_output(&output, &bytes)?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = files_view(vec![file_item_note(
+            &output,
+            target_format.name(),
+            &format!("{}×{}", image.width(), image.height()),
+        )]);
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -514,7 +529,12 @@ impl Tool for RemoveBackground {
             t("tools.image.remove_background.out.background"),
             rgb_hex(background)
         );
-        Ok(ToolOutput::mixed(Some(text), vec![output], None))
+        let view = files_view(vec![file_item_note(
+            &output,
+            ImgFormat::Png.name(),
+            &format!("{}×{}", image.width(), image.height()),
+        )]);
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }
 

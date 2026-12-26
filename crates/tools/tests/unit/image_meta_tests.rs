@@ -3,11 +3,23 @@ use crate::image::ImgFormat;
 use crate::image::test_util::{
     gradient_jpeg, gradient_png, gradient_rgb, path_text, rgba_png, run, save_webp, temp_dir,
 };
+use dux_contracts::result::{FileItemView, ResultView};
+use dux_core::format::human_bytes;
 use image::{DynamicImage, GenericImageView};
 use img_parts::png::PngChunk;
 
 fn tool_input(path: &Path) -> ToolInput {
     ToolInput::new().with("file", path_text(path))
+}
+
+fn view_items(output: &ToolOutput) -> Vec<FileItemView> {
+    match output.view.as_ref() {
+        Some(ResultView::Files(view)) => {
+            assert_eq!(view.folder, None);
+            view.items.clone()
+        }
+        other => panic!("se esperaba vista Files, hay {other:?}"),
+    }
 }
 
 fn tiff_with_make(make: &str) -> Vec<u8> {
@@ -45,10 +57,21 @@ fn selector_de_color_por_pixel() {
         [255, 255, 255, 255],
     ];
     rgba_png(&png, 2, 2, &pixels);
-    let out = run(&PickColor, tool_input(&png).with("x", "1").with("y", "0"))
-        .unwrap()
-        .text
-        .unwrap();
+    let result = run(&PickColor, tool_input(&png).with("x", "1").with("y", "0")).unwrap();
+    match result.view.as_ref().expect("vista de color") {
+        ResultView::Color(color) => {
+            assert_eq!((color.red, color.green, color.blue), (0, 128, 255));
+            assert_eq!(color.hex, "#0080FF");
+            assert_eq!(color.rgb, "rgb(0, 128, 255)");
+            assert_eq!(color.hsl.as_deref(), Some("hsl(210, 100%, 50%)"));
+            assert_eq!(color.extra.len(), 1);
+            assert_eq!(color.extra[0].key, t("tools.image.pick_color.out.position"));
+            assert_eq!(color.extra[0].value, "(1, 0)");
+            assert!(color.extra[0].mono);
+        }
+        other => panic!("se esperaba vista Color, hay {other:?}"),
+    }
+    let out = result.text.unwrap();
     assert_eq!(
         out,
         format!(
@@ -57,10 +80,15 @@ fn selector_de_color_por_pixel() {
             t("tools.image.pick_color.out.rgb")
         )
     );
-    let out = run(&PickColor, tool_input(&png).with("x", "1").with("y", "1"))
-        .unwrap()
-        .text
-        .unwrap();
+    let result = run(&PickColor, tool_input(&png).with("x", "1").with("y", "1")).unwrap();
+    match result.view.as_ref().expect("vista de color") {
+        ResultView::Color(color) => {
+            assert_eq!(color.hex, "#FFFFFF");
+            assert_eq!(color.extra[0].value, "(1, 1)");
+        }
+        other => panic!("se esperaba vista Color, hay {other:?}"),
+    }
+    let out = result.text.unwrap();
     assert!(out.contains("#FFFFFF"));
     assert!(out.contains("rgb(255, 255, 255)"));
 
@@ -95,10 +123,21 @@ fn paleta_ordena_por_frecuencia() {
     rgba_png(&png, 4, 1, &pixels);
     // Con 3 colores, K-means separa el azul y los rojos; los dos tonos rojos
     // se fusionan por HEX y suman el 75 %.
-    let out = run(&Palette, tool_input(&png).with("colors", "3"))
-        .unwrap()
-        .text
-        .unwrap();
+    let result = run(&Palette, tool_input(&png).with("colors", "3")).unwrap();
+    match result.view.as_ref().expect("vista de paleta") {
+        ResultView::Palette(palette) => {
+            assert!(palette.title.is_none());
+            assert_eq!(palette.colors.len(), 2);
+            assert_eq!(palette.colors[0].hex, "#FF0000");
+            assert_eq!(palette.colors[0].rgb, [255, 0, 0]);
+            assert!((palette.colors[0].percent - 75.0).abs() < 0.01);
+            assert_eq!(palette.colors[1].hex, "#0000FF");
+            assert_eq!(palette.colors[1].rgb, [0, 0, 255]);
+            assert!((palette.colors[1].percent - 25.0).abs() < 0.01);
+        }
+        other => panic!("se esperaba vista Palette, hay {other:?}"),
+    }
+    let out = result.text.unwrap();
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 2);
     assert!(lines[0].starts_with("#FF0000 "), "línea: {}", lines[0]);
@@ -126,10 +165,16 @@ fn paleta_ordena_por_frecuencia() {
     // Un degradado con 8 colores no supera el máximo pedido y suma ~100 %.
     let grad = dir.path().join("grad.png");
     gradient_png(&grad, 64, 32);
-    let out = run(&Palette, tool_input(&grad).with("colors", "8"))
-        .unwrap()
-        .text
-        .unwrap();
+    let result = run(&Palette, tool_input(&grad).with("colors", "8")).unwrap();
+    match result.view.as_ref().expect("vista de paleta") {
+        ResultView::Palette(palette) => {
+            assert!(!palette.colors.is_empty() && palette.colors.len() <= 8);
+            let sum: f32 = palette.colors.iter().map(|color| color.percent).sum();
+            assert!((sum - 100.0).abs() < 0.5, "suma: {sum}");
+        }
+        other => panic!("se esperaba vista Palette, hay {other:?}"),
+    }
+    let out = result.text.unwrap();
     let lines: Vec<&str> = out.lines().collect();
     assert!(!lines.is_empty() && lines.len() <= 8);
     let sum: f64 = lines
@@ -168,7 +213,32 @@ fn visor_exif_lee_etiquetas_y_dimensiones() {
     let dir = temp_dir("exif");
     let jpg = dir.path().join("camara.jpg");
     jpeg_with_exif(&jpg, "DUX Camara");
-    let out = run(&ExifView, tool_input(&jpg)).unwrap().text.unwrap();
+    let result = run(&ExifView, tool_input(&jpg)).unwrap();
+    match result.view.as_ref().expect("vista EXIF") {
+        ResultView::KeyValues(view) => {
+            assert_eq!(view.groups.len(), 2);
+            let general = &view.groups[0];
+            assert!(general.rows.iter().any(|row| {
+                row.key == t("tools.image.exif_view.out.format") && row.value == "JPEG" && row.mono
+            }));
+            assert!(general.rows.iter().any(|row| {
+                row.key == t("tools.image.exif_view.out.dimensions")
+                    && row.value == "24 x 16"
+                    && row.mono
+            }));
+            let exif_group = &view.groups[1];
+            assert_eq!(exif_group.title, t("tools.image.exif_view.out.exif"));
+            assert!(
+                exif_group
+                    .rows
+                    .iter()
+                    .any(|row| row.key == "Make" && row.value.contains("DUX Camara"))
+            );
+            assert!(exif_group.rows.iter().all(|row| row.mono));
+        }
+        other => panic!("se esperaba vista KeyValues, hay {other:?}"),
+    }
+    let out = result.text.unwrap();
     assert!(out.contains(&format!("{}: JPEG", t("tools.image.exif_view.out.format"))));
     assert!(out.contains(&format!(
         "{}: 24 x 16",
@@ -180,7 +250,23 @@ fn visor_exif_lee_etiquetas_y_dimensiones() {
 
     let sin_exif = dir.path().join("normal.png");
     gradient_png(&sin_exif, 10, 6);
-    let out = run(&ExifView, tool_input(&sin_exif)).unwrap().text.unwrap();
+    let result = run(&ExifView, tool_input(&sin_exif)).unwrap();
+    match result.view.as_ref().expect("vista EXIF") {
+        ResultView::KeyValues(view) => {
+            assert_eq!(view.groups.len(), 2);
+            let exif_group = &view.groups[1];
+            assert_eq!(exif_group.title, t("tools.image.exif_view.out.exif"));
+            assert_eq!(exif_group.rows.len(), 1);
+            assert_eq!(
+                exif_group.rows[0].key,
+                t("tools.image.exif_view.out.no_exif")
+            );
+            assert_eq!(view.groups[0].rows[0].value, "PNG");
+            assert_eq!(view.groups[0].rows[1].value, "10 x 6");
+        }
+        other => panic!("se esperaba vista KeyValues, hay {other:?}"),
+    }
+    let out = result.text.unwrap();
     assert!(out.contains("PNG"));
     assert!(out.contains("10 x 6"));
     assert!(out.contains(&t("tools.image.exif_view.out.no_exif")));
@@ -230,6 +316,16 @@ fn eliminar_metadatos_jpeg_sin_recomprimir() {
     .unwrap();
     let out = dir.path().join("limpio.jpg");
     assert_eq!(result.files, vec![out.clone()]);
+    let items = view_items(&result);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "limpio.jpg");
+    assert!(items[0].detail.contains("JPEG"));
+    assert!(
+        items[0]
+            .detail
+            .contains(&human_bytes(fs::metadata(&out).unwrap().len()))
+    );
+    assert_eq!(items[0].glyph, None);
     let clean = fs::read(&out).unwrap();
     assert!(
         exif::Reader::new()
@@ -255,6 +351,10 @@ fn eliminar_metadatos_jpeg_sin_recomprimir() {
         default.files,
         vec![dir.path().join("con_exif-sin-metadatos.jpg")]
     );
+    let items = view_items(&default);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "con_exif-sin-metadatos.jpg");
+    assert!(items[0].detail.contains("JPEG"));
 }
 
 #[test]

@@ -3,11 +3,22 @@ use crate::SimpleContext;
 use crate::image::test_util::{
     gradient_jpeg, gradient_png, load_rgba, path_text, rgba_png, run, temp_dir,
 };
+use dux_contracts::result::{FileItemView, ResultView};
 use dux_contracts::tool::Tool;
 use image::GenericImageView;
 
 fn tool_input(path: &Path) -> ToolInput {
     ToolInput::new().with("file", path_text(path))
+}
+
+fn view_items(output: &ToolOutput) -> Vec<FileItemView> {
+    match output.view.as_ref() {
+        Some(ResultView::Files(view)) => {
+            assert_eq!(view.folder, None);
+            view.items.clone()
+        }
+        other => panic!("se esperaba vista Files, hay {other:?}"),
+    }
 }
 
 #[test]
@@ -23,6 +34,17 @@ fn convertir_a_jpg_webp_gif_y_png() {
     .unwrap();
     let jpg = dir.path().join("foto.jpg");
     assert_eq!(result.files, vec![jpg.clone()]);
+    let items = view_items(&result);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "foto.jpg");
+    assert_eq!(items[0].glyph, None);
+    assert!(
+        items[0]
+            .detail
+            .contains(&human_bytes(fs::metadata(&jpg).unwrap().len()))
+    );
+    assert!(items[0].detail.contains("JPEG"));
+    assert!(items[0].detail.contains("40×30"));
     let decoded = image::open(&jpg).unwrap();
     assert_eq!(decoded.dimensions(), (40, 30));
 
@@ -111,6 +133,23 @@ fn comprimir_jpg_png_y_errores() {
     assert_eq!(result.files, vec![compressed.clone()]);
     let after = fs::metadata(&compressed).unwrap().len();
     assert!(after < before, "jpg comprimido: {after} < {before}");
+    let expected_percent = (before as i64 - after as i64) as f64 * 100.0 / before as f64;
+    match result.view.as_ref().expect("vista de compresión") {
+        ResultView::Stats(stats) => {
+            assert_eq!(stats.items.len(), 3);
+            assert!(stats.items[0].hero);
+            assert_eq!(stats.items[0].label, t("tools.image.compress.out.saved"));
+            assert_eq!(stats.items[0].value, format!("{expected_percent:.1}"));
+            assert_eq!(stats.items[0].unit.as_deref(), Some("%"));
+            assert_eq!(stats.items[1].label, t("tools.image.compress.out.before"));
+            assert_eq!(stats.items[1].value, human_bytes(before));
+            assert!(!stats.items[1].hero);
+            assert_eq!(stats.items[2].label, t("tools.image.compress.out.after"));
+            assert_eq!(stats.items[2].value, human_bytes(after));
+            assert!(!stats.items[2].hero);
+        }
+        other => panic!("se esperaba vista Stats, hay {other:?}"),
+    }
     let text = result.text.unwrap();
     assert!(text.contains(&t("tools.image.compress.out.before")));
     assert!(text.contains(&t("tools.image.compress.out.after")));
@@ -177,6 +216,17 @@ fn redimensionar_con_y_sin_proporcion() {
     let only_width = run(&Resize, tool_input(&png).with("width", "40")).unwrap();
     let out = dir.path().join("foto-redimensionado.png");
     assert_eq!(only_width.files, vec![out.clone()]);
+    let items = view_items(&only_width);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "foto-redimensionado.png");
+    assert!(
+        items[0]
+            .detail
+            .contains(&human_bytes(fs::metadata(&out).unwrap().len()))
+    );
+    assert!(items[0].detail.contains("PNG"));
+    assert!(items[0].detail.ends_with("40×20"));
+    assert_eq!(items[0].glyph, None);
     assert_eq!(image::open(&out).unwrap().dimensions(), (40, 20));
 
     let only_height = run(
@@ -280,6 +330,11 @@ fn recortar_y_validar_limites() {
     .unwrap();
     let out = dir.path().join("foto-recortado.png");
     assert_eq!(result.files, vec![out.clone()]);
+    let items = view_items(&result);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "foto-recortado.png");
+    assert!(items[0].detail.contains("PNG"));
+    assert!(items[0].detail.ends_with("2×2"));
     let cropped = load_rgba(&out);
     assert_eq!((cropped.width(), cropped.height()), (2, 2));
     assert_eq!(cropped.get_pixel(0, 0).0, [10, 10, 0, 255]);
@@ -349,6 +404,22 @@ fn lote_por_carpeta_y_por_lista() {
         vec![converted.join("a.jpg"), converted.join("b.jpg")]
     );
     assert_eq!(result.folder, Some(converted.clone()));
+    let items = view_items(&result);
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a.jpg", "b.jpg"]
+    );
+    assert!(items.iter().all(|item| item.detail.contains("JPEG")));
+    assert!(items.iter().all(|item| item.glyph.is_none()));
+    for (item, path) in items.iter().zip(result.files.iter()) {
+        assert!(
+            item.detail
+                .contains(&human_bytes(fs::metadata(path).unwrap().len()))
+        );
+    }
     assert_eq!(
         image::open(converted.join("a.jpg")).unwrap().dimensions(),
         (16, 12)
@@ -397,6 +468,10 @@ fn lote_progreso_errores_y_cancelacion() {
     let ctx = SimpleContext::new(dir.path());
     let output = BatchConvert.run(&input, &ctx).unwrap();
     assert_eq!(output.files, vec![out.join("buena.jpg")]);
+    let items = view_items(&output);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "buena.jpg");
+    assert!(items[0].detail.contains("JPEG"));
     assert!(!out.join("mala.jpg").exists());
     let text = output.text.unwrap();
     assert!(text.contains(&format!(

@@ -12,8 +12,8 @@ use image::{DynamicImage, RgbaImage};
 
 use super::docs::build_ico;
 use super::{
-    FILTER_IMAGES, ImgFormat, center_square, descriptor, encode_image, load_image_file,
-    required_path, resolve_output_folder, write_output,
+    FILTER_IMAGES, ImgFormat, center_square, descriptor, encode_image, file_item, file_kind,
+    files_view, load_image_file, required_path, resolve_output_folder, write_output,
 };
 
 const FAVICON_SIZES: [u32; 3] = [16, 32, 48];
@@ -96,11 +96,13 @@ impl Tool for Favicon {
             write_output(&path, &square_png(&square, size)?)?;
             files.push(path);
         }
-        Ok(ToolOutput::mixed(
-            Some(listing(&files)),
-            files,
-            Some(folder),
-        ))
+        let view = files_view(
+            files
+                .iter()
+                .map(|path| file_item(path, &file_kind(path)))
+                .collect(),
+        );
+        Ok(ToolOutput::mixed(Some(listing(&files)), files, Some(folder)).with_view(view))
     }
 }
 
@@ -146,11 +148,13 @@ impl Tool for AppIcons {
         let ico_path = folder.join("app.ico");
         write_output(&ico_path, &ico_bytes)?;
         files.push(ico_path);
-        Ok(ToolOutput::mixed(
-            Some(listing(&files)),
-            files,
-            Some(folder),
-        ))
+        let view = files_view(
+            files
+                .iter()
+                .map(|path| file_item(path, &file_kind(path)))
+                .collect(),
+        );
+        Ok(ToolOutput::mixed(Some(listing(&files)), files, Some(folder)).with_view(view))
     }
 }
 

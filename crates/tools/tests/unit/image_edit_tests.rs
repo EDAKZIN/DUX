@@ -2,10 +2,22 @@ use super::*;
 use crate::image::test_util::{
     gradient_png, load_rgba, path_text, rgba_png, run, solid_png, temp_dir,
 };
+use dux_contracts::result::{FileItemView, ResultView};
 use std::fs;
 
 fn tool_input(path: &std::path::Path) -> ToolInput {
     ToolInput::new().with("file", path_text(path))
+}
+
+fn view_item(output: &ToolOutput) -> FileItemView {
+    match output.view.as_ref() {
+        Some(ResultView::Files(view)) => {
+            assert_eq!(view.folder, None);
+            assert_eq!(view.items.len(), 1);
+            view.items[0].clone()
+        }
+        other => panic!("se esperaba vista Files, hay {other:?}"),
+    }
 }
 
 #[test]
@@ -21,6 +33,11 @@ fn rotar_90_180_y_270() {
 
     let r90 = run(&Rotate, tool_input(&png).with("angle", "90")).unwrap();
     assert_eq!(r90.files, vec![dir.path().join("foto-rotado.png")]);
+    let item = view_item(&r90);
+    assert_eq!(item.name, "foto-rotado.png");
+    assert!(item.detail.contains("PNG"));
+    assert!(item.detail.ends_with("3×2"));
+    assert_eq!(item.glyph, None);
     let image = load_rgba(&dir.path().join("foto-rotado.png"));
     assert_eq!((image.width(), image.height()), (3, 2));
     // rotate90 (horario): la primera columna original pasa a la última fila invertida.
@@ -76,6 +93,11 @@ fn voltear_horizontal_vertical_y_ambos() {
 
     let horizontal = run(&Flip, tool_input(&png)).unwrap();
     assert_eq!(horizontal.files, vec![dir.path().join("foto-volteado.png")]);
+    let item = view_item(&horizontal);
+    assert_eq!(item.name, "foto-volteado.png");
+    assert!(item.detail.contains("PNG"));
+    assert!(item.detail.ends_with("2×2"));
+    assert_eq!(item.glyph, None);
     let reds: Vec<u8> = load_rgba(&dir.path().join("foto-volteado.png"))
         .pixels()
         .map(|pixel| pixel[0])
@@ -136,6 +158,11 @@ fn marca_de_agua_con_color_posicion_y_opacidad() {
     .unwrap();
     let out = dir.path().join("foto-marca.png");
     assert_eq!(result.files, vec![out.clone()]);
+    let item = view_item(&result);
+    assert_eq!(item.name, "foto-marca.png");
+    assert!(item.detail.contains("PNG"));
+    assert!(item.detail.ends_with("160×100"));
+    assert_eq!(item.glyph, None);
     let marked = load_rgba(&out);
     assert_eq!((marked.width(), marked.height()), (160, 100));
     let mut red_pixels = 0;
@@ -236,6 +263,11 @@ fn eliminar_fondo_por_color_detectado() {
     .unwrap();
     let out = dir.path().join("foto-sin-fondo.png");
     assert_eq!(result.files, vec![out.clone()]);
+    let item = view_item(&result);
+    assert_eq!(item.name, "foto-sin-fondo.png");
+    assert!(item.detail.contains("PNG"));
+    assert!(item.detail.ends_with("40×40"));
+    assert_eq!(item.glyph, None);
     let image = load_rgba(&out);
     assert_eq!(image.get_pixel(0, 0).0, [255, 255, 255, 0]);
     assert_eq!(image.get_pixel(39, 39).0[3], 0);

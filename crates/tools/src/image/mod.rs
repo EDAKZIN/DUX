@@ -10,9 +10,11 @@ mod meta;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use dux_contracts::result::{FileItemView, FilesView, ResultView};
 use dux_contracts::tool::{
     Category, Choice, FileFilter, Tool, ToolDescriptor, ToolError, ToolInput,
 };
+use dux_core::format::human_bytes;
 use fast_image_resize::{FilterType as ResampleFilter, ResizeAlg, ResizeOptions, Resizer};
 use image::codecs::bmp::BmpEncoder;
 use image::codecs::gif::GifEncoder;
@@ -291,6 +293,51 @@ pub(crate) fn same_existing_file(left: &Path, right: &Path) -> bool {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }
+}
+
+/// Elemento de lista para un archivo generado: nombre, tamaño legible y tipo.
+pub(crate) fn file_item(path: &Path, kind: &str) -> FileItemView {
+    let size = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let detail = if kind.trim().is_empty() {
+        human_bytes(size)
+    } else {
+        format!("{} · {kind}", human_bytes(size))
+    };
+    FileItemView {
+        name,
+        detail,
+        glyph: None,
+    }
+}
+
+/// Igual que `file_item` con una nota final en el detalle, p. ej. `1920×1080`.
+pub(crate) fn file_item_note(path: &Path, kind: &str, note: &str) -> FileItemView {
+    let mut item = file_item(path, kind);
+    if !note.is_empty() {
+        item.detail.push_str(" · ");
+        item.detail.push_str(note);
+    }
+    item
+}
+
+/// Tipo legible de un archivo a partir de su extensión en mayúsculas.
+pub(crate) fn file_kind(path: &Path) -> String {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_default()
+}
+
+/// Vista de lista de archivos generados; el panel enlaza con `output.files` y `output.folder`.
+pub(crate) fn files_view(items: Vec<FileItemView>) -> ResultView {
+    ResultView::Files(FilesView {
+        items,
+        folder: None,
+    })
 }
 
 /// Resuelve la ruta de salida de una herramienta de un solo archivo.
