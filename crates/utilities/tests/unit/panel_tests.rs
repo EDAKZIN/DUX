@@ -518,9 +518,9 @@ fn cronometro_botones_y_ticks() {
     assert!(!panel.wants_ticks());
 }
 
-#[test]
-fn accesos_directos_altas_edicion_eliminacion_apertura_y_persistencia() {
-    let path = temp_data("shortcuts");
+/// Panel con Varios solo de accesos directos y un lanzador falso que registra los destinos.
+fn shortcuts_panel(name: &str) -> (ExtrasPanel, PathBuf, Arc<Mutex<Vec<String>>>) {
+    let path = temp_data(name);
     let mut panel = ExtrasPanel::new(path.clone(), only("shortcuts"));
     let opened = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&opened);
@@ -528,88 +528,730 @@ fn accesos_directos_altas_edicion_eliminacion_apertura_y_persistencia() {
         log.lock().unwrap().push(target.to_string());
         true
     });
-    render(&mut panel, &Theme::dark(), CANVAS);
-    // Estado vacío con botón Añadir.
-    assert!(hit_rect(&panel, SHORTCUTS_ADD, 0).is_some());
+    (panel, path, opened)
+}
+
+/// Mueve el ratón al centro de una región ya dibujada; devuelve si cambió el hover.
+fn hover_center(panel: &mut ExtrasPanel, id: &str, extra: u64) -> bool {
+    let Some(rect) = hit_rect(panel, id, extra) else {
+        return false;
+    };
+    panel.mouse_move(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+}
+
+/// Dibuja con el tema oscuro y pone el hover sobre la fila indicada para que aparezcan
+/// sus acciones de editar/eliminar.
+fn render_hover_row(panel: &mut ExtrasPanel, index: u64) {
+    render(panel, &Theme::dark(), CANVAS).expect("render");
+    assert!(
+        hover_center(panel, SHORTCUTS_ROW, index),
+        "hover fila {index}"
+    );
+    assert_eq!(panel.hover, Some((SHORTCUTS_ROW, index)));
+    render(panel, &Theme::dark(), CANVAS).expect("render con hover");
+}
+
+#[test]
+fn accesos_directos_vacio_alta_con_enter_validacion_y_persistencia() {
+    let (mut panel, path, _) = shortcuts_panel("shortcuts-empty");
+    for theme in [Theme::dark(), Theme::light()] {
+        assert!(render(&mut panel, &theme, CANVAS).is_some());
+        let cta =
+            hit_rect(&panel, SHORTCUTS_ADD, 0).expect("botón Añadir acceso directo del vacío");
+        assert!(cta.h >= 28.0 && cta.w >= 120.0);
+        // Solo hay una acción de alta (la del estado vacío), sin filas ni acciones de fila.
+        assert_eq!(
+            panel
+                .hits
+                .iter()
+                .filter(|region| region.id == SHORTCUTS_ADD)
+                .count(),
+            1
+        );
+        assert!(hit_rect(&panel, SHORTCUTS_ROW, 0).is_none());
+        assert!(hit_rect(&panel, SHORTCUTS_EDIT, 0).is_none());
+        assert!(!panel.wants_ticks());
+    }
     assert!(panel.shortcuts().is_empty());
+
+    hover_center(&mut panel, SHORTCUTS_ADD, 0);
     click_region(&mut panel, SHORTCUTS_ADD, 0);
     assert!(panel.is_typing());
     assert_eq!(panel.focus, Focus::ShortcutName);
+    assert!(panel.shortcut_form.is_some());
+    assert_eq!(panel.shortcut_form.as_ref().unwrap().editing, None);
+
+    // Formulario en línea: dos campos con etiqueta, Examinar…, Guardar y Cancelar.
     render(&mut panel, &Theme::dark(), CANVAS);
     assert!(hit_rect(&panel, SHORTCUTS_NAME_FIELD, 0).is_some());
     assert!(hit_rect(&panel, SHORTCUTS_TARGET_FIELD, 0).is_some());
+    assert!(hit_rect(&panel, SHORTCUTS_BROWSE, 0).is_some());
     assert!(hit_rect(&panel, SHORTCUTS_SAVE, 0).is_some());
     assert!(hit_rect(&panel, SHORTCUTS_CANCEL, 0).is_some());
-    // Guardar con campos vacíos no crea nada y mantiene el formulario.
+    // Con el formulario abierto no se duplica el botón de la cabecera ni se pinta el vacío.
+    assert!(hit_rect(&panel, SHORTCUTS_ADD, 0).is_none());
+    assert!(hit_rect(&panel, SHORTCUTS_ROW, 0).is_none());
+
+    // Validación: destino vacío → error en línea, no guarda y enfoca Destino.
+    panel.paste("DUX Web");
+    assert!(panel.key(0x09, false, false), "Tab pasa a Destino");
+    assert_eq!(panel.focus, Focus::ShortcutTarget);
+    render(&mut panel, &Theme::dark(), CANVAS);
     click_region(&mut panel, SHORTCUTS_SAVE, 0);
     assert!(panel.shortcuts().is_empty());
     assert!(panel.shortcut_form.is_some());
-
-    // Alta con teclado: nombre, Tab, destino, Enter guarda.
-    click_region(&mut panel, SHORTCUTS_NAME_FIELD, 0);
-    assert_eq!(panel.focus, Focus::ShortcutName);
-    assert!(panel.paste("DUX Web"));
-    assert!(panel.key(0x09, false, false));
     assert_eq!(panel.focus, Focus::ShortcutTarget);
+    assert_eq!(
+        panel.shortcut_error.as_deref(),
+        Some(
+            tr(
+                "extras.shortcuts.error_target_empty",
+                "Escribe una ruta o una URL."
+            )
+            .as_str()
+        )
+    );
+    let height_with_error = panel.shortcuts_height();
+    for theme in [Theme::dark(), Theme::light()] {
+        assert!(render(&mut panel, &theme, CANVAS).is_some());
+    }
+    // Escribir en Destino limpia el error y Enter guarda.
     assert!(panel.paste("https://example.com"));
-    // Copiar la selección del campo enfocado.
-    assert!(panel.key(0x41, true, false));
-    assert_eq!(panel.copy().as_deref(), Some("https://example.com"));
-    assert!(panel.key(0x0D, false, false), "Enter guarda");
+    assert!(panel.shortcut_error.is_none());
+    assert!(panel.shortcuts_height() < height_with_error);
+    assert!(panel.key(0x0D, false, false), "Enter en Destino guarda");
     assert!(!panel.is_typing());
+    assert!(panel.shortcut_form.is_none());
     assert_eq!(panel.shortcuts().len(), 1);
     assert_eq!(panel.shortcuts()[0].name, "DUX Web");
     assert_eq!(panel.shortcuts()[0].target, "https://example.com");
     assert!(panel.extras_path().exists());
+    let stored = load_store(panel.extras_path());
+    assert_eq!(stored.shortcuts, panel.shortcuts());
 
-    // Abrir con el lanzador inyectado.
+    // Con un acceso, la cabecera muestra el botón de añadir y la fila la abre entera.
     render(&mut panel, &Theme::dark(), CANVAS);
-    click_region(&mut panel, SHORTCUTS_OPEN, 0);
-    assert_eq!(opened.lock().unwrap().as_slice(), ["https://example.com"]);
+    assert!(hit_rect(&panel, SHORTCUTS_ADD, 0).is_some());
+    let row = hit_rect(&panel, SHORTCUTS_ROW, 0).expect("fila");
+    assert_eq!(hit_rect(&panel, SHORTCUTS_OPEN, 0), Some(row));
+    assert_eq!(row.h, SHORTCUT_ROW_H);
+    assert!(hit_rect(&panel, SHORTCUTS_EDIT, 0).is_none());
 
-    // Editar: cambiar nombre y destino.
-    click_region(&mut panel, SHORTCUTS_EDIT, 0);
-    assert!(panel.is_typing());
-    assert!(panel.key(0x41, true, false));
-    assert!(panel.paste("Calculadora"));
-    assert!(panel.key(0x09, false, false));
-    assert!(panel.key(0x41, true, false));
-    assert!(panel.paste("calc.exe"));
-    render(&mut panel, &Theme::dark(), CANVAS);
-    click_region(&mut panel, SHORTCUTS_SAVE, 0);
-    assert_eq!(panel.shortcuts().len(), 1);
-    assert_eq!(panel.shortcuts()[0].name, "Calculadora");
-    assert_eq!(panel.shortcuts()[0].target, "calc.exe");
+    // Persistencia al reabrir desde `extras.json`.
+    let reopened = ExtrasPanel::new(path, only("shortcuts"));
+    assert_eq!(reopened.shortcuts(), panel.shortcuts());
+}
 
-    // Cancelar una edición no cambia nada.
-    render(&mut panel, &Theme::dark(), CANVAS);
-    click_region(&mut panel, SHORTCUTS_EDIT, 0);
-    assert!(panel.char_input('X'));
-    render(&mut panel, &Theme::dark(), CANVAS);
-    click_region(&mut panel, SHORTCUTS_CANCEL, 0);
-    assert!(!panel.is_typing());
-    assert_eq!(panel.shortcuts()[0].name, "Calculadora");
+#[test]
+fn accesos_directos_normaliza_url_y_completa_nombre() {
+    assert_eq!(
+        normalize_shortcut_target("example.com"),
+        "https://example.com"
+    );
+    assert_eq!(
+        normalize_shortcut_target("  www.algo.com/ruta?x=1 "),
+        "https://www.algo.com/ruta?x=1"
+    );
+    assert_eq!(
+        normalize_shortcut_target("sub.dominio.co.uk"),
+        "https://sub.dominio.co.uk"
+    );
+    assert_eq!(
+        normalize_shortcut_target("example.com:8080/a"),
+        "https://example.com:8080/a"
+    );
+    assert_eq!(
+        normalize_shortcut_target("192.168.1.10"),
+        "https://192.168.1.10"
+    );
+    assert_eq!(
+        normalize_shortcut_target("https://example.com"),
+        "https://example.com"
+    );
+    assert_eq!(
+        normalize_shortcut_target("http://example.com"),
+        "http://example.com"
+    );
+    assert_eq!(
+        normalize_shortcut_target("mailto:algo@example.com"),
+        "mailto:algo@example.com"
+    );
+    assert_eq!(normalize_shortcut_target("calc.exe"), "calc.exe");
+    assert_eq!(normalize_shortcut_target("notepad.exe"), "notepad.exe");
+    assert_eq!(
+        normalize_shortcut_target("informe.final.pdf"),
+        "informe.final.pdf"
+    );
+    assert_eq!(
+        normalize_shortcut_target(r"C:\Windows\notepad.exe"),
+        r"C:\Windows\notepad.exe"
+    );
+    assert_eq!(
+        normalize_shortcut_target(r"C:\Program Files\App\app.exe"),
+        r"C:\Program Files\App\app.exe"
+    );
+    assert_eq!(
+        normalize_shortcut_target(r"\\servidor\recurso\doc.txt"),
+        r"\\servidor\recurso\doc.txt"
+    );
+    assert_eq!(normalize_shortcut_target("no es url"), "no es url");
+    assert_eq!(normalize_shortcut_target(""), "");
 
-    // Un segundo acceso y persistencia al reabrir.
+    assert_eq!(
+        default_shortcut_name("https://www.example.com/ruta").as_deref(),
+        Some("example.com")
+    );
+    assert_eq!(
+        default_shortcut_name("example.com").as_deref(),
+        Some("example.com")
+    );
+    assert_eq!(
+        default_shortcut_name(r"C:\Windows\notepad.exe").as_deref(),
+        Some("notepad")
+    );
+    assert_eq!(default_shortcut_name("calc.exe").as_deref(), Some("calc"));
+
+    let (mut panel, _path, _) = shortcuts_panel("shortcuts-normalize");
     render(&mut panel, &Theme::dark(), CANVAS);
     click_region(&mut panel, SHORTCUTS_ADD, 0);
-    assert!(panel.paste("Notas"));
+    // Nombre vacío + dominio sin esquema: se normaliza a https:// y el nombre es el dominio.
     assert!(panel.key(0x09, false, false));
-    assert!(panel.paste("notepad.exe"));
+    assert_eq!(panel.focus, Focus::ShortcutTarget);
+    assert!(panel.paste("www.algo.com/docs"));
+    assert!(panel.key(0x0D, false, false));
+    assert_eq!(panel.shortcuts().len(), 1);
+    assert_eq!(panel.shortcuts()[0].target, "https://www.algo.com/docs");
+    assert_eq!(panel.shortcuts()[0].name, "algo.com");
+
+    // Nombre vacío + ruta de archivo: el nombre es el archivo sin extensión.
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_ADD, 0);
+    assert!(panel.key(0x09, false, false));
+    assert!(panel.paste(r"C:\Windows\notepad.exe"));
     assert!(panel.key(0x0D, false, false));
     assert_eq!(panel.shortcuts().len(), 2);
+    assert_eq!(panel.shortcuts()[1].target, r"C:\Windows\notepad.exe");
+    assert_eq!(panel.shortcuts()[1].name, "notepad");
+
+    // Nombre explícito se respeta aunque el destino sea un dominio.
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_ADD, 0);
+    assert!(panel.paste("Mi web"));
+    assert!(panel.key(0x09, false, false));
+    assert!(panel.paste("example.org"));
+    assert!(panel.key(0x0D, false, false));
+    assert_eq!(panel.shortcuts()[2].name, "Mi web");
+    assert_eq!(panel.shortcuts()[2].target, "https://example.org");
+    assert_eq!(load_store(panel.extras_path()).shortcuts, panel.shortcuts());
+}
+
+#[test]
+fn accesos_directos_examinar_rellena_destino_y_nombre_si_esta_vacio() {
+    let (mut panel, _path, _) = shortcuts_panel("shortcuts-browse");
+    let picks = Arc::new(Mutex::new(vec![
+        PathBuf::from(r"C:\Users\USUARIO\Documents\informe final.docx"),
+        PathBuf::from(r"C:\Windows\explorer.exe"),
+    ]));
+    let queue = Arc::clone(&picks);
+    panel.set_shortcut_picker(move || {
+        let mut queue = queue.lock().unwrap();
+        if queue.is_empty() {
+            None
+        } else {
+            Some(queue.remove(0))
+        }
+    });
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_ADD, 0);
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_BROWSE, 0);
+    assert_eq!(panel.focus, Focus::ShortcutTarget);
+    {
+        let form = panel.shortcut_form.as_ref().expect("formulario");
+        assert_eq!(
+            form.target.edit.text(),
+            r"C:\Users\USUARIO\Documents\informe final.docx"
+        );
+        assert_eq!(form.name.edit.text(), "informe final");
+        assert_eq!(form.editing, None);
+    }
+    // Si el usuario ya escribió un nombre, Examinar… no lo pisa.
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_NAME_FIELD, 0);
+    assert_eq!(panel.focus, Focus::ShortcutName);
+    assert!(panel.key(0x41, true, false));
+    assert!(panel.paste("Mi informe"));
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_BROWSE, 0);
+    {
+        let form = panel.shortcut_form.as_ref().expect("formulario");
+        assert_eq!(form.target.edit.text(), r"C:\Windows\explorer.exe");
+        assert_eq!(form.name.edit.text(), "Mi informe");
+    }
+    // Cancelar el selector no cambia nada.
+    panel.set_shortcut_picker(|| None);
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_BROWSE, 0);
+    assert_eq!(
+        panel.shortcut_form.as_ref().unwrap().target.edit.text(),
+        r"C:\Windows\explorer.exe"
+    );
+    // Guardar con Enter en Destino deja el acceso con icono real y nombre propio.
+    assert_eq!(panel.focus, Focus::ShortcutTarget);
+    assert!(panel.key(0x0D, false, false));
+    assert_eq!(panel.shortcuts().len(), 1);
+    assert_eq!(panel.shortcuts()[0].name, "Mi informe");
+    assert_eq!(panel.shortcuts()[0].target, r"C:\Windows\explorer.exe");
+    assert!(render(&mut panel, &Theme::dark(), CANVAS).is_some());
+    assert!(panel.shortcut_icon(r"C:\Windows\explorer.exe").is_some());
+}
+
+#[test]
+fn accesos_directos_filas_hover_iconos_abrir_y_editar() {
+    let (mut panel, path, opened) = shortcuts_panel("shortcuts-rows");
+    panel.shortcuts.push(Shortcut {
+        name: "DUX Web".into(),
+        target: "https://example.com".into(),
+    });
+    panel.shortcuts.push(Shortcut {
+        name: "Bloc de notas".into(),
+        target: r"C:\Windows\notepad.exe".into(),
+    });
+    panel.shortcuts.push(Shortcut {
+        name: "Calculadora".into(),
+        target: "calc.exe".into(),
+    });
+    for theme in [Theme::dark(), Theme::light()] {
+        assert!(render(&mut panel, &theme, CANVAS).is_some());
+    }
+    render(&mut panel, &Theme::dark(), CANVAS);
+    // Sin hover: filas completas registradas, acciones ocultas, botón de añadir en cabecera.
+    for index in 0..3 {
+        let row = hit_rect(&panel, SHORTCUTS_ROW, index).expect("fila");
+        assert_eq!(row.h, SHORTCUT_ROW_H);
+        assert_eq!(hit_rect(&panel, SHORTCUTS_OPEN, index), Some(row));
+        assert!(hit_rect(&panel, SHORTCUTS_EDIT, index).is_none());
+        assert!(hit_rect(&panel, SHORTCUTS_DELETE, index).is_none());
+    }
+    assert!(hit_rect(&panel, SHORTCUTS_ADD, 0).is_some());
+
+    // Hover de fila: se resalta y aparecen lápiz y papelera solo en esa fila.
+    assert!(hover_center(&mut panel, SHORTCUTS_ROW, 1));
+    assert_eq!(panel.hover, Some((SHORTCUTS_ROW, 1)));
+    assert!(
+        !hover_center(&mut panel, SHORTCUTS_ROW, 1),
+        "mismo hover no cambia"
+    );
+    render(&mut panel, &Theme::dark(), CANVAS);
+    assert!(hit_rect(&panel, SHORTCUTS_EDIT, 1).is_some());
+    assert!(hit_rect(&panel, SHORTCUTS_DELETE, 1).is_some());
+    assert!(hit_rect(&panel, SHORTCUTS_EDIT, 0).is_none());
+    assert!(hit_rect(&panel, SHORTCUTS_EDIT, 2).is_none());
+    // El hover sobre el lápiz mantiene la fila activa y sus dos acciones.
+    assert!(hover_center(&mut panel, SHORTCUTS_EDIT, 1));
+    assert_eq!(panel.hover, Some((SHORTCUTS_EDIT, 1)));
+    render(&mut panel, &Theme::light(), CANVAS);
+    assert!(hit_rect(&panel, SHORTCUTS_EDIT, 1).is_some());
+    assert!(hit_rect(&panel, SHORTCUTS_DELETE, 1).is_some());
+    // Salir de la fila oculta las acciones.
+    assert!(panel.mouse_move(2.0, 2.0));
+    render(&mut panel, &Theme::dark(), CANVAS);
+    assert!(hit_rect(&panel, SHORTCUTS_EDIT, 1).is_none());
+    assert!(hit_rect(&panel, SHORTCUTS_DELETE, 1).is_none());
+
+    // Icono real cacheado solo para rutas existentes; URL y app sin ruta usan ficha pastel.
+    assert!(panel.shortcut_icons.contains_key(r"C:\Windows\notepad.exe"));
+    assert!(panel.shortcut_icon(r"C:\Windows\notepad.exe").is_some());
+    assert!(panel.shortcut_icons.contains_key("https://example.com"));
+    assert!(panel.shortcut_icon("https://example.com").is_none());
+    assert!(panel.shortcut_icon("calc.exe").is_none());
+    // La ficha pastel es estable para el mismo destino y cambia de tono con otro.
+    let (bg_a, ink_a) = shortcut_pastel("https://example.com", &Theme::dark());
+    let (bg_b, ink_b) = shortcut_pastel("https://example.com", &Theme::dark());
+    assert_eq!((bg_a, ink_a), (bg_b, ink_b));
+    assert_ne!(bg_a, shortcut_pastel("calc.exe", &Theme::dark()).0);
+    let _ = shortcut_pastel("https://example.com", &Theme::light());
+
+    // Toda la fila abre con el lanzador inyectado (clic en la zona de texto, no en iconos).
+    render(&mut panel, &Theme::dark(), CANVAS);
+    let (row_x, row_y) = hit_center(&panel, SHORTCUTS_ROW, 0);
+    assert_eq!(panel.click(row_x - 80.0, row_y), None);
+    assert_eq!(opened.lock().unwrap().as_slice(), ["https://example.com"]);
+    assert!(panel.shortcut_form.is_none());
+    assert!(panel.hover.is_none());
+
+    // Editar: precarga campos, enfoca Nombre y muestra acciones en la fila en edición.
+    render_hover_row(&mut panel, 0);
+    click_region(&mut panel, SHORTCUTS_EDIT, 0);
+    assert!(panel.is_typing());
+    assert_eq!(panel.focus, Focus::ShortcutName);
+    {
+        let form = panel.shortcut_form.as_ref().expect("formulario");
+        assert_eq!(form.editing, Some(0));
+        assert_eq!(form.name.edit.text(), "DUX Web");
+        assert_eq!(form.target.edit.text(), "https://example.com");
+    }
+    render(&mut panel, &Theme::dark(), CANVAS);
+    assert!(hit_rect(&panel, SHORTCUTS_ADD, 0).is_none());
+    assert!(hit_rect(&panel, SHORTCUTS_EDIT, 0).is_some());
+    assert!(hit_rect(&panel, SHORTCUTS_DELETE, 0).is_some());
+    assert!(hit_rect(&panel, SHORTCUTS_SAVE, 0).is_some());
+    // Clic en Editar de la fila que ya se edita solo devuelve el foco a Nombre sin borrar lo escrito.
+    assert!(panel.key(0x41, true, false));
+    assert!(panel.paste("Mi web"));
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_EDIT, 0);
+    assert_eq!(panel.focus, Focus::ShortcutName);
+    assert_eq!(
+        panel.shortcut_form.as_ref().unwrap().name.edit.text(),
+        "Mi web"
+    );
+    // Enter en Nombre pasa a Destino sin guardar todavía.
+    assert!(panel.key(0x0D, false, false));
+    assert_eq!(panel.focus, Focus::ShortcutTarget);
+    assert!(panel.shortcut_form.is_some());
+    assert!(panel.key(0x41, true, false));
+    assert_eq!(panel.copy().as_deref(), Some("https://example.com"));
+    assert!(panel.paste("example.org/docs"));
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_SAVE, 0);
+    assert!(!panel.is_typing());
+    assert!(panel.shortcut_form.is_none());
+    assert_eq!(panel.shortcuts().len(), 3);
+    assert_eq!(panel.shortcuts()[0].name, "Mi web");
+    assert_eq!(panel.shortcuts()[0].target, "https://example.org/docs");
+    assert_eq!(
+        load_store(panel.extras_path()).shortcuts[0].target,
+        "https://example.org/docs"
+    );
+    // El acceso editado conserva su icono pastel (URL) y el de archivo sigue real.
+    render(&mut panel, &Theme::dark(), CANVAS);
+    assert!(panel.shortcut_icon("https://example.org/docs").is_none());
+    let reopened = ExtrasPanel::new(path, only("shortcuts"));
+    assert_eq!(reopened.shortcuts(), panel.shortcuts());
+}
+
+#[test]
+fn accesos_directos_eliminar_confirmacion_dos_clics_caducidad_cancelar_y_escape() {
+    let (mut panel, path, _) = shortcuts_panel("shortcuts-delete");
+    for (name, target) in [
+        ("Uno", "https://one.example"),
+        ("Dos", "https://two.example"),
+        ("Tres", "https://three.example"),
+    ] {
+        panel.shortcuts.push(Shortcut {
+            name: name.into(),
+            target: target.into(),
+        });
+    }
+    // Primer clic en la papelera: confirmación en línea, no elimina y pide ticks para caducar.
+    render_hover_row(&mut panel, 0);
+    click_region(&mut panel, SHORTCUTS_DELETE, 0);
+    assert_eq!(panel.shortcuts().len(), 3);
+    assert_eq!(panel.shortcut_delete_confirm, Some(0));
+    assert!(panel.wants_ticks());
+    assert_eq!(panel.background_tick_interval_ms(), Some(250));
+    render(&mut panel, &Theme::dark(), CANVAS);
+    assert!(hit_rect(&panel, SHORTCUTS_DELETE, 0).is_some());
+    assert!(hit_rect(&panel, SHORTCUTS_DELETE_CANCEL, 0).is_some());
+    assert!(hit_rect(&panel, SHORTCUTS_EDIT, 0).is_none());
+    for theme in [Theme::dark(), Theme::light()] {
+        assert!(render(&mut panel, &theme, CANVAS).is_some());
+    }
+    // "Cancelar" en la fila cancela la confirmación sin borrar.
+    click_region(&mut panel, SHORTCUTS_DELETE_CANCEL, 0);
+    assert_eq!(panel.shortcut_delete_confirm, None);
+    assert_eq!(panel.shortcuts().len(), 3);
+    assert!(!panel.wants_ticks());
+    render(&mut panel, &Theme::dark(), CANVAS);
+    assert!(hit_rect(&panel, SHORTCUTS_DELETE_CANCEL, 0).is_none());
+
+    // La confirmación caduca a los 3 s: un clic posterior vuelve a pedir confirmación.
+    render_hover_row(&mut panel, 1);
+    click_region(&mut panel, SHORTCUTS_DELETE, 1);
+    assert_eq!(panel.shortcut_delete_confirm, Some(1));
+    let at = panel.shortcut_delete_at;
+    panel.tick_at(at + SHORTCUT_DELETE_CONFIRM_SECS - 1);
+    assert_eq!(panel.shortcut_delete_confirm, Some(1));
+    panel.tick_at(at + SHORTCUT_DELETE_CONFIRM_SECS);
+    assert_eq!(panel.shortcut_delete_confirm, None);
+    assert_eq!(panel.shortcuts().len(), 3);
+    assert!(!panel.wants_ticks());
+
+    // Segundo clic dentro de la ventana: elimina, persiste y limpia la confirmación.
+    render_hover_row(&mut panel, 2);
+    click_region(&mut panel, SHORTCUTS_DELETE, 2);
+    assert_eq!(panel.shortcut_delete_confirm, Some(2));
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_DELETE, 2);
+    assert_eq!(panel.shortcut_delete_confirm, None);
+    assert_eq!(panel.shortcuts().len(), 2);
+    assert_eq!(panel.shortcuts()[0].name, "Uno");
+    assert_eq!(panel.shortcuts()[1].name, "Dos");
+    assert!(!panel.wants_ticks());
+    assert_eq!(load_store(panel.extras_path()).shortcuts, panel.shortcuts());
     let reopened = ExtrasPanel::new(path.clone(), only("shortcuts"));
     assert_eq!(reopened.shortcuts().len(), 2);
-    assert_eq!(reopened.shortcuts()[1].target, "notepad.exe");
 
-    // Eliminar el primero.
-    render(&mut panel, &Theme::dark(), CANVAS);
+    // Escape descarta la confirmación pendiente sin eliminar.
+    render_hover_row(&mut panel, 0);
     click_region(&mut panel, SHORTCUTS_DELETE, 0);
+    assert_eq!(panel.shortcut_delete_confirm, Some(0));
+    assert!(
+        panel.key(0x1B, false, false),
+        "Escape consume la confirmación"
+    );
+    assert_eq!(panel.shortcut_delete_confirm, None);
+    assert_eq!(panel.shortcuts().len(), 2);
+    // Un clic en otra fila cancela la confirmación pendiente y abre esa fila.
+    render_hover_row(&mut panel, 0);
+    click_region(&mut panel, SHORTCUTS_DELETE, 0);
+    assert_eq!(panel.shortcut_delete_confirm, Some(0));
+    render(&mut panel, &Theme::dark(), CANVAS);
+    let (row_x, row_y) = hit_center(&panel, SHORTCUTS_ROW, 1);
+    panel.click(row_x, row_y);
+    assert_eq!(panel.shortcut_delete_confirm, None);
+    assert_eq!(panel.shortcuts().len(), 2);
+
+    // Editar la última fila y eliminarla con doble clic: se cierra el formulario.
+    render_hover_row(&mut panel, 1);
+    click_region(&mut panel, SHORTCUTS_EDIT, 1);
+    assert_eq!(panel.shortcut_form.as_ref().unwrap().editing, Some(1));
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_DELETE, 1);
+    assert_eq!(panel.shortcut_delete_confirm, Some(1));
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_DELETE, 1);
     assert_eq!(panel.shortcuts().len(), 1);
-    assert_eq!(panel.shortcuts()[0].name, "Notas");
-    let reopened = ExtrasPanel::new(path, only("shortcuts"));
-    assert_eq!(reopened.shortcuts().len(), 1);
-    assert_eq!(reopened.shortcuts()[0].name, "Notas");
+    assert!(panel.shortcut_form.is_none());
+    assert!(!panel.is_typing());
+    assert_eq!(panel.shortcut_delete_confirm, None);
+
+    // Eliminar una fila anterior a la que se edita conserva el formulario y ajusta el índice.
+    panel.shortcuts.push(Shortcut {
+        name: "Cuatro".into(),
+        target: "https://four.example".into(),
+    });
+    render_hover_row(&mut panel, 1);
+    click_region(&mut panel, SHORTCUTS_EDIT, 1);
+    assert_eq!(panel.shortcut_form.as_ref().unwrap().editing, Some(1));
+    // Con el formulario abierto, el hover sobre la fila 0 muestra sus acciones.
+    render_hover_row(&mut panel, 0);
+    click_region(&mut panel, SHORTCUTS_DELETE, 0); // primer clic: pide confirmación
+    assert_eq!(panel.shortcut_delete_confirm, Some(0));
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_DELETE, 0); // segundo clic: borra la fila 0
+    assert_eq!(panel.shortcuts().len(), 1);
+    assert_eq!(panel.shortcuts()[0].name, "Cuatro");
+    assert_eq!(panel.shortcut_form.as_ref().unwrap().editing, Some(0));
+    assert_eq!(
+        panel.shortcut_form.as_ref().unwrap().target.edit.text(),
+        "https://four.example"
+    );
+}
+
+#[test]
+fn accesos_directos_escape_cancela_formulario_y_cancelar_no_guarda() {
+    let (mut panel, _path, _) = shortcuts_panel("shortcuts-escape");
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_ADD, 0);
+    assert!(panel.is_typing());
+    assert!(panel.paste("Algo"));
+    assert!(panel.key(0x09, false, false));
+    assert!(panel.key(0x0D, false, false));
+    assert!(panel.shortcut_error.is_some());
+    assert!(panel.shortcut_form.is_some());
+    // Escape cierra el formulario, limpia el error y no crea el acceso.
+    assert!(panel.key(0x1B, false, false));
+    assert!(!panel.is_typing());
+    assert!(panel.shortcut_form.is_none());
+    assert!(panel.shortcut_error.is_none());
+    assert!(panel.shortcuts().is_empty());
+    assert!(!panel.wants_ticks());
+
+    // Cancelar con el botón tampoco guarda.
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_ADD, 0);
+    assert!(panel.paste("Temporal"));
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_CANCEL, 0);
+    assert!(panel.shortcut_form.is_none());
+    assert!(!panel.is_typing());
+    assert!(panel.shortcuts().is_empty());
+
+    // Escape en una edición descarta los cambios sin tocar el acceso.
+    panel.shortcuts.push(Shortcut {
+        name: "Uno".into(),
+        target: "https://one.example".into(),
+    });
+    render_hover_row(&mut panel, 0);
+    click_region(&mut panel, SHORTCUTS_EDIT, 0);
+    assert!(panel.char_input('Z'));
+    assert!(panel.key(0x1B, false, false));
+    assert!(panel.shortcut_form.is_none());
+    assert_eq!(panel.shortcuts()[0].name, "Uno");
+    assert_eq!(panel.shortcuts()[0].target, "https://one.example");
+    // Sin nada pendiente, Escape no lo consume el panel.
+    render(&mut panel, &Theme::dark(), CANVAS);
+    assert!(!panel.key(0x1B, false, false));
+}
+
+#[test]
+fn accesos_directos_error_de_apertura_muestra_aviso_temporal() {
+    let (mut panel, _path, _) = shortcuts_panel("shortcuts-open-error");
+    panel.shortcuts.push(Shortcut {
+        name: "Roto".into(),
+        target: r"C:\no-existe\roto.exe".into(),
+    });
+    panel.shortcuts.push(Shortcut {
+        name: "Bien".into(),
+        target: "https://example.com".into(),
+    });
+    panel.set_shortcut_launcher(|_| false);
+    render(&mut panel, &Theme::dark(), CANVAS);
+    let height_before = panel.shortcuts_height();
+    click_region(&mut panel, SHORTCUTS_ROW, 0);
+    let (notice_text, until) = {
+        let notice = panel.shortcut_notice.as_ref().expect("aviso de error");
+        (notice.text.clone(), notice.until)
+    };
+    assert!(notice_text.contains("Roto"), "{notice_text}");
+    assert!(panel.shortcuts_height() > height_before);
+    assert!(panel.wants_ticks());
+    assert_eq!(panel.background_tick_interval_ms(), Some(250));
+    assert!(render(&mut panel, &Theme::dark(), CANVAS).is_some());
+    assert!(render(&mut panel, &Theme::light(), CANVAS).is_some());
+    // El aviso caduca a los 4 s y la tarjeta recupera su alto.
+    panel.tick_at(until - 1);
+    assert!(panel.shortcut_notice.is_some());
+    panel.tick_at(until);
+    assert!(panel.shortcut_notice.is_none());
+    assert!(!panel.wants_ticks());
+    assert!(render(&mut panel, &Theme::dark(), CANVAS).is_some());
+    // Escape descarta el aviso antes de que caduque.
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_ROW, 0);
+    assert!(panel.shortcut_notice.is_some());
+    assert!(panel.key(0x1B, false, false));
+    assert!(panel.shortcut_notice.is_none());
+    assert!(!panel.key(0x1B, false, false));
+    // Abrir con éxito no deja aviso.
+    panel.set_shortcut_launcher(|_| true);
+    render(&mut panel, &Theme::dark(), CANVAS);
+    click_region(&mut panel, SHORTCUTS_ROW, 1);
+    assert!(panel.shortcut_notice.is_none());
+}
+
+#[test]
+fn accesos_directos_render_con_0_1_3_y_6_y_medidas_sin_panico() {
+    let (mut panel, _path, _) = shortcuts_panel("shortcuts-render");
+    let rows = [
+        ("Bloc de notas", r"C:\Windows\notepad.exe"),
+        ("Explorador", r"C:\Windows\explorer.exe"),
+        ("Ejemplo", "https://example.com"),
+        ("Dominio sin esquema", "www.algo.com"),
+        ("Calculadora", "calc.exe"),
+        ("Ruta inexistente", r"C:\no-existe\app.exe"),
+    ];
+    // 0 accesos.
+    for size in [(660.0, 398.0), (628.0, 324.0)] {
+        for theme in [Theme::dark(), Theme::light()] {
+            assert!(render(&mut panel, &theme, size).is_some(), "{size:?}");
+        }
+    }
+    let mut expected = Vec::new();
+    for (count, (name, target)) in rows.iter().enumerate() {
+        panel.shortcuts.push(Shortcut {
+            name: (*name).into(),
+            target: (*target).into(),
+        });
+        expected.push(count + 1);
+        assert!(expected.contains(&panel.shortcuts().len()));
+        render(&mut panel, &Theme::dark(), CANVAS);
+        assert_eq!(
+            hit_rect(&panel, SHORTCUTS_ROW, count as u64).map(|r| r.h),
+            Some(SHORTCUT_ROW_H)
+        );
+        for size in [(660.0, 398.0), (628.0, 324.0)] {
+            for theme in [Theme::dark(), Theme::light()] {
+                assert!(
+                    render(&mut panel, &theme, size).is_some(),
+                    "{count} accesos en {size:?}"
+                );
+            }
+        }
+    }
+    // 6 accesos: la tarjeta crece (sin scroll interno) y el panel hace scroll hasta ella.
+    let six = panel.shortcuts_height();
+    assert!(six >= PAD_TOP + SHORTCUTS_HEADER_H + SHORTCUTS_HEADER_GAP + 6.0 * SHORTCUT_ROW_H);
+    // La lista no tiene scroll interno: con 6 accesos la tarjeta mide ~322 DIP y cabe entera
+    // en el panel de 324 sin recortar; con más, crece y la desplaza el scroll del panel.
+    assert!(six <= 324.0, "6 accesos caben en 324 DIP: {six}");
+    render(&mut panel, &Theme::dark(), (628.0, 324.0));
+    // Iconos reales de las dos rutas existentes; el resto, ficha pastel.
+    assert!(panel.shortcut_icon(r"C:\Windows\notepad.exe").is_some());
+    assert!(panel.shortcut_icon(r"C:\Windows\explorer.exe").is_some());
+    assert!(panel.shortcut_icon("https://example.com").is_none());
+    assert!(panel.shortcut_icon("www.algo.com").is_none());
+    assert!(panel.shortcut_icon("calc.exe").is_none());
+    assert!(panel.shortcut_icon(r"C:\no-existe\app.exe").is_none());
+
+    // Con la lista desplazada, hover de fila, formulario, error, aviso y confirmación a
+    // los dos tamaños del encargo y en ambos temas: nunca entra en pánico.
+    for size in [(660.0, 398.0), (628.0, 324.0)] {
+        for theme in [Theme::dark(), Theme::light()] {
+            panel.scroll_to(0.0);
+            render(&mut panel, &theme, size);
+            panel.scroll_to(panel.max_scroll());
+            assert!(render(&mut panel, &theme, size).is_some(), "{size:?}");
+            // Hover de la última fila visible al final y apertura del formulario de edición.
+            let row = hit_rect(&panel, SHORTCUTS_ROW, 5).expect("última fila visible al final");
+            panel.mouse_move(row.x + row.w / 2.0, row.y + row.h / 2.0);
+            assert_eq!(panel.hover, Some((SHORTCUTS_ROW, 5)));
+            render(&mut panel, &theme, size);
+            assert!(hit_rect(&panel, SHORTCUTS_EDIT, 5).is_some());
+            click_region(&mut panel, SHORTCUTS_EDIT, 5);
+            assert!(panel.is_typing());
+            // El formulario está arriba de la tarjeta: se vuelve arriba para verlo entero.
+            panel.scroll_to(0.0);
+            render(&mut panel, &theme, size);
+            assert!(hit_rect(&panel, SHORTCUTS_SAVE, 0).is_some());
+            // Vaciar el destino y guardar muestra el error en línea sin cerrar el formulario.
+            click_region(&mut panel, SHORTCUTS_TARGET_FIELD, 0);
+            assert!(panel.key(0x41, true, false));
+            assert!(panel.key(0x08, false, false));
+            render(&mut panel, &theme, size);
+            click_region(&mut panel, SHORTCUTS_SAVE, 0);
+            assert!(panel.shortcut_error.is_some());
+            render(&mut panel, &theme, size);
+            assert!(panel.key(0x1B, false, false));
+            assert!(panel.shortcut_form.is_none());
+            assert_eq!(panel.shortcuts().len(), 6);
+            // Confirmación de borrado de la fila 5: hover al final y primer clic.
+            render(&mut panel, &theme, size);
+            panel.scroll_to(panel.max_scroll());
+            render(&mut panel, &theme, size);
+            let row = hit_rect(&panel, SHORTCUTS_ROW, 5).expect("fila 5 al final");
+            panel.mouse_move(row.x + row.w / 2.0, row.y + row.h / 2.0);
+            render(&mut panel, &theme, size);
+            click_region(&mut panel, SHORTCUTS_DELETE, 5);
+            assert_eq!(panel.shortcut_delete_confirm, Some(5));
+            render(&mut panel, &theme, size);
+            assert!(panel.key(0x1B, false, false));
+            assert_eq!(panel.shortcut_delete_confirm, None);
+        }
+    }
+    // El panel conserva 6 accesos y el estado vacío sigue siendo válido en tamaños raros.
+    assert_eq!(panel.shortcuts().len(), 6);
+    for size in [(660.0, 398.0), (628.0, 324.0), (460.0, 280.0)] {
+        for theme in [Theme::dark(), Theme::light()] {
+            let (mut empty, _p, _o) = shortcuts_panel("shortcuts-render-empty");
+            assert!(render(&mut empty, &theme, size).is_some());
+        }
+    }
+    for size in [(0.0, 0.0), (80.0, 60.0), (628.0, 0.0)] {
+        render(&mut panel, &Theme::dark(), size);
+    }
 }
 
 #[test]
@@ -1366,6 +2008,314 @@ fn captura_extras() {
             &theme,
             (628.0, 324.0),
             &mut panel,
+            false,
+        );
+    }
+}
+
+/// Capturas manuales de la tarjeta de accesos directos en `capturas-extras-r19/`:
+/// `cargo test -p dux-utilities captura_accesos_r19 -- --ignored --nocapture`.
+#[test]
+#[ignore = "genera capturas PNG en capturas-extras-r19"]
+fn captura_accesos_r19() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use dux_ui::paint_target;
+    use dux_ui::pill::{Shape, ShellView, TabId, draw_shell};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let out_dir = PathBuf::from(r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-extras-r19");
+    std::fs::create_dir_all(&out_dir).expect("crear carpeta de capturas");
+
+    let save =
+        |name: &str, theme: &Theme, size: (f32, f32), panel: &mut ExtrasPanel, island: bool| {
+            let scale = 2.0_f32;
+            let target = BitmapTarget::new(
+                (size.0 * scale).round() as u32,
+                (size.1 * scale).round() as u32,
+            )
+            .expect("bitmap");
+            let dwrite = dwrite_factory().expect("DirectWrite");
+            target
+                .draw(|rt| {
+                    paint_target(rt, &dwrite, scale, |painter| {
+                        painter.clear(theme.window);
+                        if island {
+                            let shape = Shape::for_tab(TabId::Extras);
+                            let mut shell = ShellView::new(TabId::Extras);
+                            shell.title = "Varios";
+                            shell.title_anim = 1.0;
+                            let accent = theme.with_accent(TabId::Extras.accent(theme.is_light));
+                            let area = draw_shell(painter, &accent, shape, &shell)?;
+                            if area.w > 0.0 && area.h > 0.0 {
+                                painter.push_clip(area);
+                                let result = painter.with_translate(area.x, area.y, |painter| {
+                                    panel.draw_embedded(painter, &accent, (area.w, area.h))
+                                });
+                                painter.pop_clip();
+                                result?;
+                            }
+                            Ok(())
+                        } else {
+                            panel.draw_embedded(painter, theme, size)
+                        }
+                    })
+                })
+                .expect("dibujo de captura");
+            target.save_png(&out_dir.join(name)).expect("guardar PNG");
+        };
+
+    let demo_data = |city: &str, code: u8| -> WeatherData {
+        let mut data = sample_weather(city, now_unix());
+        data.code = code;
+        data.daily = vec![
+            DailyForecast {
+                date: "2026-12-26".into(),
+                code,
+                max_c: 26.0,
+                min_c: 17.0,
+            },
+            DailyForecast {
+                date: "2026-12-27".into(),
+                code: 61,
+                max_c: 24.0,
+                min_c: 16.0,
+            },
+            DailyForecast {
+                date: "2026-12-28".into(),
+                code: 3,
+                max_c: 22.0,
+                min_c: 15.0,
+            },
+            DailyForecast {
+                date: "2026-12-29".into(),
+                code: 0,
+                max_c: 25.0,
+                min_c: 16.0,
+            },
+        ];
+        data
+    };
+
+    let island = (660.0, 398.0);
+    // Las capturas nunca ejecutan `shutdown.exe` real: ejecutor falso que siempre acierta.
+    struct CaptureRunner;
+    impl crate::shutdown::ShutdownRunner for CaptureRunner {
+        fn run(&self, _args: &[&str]) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+    let base_panel = |name: &str, config: ExtrasConfig| -> ExtrasPanel {
+        let path = temp_data(name);
+        let mut panel = ExtrasPanel::new(path, all_off());
+        panel.set_shutdown_runner(Arc::new(CaptureRunner));
+        panel.set_weather_fetcher(|_| Err("sin red".into()));
+        panel.apply_config(&config);
+        panel.stop_weather();
+        panel.set_shortcut_launcher(|_| true);
+        panel
+    };
+    let demo_shortcuts = |panel: &mut ExtrasPanel| {
+        panel.shortcuts.push(Shortcut {
+            name: "Bloc de notas".into(),
+            target: r"C:\Windows\notepad.exe".into(),
+        });
+        panel.shortcuts.push(Shortcut {
+            name: "Explorador".into(),
+            target: r"C:\Windows\explorer.exe".into(),
+        });
+        panel.shortcuts.push(Shortcut {
+            name: "Wikipedia".into(),
+            target: "https://es.wikipedia.org/wiki/Wikipedia".into(),
+        });
+        panel.shortcuts.push(Shortcut {
+            name: "Archivos de Windows".into(),
+            target: r"C:\Windows".into(),
+        });
+    };
+
+    for (suffix, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        // 1) Lista con 4 accesos: iconos reales (notepad, explorer, carpeta) y URL pastel.
+        let mut panel = base_panel(&format!("r19-lista-{suffix}"), only("shortcuts"));
+        demo_shortcuts(&mut panel);
+        render(&mut panel, &theme, CANVAS);
+        save(
+            &format!("accesos-lista-{suffix}.png"),
+            &theme,
+            island,
+            &mut panel,
+            true,
+        );
+        // Variante del panel suelto al tamaño mínimo 628×324.
+        save(
+            &format!("accesos-lista-panel-{suffix}.png"),
+            &theme,
+            (628.0, 324.0),
+            &mut panel,
+            false,
+        );
+
+        // 2) Hover de la segunda fila: fondo glass_hover + lápiz y papelera fantasma.
+        let row = hit_rect(&panel, SHORTCUTS_ROW, 1).expect("fila 1");
+        panel.mouse_move(row.x + row.w / 2.0, row.y + row.h / 2.0);
+        assert_eq!(panel.hover, Some((SHORTCUTS_ROW, 1)));
+        render(&mut panel, &theme, CANVAS);
+        assert!(hit_rect(&panel, SHORTCUTS_EDIT, 1).is_some());
+        save(
+            &format!("accesos-hover-{suffix}.png"),
+            &theme,
+            island,
+            &mut panel,
+            true,
+        );
+        panel.hover = None;
+
+        // 3) Formulario de alta con etiquetas, Examinar… y Guardar/Cancelar.
+        render(&mut panel, &theme, CANVAS);
+        click_region(&mut panel, SHORTCUTS_ADD, 0);
+        assert!(panel.is_typing());
+        assert!(panel.paste("Documentos"));
+        assert!(panel.key(0x09, false, false));
+        assert!(panel.paste(r"C:\Users\USUARIO\Documents"));
+        render(&mut panel, &theme, CANVAS);
+        save(
+            &format!("accesos-formulario-{suffix}.png"),
+            &theme,
+            island,
+            &mut panel,
+            true,
+        );
+        // Variante con error de validación (destino vacío) bajo el campo Destino.
+        assert!(panel.key(0x41, true, false));
+        assert!(panel.key(0x08, false, false));
+        render(&mut panel, &theme, CANVAS);
+        click_region(&mut panel, SHORTCUTS_SAVE, 0);
+        assert!(panel.shortcut_error.is_some());
+        render(&mut panel, &theme, CANVAS);
+        save(
+            &format!("accesos-formulario-error-{suffix}.png"),
+            &theme,
+            island,
+            &mut panel,
+            true,
+        );
+        assert!(panel.key(0x1B, false, false));
+
+        // 4) Confirmación de borrado en la propia fila.
+        render(&mut panel, &theme, CANVAS);
+        let row = hit_rect(&panel, SHORTCUTS_ROW, 2).expect("fila 2");
+        panel.mouse_move(row.x + row.w / 2.0, row.y + row.h / 2.0);
+        render(&mut panel, &theme, CANVAS);
+        click_region(&mut panel, SHORTCUTS_DELETE, 2);
+        assert_eq!(panel.shortcut_delete_confirm, Some(2));
+        render(&mut panel, &theme, CANVAS);
+        save(
+            &format!("accesos-eliminar-{suffix}.png"),
+            &theme,
+            island,
+            &mut panel,
+            true,
+        );
+
+        // 5) Aviso temporal de error de apertura.
+        panel.set_shortcut_launcher(|_| false);
+        panel.shortcut_delete_confirm = None;
+        render(&mut panel, &theme, CANVAS);
+        click_region(&mut panel, SHORTCUTS_ROW, 0);
+        assert!(panel.shortcut_notice.is_some());
+        render(&mut panel, &theme, CANVAS);
+        save(
+            &format!("accesos-aviso-{suffix}.png"),
+            &theme,
+            island,
+            &mut panel,
+            true,
+        );
+
+        // 5b) Edición: formulario precargado con el título "Editar acceso".
+        render(&mut panel, &theme, CANVAS);
+        let row = hit_rect(&panel, SHORTCUTS_ROW, 1).expect("fila 1");
+        panel.mouse_move(row.x + row.w / 2.0, row.y + row.h / 2.0);
+        render(&mut panel, &theme, CANVAS);
+        click_region(&mut panel, SHORTCUTS_EDIT, 1);
+        assert_eq!(panel.focus, Focus::ShortcutName);
+        render(&mut panel, &theme, CANVAS);
+        save(
+            &format!("accesos-editar-{suffix}.png"),
+            &theme,
+            island,
+            &mut panel,
+            true,
+        );
+        assert!(panel.key(0x1B, false, false));
+
+        // 5c) Muchos accesos con nombres largos: truncado con elipsis y scroll del panel.
+        let mut many = base_panel(&format!("r19-muchos-{suffix}"), only("shortcuts"));
+        for index in 0..9 {
+            let target = match index % 3 {
+                0 => format!("https://ejemplo{index}.org/ruta/muy/larga"),
+                1 => r"C:\Windows\notepad.exe".to_string(),
+                _ => format!(r"C:\no-existe\app{index}.exe"),
+            };
+            many.shortcuts.push(Shortcut {
+                name: format!("Acceso {index} con un nombre bastante largo para la tarjeta"),
+                target,
+            });
+        }
+        render(&mut many, &theme, CANVAS);
+        save(
+            &format!("accesos-muchos-{suffix}.png"),
+            &theme,
+            island,
+            &mut many,
+            true,
+        );
+        save(
+            &format!("accesos-muchos-panel-{suffix}.png"),
+            &theme,
+            (628.0, 324.0),
+            &mut many,
+            false,
+        );
+
+        // 6) Estado vacío.
+        let mut empty = base_panel(&format!("r19-vacio-{suffix}"), only("shortcuts"));
+        render(&mut empty, &theme, CANVAS);
+        save(
+            &format!("accesos-vacio-{suffix}.png"),
+            &theme,
+            island,
+            &mut empty,
+            true,
+        );
+
+        // 7) Varios completo con la tarjeta dentro del panel (desplazado hasta Accesos).
+        let mut full = base_panel(&format!("r19-completo-{suffix}"), only("all"));
+        full.weather.data = Some(demo_data("Piura", 2));
+        demo_shortcuts(&mut full);
+        full.reminders.push(Reminder {
+            text: "Sacar la ropa".into(),
+            deadline_unix: now_unix() + 900,
+        });
+        full.stopwatch_mut().start();
+        sleep(Duration::from_millis(15));
+        full.stopwatch_mut().lap();
+        sleep(Duration::from_millis(8));
+        full.stopwatch_mut().pause();
+        render(&mut full, &theme, CANVAS);
+        full.scroll_to(full.max_scroll());
+        save(
+            &format!("varios-completo-{suffix}.png"),
+            &theme,
+            island,
+            &mut full,
+            true,
+        );
+        save(
+            &format!("varios-completo-panel-{suffix}.png"),
+            &theme,
+            (628.0, 324.0),
+            &mut full,
             false,
         );
     }

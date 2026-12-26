@@ -1,12 +1,14 @@
 //! Panel embebido de la pestaña Varios: clima, apagado, cronómetro, recordatorios y
 //! accesos directos en una columna con scroll vertical.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
 
 use dux_core::config::ExtrasConfig;
 use dux_ui::input::{Key, TextField};
+use dux_ui::kit::{self, EmptyState};
 use dux_ui::painter::{Align, Painter, Rect, Region, TextStyle};
 use dux_ui::theme::Rgba;
 use dux_ui::widgets;
@@ -69,24 +71,80 @@ pub const REMINDERS_ADD: &str = "extras.reminders.add";
 pub const REMINDERS_CANCEL: &str = "extras.reminders.cancel";
 /// Botón "Descartar" de la tarjeta de aviso de recordatorio vencido.
 pub const REMINDERS_DISMISS: &str = "extras.reminders.dismiss";
-/// Botón "Añadir" acceso directo (cabecera de la tarjeta).
+/// Botón "Añadir acceso directo" (cabecera de la tarjeta o estado vacío).
 pub const SHORTCUTS_ADD: &str = "extras.shortcuts.add";
-/// Botón "Abrir" de un acceso directo; `extra` = índice.
-pub const SHORTCUTS_OPEN: &str = "extras.shortcuts.open";
-/// Botón "Editar" de un acceso directo; `extra` = índice.
-pub const SHORTCUTS_EDIT: &str = "extras.shortcuts.edit";
-/// Botón "Eliminar" de un acceso directo; `extra` = índice.
-pub const SHORTCUTS_DELETE: &str = "extras.shortcuts.delete";
-/// Fila de un acceso directo; `extra` = índice.
+/// Fila completa de un acceso directo: hover y clic para abrirlo; `extra` = índice.
 pub const SHORTCUTS_ROW: &str = "extras.shortcuts.row";
+/// Nombre histórico del botón "Abrir"; ahora toda la fila abre, así que comparte región
+/// con [`SHORTCUTS_ROW`] y se conserva para no romper a quien lo consulte.
+pub const SHORTCUTS_OPEN: &str = SHORTCUTS_ROW;
+/// Botón-icono "Editar" de un acceso directo; `extra` = índice.
+pub const SHORTCUTS_EDIT: &str = "extras.shortcuts.edit";
+/// Botón-icono "Eliminar" (primer clic pide confirmación); `extra` = índice.
+pub const SHORTCUTS_DELETE: &str = "extras.shortcuts.delete";
+/// "Cancelar" de la confirmación en línea de borrado; `extra` = índice.
+pub const SHORTCUTS_DELETE_CANCEL: &str = "extras.shortcuts.delete_cancel";
+/// Botón "Examinar…" del formulario para elegir un archivo o carpeta.
+pub const SHORTCUTS_BROWSE: &str = "extras.shortcuts.browse";
 /// Campo "Nombre" del formulario de acceso directo.
 pub const SHORTCUTS_NAME_FIELD: &str = "extras.shortcuts.name";
-/// Campo "Destino" del formulario de acceso directo.
+/// Campo "Destino (ruta o URL)" del formulario de acceso directo.
 pub const SHORTCUTS_TARGET_FIELD: &str = "extras.shortcuts.target";
 /// Botón "Guardar" del formulario de acceso directo.
 pub const SHORTCUTS_SAVE: &str = "extras.shortcuts.save";
 /// Botón "Cancelar" del formulario de acceso directo.
 pub const SHORTCUTS_CANCEL: &str = "extras.shortcuts.cancel";
+
+/// Segundos que la confirmación en línea espera el segundo clic antes de caducar.
+pub const SHORTCUT_DELETE_CONFIRM_SECS: i64 = 3;
+/// Segundos que un aviso temporal de la tarjeta permanece visible.
+pub const SHORTCUT_NOTICE_SECS: i64 = 4;
+/// Alto de la fila de un acceso directo en DIP.
+const SHORTCUT_ROW_H: f32 = 44.0;
+/// Lado del icono real y del PNG que se pide a Windows.
+const SHORTCUT_ICON_DIP: f32 = 30.0;
+const SHORTCUT_ICON_PIXELS: u32 = 32;
+/// Lado del botón-icono fantasma de editar/eliminar.
+const SHORTCUT_ACTION_DIP: f32 = 28.0;
+/// Margen de la fila respecto al borde interior de la tarjeta y ancho del fondo de hover.
+const SHORTCUT_ROW_INSET: f32 = 6.0;
+/// Alto del bloque vacío de la tarjeta.
+const SHORTCUTS_EMPTY_H: f32 = 140.0;
+/// Margen interior del formulario en línea y alto de sus piezas.
+const FORM_PAD: f32 = 10.0;
+const FORM_TITLE_H: f32 = 18.0;
+const FORM_LABEL_H: f32 = 14.0;
+const FORM_INPUT_H: f32 = 32.0;
+const FORM_BUTTON_H: f32 = 28.0;
+const FORM_ERROR_H: f32 = 19.0;
+/// Glifos MDL2/Fluent de la tarjeta.
+const SHORTCUT_GLYPH_ADD: &str = "\u{E710}";
+const SHORTCUT_GLYPH_LINK: &str = "\u{E71B}";
+const SHORTCUT_GLYPH_GLOBE: &str = "\u{E774}";
+const SHORTCUT_GLYPH_EDIT: &str = "\u{E70F}";
+const SHORTCUT_GLYPH_DELETE: &str = "\u{E74D}";
+const SHORTCUT_GLYPH_ERROR: &str = "\u{E783}";
+/// Margen inferior de la tarjeta de accesos directos.
+const SHORTCUTS_PAD_BOTTOM: f32 = 12.0;
+const SHORTCUTS_HEADER_H: f32 = 26.0;
+const SHORTCUTS_HEADER_GAP: f32 = 8.0;
+const SHORTCUTS_SECTION_GAP: f32 = 8.0;
+const SHORTCUT_NOTICE_H: f32 = 26.0;
+/// Margen interior de las píldoras con icono + texto.
+const PILL_PAD_X: f32 = 11.0;
+const PILL_ICON_DIP: f32 = 12.0;
+const PILL_ICON_GAP: f32 = 5.0;
+/// Paleta pastel de las fichas de enlace (color base; el tema deriva fondo y tinta).
+const SHORTCUT_PASTELS: [Rgba; 8] = [
+    Rgba(0x7D, 0xD3, 0xFC, 255),
+    Rgba(0x86, 0xEF, 0xAC, 255),
+    Rgba(0xFC, 0xD3, 0x4D, 255),
+    Rgba(0xF9, 0xA8, 0xD4, 255),
+    Rgba(0xC4, 0xB5, 0xFD, 255),
+    Rgba(0xFD, 0xBA, 0x74, 255),
+    Rgba(0x5E, 0xEA, 0xD4, 255),
+    Rgba(0x93, 0xC5, 0xFD, 255),
+];
 
 /// Radio de las tarjetas de vidrio.
 const CARD_RADIUS: f32 = 14.0;
@@ -122,6 +180,13 @@ pub enum PanelAction {
 type WeatherFetcher = Arc<dyn Fn(&str) -> std::result::Result<WeatherData, String> + Send + Sync>;
 type Launcher = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 type Waker = Arc<dyn Fn() + Send + Sync>;
+type ShortcutPicker = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
+/// Aviso temporal de la tarjeta de accesos directos (error al abrir o guardar).
+struct ShortcutNotice {
+    text: String,
+    until: i64,
+}
 
 /// Widgets de la pestaña Varios, en el orden de la columna.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,9 +245,19 @@ pub struct ExtrasPanel {
     alert_sound: bool,
     alert_banner: Option<String>,
     launcher: Launcher,
+    shortcut_picker: ShortcutPicker,
     focus: Focus,
     city_field: Option<TextField>,
     shortcut_form: Option<ShortcutForm>,
+    /// Error de validación en línea del formulario de acceso directo.
+    shortcut_error: Option<String>,
+    /// Iconos reales ya consultados (clave = destino); `None` = se usa la ficha pastel.
+    shortcut_icons: HashMap<String, Option<Vec<u8>>>,
+    /// Índice de la fila que espera el segundo clic de borrado y cuándo se pidió.
+    shortcut_delete_confirm: Option<u64>,
+    shortcut_delete_at: i64,
+    /// Aviso temporal de la tarjeta (error de apertura o de guardado).
+    shortcut_notice: Option<ShortcutNotice>,
     scroll: f32,
     content_height: f32,
     last_height: f32,
@@ -267,9 +342,21 @@ impl ExtrasPanel {
             alert_sound: false,
             alert_banner: None,
             launcher: Arc::new(dux_platform::shell::open),
+            shortcut_picker: Arc::new(|| {
+                dux_platform::dialog::open_file(
+                    None,
+                    &tr("extras.shortcuts.browse_title", "Elegir archivo"),
+                    &[],
+                )
+            }),
             focus: Focus::None,
             city_field: None,
             shortcut_form: None,
+            shortcut_error: None,
+            shortcut_icons: HashMap::new(),
+            shortcut_delete_confirm: None,
+            shortcut_delete_at: 0,
+            shortcut_notice: None,
             scroll: 0.0,
             content_height: 0.0,
             last_height: 0.0,
@@ -362,6 +449,9 @@ impl ExtrasPanel {
         self.config.shortcuts_enabled = enabled;
         if !enabled {
             self.shortcut_form = None;
+            self.shortcut_error = None;
+            self.shortcut_delete_confirm = None;
+            self.shortcut_notice = None;
             if matches!(self.focus, Focus::ShortcutName | Focus::ShortcutTarget) {
                 self.focus = Focus::None;
             }
@@ -440,6 +530,15 @@ impl ExtrasPanel {
         launcher: impl Fn(&str) -> bool + Send + Sync + 'static,
     ) {
         self.launcher = Arc::new(launcher);
+    }
+
+    /// Sustituye el diálogo de "Examinar…" (pruebas); por defecto el diálogo nativo de
+    /// archivo de `dux_platform::dialog`.
+    pub fn set_shortcut_picker(
+        &mut self,
+        picker: impl Fn() -> Option<PathBuf> + Send + Sync + 'static,
+    ) {
+        self.shortcut_picker = Arc::new(picker);
     }
 
     /// Sustituye el ejecutor de `shutdown.exe` (pruebas); por defecto usa el real.
@@ -675,12 +774,12 @@ impl ExtrasPanel {
         }
     }
 
-    fn save_extras(&self) {
+    fn save_extras(&self) -> bool {
         let store = ExtrasStore {
             shortcuts: self.shortcuts.clone(),
             reminders: self.reminders.clone(),
         };
-        let _ = save_store(&self.extras_path, &store);
+        save_store(&self.extras_path, &store)
     }
 
     /// Recoge resultados del clima, avanza cuentas atrás (apagado y cronómetro) y vence
@@ -691,6 +790,7 @@ impl ExtrasPanel {
 
     fn tick_at(&mut self, now: i64) {
         self.poll_weather();
+        self.expire_shortcut_transients(now);
         self.shutdown.tick(now);
         if self.config.reminders_enabled {
             self.expire_reminders(now);
@@ -728,16 +828,43 @@ impl ExtrasPanel {
             self.alert_banner = Some(message);
         }
         self.alert_sound = true;
-        self.save_extras();
+        let _ = self.save_extras();
+    }
+
+    /// Caduca la confirmación de borrado y el aviso temporal de accesos directos.
+    fn expire_shortcut_transients(&mut self, now: i64) {
+        if self.shortcut_delete_confirm.is_some()
+            && now.saturating_sub(self.shortcut_delete_at) >= SHORTCUT_DELETE_CONFIRM_SECS
+        {
+            self.shortcut_delete_confirm = None;
+        }
+        if self
+            .shortcut_notice
+            .as_ref()
+            .is_some_and(|notice| now >= notice.until)
+        {
+            self.shortcut_notice = None;
+        }
+    }
+
+    fn set_shortcut_notice(&mut self, text: String, now: i64) {
+        self.shortcut_notice = Some(ShortcutNotice {
+            text,
+            until: now + SHORTCUT_NOTICE_SECS,
+        });
     }
 
     /// Cadencia del tick en segundo plano (con la isla cerrada o en otra pestaña):
-    /// 40 ms con el cronómetro en marcha, 250 ms mientras carga el clima, 1000 ms si
-    /// hay recordatorios activos o una cuenta atrás de apagado, y `None` si no hay nada.
+    /// 40 ms con el cronómetro en marcha, 250 ms mientras carga el clima o caduca una
+    /// confirmación/aviso de accesos directos, 1000 ms si hay recordatorios activos o una
+    /// cuenta atrás de apagado, y `None` si no hay nada.
     pub fn background_tick_interval_ms(&self) -> Option<u32> {
         if self.config.stopwatch_enabled && self.stopwatch.is_running() {
             Some(40)
-        } else if self.config.weather_enabled && self.weather.loading {
+        } else if (self.config.weather_enabled && self.weather.loading)
+            || self.shortcut_delete_confirm.is_some()
+            || self.shortcut_notice.is_some()
+        {
             Some(250)
         } else if (self.config.reminders_enabled && !self.reminders.is_empty())
             || (self.config.shutdown_enabled && self.shutdown.wants_ticks())
@@ -810,9 +937,11 @@ impl ExtrasPanel {
                 | REMINDERS_CANCEL
                 | REMINDERS_DISMISS
                 | SHORTCUTS_ADD
-                | SHORTCUTS_OPEN
+                | SHORTCUTS_ROW
                 | SHORTCUTS_EDIT
                 | SHORTCUTS_DELETE
+                | SHORTCUTS_DELETE_CANCEL
+                | SHORTCUTS_BROWSE
                 | SHORTCUTS_SAVE
                 | SHORTCUTS_CANCEL
         )
@@ -933,28 +1062,61 @@ impl ExtrasPanel {
         self.reset_weather_after_city_change();
     }
 
-    fn save_shortcut_form(&mut self) {
-        let Some(form) = self.shortcut_form.take() else {
+    /// Guarda el formulario de acceso directo: valida el destino, normaliza URLs sin
+    /// esquema a `https://`, completa el nombre si falta y persiste `extras.json`.
+    fn save_shortcut_form(&mut self, now: i64) {
+        let Some(form) = self.shortcut_form.as_ref() else {
             return;
         };
-        let name = form.name.edit.text().trim().to_string();
-        let target = form.target.edit.text().trim().to_string();
-        if name.is_empty() || target.is_empty() {
-            // Entrada incompleta: se conserva el formulario abierto.
-            self.shortcut_form = Some(form);
+        let raw_name = form.name.edit.text().trim().to_string();
+        let raw_target = form.target.edit.text().trim().to_string();
+        let editing = form.editing;
+        if raw_target.is_empty() {
+            self.shortcut_error = Some(tr(
+                "extras.shortcuts.error_target_empty",
+                "Escribe una ruta o una URL.",
+            ));
+            self.focus = Focus::ShortcutTarget;
             return;
         }
+        let target = normalize_shortcut_target(&raw_target);
+        let name = if raw_name.is_empty() {
+            default_shortcut_name(&target).unwrap_or_else(|| target.clone())
+        } else {
+            raw_name
+        };
+        let previous_target = editing
+            .and_then(|index| self.shortcuts.get(index))
+            .map(|shortcut| shortcut.target.clone());
+        let target_changed = previous_target.as_deref() != Some(target.as_str());
+        if target_changed {
+            // El icono pudo quedar en caché como inexistente o ser otro archivo.
+            self.shortcut_icons.remove(&raw_target);
+            self.shortcut_icons.remove(&target);
+        }
         let shortcut = Shortcut { name, target };
-        match form.editing {
+        match editing {
             Some(index) if index < self.shortcuts.len() => self.shortcuts[index] = shortcut,
             _ => self.shortcuts.push(shortcut),
         }
+        self.shortcut_form = None;
+        self.shortcut_error = None;
         self.focus = Focus::None;
-        self.save_extras();
+        self.shortcut_delete_confirm = None;
+        if !self.save_extras() {
+            self.set_shortcut_notice(
+                tr(
+                    "extras.shortcuts.error_save",
+                    "No se pudo guardar el acceso directo.",
+                ),
+                now,
+            );
+        }
     }
 
     fn cancel_shortcut_form(&mut self) {
         self.shortcut_form = None;
+        self.shortcut_error = None;
         if matches!(self.focus, Focus::ShortcutName | Focus::ShortcutTarget) {
             self.focus = Focus::None;
         }
@@ -970,7 +1132,98 @@ impl ExtrasPanel {
             target: TextField::with_text(true, target),
             editing: index,
         });
+        self.shortcut_error = None;
+        self.shortcut_delete_confirm = None;
+        self.shortcut_notice = None;
         self.focus = Focus::ShortcutName;
+    }
+
+    /// Rellena el destino con el archivo o carpeta elegido y, si el nombre está vacío,
+    /// propone el nombre del archivo. Si se cancela el diálogo, el foco vuelve a Destino.
+    fn browse_shortcut_target(&mut self) {
+        if let Some(path) = (self.shortcut_picker)() {
+            let text = path.to_string_lossy().trim().to_string();
+            if !text.is_empty()
+                && let Some(form) = self.shortcut_form.as_mut()
+            {
+                form.target.edit.set_text(&text);
+                if form.name.edit.text().trim().is_empty()
+                    && let Some(name) = suggested_shortcut_name(&text)
+                {
+                    form.name.edit.set_text(&name);
+                }
+                self.shortcut_error = None;
+            }
+        }
+        if self.shortcut_form.is_some() {
+            self.focus = Focus::ShortcutTarget;
+        }
+    }
+
+    /// Abre un acceso directo con el lanzador inyectable; si falla deja un aviso temporal.
+    fn open_shortcut(&mut self, index: usize) {
+        let Some(shortcut) = self.shortcuts.get(index) else {
+            return;
+        };
+        let target = shortcut.target.clone();
+        let name = if shortcut.name.trim().is_empty() {
+            target.clone()
+        } else {
+            shortcut.name.clone()
+        };
+        self.shortcut_delete_confirm = None;
+        if (self.launcher)(&target) {
+            self.shortcut_notice = None;
+            return;
+        }
+        dux_core::logging::warn(&format!(
+            "Varios: no se pudo abrir el acceso directo «{name}» ({target})"
+        ));
+        let text = tr("extras.shortcuts.error_open", "No se pudo abrir «{name}».")
+            .replace("{name}", &name);
+        let now = now_unix();
+        self.set_shortcut_notice(text, now);
+    }
+
+    /// Primer clic en la papelera: pide confirmación en la fila; segundo clic dentro de
+    /// [`SHORTCUT_DELETE_CONFIRM_SECS`]: elimina el acceso y persiste.
+    fn click_shortcut_delete(&mut self, extra: u64, pending: Option<u64>, now: i64) {
+        let index = extra as usize;
+        if index >= self.shortcuts.len() {
+            return;
+        }
+        if pending == Some(extra) {
+            self.remove_shortcut(index, now);
+            return;
+        }
+        self.shortcut_delete_confirm = Some(extra);
+        self.shortcut_delete_at = now;
+    }
+
+    fn remove_shortcut(&mut self, index: usize, now: i64) {
+        if index >= self.shortcuts.len() {
+            return;
+        }
+        self.shortcuts.remove(index);
+        let editing = self.shortcut_form.as_ref().and_then(|form| form.editing);
+        match editing {
+            Some(editing) if editing == index => self.cancel_shortcut_form(),
+            Some(editing) if editing > index => {
+                if let Some(form) = &mut self.shortcut_form {
+                    form.editing = Some(editing - 1);
+                }
+            }
+            _ => {}
+        }
+        if !self.save_extras() {
+            self.set_shortcut_notice(
+                tr(
+                    "extras.shortcuts.error_save",
+                    "No se pudo guardar el acceso directo.",
+                ),
+                now,
+            );
+        }
     }
 
     fn add_reminder(&mut self, now: i64) {
@@ -994,12 +1247,21 @@ impl ExtrasPanel {
 
     /// Aplica un clic en coordenadas locales del panel.
     pub fn click(&mut self, x: f32, y: f32) -> Option<PanelAction> {
+        let now = now_unix();
+        self.expire_shortcut_transients(now);
         let Some(region) = self.hit(x, y) else {
             self.focus = Focus::None;
+            self.shortcut_delete_confirm = None;
+            self.shortcut_notice = None;
+            self.hover = None;
             return None;
         };
         let id = region.id;
         let extra = region.extra;
+        // Cualquier clic (también en un campo) cancela la confirmación de borrado pendiente y
+        // descarta el aviso temporal; si la acción falla se vuelve a poner.
+        let pending_delete = self.shortcut_delete_confirm.take();
+        self.shortcut_notice = None;
         // Los campos de texto cambian el foco sin desenfocarse.
         match id {
             WEATHER_CITY_FIELD => {
@@ -1021,7 +1283,6 @@ impl ExtrasPanel {
             _ => {}
         }
         self.focus = Focus::None;
-        let now = now_unix();
         match id {
             WEATHER_REFRESH => {
                 if self.config.weather_enabled {
@@ -1081,34 +1342,21 @@ impl ExtrasPanel {
                     self.open_shortcut_form(None);
                 }
             }
-            SHORTCUTS_OPEN => {
-                if let Some(shortcut) = self.shortcuts.get(extra as usize) {
-                    let target = shortcut.target.clone();
-                    let _ = (self.launcher)(&target);
-                }
-            }
+            SHORTCUTS_ROW => self.open_shortcut(extra as usize),
             SHORTCUTS_EDIT => {
                 let index = extra as usize;
                 if index < self.shortcuts.len() {
-                    self.open_shortcut_form(Some(index));
-                }
-            }
-            SHORTCUTS_DELETE => {
-                let index = extra as usize;
-                if index < self.shortcuts.len() {
-                    self.shortcuts.remove(index);
-                    if self
-                        .shortcut_form
-                        .as_ref()
-                        .and_then(|form| form.editing)
-                        .is_some_and(|editing| editing == index)
-                    {
-                        self.cancel_shortcut_form();
+                    if self.shortcut_form.as_ref().and_then(|form| form.editing) == Some(index) {
+                        self.focus = Focus::ShortcutName;
+                    } else {
+                        self.open_shortcut_form(Some(index));
                     }
-                    self.save_extras();
                 }
             }
-            SHORTCUTS_SAVE => self.save_shortcut_form(),
+            SHORTCUTS_DELETE => self.click_shortcut_delete(extra, pending_delete, now),
+            SHORTCUTS_DELETE_CANCEL => {}
+            SHORTCUTS_BROWSE => self.browse_shortcut_target(),
+            SHORTCUTS_SAVE => self.save_shortcut_form(now),
             SHORTCUTS_CANCEL => self.cancel_shortcut_form(),
             _ => {}
         }
@@ -1148,7 +1396,9 @@ impl ExtrasPanel {
                     return true;
                 }
                 if vk == 0x09 {
-                    self.focus = if self.focus == Focus::ShortcutName {
+                    // Tab avanza Nombre → Destino y Shift+Tab vuelve; desde Destino
+                    // Tab vuelve a Nombre.
+                    self.focus = if self.focus == Focus::ShortcutName && !shift {
                         Focus::ShortcutTarget
                     } else {
                         Focus::ShortcutName
@@ -1159,7 +1409,8 @@ impl ExtrasPanel {
                     if self.focus == Focus::ShortcutName {
                         self.focus = Focus::ShortcutTarget;
                     } else {
-                        self.save_shortcut_form();
+                        let now = now_unix();
+                        self.save_shortcut_form(now);
                     }
                     return true;
                 }
@@ -1176,6 +1427,15 @@ impl ExtrasPanel {
         }
         if ctrl || shift {
             return false;
+        }
+        // Escape descarta primero la confirmación de borrado o el aviso temporal sin
+        // cerrar la isla.
+        if vk == 0x1B {
+            let confirm = self.shortcut_delete_confirm.take().is_some();
+            let notice = self.shortcut_notice.take().is_some();
+            if confirm || notice {
+                return true;
+            }
         }
         let page = (self.last_height - 40.0).max(60.0);
         match vk {
@@ -1224,14 +1484,24 @@ impl ExtrasPanel {
         if ch.is_control() {
             return false;
         }
-        self.editing_field_mut()
-            .is_some_and(|field| field.edit.insert_char(ch))
+        let changed = self
+            .editing_field_mut()
+            .is_some_and(|field| field.edit.insert_char(ch));
+        if changed && self.focus == Focus::ShortcutTarget {
+            self.shortcut_error = None;
+        }
+        changed
     }
 
     /// Pega texto en el campo con foco.
     pub fn paste(&mut self, text: &str) -> bool {
-        self.editing_field_mut()
-            .is_some_and(|field| field.edit.paste(text))
+        let changed = self
+            .editing_field_mut()
+            .is_some_and(|field| field.edit.paste(text));
+        if changed && self.focus == Focus::ShortcutTarget {
+            self.shortcut_error = None;
+        }
+        changed
     }
 
     /// Texto seleccionado en el campo con foco.
@@ -1477,17 +1747,26 @@ impl ExtrasPanel {
     }
 
     fn shortcuts_height(&self) -> f32 {
-        let form = if self.shortcut_form.is_some() {
-            78.0
+        // La lista crece sin scroll interno: el panel ya tiene scroll vertical y así no
+        // se compiten dos ruedas; con muchos accesos la tarjeta se desplaza con el resto.
+        let form_open = self.shortcut_form.is_some();
+        let header = SHORTCUTS_HEADER_H + SHORTCUTS_HEADER_GAP;
+        let notice = if self.shortcut_notice.is_some() {
+            SHORTCUT_NOTICE_H + SHORTCUTS_SECTION_GAP
         } else {
             0.0
         };
-        let list = if self.shortcuts.is_empty() {
-            32.0
+        let form = if form_open {
+            shortcut_form_height(self.shortcut_error.is_some()) + SHORTCUTS_SECTION_GAP
         } else {
-            self.shortcuts.len() as f32 * 40.0
+            0.0
         };
-        54.0 + form + list
+        let body = if self.shortcuts.is_empty() {
+            if form_open { 0.0 } else { SHORTCUTS_EMPTY_H }
+        } else {
+            self.shortcuts.len() as f32 * SHORTCUT_ROW_H
+        };
+        PAD_TOP + header + notice + form + body + SHORTCUTS_PAD_BOTTOM
     }
 
     fn card_heights(&self) -> Vec<(Widget, f32)> {
@@ -2619,168 +2898,440 @@ impl ExtrasPanel {
         let top = rect.y + PAD_TOP;
         let hover = self.hover;
         let form_open = self.shortcut_form.is_some();
+        let has_rows = !self.shortcuts.is_empty();
 
-        let add_w = 128.0;
-        let title_w = if form_open {
-            w
+        // Cabecera: título y "Añadir acceso directo" cuando ya hay lista y no hay formulario.
+        let add_label = tr("extras.shortcuts.add_shortcut", "Añadir acceso directo");
+        let show_add = has_rows && !form_open;
+        let add_w = if show_add {
+            icon_pill_width(painter, &add_label, 11.5).clamp(110.0, 230.0)
         } else {
-            (w - add_w - 8.0).max(0.0)
+            0.0
         };
-        painter.text(
+        let title_w = (w - if show_add { add_w + 8.0 } else { 0.0 }).max(0.0);
+        let title = ellipsize(
+            painter,
             &tr("extras.shortcuts.title", "Accesos directos"),
-            Rect::new(x, top, title_w, 22.0),
+            13.5,
+            600,
+            title_w,
+        );
+        painter.text(
+            &title,
+            Rect::new(x, top, title_w, SHORTCUTS_HEADER_H),
             TextStyle::new(13.5, 600, theme.text, Align::Left),
         )?;
-        if !form_open {
-            let add = Rect::new(x + w - add_w, top - 2.0, add_w, 26.0);
-            draw_pill(
+        if show_add {
+            let add = Rect::new(x + w - add_w, top, add_w, SHORTCUTS_HEADER_H);
+            draw_icon_pill(
                 painter,
                 theme,
                 add,
-                &tr("extras.shortcuts.add", "Añadir acceso"),
+                SHORTCUT_GLYPH_ADD,
+                &add_label,
                 ButtonStyle::Secondary,
                 hover == Some((SHORTCUTS_ADD, 0)),
-                11.0,
+                11.5,
             )?;
             self.record(painter, SHORTCUTS_ADD, add, 0, viewport);
         }
-        let mut y = top + 22.0 + 8.0;
+        let mut y = top + SHORTCUTS_HEADER_H + SHORTCUTS_HEADER_GAP;
 
-        // Formulario de alta/edición con dos campos y Guardar/Cancelar.
-        if self.shortcut_form.is_some() {
-            let name_w = (w * 0.36).max(0.0);
-            let target_w = (w - name_w - 8.0).max(0.0);
-            let name_rect = Rect::new(x, y, name_w, 32.0);
-            let target_rect = Rect::new(x + name_w + 8.0, y, target_w, 32.0);
-            let name_focused = self.focus == Focus::ShortcutName;
-            let target_focused = self.focus == Focus::ShortcutTarget;
-            let name_ph = tr("extras.shortcuts.name_placeholder", "Nombre");
-            let target_ph = tr(
-                "extras.shortcuts.target_placeholder",
-                "Destino (ruta, URL o app)",
-            );
-            if let Some(form) = &mut self.shortcut_form {
-                draw_field(
-                    painter,
-                    theme,
-                    &mut self.hits,
-                    SHORTCUTS_NAME_FIELD,
-                    name_rect,
-                    &mut form.name,
-                    name_focused,
-                    &name_ph,
-                )?;
-                draw_field(
-                    painter,
-                    theme,
-                    &mut self.hits,
-                    SHORTCUTS_TARGET_FIELD,
-                    target_rect,
-                    &mut form.target,
-                    target_focused,
-                    &target_ph,
-                )?;
-            }
-            let btn_y = y + 32.0 + 8.0;
-            let save = Rect::new(x + w - 180.0, btn_y, 86.0, 28.0);
-            let cancel = Rect::new(x + w - 88.0, btn_y, 88.0, 28.0);
-            draw_pill(
-                painter,
-                theme,
-                save,
-                &tr("extras.shortcuts.save", "Guardar"),
-                ButtonStyle::Primary,
-                hover == Some((SHORTCUTS_SAVE, 0)),
-                11.5,
-            )?;
-            self.record(painter, SHORTCUTS_SAVE, save, 0, viewport);
-            draw_pill(
-                painter,
-                theme,
-                cancel,
-                &tr("extras.shortcuts.cancel", "Cancelar"),
-                ButtonStyle::Secondary,
-                hover == Some((SHORTCUTS_CANCEL, 0)),
-                11.5,
-            )?;
-            self.record(painter, SHORTCUTS_CANCEL, cancel, 0, viewport);
-            y += 78.0;
+        // Aviso temporal de la tarjeta (error al abrir o al guardar).
+        if let Some(notice) = &self.shortcut_notice {
+            let text = notice.text.clone();
+            draw_shortcut_notice(painter, theme, Rect::new(x, y, w, SHORTCUT_NOTICE_H), &text)?;
+            y += SHORTCUT_NOTICE_H + SHORTCUTS_SECTION_GAP;
         }
 
-        // Lista de accesos directos con Abrir, Editar y Eliminar.
-        if self.shortcuts.is_empty() {
+        // Formulario en línea de alta/edición.
+        if form_open {
+            let h = shortcut_form_height(self.shortcut_error.is_some());
+            self.draw_shortcut_form(painter, theme, Rect::new(x, y, w, h), viewport)?;
+            y += h + SHORTCUTS_SECTION_GAP;
+        }
+
+        if !has_rows {
             if !form_open {
-                painter.text(
-                    &tr(
-                        "extras.shortcuts.empty",
-                        "No tienes accesos directos. Añade una ruta, URL o aplicación.",
-                    ),
-                    Rect::new(x, y, w, 32.0),
-                    TextStyle::new(11.5, 400, theme.muted, Align::Left),
+                // Estado vacío útil: icono, título, apoyo y la única acción primaria de la tarjeta.
+                let empty_title = tr("extras.shortcuts.empty_title", "Sin accesos directos");
+                let empty_hint = tr(
+                    "extras.shortcuts.empty_hint",
+                    "Añade una ruta, una URL o una aplicación para abrirla con un clic.",
+                );
+                let layout = kit::draw_empty_state(
+                    painter,
+                    theme,
+                    Rect::new(x, y, w, SHORTCUTS_EMPTY_H),
+                    &EmptyState {
+                        glyph: SHORTCUT_GLYPH_LINK,
+                        title: &empty_title,
+                        description: &empty_hint,
+                        action_label: Some(&add_label),
+                    },
                 )?;
+                if let Some(action_rect) = layout.action_rect {
+                    self.record(painter, SHORTCUTS_ADD, action_rect, 0, viewport);
+                }
             }
             return Ok(());
         }
+
         let shortcuts = self.shortcuts.clone();
-        let btn_h = 26.0;
-        let open_w = 62.0;
-        let edit_w = 64.0;
-        let del_w = 70.0;
-        let row_gap = 6.0;
-        let actions_w = open_w + edit_w + del_w + row_gap * 2.0;
+        let editing = self.shortcut_form.as_ref().and_then(|form| form.editing);
+        let confirm = self.shortcut_delete_confirm;
+        let hover_row = shortcut_row_of(hover);
+        let confirm_label = tr("extras.shortcuts.confirm_delete", "¿Eliminar?");
+        let cancel_label = tr("extras.shortcuts.cancel", "Cancelar");
         for (index, shortcut) in shortcuts.iter().enumerate() {
-            let row_y = y + index as f32 * 40.0;
-            let text_w = (w - actions_w - 14.0).max(0.0);
-            let name = ellipsize(painter, &shortcut.name, 12.5, 600, text_w);
+            let row_y = y + index as f32 * SHORTCUT_ROW_H;
+            let row_extra = index as u64;
+            let confirming = confirm == Some(row_extra);
+            let editing_this = editing == Some(index);
+            let hovered = hover_row == Some(index);
+            if index + 1 < shortcuts.len() {
+                painter.hline(
+                    x + 4.0,
+                    row_y + SHORTCUT_ROW_H - 1.0,
+                    (w - 8.0).max(0.0),
+                    1.0,
+                    theme.line,
+                )?;
+            }
+            let surface = Rect::new(
+                x - SHORTCUT_ROW_INSET,
+                row_y,
+                w + SHORTCUT_ROW_INSET * 2.0,
+                SHORTCUT_ROW_H - 1.0,
+            );
+            if hovered || confirming || editing_this {
+                painter.rounded_rect(surface, 10.0, theme.glass_hover)?;
+            }
+
+            // Icono real de 30 DIP (PNG de 32 px en caché) o ficha pastel con glifo de enlace.
+            let icon_side = SHORTCUT_ICON_DIP;
+            let icon_rect = Rect::new(
+                x + 2.0,
+                row_y + (SHORTCUT_ROW_H - 1.0 - icon_side) / 2.0,
+                icon_side,
+                icon_side,
+            );
+            let drawn = match self.shortcut_icon(&shortcut.target) {
+                Some(bytes) => painter.image(icon_rect, 7.0, bytes).is_ok(),
+                None => false,
+            };
+            if !drawn {
+                draw_shortcut_badge(painter, theme, icon_rect, &shortcut.target)?;
+            }
+
+            let action = SHORTCUT_ACTION_DIP;
+            let action_y = row_y + (SHORTCUT_ROW_H - 1.0 - action) / 2.0;
+            let right = x + w - 4.0;
+            let delete_rect = Rect::new(right - action, action_y, action, action);
+            let edit_rect = Rect::new(delete_rect.x - 2.0 - action, action_y, action, action);
+
+            let confirm_w = if confirming {
+                (painter.measure_text(&confirm_label, 11.5, 600) + 18.0).clamp(72.0, 110.0)
+            } else {
+                0.0
+            };
+            let cancel_w = if confirming {
+                (painter.measure_text(&cancel_label, 11.5, 600) + 14.0).clamp(56.0, 96.0)
+            } else {
+                0.0
+            };
+            let actions_left = if confirming {
+                right + 2.0 - cancel_w - 2.0 - confirm_w
+            } else {
+                edit_rect.x
+            };
+
+            // Nombre y destino, con el ancho reservado para que el texto no salte al hacer hover.
+            let text_x = icon_rect.x + icon_side + 10.0;
+            let text_w = (actions_left - 8.0 - text_x).max(0.0);
+            let name = ellipsize(painter, &shortcut.name, 13.0, 600, text_w);
             painter.text(
                 &name,
-                Rect::new(x, row_y + 2.0, text_w, 18.0),
-                TextStyle::new(12.5, 600, theme.text, Align::Left),
+                Rect::new(text_x, row_y + 4.0, text_w, 18.0),
+                TextStyle::new(13.0, 600, theme.text, Align::Left),
             )?;
-            let target = ellipsize(painter, &shortcut.target, 10.5, 400, text_w);
+            let target = ellipsize(painter, &shortcut.target, 11.0, 400, text_w);
             painter.text(
                 &target,
-                Rect::new(x, row_y + 19.0, text_w, 15.0),
-                TextStyle::new(10.5, 400, theme.muted, Align::Left),
+                Rect::new(text_x, row_y + 21.0, text_w, 15.0),
+                TextStyle::new(11.0, 400, theme.muted, Align::Left),
             )?;
-            let del = Rect::new(x + w - del_w, row_y + 6.0, del_w, btn_h);
-            let edit = Rect::new(del.x - row_gap - edit_w, row_y + 6.0, edit_w, btn_h);
-            let open = Rect::new(edit.x - row_gap - open_w, row_y + 6.0, open_w, btn_h);
-            // La fila se registra antes que sus botones para que ganen los botones.
-            let row_rect = Rect::new(x - 6.0, row_y, w + 12.0, 40.0);
-            self.record(painter, SHORTCUTS_ROW, row_rect, index as u64, viewport);
-            draw_pill(
-                painter,
-                theme,
-                open,
-                &tr("extras.shortcuts.open", "Abrir"),
-                ButtonStyle::Primary,
-                hover == Some((SHORTCUTS_OPEN, index as u64)),
-                10.5,
-            )?;
-            self.record(painter, SHORTCUTS_OPEN, open, index as u64, viewport);
-            draw_pill(
-                painter,
-                theme,
-                edit,
-                &tr("extras.shortcuts.edit", "Editar"),
-                ButtonStyle::Secondary,
-                hover == Some((SHORTCUTS_EDIT, index as u64)),
-                10.5,
-            )?;
-            self.record(painter, SHORTCUTS_EDIT, edit, index as u64, viewport);
-            draw_pill(
-                painter,
-                theme,
-                del,
-                &tr("extras.shortcuts.delete", "Eliminar"),
-                ButtonStyle::Danger,
-                hover == Some((SHORTCUTS_DELETE, index as u64)),
-                10.5,
-            )?;
-            self.record(painter, SHORTCUTS_DELETE, del, index as u64, viewport);
+
+            // La fila entera abre; las acciones se registran después para ganar el clic.
+            let row_click = Rect::new(
+                x - SHORTCUT_ROW_INSET,
+                row_y,
+                w + SHORTCUT_ROW_INSET * 2.0,
+                SHORTCUT_ROW_H,
+            );
+            self.record(painter, SHORTCUTS_ROW, row_click, row_extra, viewport);
+
+            if confirming {
+                let cancel_rect = Rect::new(right + 2.0 - cancel_w, action_y, cancel_w, action);
+                let confirm_rect =
+                    Rect::new(cancel_rect.x - 2.0 - confirm_w, action_y, confirm_w, action);
+                let confirm_hover = hover == Some((SHORTCUTS_DELETE, row_extra));
+                let cancel_hover = hover == Some((SHORTCUTS_DELETE_CANCEL, row_extra));
+                if confirm_hover {
+                    painter.rounded_rect(
+                        confirm_rect,
+                        8.0,
+                        theme
+                            .danger
+                            .with_alpha(if theme.is_light { 30 } else { 44 }),
+                    )?;
+                }
+                let shown = ellipsize(
+                    painter,
+                    &confirm_label,
+                    11.5,
+                    600,
+                    (confirm_w - 10.0).max(0.0),
+                );
+                painter.text(
+                    &shown,
+                    confirm_rect,
+                    TextStyle::new(11.5, 600, theme.danger, Align::Center),
+                )?;
+                if cancel_hover {
+                    painter.rounded_rect(cancel_rect, 8.0, theme.glass_strong)?;
+                }
+                let shown = ellipsize(
+                    painter,
+                    &cancel_label,
+                    11.5,
+                    600,
+                    (cancel_w - 10.0).max(0.0),
+                );
+                painter.text(
+                    &shown,
+                    cancel_rect,
+                    TextStyle::new(
+                        11.5,
+                        600,
+                        if cancel_hover {
+                            theme.text
+                        } else {
+                            theme.muted
+                        },
+                        Align::Center,
+                    ),
+                )?;
+                self.record(painter, SHORTCUTS_DELETE, confirm_rect, row_extra, viewport);
+                self.record(
+                    painter,
+                    SHORTCUTS_DELETE_CANCEL,
+                    cancel_rect,
+                    row_extra,
+                    viewport,
+                );
+            } else if hovered || editing_this {
+                // Botones-icono fantasma 28×28: solo se pintan con la fila activa o en edición.
+                let edit_hover = hover == Some((SHORTCUTS_EDIT, row_extra));
+                let delete_hover = hover == Some((SHORTCUTS_DELETE, row_extra));
+                if edit_hover {
+                    painter.rounded_rect(edit_rect, 8.0, theme.glass_strong)?;
+                }
+                painter.icon(
+                    SHORTCUT_GLYPH_EDIT,
+                    edit_rect,
+                    13.0,
+                    if edit_hover || editing_this {
+                        theme.text
+                    } else {
+                        theme.muted
+                    },
+                    Align::Center,
+                )?;
+                self.record(painter, SHORTCUTS_EDIT, edit_rect, row_extra, viewport);
+                if delete_hover {
+                    painter.rounded_rect(
+                        delete_rect,
+                        8.0,
+                        theme
+                            .danger
+                            .with_alpha(if theme.is_light { 30 } else { 44 }),
+                    )?;
+                }
+                painter.icon(
+                    SHORTCUT_GLYPH_DELETE,
+                    delete_rect,
+                    13.0,
+                    if delete_hover {
+                        theme.danger
+                    } else {
+                        theme.muted
+                    },
+                    Align::Center,
+                )?;
+                self.record(painter, SHORTCUTS_DELETE, delete_rect, row_extra, viewport);
+            }
         }
         Ok(())
+    }
+
+    /// Formulario en línea de alta/edición: título, dos campos con etiqueta, "Examinar…",
+    /// error de validación bajo Destino y Guardar/Cancelar.
+    fn draw_shortcut_form(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        viewport: Rect,
+    ) -> Result<()> {
+        painter.rounded_rect(rect, 12.0, theme.glass)?;
+        painter.round_rect_stroke(rect, 12.0, 1.0, theme.border)?;
+        let inner_x = rect.x + FORM_PAD;
+        let inner_w = (rect.w - FORM_PAD * 2.0).max(0.0);
+        let mut y = rect.y + FORM_PAD;
+        let editing = self
+            .shortcut_form
+            .as_ref()
+            .and_then(|form| form.editing)
+            .is_some();
+        let heading = if editing {
+            tr("extras.shortcuts.form_edit", "Editar acceso")
+        } else {
+            tr("extras.shortcuts.add_shortcut", "Añadir acceso directo")
+        };
+        let heading = ellipsize(painter, &heading, 12.0, 600, inner_w);
+        painter.text(
+            &heading,
+            Rect::new(inner_x, y, inner_w, FORM_TITLE_H),
+            TextStyle::new(12.0, 600, theme.text, Align::Left),
+        )?;
+        y += FORM_TITLE_H + 6.0;
+
+        let gap = 8.0;
+        let browse_w = if inner_w < 420.0 { 84.0 } else { 96.0 };
+        let name_w = (inner_w * 0.34)
+            .clamp(100.0, 210.0)
+            .min((inner_w - gap).max(0.0));
+        let target_w = (inner_w - name_w - gap - browse_w - gap).max(0.0);
+        let labels = [
+            (tr("extras.shortcuts.name_label", "Nombre"), inner_x, name_w),
+            (
+                tr("extras.shortcuts.target_label", "Destino (ruta o URL)"),
+                inner_x + name_w + gap,
+                target_w,
+            ),
+        ];
+        for (label, lx, lw) in labels {
+            let label = ellipsize(painter, &label, 10.5, 600, lw);
+            painter.text(
+                &label,
+                Rect::new(lx, y, lw, FORM_LABEL_H),
+                TextStyle::new(10.5, 600, theme.muted, Align::Left),
+            )?;
+        }
+        y += FORM_LABEL_H + 2.0;
+        let name_rect = Rect::new(inner_x, y, name_w, FORM_INPUT_H);
+        let target_rect = Rect::new(inner_x + name_w + gap, y, target_w, FORM_INPUT_H);
+        let browse_rect = Rect::new(target_rect.x + target_w + gap, y, browse_w, FORM_INPUT_H);
+        let name_focused = self.focus == Focus::ShortcutName;
+        let target_focused = self.focus == Focus::ShortcutTarget;
+        if let Some(form) = &mut self.shortcut_form {
+            form.name.draw(
+                painter,
+                theme,
+                SHORTCUTS_NAME_FIELD,
+                name_rect,
+                name_focused,
+                None,
+            )?;
+            self.hits.push(Region {
+                id: SHORTCUTS_NAME_FIELD,
+                rect: name_rect,
+                extra: 0,
+            });
+            form.target.draw(
+                painter,
+                theme,
+                SHORTCUTS_TARGET_FIELD,
+                target_rect,
+                target_focused,
+                None,
+            )?;
+            self.hits.push(Region {
+                id: SHORTCUTS_TARGET_FIELD,
+                rect: target_rect,
+                extra: 0,
+            });
+        }
+        if self.shortcut_error.is_some() {
+            painter.round_rect_stroke(target_rect, 10.0, 1.5, theme.danger)?;
+        }
+        let browse_label = tr("extras.shortcuts.browse", "Examinar…");
+        draw_pill(
+            painter,
+            theme,
+            browse_rect,
+            &browse_label,
+            ButtonStyle::Secondary,
+            self.hover == Some((SHORTCUTS_BROWSE, 0)),
+            11.5,
+        )?;
+        self.record(painter, SHORTCUTS_BROWSE, browse_rect, 0, viewport);
+        y += FORM_INPUT_H;
+
+        if let Some(error) = &self.shortcut_error {
+            let shown = ellipsize(painter, error, 11.0, 500, inner_w);
+            painter.text(
+                &shown,
+                Rect::new(inner_x, y + 4.0, inner_w, 15.0),
+                TextStyle::new(11.0, 500, theme.danger, Align::Left),
+            )?;
+            y += FORM_ERROR_H;
+        }
+        y += 8.0;
+        let cancel = Rect::new(inner_x + inner_w - 88.0, y, 88.0, FORM_BUTTON_H);
+        let save = Rect::new(cancel.x - 6.0 - 84.0, y, 84.0, FORM_BUTTON_H);
+        draw_pill(
+            painter,
+            theme,
+            save,
+            &tr("extras.shortcuts.save", "Guardar"),
+            ButtonStyle::Primary,
+            self.hover == Some((SHORTCUTS_SAVE, 0)),
+            11.5,
+        )?;
+        self.record(painter, SHORTCUTS_SAVE, save, 0, viewport);
+        draw_pill(
+            painter,
+            theme,
+            cancel,
+            &tr("extras.shortcuts.cancel", "Cancelar"),
+            ButtonStyle::Secondary,
+            self.hover == Some((SHORTCUTS_CANCEL, 0)),
+            11.5,
+        )?;
+        self.record(painter, SHORTCUTS_CANCEL, cancel, 0, viewport);
+        Ok(())
+    }
+
+    /// Icono real del destino si es una ruta existente (con caché por destino); `None`
+    /// para URLs, apps sin ruta y rutas inexistentes.
+    fn shortcut_icon(&mut self, target: &str) -> Option<&[u8]> {
+        if !self.shortcut_icons.contains_key(target) {
+            let path = Path::new(target);
+            let png = if path.is_file() || path.is_dir() {
+                dux_platform::icons::file_icon_png(path, SHORTCUT_ICON_PIXELS)
+            } else {
+                None
+            };
+            if self.shortcut_icons.len() >= 256 {
+                self.shortcut_icons.clear();
+            }
+            self.shortcut_icons.insert(target.to_string(), png);
+        }
+        self.shortcut_icons
+            .get(target)
+            .and_then(|png| png.as_deref())
     }
 }
 
@@ -2808,9 +3359,24 @@ fn draw_pill(
         return Ok(());
     }
     let radius = rect.h / 2.0;
-    let (fill, stroke, color) = match style {
+    let (fill, stroke, color) = pill_colors(theme, style, hovered);
+    painter.rounded_rect(rect, radius, fill)?;
+    if let Some(stroke) = stroke {
+        painter.round_rect_stroke(rect, radius, 1.0, stroke)?;
+    }
+    let fitted = ellipsize(painter, label, size, 600, (rect.w - 8.0).max(0.0));
+    painter.text(
+        &fitted,
+        rect,
+        TextStyle::new(size, 600, color, Align::Center),
+    )
+}
+
+/// Colores (relleno, borde y texto) de cada estilo de píldora según el tema y el hover.
+fn pill_colors(theme: &Theme, style: ButtonStyle, hovered: bool) -> (Rgba, Option<Rgba>, Rgba) {
+    match style {
         ButtonStyle::Primary => (theme.accent, None, theme.on_accent),
-        ButtonStyle::Secondary => (
+        ButtonStyle::Secondary | ButtonStyle::Chip => (
             if hovered {
                 theme.glass_hover
             } else {
@@ -2828,27 +3394,383 @@ fn draw_pill(
             Some(theme.danger.with_alpha(96)),
             theme.danger,
         ),
-        ButtonStyle::Chip => (
-            if hovered {
-                theme.glass_hover
-            } else {
-                theme.glass_strong
-            },
-            Some(theme.border),
-            theme.text,
-        ),
         ButtonStyle::ChipOn => (theme.accent, None, theme.on_accent),
-    };
+    }
+}
+
+/// Ancho necesario para una píldora con icono a la izquierda y texto.
+fn icon_pill_width(painter: &Painter<'_>, label: &str, size: f32) -> f32 {
+    painter.measure_text(label, size, 600) + PILL_PAD_X * 2.0 + PILL_ICON_DIP + PILL_ICON_GAP
+}
+
+/// Píldora con glifo a la izquierda y etiqueta (p. ej. "Añadir acceso directo").
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_pill(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    glyph: &str,
+    label: &str,
+    style: ButtonStyle,
+    hovered: bool,
+    size: f32,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 || !rect.w.is_finite() || !rect.h.is_finite() {
+        return Ok(());
+    }
+    let radius = rect.h / 2.0;
+    let (fill, stroke, color) = pill_colors(theme, style, hovered);
     painter.rounded_rect(rect, radius, fill)?;
     if let Some(stroke) = stroke {
         painter.round_rect_stroke(rect, radius, 1.0, stroke)?;
     }
-    let fitted = ellipsize(painter, label, size, 600, (rect.w - 8.0).max(0.0));
+    let inner_x = rect.x + PILL_PAD_X;
+    let inner_w = (rect.w - PILL_PAD_X * 2.0).max(0.0);
+    let show_icon = inner_w > PILL_ICON_DIP + PILL_ICON_GAP + 8.0;
+    let icon_span = if show_icon {
+        PILL_ICON_DIP + PILL_ICON_GAP
+    } else {
+        0.0
+    };
+    if show_icon {
+        painter.icon(
+            glyph,
+            Rect::new(inner_x, rect.y, PILL_ICON_DIP, rect.h),
+            PILL_ICON_DIP,
+            color,
+            Align::Center,
+        )?;
+    }
+    let label_w = (inner_w - icon_span).max(0.0);
+    let fitted = ellipsize(painter, label, size, 600, label_w);
     painter.text(
         &fitted,
-        rect,
-        TextStyle::new(size, 600, color, Align::Center),
+        Rect::new(inner_x + icon_span, rect.y, label_w, rect.h),
+        TextStyle::new(size, 600, color, Align::Left),
     )
+}
+
+/// Alto del formulario en línea de acceso directo (con o sin la línea de error).
+fn shortcut_form_height(has_error: bool) -> f32 {
+    FORM_PAD
+        + FORM_TITLE_H
+        + 6.0
+        + FORM_LABEL_H
+        + 2.0
+        + FORM_INPUT_H
+        + if has_error { FORM_ERROR_H } else { 0.0 }
+        + 8.0
+        + FORM_BUTTON_H
+        + FORM_PAD
+}
+
+/// Índice de fila al que apunta el hover (fila o cualquiera de sus acciones).
+fn shortcut_row_of(hover: Option<(&'static str, u64)>) -> Option<usize> {
+    let (id, extra) = hover?;
+    matches!(
+        id,
+        SHORTCUTS_ROW | SHORTCUTS_EDIT | SHORTCUTS_DELETE | SHORTCUTS_DELETE_CANCEL
+    )
+    .then_some(extra as usize)
+}
+
+/// Aviso temporal de la tarjeta (texto de peligro sobre fondo tenue).
+fn draw_shortcut_notice(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    text: &str,
+) -> Result<()> {
+    if rect.w <= 2.0 || rect.h <= 2.0 {
+        return Ok(());
+    }
+    let radius = 9.0_f32.min(rect.h / 2.0);
+    painter.rounded_rect(
+        rect,
+        radius,
+        theme
+            .danger
+            .with_alpha(if theme.is_light { 26 } else { 30 }),
+    )?;
+    painter.round_rect_stroke(rect, radius, 1.0, theme.danger.with_alpha(96))?;
+    let icon_rect = Rect::new(rect.x + 9.0, rect.y, 14.0, rect.h);
+    painter.icon(
+        SHORTCUT_GLYPH_ERROR,
+        icon_rect,
+        12.0,
+        theme.danger,
+        Align::Center,
+    )?;
+    let text_x = icon_rect.x + 14.0 + 6.0;
+    let text_w = (rect.x + rect.w - 10.0 - text_x).max(0.0);
+    let shown = ellipsize(painter, text, 11.5, 600, text_w);
+    painter.text(
+        &shown,
+        Rect::new(text_x, rect.y, text_w, rect.h),
+        TextStyle::new(11.5, 600, theme.danger, Align::Left),
+    )
+}
+
+/// Ficha pastel redondeada con glifo de enlace para destinos sin icono real.
+fn draw_shortcut_badge(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    target: &str,
+) -> Result<()> {
+    let (fill, ink) = shortcut_pastel(target, theme);
+    let radius = (rect.w.min(rect.h) * 0.3).min(9.0);
+    painter.rounded_rect(rect, radius, fill)?;
+    let glyph = if looks_like_url(target) {
+        SHORTCUT_GLYPH_GLOBE
+    } else {
+        SHORTCUT_GLYPH_LINK
+    };
+    painter.icon(glyph, rect, rect.w.min(rect.h) * 0.5, ink, Align::Center)
+}
+
+/// Hash FNV-1a de 32 bits para repartir los colores pastel de forma estable.
+fn fnv1a(text: &str) -> u32 {
+    let mut hash: u32 = 0x811C_9DC5;
+    for byte in text.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Fondo y tinta pastel estables para la ficha de un destino sin icono real.
+fn shortcut_pastel(target: &str, theme: &Theme) -> (Rgba, Rgba) {
+    let key = target.trim().to_ascii_lowercase();
+    let base = SHORTCUT_PASTELS[(fnv1a(&key) as usize) % SHORTCUT_PASTELS.len()];
+    if theme.is_light {
+        let ink = Rgba(
+            (u16::from(base.0) * 58 / 100) as u8,
+            (u16::from(base.1) * 58 / 100) as u8,
+            (u16::from(base.2) * 58 / 100) as u8,
+            255,
+        );
+        (base.with_alpha(52), ink)
+    } else {
+        (base.with_alpha(34), base)
+    }
+}
+
+/// Extensiones que se tratan siempre como archivo o aplicación local y nunca como dominio
+/// (así `calc.exe` o `informe.pdf` no se convierten en `https://…`).
+const LOCAL_FILE_EXTENSIONS: &[&str] = &[
+    "exe", "bat", "cmd", "lnk", "msc", "cpl", "scr", "ps1", "vbs", "jar", "msi", "reg", "txt",
+    "md", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "json", "xml", "png", "jpg",
+    "jpeg", "gif", "webp", "svg", "mp3", "wav", "mp4", "mkv", "avi", "zip", "rar", "7z", "iso",
+    "url", "ini", "log", "cfg", "toml", "yaml", "yml", "rs", "py", "cs", "java", "html", "htm",
+    "css", "sh", "c", "cpp", "h",
+];
+
+/// Verdadero si el destino ya trae un esquema (`https://…`, `mailto:…`, `spotify:…`); una
+/// letra suelta seguida de dos puntos y barra (`C:\`) es una unidad de Windows, no un esquema.
+fn has_url_scheme(target: &str) -> bool {
+    let Some(colon) = target.find(':') else {
+        return false;
+    };
+    if !(2..=16).contains(&colon) {
+        return false;
+    }
+    let scheme = &target[..colon];
+    let bytes = scheme.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let rest = &target[colon + 1..];
+    if rest.starts_with("//") {
+        return true;
+    }
+    // Sin "//" solo son esquemas opacos (`mailto:`, `spotify:`, `ms-settings:`): sin punto
+    // en el esquema (si no, `example.com:8080` sería un dominio con puerto) y sin empezar
+    // por dígito.
+    !scheme.contains('.') && !rest.starts_with(|ch: char| ch.is_ascii_digit())
+}
+
+/// Verdadero si el destino parece un dominio escrito sin esquema (`example.com`,
+/// `www.algo.com`, `sub.algo.com/ruta`, `example.com:8080` o una IPv4).
+fn looks_like_bare_domain(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.starts_with(['\\', '/', '.', '~', '?', '#'])
+        || trimmed.contains('\\')
+    {
+        return false;
+    }
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        // IPv6 literal entre corchetes; se deja normalizar si el puerto es válido.
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let after = &rest[end + 1..];
+        let after_ok = after.is_empty()
+            || after.strip_prefix(':').is_some_and(|port| {
+                !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+            });
+        if !after_ok {
+            return false;
+        }
+        return true;
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        host
+    } else {
+        authority
+    };
+    if host.len() > 253 || !host.contains('.') {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2
+        || labels.iter().any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return false;
+    }
+    let tld = labels[labels.len() - 1];
+    if tld.bytes().all(|byte| byte.is_ascii_digit()) {
+        // Solo una IPv4 válida (cuatro octetos 0-255) cuenta como dominio.
+        return labels.len() == 4 && labels.iter().all(|label| label.parse::<u8>().is_ok());
+    }
+    if tld.len() < 2 || !tld.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return false;
+    }
+    // Un nombre de archivo o app local no es un dominio.
+    !LOCAL_FILE_EXTENSIONS.contains(&tld.to_ascii_lowercase().as_str())
+}
+
+/// Verdadero si el destino es una URL (con esquema o un dominio escrito a secas).
+fn looks_like_url(target: &str) -> bool {
+    let trimmed = target.trim();
+    has_url_scheme(trimmed) || looks_like_bare_domain(trimmed)
+}
+
+/// Normaliza el destino al guardar: los dominios sin esquema pasan a `https://…`; las
+/// rutas, apps y URLs con esquema se conservan tal cual (sin espacios sobrantes).
+fn normalize_shortcut_target(target: &str) -> String {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || has_url_scheme(trimmed) || !looks_like_bare_domain(trimmed) {
+        return trimmed.to_string();
+    }
+    format!("https://{trimmed}")
+}
+
+/// Nombre de reserva cuando el formulario se guarda sin Nombre: el dominio si es una URL
+/// (sin `www.`) o el nombre del archivo sin extensión si es una ruta o app.
+fn default_shortcut_name(target: &str) -> Option<String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if has_url_scheme(trimmed) {
+        let (scheme, rest) = trimmed.split_once(':')?;
+        let lower = scheme.to_ascii_lowercase();
+        let rest_no_slashes = rest.trim_start_matches('/');
+        if rest.starts_with("//") || matches!(lower.as_str(), "http" | "https" | "ftp" | "ftps") {
+            let authority = rest_no_slashes.split(['/', '?', '#']).next().unwrap_or("");
+            let authority = authority.rsplit('@').next().unwrap_or(authority);
+            let host = if authority.starts_with('[') {
+                authority
+                    .split_once(']')
+                    .map(|(inside, _)| format!("{inside}]"))
+                    .unwrap_or_default()
+            } else {
+                authority.split(':').next().unwrap_or(authority).to_string()
+            };
+            let host = host.trim_start_matches("www.").trim_end_matches('.');
+            if !host.is_empty() {
+                return Some(host.to_string());
+            }
+        }
+        // Esquemas no web (`mailto:`, `spotify:…`): se usa lo que sigue a los dos puntos.
+        let tail = rest_no_slashes
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !tail.is_empty() {
+            return Some(tail.to_string());
+        }
+        return None;
+    }
+    // Dominio sin esquema (`www.algo.com/ruta` → `algo.com`).
+    if looks_like_bare_domain(trimmed) && !Path::new(trimmed).exists() {
+        let host = trimmed
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(trimmed)
+            .rsplit('@')
+            .next()
+            .unwrap_or(trimmed);
+        let host = if host.starts_with('[') {
+            host.split_once(']')
+                .map(|(inside, _)| format!("{inside}]"))
+                .unwrap_or_default()
+        } else {
+            host.split(':').next().unwrap_or(host).to_string()
+        };
+        let host = host.trim_start_matches("www.").trim_end_matches('.');
+        if !host.is_empty() {
+            return Some(host.to_string());
+        }
+    }
+    let trimmed_path = trimmed.trim_end_matches(['\\', '/']);
+    let candidate = if trimmed_path.is_empty() {
+        trimmed
+    } else {
+        trimmed_path
+    };
+    let path = Path::new(candidate);
+    let name = if Path::new(trimmed).is_dir() {
+        path.file_name()
+    } else {
+        path.file_stem().or_else(|| path.file_name())
+    };
+    name.and_then(|value| value.to_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Nombre propuesto tras elegir un archivo o carpeta en "Examinar…".
+fn suggested_shortcut_name(path: &str) -> Option<String> {
+    let trimmed = path.trim().trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let name = if p.is_dir() {
+        p.file_name()
+    } else {
+        p.file_stem().or_else(|| p.file_name())
+    };
+    name.and_then(|value| value.to_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 #[allow(clippy::too_many_arguments)]
