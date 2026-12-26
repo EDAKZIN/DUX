@@ -1,15 +1,41 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use dux_contracts::tool::FieldKind;
+use dux_contracts::result::{ResultView, SpeedTestView};
 
 use super::*;
 use crate::SimpleContext;
 
 const MOCK_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const FAST_CHUNK: usize = 64 * 1024;
+const PACED_CHUNK: usize = 4 * 1024;
+const SERVER_BUFFER: usize = 16 * 1024;
+
+/// Configuración reducida para tests: latencia mínima y ventanas de 250 ms.
+fn short_config(streams: usize) -> SpeedConfig {
+    SpeedConfig {
+        latency_samples: 2,
+        warmup: Duration::from_millis(40),
+        download_duration: Duration::from_millis(250),
+        upload_duration: Duration::from_millis(250),
+        streams,
+        candidate_servers: 1,
+        candidate_samples: 1,
+    }
+}
+
+fn run_local(
+    server: &TestServer,
+    config: &SpeedConfig,
+    ctx: &SimpleContext,
+) -> Result<SpeedResult, ToolError> {
+    let discovery = format!("http://{}/api/js/servers?engine=js&limit=10", server.addr);
+    run_with_discovery(&discovery, config, ctx)
+}
 
 #[test]
 fn catalogacion_de_la_herramienta() {
@@ -18,19 +44,28 @@ fn catalogacion_de_la_herramienta() {
     assert_eq!(descriptor.id, "network.speed_test");
     assert_eq!(descriptor.categories, &[Category::Network]);
     assert!(!descriptor.custom_view);
-    assert_eq!(descriptor.fields.len(), 1);
-    assert_eq!(descriptor.fields[0].key, "mode");
-    assert_eq!(descriptor.fields[0].default, Some("fast"));
-    assert!(matches!(
-        descriptor.fields[0].kind,
-        FieldKind::Choice(choices) if choices.len() == 2
-    ));
+    // Sin opciones: la prueba se ejecuta directamente y no hay campo de modo ni servidor.
+    assert!(descriptor.fields.is_empty());
     assert!(
         descriptor
             .fields
             .iter()
-            .all(|field| field.key != "base_url")
+            .all(|field| field.key != "mode" && field.key != "base_url")
     );
+}
+
+#[test]
+fn configuracion_de_produccion_mide_con_varios_flujos() {
+    let config = SpeedConfig::default();
+    assert!((5..=8).contains(&config.latency_samples));
+    assert!((4..=6).contains(&config.streams));
+    assert_eq!(config.download_duration, Duration::from_secs(10));
+    assert_eq!(config.upload_duration, Duration::from_secs(10));
+    assert!(config.warmup >= Duration::from_secs(1));
+    assert!(config.warmup <= Duration::from_secs(2));
+    assert!((3..=5).contains(&config.candidate_servers));
+    let total = config.warmup + config.download_duration + config.upload_duration;
+    assert!(total >= Duration::from_secs(20) && total <= Duration::from_secs(25));
 }
 
 #[test]
@@ -82,6 +117,20 @@ fn conversiones_parseo_y_resumen() {
         Some("http://speedtest.dos:8080")
     );
     assert_eq!(format_server(&only_host), "speedtest.dos:8080");
+
+    let payload = upload_payload(64 * 1024, 12345);
+    assert_eq!(payload, upload_payload(64 * 1024, 12345));
+    assert_eq!(payload.len(), 64 * 1024);
+    // El patrón pseudoaleatorio no es un bloque uniforme de ceros ni un ciclo corto.
+    let zeros = payload.iter().filter(|byte| **byte == 0).count();
+    assert!(zeros < 1024, "demasiados ceros: {zeros}");
+    assert_eq!(payload[0], upload_payload(64 * 1024, 12345)[0]);
+    // Saltos de 251 en 251 ya no se usan: bytes consecutivos no son una progresión simple.
+    assert!(
+        payload
+            .windows(2)
+            .any(|pair| pair[0].wrapping_add(1) != pair[1])
+    );
 }
 
 #[test]
@@ -132,20 +181,10 @@ fn parseo_de_servidores_y_seleccion() {
 }
 
 #[test]
-fn valida_modo() {
-    let ctx = SimpleContext::new(std::env::temp_dir());
-    let result = tools()
-        .remove(0)
-        .run(&ToolInput::new().with("mode", "turbo"), &ctx);
-    assert!(matches!(result, Err(ToolError::Invalid(_))));
-}
-
-#[test]
 fn mide_velocidad_contra_servidor_local() {
     let server = TestServer::with_config(Config::default());
     let ctx = SimpleContext::new(std::env::temp_dir());
-    let discovery = format!("http://{}/api/js/servers?engine=js&limit=10", server.addr);
-    let result = run_with_discovery(&discovery, FAST, &ctx).expect("prueba de velocidad simulada");
+    let result = run_local(&server, &short_config(4), &ctx).expect("prueba de velocidad simulada");
     assert!(
         result.download_mbps > 0.0,
         "bajada: {}",
@@ -196,16 +235,116 @@ fn mide_velocidad_contra_servidor_local() {
         "resumen: {text}"
     );
 
+    // Fases y velocidad en vivo por el progreso.
     let events = ctx.events();
-    assert!(events.len() >= 6, "eventos de progreso: {}", events.len());
+    assert!(events.len() >= 8, "eventos de progreso: {}", events.len());
     assert!(
         events
             .iter()
             .all(|event| event.fraction.is_some_and(|f| (0.0..=1.0).contains(&f))),
         "fracciones fuera de rango"
     );
+    assert!(
+        events
+            .windows(2)
+            .all(|pair| pair[0].fraction <= pair[1].fraction),
+        "el progreso debe ser monótono"
+    );
     assert_eq!(events.first().unwrap().fraction, Some(0.0));
+    assert_eq!(events.first().unwrap().message, "Buscando servidor");
     assert_eq!(events.last().unwrap().fraction, Some(1.0));
+    assert_eq!(events.last().unwrap().message, "Prueba completada");
+    assert!(
+        events
+            .iter()
+            .any(|event| event.message == "Midiendo latencia"),
+        "falta la fase de latencia"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event.message.starts_with("Descargando · ") && event.message.ends_with(" Mbps")
+        }),
+        "falta velocidad en vivo en bajada: {:?}",
+        events.iter().map(|e| &e.message).collect::<Vec<_>>()
+    );
+    assert!(
+        events.iter().any(|event| {
+            event.message.starts_with("Subiendo · ") && event.message.ends_with(" Mbps")
+        }),
+        "falta velocidad en vivo en subida: {:?}",
+        events.iter().map(|e| &e.message).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn flujos_paralelos_en_bajada_y_subida() {
+    let server = TestServer::with_config(Config::default());
+    let ctx = SimpleContext::new(std::env::temp_dir());
+    let base = format!("http://{}", server.addr);
+    let config = SpeedConfig {
+        streams: 4,
+        warmup: Duration::from_millis(40),
+        download_duration: Duration::from_millis(200),
+        upload_duration: Duration::from_millis(200),
+        ..short_config(4)
+    };
+    let download = measure_download(&base, &config, &ctx).expect("bajada en paralelo");
+    assert!(download > 0.0);
+    assert!(
+        server.max_download() >= 2,
+        "la bajada debe abrir varias conexiones a la vez: {}",
+        server.max_download()
+    );
+    let upload = measure_upload(&base, &config, &ctx).expect("subida en paralelo");
+    assert!(upload > 0.0);
+    assert!(
+        server.max_upload() >= 2,
+        "la subida debe abrir varias conexiones a la vez: {}",
+        server.max_upload()
+    );
+}
+
+#[test]
+fn calcula_mbps_con_servidor_limitado() {
+    // Cada conexión recibe 4 KiB cada 40 ms = 102 400 B/s = 0,8192 Mbps.
+    let server = TestServer::with_config(Config {
+        download_pace: Some(Duration::from_millis(40)),
+        ..Config::default()
+    });
+    let ctx = SimpleContext::new(std::env::temp_dir());
+    let base = format!("http://{}", server.addr);
+    let base_config = SpeedConfig {
+        latency_samples: 1,
+        warmup: Duration::from_millis(80),
+        download_duration: Duration::from_millis(500),
+        upload_duration: Duration::from_millis(500),
+        streams: 1,
+        candidate_servers: 1,
+        candidate_samples: 1,
+    };
+    let single = measure_download(&base, &base_config, &ctx).expect("un flujo");
+    let four = measure_download(
+        &base,
+        &SpeedConfig {
+            streams: 4,
+            ..base_config
+        },
+        &ctx,
+    )
+    .expect("cuatro flujos");
+    // Tolerancia amplia: el ritmo real depende del sistema y de los tiempos de lectura.
+    assert!(
+        (0.45..=1.3).contains(&single),
+        "un flujo debería rondar 0.82 Mbps: {single}"
+    );
+    assert!(
+        (2.0..=4.8).contains(&four),
+        "cuatro flujos deberían rondar 3.28 Mbps: {four}"
+    );
+    assert!(
+        four > single * 2.0,
+        "los flujos paralelos deben multiplicar el caudal: uno={single}, cuatro={four}"
+    );
 }
 
 #[test]
@@ -272,13 +411,21 @@ fn salida_de_velocidad_exporta_vista_y_sanea_valores() {
 #[test]
 fn errores_de_descubrimiento_y_servidor() {
     let ctx = SimpleContext::new(std::env::temp_dir());
+    let config = SpeedConfig {
+        latency_samples: 1,
+        warmup: Duration::from_millis(10),
+        download_duration: Duration::from_millis(120),
+        upload_duration: Duration::from_millis(120),
+        streams: 2,
+        candidate_servers: 1,
+        candidate_samples: 1,
+    };
 
     let empty = TestServer::with_config(Config {
         empty_servers: true,
         ..Config::default()
     });
-    let discovery = format!("http://{}/api/js/servers?engine=js&limit=10", empty.addr);
-    let error = run_with_discovery(&discovery, FAST, &ctx).unwrap_err();
+    let error = run_local(&empty, &config, &ctx).unwrap_err();
     assert!(
         matches!(&error, ToolError::Failed(message) if message.contains("no devolvió servidores")),
         "error: {error}"
@@ -288,8 +435,7 @@ fn errores_de_descubrimiento_y_servidor() {
         discovery_status: 503,
         ..Config::default()
     });
-    let discovery = format!("http://{}/api/js/servers?engine=js&limit=10", broken.addr);
-    let error = run_with_discovery(&discovery, FAST, &ctx).unwrap_err();
+    let error = run_local(&broken, &config, &ctx).unwrap_err();
     assert!(
         matches!(&error, ToolError::Failed(message) if message.contains("503")),
         "error: {error}"
@@ -299,14 +445,47 @@ fn errores_de_descubrimiento_y_servidor() {
         server_status: 406,
         ..Config::default()
     });
-    let discovery = format!("http://{}/api/js/servers?engine=js&limit=10", failing.addr);
-    let error = run_with_discovery(&discovery, FAST, &ctx).unwrap_err();
+    let error = run_local(&failing, &config, &ctx).unwrap_err();
     assert!(
         matches!(&error, ToolError::Failed(message) if message.contains("406")),
         "error: {error}"
     );
 
-    let unreachable = run_with_discovery("http://127.0.0.1:9/api/js/servers", FAST, &ctx);
+    // Todos los flujos de bajada fallan con 503: error claro y sin quedarse esperando.
+    let no_download = TestServer::with_config(Config {
+        download_status: 503,
+        ..Config::default()
+    });
+    let started = Instant::now();
+    let error = run_local(&no_download, &config, &ctx).unwrap_err();
+    assert!(
+        matches!(&error, ToolError::Failed(message) if message.contains("503") && message.contains("flujo de descarga")),
+        "error: {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "tardó {:?}",
+        started.elapsed()
+    );
+
+    // Todos los flujos de subida fallan con 503: error claro.
+    let no_upload = TestServer::with_config(Config {
+        upload_status: 503,
+        ..Config::default()
+    });
+    let started = Instant::now();
+    let error = run_local(&no_upload, &config, &ctx).unwrap_err();
+    assert!(
+        matches!(&error, ToolError::Failed(message) if message.contains("503") && message.contains("flujo de subida")),
+        "error: {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "tardó {:?}",
+        started.elapsed()
+    );
+
+    let unreachable = run_with_discovery("http://127.0.0.1:9/api/js/servers", &config, &ctx);
     assert!(matches!(unreachable, Err(ToolError::Failed(_))));
 }
 
@@ -318,21 +497,58 @@ fn cancelacion_previa_y_durante_la_descarga() {
     let result = tools().remove(0).run(&ToolInput::new(), &ctx);
     assert!(matches!(result, Err(ToolError::Cancelled)));
 
-    // Cancelación a mitad de una descarga lenta: corta en menos de un segundo.
+    // Cancelación a mitad de la bajada lenta con varios flujos: corta en menos de un segundo.
     let server = TestServer::with_config(Config {
-        slow_download: true,
+        download_pace: Some(Duration::from_millis(25)),
         ..Config::default()
     });
     let ctx = SimpleContext::new(std::env::temp_dir());
     let token = ctx.cancel_token();
     let canceller = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(120));
+        thread::sleep(Duration::from_millis(150));
         token.cancel();
     });
-    let discovery = format!("http://{}/api/js/servers?engine=js&limit=10", server.addr);
+    let config = SpeedConfig {
+        latency_samples: 2,
+        warmup: Duration::from_millis(40),
+        download_duration: Duration::from_secs(5),
+        upload_duration: Duration::from_secs(5),
+        streams: 4,
+        candidate_servers: 1,
+        candidate_samples: 1,
+    };
     let started = Instant::now();
-    let result = run_with_discovery(&discovery, FAST, &ctx);
+    let result = run_local(&server, &config, &ctx);
     assert!(matches!(result, Err(ToolError::Cancelled)));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "tardó {:?}",
+        started.elapsed()
+    );
+    canceller.join().unwrap();
+}
+
+#[test]
+fn cancelacion_durante_la_subida() {
+    let server = TestServer::with_config(Config::default());
+    let ctx = SimpleContext::new(std::env::temp_dir());
+    let token = ctx.cancel_token();
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        token.cancel();
+    });
+    let config = SpeedConfig {
+        upload_duration: Duration::from_secs(5),
+        streams: 4,
+        ..short_config(4)
+    };
+    let base = format!("http://{}", server.addr);
+    let started = Instant::now();
+    let result = measure_upload(&base, &config, &ctx);
+    assert!(
+        matches!(result, Err(ToolError::Cancelled)),
+        "resultado: {result:?}"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "tardó {:?}",
@@ -345,37 +561,79 @@ fn cancelacion_previa_y_durante_la_descarga() {
 #[ignore = "prueba real contra speedtest.net; requiere red"]
 fn prueba_real_contra_speedtest_net() {
     let ctx = SimpleContext::new(std::env::temp_dir());
+    let started = Instant::now();
     let result = tools()
         .remove(0)
-        .run(&ToolInput::new().with("mode", "fast"), &ctx)
+        .run(&ToolInput::new(), &ctx)
         .expect("prueba real contra speedtest.net");
+    let elapsed = started.elapsed().as_secs_f64();
+    println!("duración: {elapsed:.1} s");
     println!("{}", result.text.expect("resumen"));
 }
 
 /// Comportamiento configurable del servidor HTTP mínimo de pruebas.
 #[derive(Clone, Copy)]
 struct Config {
-    slow_download: bool,
+    /// Retardo por cada trozo de 4 KiB de una imagen: limita el ritmo por conexión.
+    download_pace: Option<Duration>,
     empty_servers: bool,
     discovery_status: u16,
+    /// Estado HTTP de `latency.txt`.
     server_status: u16,
+    /// Estado HTTP de `random*.jpg`.
+    download_status: u16,
+    /// Estado HTTP de `upload.php`.
+    upload_status: u16,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            slow_download: false,
+            download_pace: None,
             empty_servers: false,
             discovery_status: 200,
             server_status: 200,
+            download_status: 200,
+            upload_status: 200,
         }
     }
 }
 
+/// Estado compartido entre el hilo aceptador, los hilos de conexión y los tests.
+struct Shared {
+    addr: SocketAddr,
+    config: Config,
+    stop: AtomicBool,
+    active_download: AtomicUsize,
+    max_download: AtomicUsize,
+    active_upload: AtomicUsize,
+    max_upload: AtomicUsize,
+}
+
+/// Cuenta una conexión activa y actualiza el máximo observado mientras viva.
+struct ActiveGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> ActiveGuard<'a> {
+    fn enter(counter: &'a AtomicUsize, max: &AtomicUsize) -> Self {
+        let current = counter.fetch_add(1, Ordering::AcqRel) + 1;
+        max.fetch_max(current, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Servidor HTTP mínimo en loopback: descubrimiento, latencia, imagen y subida.
+/// Acepta y atiende conexiones concurrentes, cada una en su propio hilo.
 struct TestServer {
     addr: SocketAddr,
-    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -384,13 +642,24 @@ impl TestServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("puerto libre");
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
+        let shared = Arc::new(Shared {
+            addr,
+            config,
+            stop: AtomicBool::new(false),
+            active_download: AtomicUsize::new(0),
+            max_download: AtomicUsize::new(0),
+            active_upload: AtomicUsize::new(0),
+            max_upload: AtomicUsize::new(0),
+        });
+        let accept_shared = Arc::clone(&shared);
         let handle = thread::spawn(move || {
-            while !flag.load(Ordering::Relaxed) {
+            while !accept_shared.stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let _ = serve(stream, addr, config);
+                        let conn_shared = Arc::clone(&accept_shared);
+                        thread::spawn(move || {
+                            let _ = serve(stream, conn_shared);
+                        });
                     }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -401,28 +670,37 @@ impl TestServer {
         });
         Self {
             addr,
-            stop,
+            shared,
             handle: Some(handle),
         }
+    }
+
+    fn max_download(&self) -> usize {
+        self.shared.max_download.load(Ordering::Acquire)
+    }
+
+    fn max_upload(&self) -> usize {
+        self.shared.max_upload.load(Ordering::Acquire)
     }
 }
 
 impl Drop for TestServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.shared.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
 }
 
-fn serve(mut stream: TcpStream, addr: SocketAddr, config: Config) -> std::io::Result<()> {
+fn serve(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<()> {
     // En Windows el socket aceptado puede heredar el modo no bloqueante del listener.
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let config = shared.config;
     let mut head = Vec::new();
-    let mut buffer = [0u8; 1024];
+    let mut buffer = [0u8; SERVER_BUFFER];
     let end = loop {
         if let Some(position) = head.windows(4).position(|window| window == b"\r\n\r\n") {
             break position + 4;
@@ -450,26 +728,40 @@ fn serve(mut stream: TcpStream, addr: SocketAddr, config: Config) -> std::io::Re
                 .flatten()
         })
         .unwrap_or(0);
+    // Parte del cuerpo pudo venir ya leída junto a las cabeceras.
+    let already_read = head.len().saturating_sub(end);
 
     if method == "POST" {
-        // Drena el cuerpo; parte pudo venir ya leída junto a las cabeceras.
-        let mut remaining = content_length.saturating_sub(head.len() - end);
-        while remaining > 0 {
-            let want = remaining.min(buffer.len());
-            let read = stream.read(&mut buffer[..want])?;
-            if read == 0 {
-                break;
-            }
-            remaining -= read;
-        }
         if target.starts_with("/speedtest/upload.php") {
-            if config.server_status != 200 {
-                write_status(&mut stream, config.server_status)?;
+            let _active = ActiveGuard::enter(&shared.active_upload, &shared.max_upload);
+            let mut remaining = content_length.saturating_sub(already_read);
+            while remaining > 0 && !shared.stop.load(Ordering::Relaxed) {
+                let want = remaining.min(buffer.len());
+                let read = stream.read(&mut buffer[..want])?;
+                if read == 0 {
+                    return Ok(());
+                }
+                remaining -= read;
+            }
+            if remaining > 0 || shared.stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if config.upload_status != 200 {
+                write_status(&mut stream, config.upload_status)?;
                 return Ok(());
             }
             let body = format!("size={content_length}\n");
             write_response(&mut stream, "text/plain", body.as_bytes())?;
         } else {
+            let mut remaining = content_length.saturating_sub(already_read);
+            while remaining > 0 {
+                let want = remaining.min(buffer.len());
+                let read = stream.read(&mut buffer[..want])?;
+                if read == 0 {
+                    break;
+                }
+                remaining -= read;
+            }
             write_status(&mut stream, 404)?;
         }
     } else if target.starts_with("/api/js/servers") {
@@ -481,7 +773,8 @@ fn serve(mut stream: TcpStream, addr: SocketAddr, config: Config) -> std::io::Re
             "[]".to_string()
         } else {
             format!(
-                r#"[{{"url":"http:\/\/{addr}\/speedtest\/upload.php","host":"{addr}","name":"Piura","country":"Peru","sponsor":"Mi Fibra ISP","distance":1}},{{"url":"ftp:\/\/invalido\/speedtest\/upload.php","host":"","name":"Malo","country":"","sponsor":""}}]"#
+                r#"[{{"url":"http:\/\/{addr}\/speedtest\/upload.php","host":"{addr}","name":"Piura","country":"Peru","sponsor":"Mi Fibra ISP","distance":1}},{{"url":"ftp:\/\/invalido\/speedtest\/upload.php","host":"","name":"Malo","country":"","sponsor":""}}]"#,
+                addr = shared.addr
             )
         };
         write_response(&mut stream, "application/json", body.as_bytes())?;
@@ -492,32 +785,56 @@ fn serve(mut stream: TcpStream, addr: SocketAddr, config: Config) -> std::io::Re
         }
         write_response(&mut stream, "text/plain", b"test=test\n")?;
     } else if target.starts_with("/speedtest/random") {
-        if config.server_status != 200 {
-            write_status(&mut stream, config.server_status)?;
+        if config.download_status != 200 {
+            write_status(&mut stream, config.download_status)?;
             return Ok(());
         }
-        let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {MOCK_IMAGE_BYTES}\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(header.as_bytes())?;
-        let chunk = vec![0u8; READ_CHUNK];
-        let mut left = MOCK_IMAGE_BYTES;
-        while left > 0 {
-            let piece = if config.slow_download {
-                left.min(4096)
-            } else {
-                left.min(chunk.len())
-            };
-            stream.write_all(&chunk[..piece])?;
-            left -= piece;
-            if config.slow_download {
-                thread::sleep(Duration::from_millis(25));
-            }
-        }
+        let _active = ActiveGuard::enter(&shared.active_download, &shared.max_download);
+        serve_download(&mut stream, &shared)?;
     } else if target.starts_with("/cdn-cgi/trace") || target == "/" {
         write_response(&mut stream, "text/plain", b"ok\n")?;
     } else {
         write_status(&mut stream, 404)?;
+    }
+    Ok(())
+}
+
+/// Envía una imagen de `MOCK_IMAGE_BYTES`, a ritmo libre o limitado por conexión.
+fn serve_download(stream: &mut TcpStream, shared: &Shared) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {MOCK_IMAGE_BYTES}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(header.as_bytes())?;
+    let pause = shared.config.download_pace;
+    let chunk = if pause.is_some() {
+        PACED_CHUNK
+    } else {
+        FAST_CHUNK
+    };
+    let zeros = vec![0u8; chunk];
+    let started = Instant::now();
+    let mut sent = 0usize;
+    let mut index = 0u64;
+    while sent < MOCK_IMAGE_BYTES && !shared.stop.load(Ordering::Relaxed) {
+        if let Some(pace) = pause {
+            let due = pace * index as u32;
+            loop {
+                if shared.stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let elapsed = started.elapsed();
+                if elapsed >= due {
+                    break;
+                }
+                thread::sleep((due - elapsed).min(Duration::from_millis(10)));
+            }
+        }
+        let piece = chunk.min(MOCK_IMAGE_BYTES - sent);
+        if stream.write_all(&zeros[..piece]).is_err() {
+            return Ok(());
+        }
+        sent += piece;
+        index += 1;
     }
     Ok(())
 }
