@@ -92,7 +92,8 @@ pub struct Theme {
     pub text: Rgba,
     /// Texto secundario.
     pub muted: Rgba,
-    /// Texto deshabilitado, unidades y datos sin valor.
+    /// Texto terciario (pistas, rutas, unidades y datos sin valor); mantiene contraste
+    /// >= 4,5:1 sobre `card` y `window` en ambos temas.
     pub muted_faint: Rgba,
     /// Color de acento e indicadores.
     pub accent: Rgba,
@@ -119,52 +120,57 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// Tema oscuro con isla de vidrio.
+    /// Tema oscuro con isla de vidrio. La superficie de la isla va casi opaca (alfa 244,
+    /// 96 %) con un degradado vertical sutil para que el escritorio no se lea a través.
     pub const fn dark() -> Self {
         Self {
-            surface: Rgba(18, 19, 23, 214),
-            surface_top: Rgba(18, 19, 23, 214),
-            surface_bottom: Rgba(18, 19, 23, 214),
+            surface: Rgba(26, 28, 33, 244),
+            surface_top: Rgba(26, 28, 33, 244),
+            surface_bottom: Rgba(21, 23, 27, 244),
             window: Rgba(15, 16, 19, 255),
             card: Rgba(27, 29, 35, 255),
             track: Rgba(51, 54, 63, 255),
             text: Rgba(245, 246, 248, 255),
             muted: Rgba(154, 163, 178, 255),
-            muted_faint: Rgba(107, 114, 128, 255),
+            // 5,5:1 sobre card y 6,2:1 sobre window (antes 3,48:1 / 3,94:1).
+            muted_faint: Rgba(0x8B, 0x94, 0xA5, 255),
             accent: ACCENT_DARK,
             on_accent: Rgba(17, 19, 24, 255),
             line: Rgba(255, 255, 255, 20),
             border: Rgba(255, 255, 255, 22),
             danger: Rgba(0xF8, 0x71, 0x71, 255),
-            glass: Rgba(255, 255, 255, 13),
-            glass_strong: Rgba(255, 255, 255, 23),
-            glass_hover: Rgba(255, 255, 255, 36),
+            // Tarjetas interiores al 8,6 % de blanco para distinguirse sobre la base opaca.
+            glass: Rgba(255, 255, 255, 22),
+            glass_strong: Rgba(255, 255, 255, 32),
+            glass_hover: Rgba(255, 255, 255, 46),
             accent_soft: ACCENT_DARK.with_alpha(ACCENT_SOFT_ALPHA),
             load: LOAD_DARK,
             is_light: false,
         }
     }
 
-    /// Tema claro con isla de vidrio.
+    /// Tema claro con isla de vidrio. Superficie casi opaca (alfa 244) con degradado sutil.
     pub const fn light() -> Self {
         Self {
-            surface: Rgba(248, 249, 251, 226),
-            surface_top: Rgba(248, 249, 251, 226),
-            surface_bottom: Rgba(248, 249, 251, 226),
+            surface: Rgba(247, 248, 250, 244),
+            surface_top: Rgba(247, 248, 250, 244),
+            surface_bottom: Rgba(240, 242, 245, 244),
             window: Rgba(246, 247, 250, 255),
             card: Rgba(255, 255, 255, 255),
             track: Rgba(219, 222, 229, 255),
             text: Rgba(20, 20, 25, 255),
             muted: Rgba(92, 98, 110, 255),
-            muted_faint: Rgba(154, 160, 170, 255),
+            // 5,2:1 sobre card y 4,8:1 sobre window (antes 2,63:1 / 2,46:1).
+            muted_faint: Rgba(0x64, 0x6E, 0x7C, 255),
             accent: ACCENT_LIGHT,
             on_accent: Rgba(255, 255, 255, 255),
             line: Rgba(0, 0, 0, 18),
             border: Rgba(0, 0, 0, 20),
             danger: Rgba(0xDC, 0x26, 0x26, 255),
-            glass: Rgba(0, 0, 0, 9),
-            glass_strong: Rgba(0, 0, 0, 16),
-            glass_hover: Rgba(0, 0, 0, 26),
+            // Tarjetas interiores al 5,1 % de negro para marcar presencia sobre la base clara.
+            glass: Rgba(0, 0, 0, 13),
+            glass_strong: Rgba(0, 0, 0, 22),
+            glass_hover: Rgba(0, 0, 0, 32),
             accent_soft: ACCENT_LIGHT.with_alpha(ACCENT_SOFT_ALPHA),
             load: LOAD_LIGHT,
             is_light: true,

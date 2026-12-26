@@ -1,5 +1,6 @@
-//! Superposición de presentación tipo Afterburner: píldora negra horizontal con los
-//! valores visibles en una línea. Se dibuja desde (0, 0) y devuelve el ancho usado.
+//! Superposición de presentación tipo Afterburner: píldora translúcida horizontal con los
+//! valores visibles en una línea y los colores del tema activo (oscura o clara). Se dibuja
+//! desde (0, 0) y devuelve el ancho usado.
 
 use dux_contracts::metrics::{MetricKind, MetricSample};
 use dux_ui::Result;
@@ -30,25 +31,74 @@ const LABEL_SIZE: f32 = 10.0;
 const LABEL_WEIGHT: u16 = 700;
 const VALUE_SIZE: f32 = 12.5;
 const VALUE_WEIGHT: u16 = 600;
-const UNIT_SIZE: f32 = 10.0;
+/// Unidades a 11 DIP: `%`, `°C`, `W` o `MB/s` se leen sin esfuerzo junto al valor (12,5).
+const UNIT_SIZE: f32 = 11.0;
 const UNIT_WEIGHT: u16 = 600;
 
-/// Fondo negro de la píldora (#0A0A0C al 88 %); siempre oscuro, también en tema claro.
-const PILL_BG: Rgba = Rgba(10, 10, 12, 224);
-/// Borde interior blanco al 10 %.
-const PILL_BORDER: Rgba = Rgba(255, 255, 255, 26);
-/// Separadores blancos al 12 %.
-const PILL_SEP: Rgba = Rgba(255, 255, 255, 31);
-/// Valor principal blanco.
-const VALUE_COLOR: Rgba = Rgba(245, 246, 248, 255);
-/// Unidad en gris claro.
-const UNIT_COLOR: Rgba = Rgba(255, 255, 255, 140);
-/// Texto de "Sin datos".
-const NODATA_COLOR: Rgba = Rgba(255, 255, 255, 140);
-/// Alfa de la etiqueta de color de cada métrica.
-const LABEL_ALPHA: u8 = 190;
-/// Etiqueta blanca opcional: `theme.text` oscuro al 90 % (la píldora siempre es oscura).
-const LABEL_WHITE: Rgba = VALUE_COLOR.with_alpha(230);
+/// Paleta del HUD para un tema: fondo, bordes, textos y tinte de las etiquetas por métrica.
+struct OverlayPalette {
+    /// Fondo de la píldora con la opacidad interna al 88 % (valor por defecto).
+    pill_bg: Rgba,
+    /// Borde interior de 1 DIP.
+    border: Rgba,
+    /// Separadores verticales entre métricas.
+    sep: Rgba,
+    /// Valor principal.
+    value: Rgba,
+    /// Unidades (atenuadas respecto al valor).
+    unit: Rgba,
+    /// Texto de "Sin datos".
+    nodata: Rgba,
+    /// Etiqueta neutra opcional (interruptor "Etiquetas blancas").
+    label_white: Rgba,
+    /// Alfa de la etiqueta de color de cada métrica.
+    label_alpha: u8,
+    /// Porcentaje (0..=100) que oscurece el color de la métrica para la etiqueta.
+    label_ink: u8,
+    /// Sombra/contorno del texto cuando la píldora no pinta fondo.
+    text_shadow: Rgba,
+    /// Verdadero en tema claro: usa las variantes claras de la paleta de métricas.
+    is_light: bool,
+}
+
+/// HUD oscuro (aspecto clásico): píldora negra translúcida con valores claros.
+const DARK_PALETTE: OverlayPalette = OverlayPalette {
+    pill_bg: Rgba(10, 10, 12, 224),
+    border: Rgba(255, 255, 255, 26),
+    sep: Rgba(255, 255, 255, 31),
+    value: Rgba(245, 246, 248, 255),
+    unit: Rgba(255, 255, 255, 140),
+    nodata: Rgba(255, 255, 255, 140),
+    label_white: Rgba(245, 246, 248, 230),
+    label_alpha: 190,
+    label_ink: 100,
+    text_shadow: Rgba(0, 0, 0, 150),
+    is_light: false,
+};
+
+/// HUD claro: píldora clara translúcida con tinta oscura y etiquetas por métrica legibles.
+const LIGHT_PALETTE: OverlayPalette = OverlayPalette {
+    pill_bg: Rgba(250, 250, 252, 236),
+    border: Rgba(0, 0, 0, 34),
+    sep: Rgba(0, 0, 0, 40),
+    value: Rgba(20, 20, 25, 255),
+    unit: Rgba(84, 90, 102, 255),
+    nodata: Rgba(84, 90, 102, 255),
+    label_white: Rgba(20, 20, 25, 235),
+    label_alpha: 255,
+    label_ink: 64,
+    text_shadow: Rgba(255, 255, 255, 170),
+    is_light: true,
+};
+
+/// Paleta del HUD según el tema activo.
+fn overlay_palette(theme: &Theme) -> &'static OverlayPalette {
+    if theme.is_light {
+        &LIGHT_PALETTE
+    } else {
+        &DARK_PALETTE
+    }
+}
 
 /// Campo visible de la píldora: `(etiqueta, color, valor, unidad)`.
 pub type OverlayField = (&'static str, Rgba, String, &'static str);
@@ -135,12 +185,28 @@ fn scaled_alpha(base: u8, opacity: u8) -> u8 {
         .clamp(0.0, 255.0) as u8
 }
 
-/// Campos visibles de la píldora en el orden de `overlay_visible`: solo métricas visibles
-/// en el panel y activas en la superposición, con valor finito. Las ausentes se omiten.
-/// Lógica pura.
-pub fn overlay_fields(
+/// Color de la etiqueta de una métrica: en oscuro el color base atenuado; en claro la
+/// variante clara oscurecida al 64 % (varias variantes claras de `palette` están pensadas
+/// para rellenos y no llegan a 3:1 como texto sobre fondos casi blancos).
+fn label_color(kind: MetricKind, palette: &OverlayPalette) -> Rgba {
+    let base = metric_color(kind, palette.is_light);
+    let scale =
+        |channel: u8| -> u8 { (channel as u16 * palette.label_ink as u16 / 100).min(255) as u8 };
+    Rgba(
+        scale(base.0),
+        scale(base.1),
+        scale(base.2),
+        palette.label_alpha,
+    )
+}
+
+/// Campos visibles de la píldora en el orden de `overlay_visible` con la paleta indicada:
+/// solo métricas visibles en el panel y activas en la superposición, con valor finito. Las
+/// ausentes se omiten. Lógica pura.
+fn overlay_fields_with(
     samples: &[MetricSample],
     settings: &PerformanceSettings,
+    palette: &OverlayPalette,
 ) -> Vec<OverlayField> {
     let mut fields = Vec::new();
     for (position, &kind) in settings.overlay_visible.iter().enumerate() {
@@ -163,15 +229,24 @@ pub fn overlay_fields(
             sample.unit
         };
         let (value_text, unit_text) = short_value(kind, value, unit);
-        // El fondo de la píldora siempre es oscuro: paleta oscura y etiqueta blanca opcional.
         let color = if settings.overlay_labels_white {
-            LABEL_WHITE
+            palette.label_white
         } else {
-            metric_color(kind, false).with_alpha(LABEL_ALPHA)
+            label_color(kind, palette)
         };
         fields.push((overlay_label(kind), color, value_text, unit_text));
     }
     fields
+}
+
+/// Campos visibles de la píldora en el orden de `overlay_visible` usando la paleta oscura.
+/// Es la base de medidas y de la vista previa de orden; [`draw_overlay`] aplica la paleta
+/// del tema activo con [`overlay_fields_with`].
+pub fn overlay_fields(
+    samples: &[MetricSample],
+    settings: &PerformanceSettings,
+) -> Vec<OverlayField> {
+    overlay_fields_with(samples, settings, &DARK_PALETTE)
 }
 
 /// Ancho aproximado por carácter de las etiquetas (10 DIP, negrita) según la fuente real.
@@ -223,22 +298,22 @@ fn value_char_width(c: char) -> f32 {
     }
 }
 
-/// Ancho aproximado por carácter de las unidades (10 DIP, seminegrita): `%`, `°C`, `W`, `MHz`,
-/// `MB/s` y `ms`.
+/// Ancho aproximado por carácter de las unidades (11 DIP, seminegrita): `%`, `°C`, `W`, `MHz`,
+/// `MB/s` y `ms`. Son las medidas a 10 DIP (~10 % más estrechas) escaladas al 110 %.
 fn unit_char_width(c: char) -> f32 {
     match c {
-        '%' => 8.4,
-        '°' => 3.6,
-        'C' => 6.4,
-        'W' => 9.4,
-        'M' => 9.2,
-        'H' => 6.8,
-        'z' => 4.8,
-        'B' => 6.5,
-        '/' => 4.2,
-        's' => 4.8,
-        'm' => 9.2,
-        _ => 6.0,
+        '%' => 9.24,
+        '°' => 3.96,
+        'C' => 7.04,
+        'W' => 10.34,
+        'M' => 10.12,
+        'H' => 7.48,
+        'z' => 5.28,
+        'B' => 7.15,
+        '/' => 4.62,
+        's' => 5.28,
+        'm' => 10.12,
+        _ => 6.6,
     }
 }
 
@@ -339,50 +414,50 @@ pub fn overlay_size(samples: &[MetricSample], settings: &PerformanceSettings) ->
     (width, height)
 }
 
-/// Sombra fina de texto (contorno oscuro) para cuando la píldora no pinta fondo: mantiene
-/// legibles etiquetas y valores claros sobre fondos claros sin dibujar la cápsula.
-const TEXT_SHADOW: Rgba = Rgba(0, 0, 0, 150);
-
+/// Dibuja `text` centrado verticalmente en `rect`; con `shadow` pinta además un contorno
+/// fino del color dado (para cuando la píldora no pinta fondo y el texto va sobre el escritorio).
 fn overlay_text(
     painter: &mut Painter<'_>,
     text: &str,
     rect: Rect,
     style: TextStyle,
-    shadow: bool,
+    shadow: Option<Rgba>,
 ) -> Result<()> {
-    if shadow {
+    if let Some(shadow_color) = shadow {
         for (dx, dy) in [(-0.9, 0.0), (0.9, 0.0), (0.0, -0.9), (0.0, 0.9)] {
             painter.text(
                 text,
                 Rect::new(rect.x + dx, rect.y + dy, rect.w, rect.h),
-                TextStyle::new(style.size, style.weight, TEXT_SHADOW, style.align),
+                TextStyle::new(style.size, style.weight, shadow_color, style.align),
             )?;
         }
     }
     painter.text(text, rect, style)
 }
 
-/// Dibuja la píldora desde (0, 0) y devuelve el ancho real medido de las filas en DIPs.
-/// Cada fila es su propia píldora redondeada (fondo, borde y separadores según
-/// `overlay_opacity`; etiquetas en su color o blancas según `overlay_labels_white`);
-/// las filas se apilan con [`OVERLAY_ROW_GAP`] y los separadores solo van dentro de cada
-/// fila. Sin campos dibuja una sola píldora "Sin datos" de alto [`OVERLAY_HEIGHT`].
-/// El ancho se mide con la fuente real (no con la estimación de [`overlay_size`]); la app
-/// puede reajustar la ventana al ancho devuelto si la estimación quedara corta.
+/// Dibuja la píldora desde (0, 0) con la paleta del tema (`theme.is_light`) y devuelve el
+/// ancho real medido de las filas en DIPs. Cada fila es su propia píldora redondeada (fondo,
+/// borde y separadores según `overlay_opacity`; etiquetas en su color o neutras según
+/// `overlay_labels_white`); las filas se apilan con [`OVERLAY_ROW_GAP`] y los separadores
+/// solo van dentro de cada fila. Sin campos dibuja una sola píldora "Sin datos" de alto
+/// [`OVERLAY_HEIGHT`]. El ancho se mide con la fuente real (no con la estimación de
+/// [`overlay_size`]); la app puede reajustar la ventana al ancho devuelto si la estimación
+/// quedara corta.
 pub fn draw_overlay(
     painter: &mut Painter<'_>,
-    _theme: &Theme,
+    theme: &Theme,
     samples: &[MetricSample],
     settings: &PerformanceSettings,
 ) -> Result<f32> {
-    let fields = overlay_fields(samples, settings);
+    let palette = overlay_palette(theme);
+    let fields = overlay_fields_with(samples, settings, palette);
     let rows = layout_overlay_rows(&fields, OVERLAY_MAX_WIDTH);
     let nodata = tr("performance.overlay.nodata", "Sin datos");
     let opacity = settings.overlay_opacity;
     let bg_alpha = overlay_bg_alpha(opacity);
-    let shadow = !draws_pill_background(opacity);
+    let shadow = (!draws_pill_background(opacity)).then_some(palette.text_shadow);
     let radius = OVERLAY_HEIGHT / 2.0;
-    let sep_alpha = scaled_alpha(PILL_SEP.3, opacity);
+    let sep_alpha = scaled_alpha(palette.sep.3, opacity);
     let mut max_width = 1.0_f32;
 
     for (row_index, row) in rows.iter().enumerate() {
@@ -412,10 +487,12 @@ pub fn draw_overlay(
         let pill = Rect::new(0.0, y, width, OVERLAY_HEIGHT);
         // Con transparencia total (opacidad 0) no se pinta ni fondo, ni borde, ni separadores.
         if bg_alpha > 0 {
-            let border = PILL_BORDER.with_alpha(scaled_alpha(PILL_BORDER.3, opacity));
+            let border = palette
+                .border
+                .with_alpha(scaled_alpha(palette.border.3, opacity));
             painter.rounded_rect(pill, radius, border)?;
             let inner = Rect::new(1.0, y + 1.0, (width - 2.0).max(0.0), OVERLAY_HEIGHT - 2.0);
-            painter.rounded_rect(inner, radius - 1.0, PILL_BG.with_alpha(bg_alpha))?;
+            painter.rounded_rect(inner, radius - 1.0, palette.pill_bg.with_alpha(bg_alpha))?;
         }
         if fields.is_empty() {
             // Sin métricas con dato: una sola píldora con "Sin datos" centrado.
@@ -423,7 +500,7 @@ pub fn draw_overlay(
                 painter,
                 &nodata,
                 Rect::new(0.0, y, width, OVERLAY_HEIGHT),
-                TextStyle::new(11.0, 600, NODATA_COLOR, Align::Center),
+                TextStyle::new(11.0, 600, palette.nodata, Align::Center),
                 shadow,
             )?;
             continue;
@@ -440,7 +517,7 @@ pub fn draw_overlay(
                     painter.rounded_rect(
                         Rect::new(sep_x, y + (OVERLAY_HEIGHT - 14.0) / 2.0, 1.0, 14.0),
                         0.5,
-                        PILL_SEP.with_alpha(sep_alpha),
+                        palette.sep.with_alpha(sep_alpha),
                     )?;
                 }
                 x = sep_x + 1.0 + SEP_GAP;
@@ -459,7 +536,7 @@ pub fn draw_overlay(
                 painter,
                 value,
                 Rect::new(x, y, value_w + 2.0, full_h),
-                TextStyle::new(VALUE_SIZE, VALUE_WEIGHT, VALUE_COLOR, Align::Left),
+                TextStyle::new(VALUE_SIZE, VALUE_WEIGHT, palette.value, Align::Left),
                 shadow,
             )?;
             x += value_w;
@@ -470,7 +547,7 @@ pub fn draw_overlay(
                     painter,
                     unit,
                     Rect::new(x, y, unit_w + 2.0, full_h),
-                    TextStyle::new(UNIT_SIZE, UNIT_WEIGHT, UNIT_COLOR, Align::Left),
+                    TextStyle::new(UNIT_SIZE, UNIT_WEIGHT, palette.unit, Align::Left),
                     shadow,
                 )?;
                 x += unit_w;
