@@ -1555,7 +1555,7 @@ fn vistas_auxiliares_de_archivos_y_estadisticas() {
 #[test]
 fn catalogo_documentos_respeta_nomenclatura() {
     let tools = super::tools();
-    assert_eq!(tools.len(), 18, "herramientas de PDF y documentos");
+    assert_eq!(tools.len(), 19, "herramientas de PDF y documentos");
     let mut ids = BTreeSet::new();
     for tool in &tools {
         let descriptor = tool.descriptor();
@@ -1632,7 +1632,7 @@ fn catalogo_documentos_respeta_nomenclatura() {
             }
         }
     }
-    assert_eq!(ids.len(), 18);
+    assert_eq!(ids.len(), 19);
     for expected in [
         "pdf.merge",
         "pdf.split",
@@ -1652,10 +1652,10 @@ fn catalogo_documentos_respeta_nomenclatura() {
         "doc.docx_to_txt",
         "doc.txt_to_pdf",
         "doc.markdown_to_pdf",
+        "pdf.sign",
     ] {
         assert!(ids.contains(expected), "falta {expected}");
     }
-    assert!(!ids.contains("pdf.sign"));
 }
 
 #[test]
@@ -1727,6 +1727,12 @@ const RUNTIME_KEYS: &[&str] = &[
     "tools.pdf.protect.progress",
     "tools.pdf.protect.out.encrypted",
     "tools.pdf.protect.out.output",
+    "tools.pdf.sign.progress",
+    "tools.pdf.sign.label.signed",
+    "tools.pdf.sign.label.date",
+    "tools.pdf.sign.out.signed",
+    "tools.pdf.sign.out.pages",
+    "tools.pdf.sign.out.output",
     "tools.pdf.compress.progress",
     "tools.pdf.compress.out.before",
     "tools.pdf.compress.out.after",

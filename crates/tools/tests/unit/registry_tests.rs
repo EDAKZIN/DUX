@@ -60,20 +60,20 @@ fn catalogo_integrado_tiene_las_herramientas_y_respeta_la_nomenclatura() {
     let documents_count = crate::documents::tools().len();
     let network_count = crate::network::tools().len();
     let system_count = crate::system::tools().len();
-    assert_eq!(image_count, 20);
+    assert_eq!(image_count, 21);
     assert_eq!(media_count, 25);
-    assert_eq!(documents_count, 18);
+    assert_eq!(documents_count, 19);
     assert_eq!(network_count, 1);
     assert_eq!(system_count, 4);
     assert_eq!(
         registry.len(),
-        48 + image_count + media_count + documents_count + network_count + system_count
+        49 + image_count + media_count + documents_count + network_count + system_count
     );
     assert!(!registry.is_empty());
     let expected = [
         (Category::Text, 9),
         (Category::Dev, 14),
-        (Category::Calc, 20),
+        (Category::Calc, 21),
         (Category::Files, 4),
         (Category::Image, image_count),
         (Category::Video, 16),
@@ -182,7 +182,7 @@ fn catalogo_integrado_tiene_las_herramientas_y_respeta_la_nomenclatura() {
     }
     assert_eq!(
         ids.len(),
-        48 + image_count + media_count + documents_count + network_count + system_count
+        49 + image_count + media_count + documents_count + network_count + system_count
     );
 }
 
@@ -228,6 +228,7 @@ fn modos_de_ejecucion_por_categoria_y_excepciones() {
     assert_eq!(live.len(), 44);
     // Solo lectura: analisis rapido al elegir archivo o cambiar un campo.
     let mut expected_instant = vec![
+        "calc.currency",
         "image.exif_view",
         "image.palette",
         "image.pick_color",
@@ -240,7 +241,7 @@ fn modos_de_ejecucion_por_categoria_y_excepciones() {
     expected_instant.sort_unstable();
     assert_eq!(instant, expected_instant);
     assert_eq!(live.len() + instant.len() + manual, descriptors.len());
-    assert_eq!(manual, 65);
+    assert_eq!(manual, 67);
     let mode = |id: &str| {
         descriptors
             .iter()
@@ -257,6 +258,10 @@ fn modos_de_ejecucion_por_categoria_y_excepciones() {
     assert_eq!(mode("pdf.metadata"), RunMode::Manual);
     assert_eq!(mode("doc.docx_to_txt"), RunMode::Manual);
     assert_eq!(mode("misc.random_names"), RunMode::Live);
+    // Ronda 17: monedas es Instant (consulta automática); firma y HEIC son Manual.
+    assert_eq!(mode("calc.currency"), RunMode::Instant);
+    assert_eq!(mode("pdf.sign"), RunMode::Manual);
+    assert_eq!(mode("image.heic_to_jpg"), RunMode::Manual);
 }
 
 #[test]

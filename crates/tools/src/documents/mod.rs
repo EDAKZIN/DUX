@@ -7,6 +7,7 @@ mod pages;
 mod pdf_tools;
 mod pdfium;
 pub(crate) mod pdfutil;
+mod sign;
 
 #[cfg(test)]
 #[path = "../../tests/unit/documents_tests.rs"]
@@ -86,6 +87,7 @@ pub fn tools() -> Vec<Box<dyn Tool>> {
     tools.extend(marks::tools());
     tools.extend(pdf_tools::tools());
     tools.extend(convert::tools());
+    tools.extend(sign::tools());
     tools
 }
 

@@ -1,5 +1,6 @@
 //! Calculadoras y conversores: expresión, porcentajes, descuentos, regla de tres, unidades y fechas.
 
+mod currency;
 mod dates;
 mod expr;
 mod units;
@@ -27,6 +28,7 @@ pub fn tools() -> Vec<Box<dyn Tool>> {
     ];
     tools.extend(units::tools());
     tools.extend(dates::tools());
+    tools.extend(currency::tools());
     tools
 }
 

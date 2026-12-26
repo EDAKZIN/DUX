@@ -11,7 +11,7 @@ fn md_keys() -> BTreeSet<String> {
 #[test]
 fn catalogo_de_imagen_respeta_la_nomenclatura_de_claves() {
     let tools = tools();
-    assert_eq!(tools.len(), 20, "herramientas de imagen registradas");
+    assert_eq!(tools.len(), 21, "herramientas de imagen registradas");
     let mut ids = BTreeSet::new();
     for tool in &tools {
         let descriptor = tool.descriptor();
@@ -83,7 +83,7 @@ fn catalogo_de_imagen_respeta_la_nomenclatura_de_claves() {
             }
         }
     }
-    assert_eq!(ids.len(), 20);
+    assert_eq!(ids.len(), 21);
 }
 
 #[test]
@@ -95,6 +95,7 @@ fn claves_i18n_de_imagen_estan_documentadas() {
     required.insert("tools.image.filter.svg".to_string());
     required.insert("tools.image.filter.pdf".to_string());
     required.insert("tools.image.filter.ico".to_string());
+    required.insert("tools.image.filter.heic".to_string());
     for tool in tools() {
         let descriptor = tool.descriptor();
         required.insert(descriptor.name_key.to_string());
@@ -142,6 +143,8 @@ const RUNTIME_KEYS: &[&str] = &[
     "tools.image.exif_view.out.dimensions",
     "tools.image.exif_view.out.exif",
     "tools.image.exif_view.out.no_exif",
+    "tools.image.heic_to_jpg.out.saved",
+    "tools.image.heic_to_jpg.error.decode",
 ];
 
 #[test]

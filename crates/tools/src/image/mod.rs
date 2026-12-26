@@ -4,6 +4,7 @@ mod ascii;
 mod convert;
 mod docs;
 mod edit;
+mod heic;
 mod icons;
 mod meta;
 
@@ -186,6 +187,7 @@ pub fn tools() -> Vec<Box<dyn Tool>> {
     tools.extend(ascii::tools());
     tools.extend(docs::tools());
     tools.extend(icons::tools());
+    tools.extend(heic::tools());
     tools
 }
 
