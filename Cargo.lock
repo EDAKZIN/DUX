@@ -574,8 +574,10 @@ version = "1.0.0"
 dependencies = [
  "chrono",
  "dux-core",
+ "dux-platform",
  "dux-ui",
  "serde",
+ "windows 0.101.0",
 ]
 
 [[package]]
@@ -600,12 +602,14 @@ dependencies = [
  "chrono",
  "dux-contracts",
  "dux-core",
+ "dux-platform",
  "dux-ui",
  "m3u8-rs",
  "serde",
  "serde_json",
  "ureq",
  "url",
+ "windows 0.101.0",
 ]
 
 [[package]]
