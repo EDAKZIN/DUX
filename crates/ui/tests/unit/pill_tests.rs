@@ -1,4 +1,5 @@
 use super::*;
+use crate::{HitMap, Region};
 
 #[test]
 fn formas_base() {
@@ -261,14 +262,6 @@ fn mensaje_vacio_se_ignora() {
 }
 
 #[test]
-fn resumen_de_tareas_ocultas() {
-    assert_eq!(hidden_tasks(3, 3), None);
-    assert_eq!(hidden_tasks(2, 3), None);
-    assert_eq!(hidden_tasks(5, 3).as_deref(), Some("+2"));
-    assert_eq!(hidden_tasks(7, 4).as_deref(), Some("+3"));
-}
-
-#[test]
 fn barra_inferior_respeta_las_esquinas() {
     let bar = bottom_bar_rect(Shape::COLLAPSED, 2.0);
     assert_eq!(bar.y, 32.0);
@@ -320,25 +313,12 @@ fn la_barra_cerrada_usa_el_progreso_suavizado_si_lo_hay() {
         fraction: Some(0.2),
         message: None,
     };
-    let texts = Texts {
-        home: "Inicio",
-        tasks: "Tareas",
-        no_tasks: "Sin tareas",
-        empty_hint: "Nada",
-        view_tasks: "Ver tareas",
-        cancel_all: "Cancelar todas",
-        active_tasks: "1 tarea activa",
-    };
-    let mut view = View {
-        clock: "12:00",
-        date: "",
-        tab: Tab::Home,
-        tasks: std::slice::from_ref(&task),
-        toast: None,
-        phase: 0.0,
-        bar_progress: Some(0.55),
-        texts,
-    };
+    let texts = textos();
+    let mut view = vista(texts, std::slice::from_ref(&task), &[], None, &[], &[], 0.0);
+    view.clock = "12:00";
+    view.date = "";
+    view.phase = 0.0;
+    view.bar_progress = Some(0.55);
     assert_eq!(bar_fraction(&view, &task), Some(0.55));
     view.bar_progress = None;
     assert_eq!(bar_fraction(&view, &task), Some(0.2));
@@ -349,4 +329,865 @@ fn la_barra_cerrada_usa_el_progreso_suavizado_si_lo_hay() {
         message: None,
     };
     assert_eq!(bar_fraction(&view, &unknown), None);
+}
+
+fn textos<'a>() -> Texts<'a> {
+    Texts {
+        home: "Inicio",
+        tasks: "Tareas",
+        no_tasks: "No hay tareas en curso",
+        all_done_hint: "Nada pendiente ahora mismo",
+        view_tasks: "Ver tareas",
+        cancel_all: "Cancelar todas",
+        active_tasks: "2 tareas activas",
+        running_now: "2 en curso",
+        recent: "Recientes",
+        clear: "Limpiar",
+        all_done: "Todo al día",
+        go_search: "Buscar",
+        go_tools: "Herramientas",
+        summary: "Resumen del sistema",
+        events: "Próximos eventos",
+        no_events: "Sin eventos próximos",
+        running_hint: "Las descargas y conversiones aparecen aquí mientras se ejecutan",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vista<'a>(
+    texts: Texts<'a>,
+    tasks: &'a [TaskItem],
+    summary: &'a [SummaryTile],
+    weather: Option<&'a WeatherItem>,
+    events: &'a [EventItem],
+    recent: &'a [RecentItem],
+    running_scroll: f32,
+) -> View<'a> {
+    View {
+        clock: "16:37",
+        date: "vie 26 dic",
+        tab: Tab::Home,
+        tasks,
+        toast: None,
+        phase: 0.4,
+        bar_progress: None,
+        texts,
+        greeting: "Buenas tardes",
+        long_date: "viernes, 26 de diciembre",
+        summary,
+        weather,
+        events,
+        recent,
+        running_scroll,
+    }
+}
+
+fn tiles_ejemplo() -> Vec<SummaryTile> {
+    vec![
+        SummaryTile {
+            label: "CPU".into(),
+            value: TileValue::Percent {
+                text: "24%".into(),
+                fraction: Some(0.24),
+                note: None,
+                missing: false,
+            },
+        },
+        SummaryTile {
+            label: "Memoria".into(),
+            value: TileValue::Percent {
+                text: "63%".into(),
+                fraction: Some(0.63),
+                note: Some("10.1 GB / 16 GB".into()),
+                missing: false,
+            },
+        },
+        SummaryTile {
+            label: "Disco".into(),
+            value: TileValue::Percent {
+                text: "41%".into(),
+                fraction: Some(0.41),
+                note: None,
+                missing: false,
+            },
+        },
+        SummaryTile {
+            label: "Red".into(),
+            value: TileValue::Net {
+                down: Some("1.2 MB/s".into()),
+                up: Some("512 KB/s".into()),
+            },
+        },
+        SummaryTile {
+            label: "GPU".into(),
+            value: TileValue::Percent {
+                text: "18%".into(),
+                fraction: Some(0.18),
+                note: None,
+                missing: false,
+            },
+        },
+    ]
+}
+
+fn tiles_sin_datos() -> Vec<SummaryTile> {
+    vec![
+        SummaryTile {
+            label: "CPU".into(),
+            value: TileValue::Percent {
+                text: "—".into(),
+                fraction: None,
+                note: None,
+                missing: true,
+            },
+        },
+        SummaryTile {
+            label: "Memoria".into(),
+            value: TileValue::Percent {
+                text: "—".into(),
+                fraction: None,
+                note: None,
+                missing: true,
+            },
+        },
+        SummaryTile {
+            label: "Disco".into(),
+            value: TileValue::Rate {
+                text: "—".into(),
+                missing: true,
+            },
+        },
+        SummaryTile {
+            label: "Red".into(),
+            value: TileValue::Net {
+                down: None,
+                up: None,
+            },
+        },
+        SummaryTile {
+            label: "GPU".into(),
+            value: TileValue::Percent {
+                text: "—".into(),
+                fraction: None,
+                note: None,
+                missing: true,
+            },
+        },
+    ]
+}
+
+fn clima_ejemplo() -> WeatherItem {
+    WeatherItem {
+        temp: "23°".into(),
+        city: "Piura".into(),
+        condition: "Despejado".into(),
+    }
+}
+
+fn eventos_ejemplo() -> Vec<EventItem> {
+    vec![
+        EventItem {
+            title: "Reunión de equipo".into(),
+            when: "Hoy 18:00".into(),
+        },
+        EventItem {
+            title: "Cita con el dentista".into(),
+            when: "Mañana 09:30".into(),
+        },
+    ]
+}
+
+fn recientes_ejemplo() -> Vec<RecentItem> {
+    vec![
+        RecentItem {
+            id: 14,
+            title: "Comprimir PDF".into(),
+            status: RecentStatus::Finished,
+            time: "16:32".into(),
+            detail: Some("Listo: contrato.pdf".into()),
+        },
+        RecentItem {
+            id: 13,
+            title: "Descargar música".into(),
+            status: RecentStatus::Failed,
+            time: "16:20".into(),
+            detail: Some("Sin conexión con el servidor".into()),
+        },
+        RecentItem {
+            id: 12,
+            title: "Unir vídeos".into(),
+            status: RecentStatus::Cancelled,
+            time: "16:05".into(),
+            detail: Some("Cancelada".into()),
+        },
+    ]
+}
+
+fn tareas_ejemplo() -> Vec<TaskItem> {
+    vec![
+        TaskItem {
+            id: 1,
+            title: "Convertir vídeo".into(),
+            fraction: Some(0.62),
+            message: Some("Procesando".into()),
+        },
+        TaskItem {
+            id: 2,
+            title: "Descargar música".into(),
+            fraction: None,
+            message: Some("Buscando formatos".into()),
+        },
+    ]
+}
+
+fn regiones(hits: &HitMap, id: &str) -> Vec<Region> {
+    hits.regions()
+        .iter()
+        .filter(|region| region.id == id)
+        .copied()
+        .collect()
+}
+
+fn pintar(theme: &Theme, shape: Shape, content: Content, view: &View<'_>) -> Option<HitMap> {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dwrite = dwrite_factory().ok()?;
+    let width = shape.width.round() as u32;
+    let height = shape.height.round() as u32;
+    let target = BitmapTarget::new(width, height).ok()?;
+    target
+        .draw(|render_target| {
+            crate::paint_target(render_target, &dwrite, 1.0, |painter| {
+                draw(painter, theme, shape, content, view)
+            })
+        })
+        .ok()
+}
+
+fn pintar_home(theme: &Theme, size: (f32, f32), view: &View<'_>) -> Option<HitMap> {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dwrite = dwrite_factory().ok()?;
+    let target = BitmapTarget::new(size.0.round() as u32, size.1.round() as u32).ok()?;
+    target
+        .draw(|render_target| {
+            crate::paint_target(render_target, &dwrite, 1.0, |painter| {
+                draw_home(painter, theme, size, view)
+            })
+        })
+        .ok()
+}
+
+fn pintar_running(theme: &Theme, size: (f32, f32), view: &View<'_>) -> Option<HitMap> {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dwrite = dwrite_factory().ok()?;
+    let target = BitmapTarget::new(size.0.round() as u32, size.1.round() as u32).ok()?;
+    target
+        .draw(|render_target| {
+            crate::paint_target(render_target, &dwrite, 1.0, |painter| {
+                draw_running(painter, theme, size, view)
+            })
+        })
+        .ok()
+}
+
+#[test]
+fn inicio_ocupa_sus_zonas_sin_solapes() {
+    let size = (428.0, 214.0);
+    assert_eq!(
+        content_area(Shape::for_tab(TabId::Home)),
+        Rect::new(16.0, 64.0, 428.0, 214.0)
+    );
+    let layout = home_layout(size, true, 5);
+    assert_eq!(layout.header, Rect::new(0.0, 0.0, 428.0, 18.0));
+    assert!(layout.summary_label.y >= layout.header.y + layout.header.h);
+    assert!(layout.tiles.y >= layout.summary_label.y + layout.summary_label.h);
+    assert!(layout.mid.y >= layout.tiles.y + layout.tiles.h);
+    assert!(layout.task.y >= layout.mid.y + layout.mid.h);
+    assert!((layout.task.y + layout.task.h - 214.0).abs() < 0.001);
+    // Clima y eventos comparten la fila central sin pisarse.
+    let weather = layout.weather.expect("zona de clima");
+    assert_eq!(
+        weather,
+        Rect::new(0.0, layout.mid.y, HOME_WEATHER_W, HOME_MID_H)
+    );
+    assert_eq!(layout.events.y, layout.mid.y);
+    assert_eq!(layout.events.h, HOME_MID_H);
+    assert!((layout.events.x - (weather.x + weather.w + HOME_CARD_GAP)).abs() < 0.001);
+    assert!((layout.events.x + layout.events.w - 428.0).abs() < 0.001);
+    // Cinco indicadores en una fila, iguales y dentro de la tira.
+    let mut prev_right = layout.tiles.x;
+    for index in 0..5 {
+        let rect = home_tile_rect(layout.tiles, 5, index);
+        assert!(
+            (rect.w - 80.8).abs() < 0.01,
+            "ancho del indicador {index}: {}",
+            rect.w
+        );
+        assert_eq!(rect.y, layout.tiles.y);
+        assert_eq!(rect.h, layout.tiles.h);
+        if index == 0 {
+            assert_eq!(rect.x, 0.0);
+        } else {
+            assert!((rect.x - prev_right - HOME_TILE_GAP).abs() < 0.001);
+        }
+        prev_right = rect.x + rect.w;
+    }
+    assert!((prev_right - 428.0).abs() < 0.001);
+    // Sin clima no hay zona de clima y los eventos ocupan toda la fila.
+    let sin_clima = home_layout(size, false, 5);
+    assert!(sin_clima.weather.is_none());
+    assert_eq!(
+        sin_clima.events,
+        Rect::new(0.0, HOME_MID_Y, 428.0, HOME_MID_H)
+    );
+    assert!(sin_clima.task.y >= sin_clima.mid.y + sin_clima.mid.h);
+    // La fila de Inicio (460x288) deja libre la cabecera del shell.
+    assert_eq!(Shape::for_tab(TabId::Home).width, 460.0);
+    assert_eq!(Shape::for_tab(TabId::Home).height, 288.0);
+    assert_eq!(
+        content_area(Shape::for_tab(TabId::Running)),
+        Rect::new(16.0, 64.0, 448.0, 224.0)
+    );
+}
+
+#[test]
+fn inicio_pinta_con_tareas_y_sin_tareas() {
+    let size = (428.0, 214.0);
+    let tiles = tiles_ejemplo();
+    let clima = clima_ejemplo();
+    let eventos = eventos_ejemplo();
+    let recientes = recientes_ejemplo();
+    let tareas = tareas_ejemplo();
+    for theme in [Theme::dark(), Theme::light()] {
+        // Con tareas: botón "Ver tareas" y nada de accesos rápidos.
+        let view = vista(
+            textos(),
+            &tareas,
+            &tiles,
+            Some(&clima),
+            &eventos,
+            &recientes,
+            0.0,
+        );
+        let Some(hits) = pintar_home(&theme, size, &view) else {
+            return;
+        };
+        let ver = regiones(&hits, VIEW_TASKS);
+        assert_eq!(ver.len(), 1);
+        assert!(regiones(&hits, HOME_GO_SEARCH).is_empty());
+        assert!(regiones(&hits, HOME_GO_TOOLS).is_empty());
+        assert!(ver[0].rect.x >= 0.0 && ver[0].rect.y >= 0.0);
+        assert!(ver[0].rect.x + ver[0].rect.w <= size.0 + 0.001);
+        assert!(ver[0].rect.y + ver[0].rect.h <= size.1 + 0.001);
+        let center = (
+            ver[0].rect.x + ver[0].rect.w / 2.0,
+            ver[0].rect.y + ver[0].rect.h / 2.0,
+        );
+        assert_eq!(
+            hits.hit_region(center.0, center.1).map(|r| r.id),
+            Some(VIEW_TASKS)
+        );
+
+        // Sin tareas: "Todo al día" con los dos accesos rápidos clicables y sin solapes.
+        let vacia = vista(textos(), &[], &tiles, Some(&clima), &eventos, &[], 0.0);
+        let Some(hits) = pintar_home(&theme, size, &vacia) else {
+            return;
+        };
+        let buscar = regiones(&hits, HOME_GO_SEARCH);
+        let tools = regiones(&hits, HOME_GO_TOOLS);
+        assert_eq!(buscar.len(), 1);
+        assert_eq!(tools.len(), 1);
+        assert!(regiones(&hits, VIEW_TASKS).is_empty());
+        for region in buscar.iter().chain(tools.iter()) {
+            assert!(region.rect.x >= 0.0 && region.rect.y >= 0.0);
+            assert!(region.rect.x + region.rect.w <= size.0 + 0.001);
+            assert!(region.rect.y + region.rect.h <= size.1 + 0.001);
+            let (cx, cy) = (
+                region.rect.x + region.rect.w / 2.0,
+                region.rect.y + region.rect.h / 2.0,
+            );
+            let hit = hits.hit_region(cx, cy).expect("acceso rápido clicable");
+            assert_eq!(hit.id, region.id);
+        }
+        assert!(buscar[0].rect.x + buscar[0].rect.w <= tools[0].rect.x + 0.001);
+
+        // Sin datos: indicadores "—", sin clima, sin eventos y sin tareas; no rompe.
+        let sin_datos = tiles_sin_datos();
+        let vacia = vista(textos(), &[], &sin_datos, None, &[], &[], 0.0);
+        let Some(hits) = pintar_home(&theme, size, &vacia) else {
+            return;
+        };
+        assert_eq!(regiones(&hits, HOME_GO_SEARCH).len(), 1);
+        assert_eq!(regiones(&hits, HOME_GO_TOOLS).len(), 1);
+    }
+}
+
+#[test]
+fn inicio_con_aviso_y_sin_resumen_no_rompe() {
+    let size = (428.0, 214.0);
+    let theme = Theme::dark();
+    // Resumen vacío (aún sin muestrear) y aviso activo en la cabecera.
+    let mut view = vista(textos(), &[], &[], None, &[], &[], 0.0);
+    view.toast = Some("Recordatorio: regar las plantas");
+    let Some(hits) = pintar_home(&theme, size, &view) else {
+        return;
+    };
+    assert_eq!(regiones(&hits, HOME_GO_SEARCH).len(), 1);
+    // Tamaño degenerado: no pinta nada ni registra regiones.
+    let Some(hits) = pintar_home(&theme, (0.0, 0.0), &view) else {
+        return;
+    };
+    assert!(hits.regions().is_empty());
+}
+
+#[test]
+fn inicio_textos_caben_en_los_tiles_y_se_truncan_con_elipsis() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let Ok(dwrite) = dwrite_factory() else {
+        return;
+    };
+    let Ok(target) = BitmapTarget::new(428, 214) else {
+        return;
+    };
+    let tile_w = home_tile_rect(home_layout((428.0, 214.0), true, 5).tiles, 5, 0).w;
+    let inner = tile_w - 20.0;
+    let mut medidas: Vec<(String, f32, f32)> = Vec::new();
+    let _ = target.draw(|render_target| {
+        crate::paint_target(render_target, &dwrite, 1.0, |painter| {
+            for label in ["CPU", "MEMORIA", "DISCO", "RED", "GPU"] {
+                medidas.push((
+                    format!("etiqueta {label}"),
+                    painter.measure_text(label, HOME_TILE_LABEL_SIZE, 700),
+                    inner,
+                ));
+            }
+            for value in ["0%", "24%", "100%", "—"] {
+                medidas.push((
+                    format!("valor {value}"),
+                    painter.measure_text(value, HOME_TILE_VALUE_SIZE, 700),
+                    inner,
+                ));
+            }
+            let note = "10.1 GB / 16 GB";
+            medidas.push((
+                format!("nota {note}"),
+                painter.measure_text(note, HOME_TILE_NOTE_SIZE, 500),
+                inner,
+            ));
+            let arrow = painter.measure_text("↓", HOME_NET_SIZE, 700) + 2.0;
+            for speed in [
+                "0 KB/s",
+                "512 KB/s",
+                "1023 KB/s",
+                "1.2 MB/s",
+                "12.3 MB/s",
+                "123 MB/s",
+                "—",
+            ] {
+                let line = arrow + painter.measure_text(speed, HOME_NET_SIZE, 700);
+                medidas.push((format!("red {speed}"), line, inner));
+            }
+            // La condición del clima más larga cabe o se trunca; "Despejado" debe caber.
+            let weather_text = HOME_WEATHER_W - 10.0 - (12.0 + 46.0 + 4.0);
+            medidas.push((
+                "clima Despejado".into(),
+                painter.measure_text("Despejado", 10.0, 500),
+                weather_text,
+            ));
+            medidas.push((
+                "clima 23°".into(),
+                painter.measure_text("23°", 21.0, 700),
+                46.0,
+            ));
+            let fitted = fit_text(
+                painter,
+                "Un título de tarea larguísimo que no cabe en la tarjeta",
+                13.0,
+                600,
+                120.0,
+            );
+            assert!(fitted.ends_with('…'), "sin elipsis: {fitted}");
+            assert!(painter.measure_text(&fitted, 13.0, 600) <= 120.0 + 0.01);
+            Ok(())
+        })
+    });
+    assert!(!medidas.is_empty(), "no se midió ningún texto");
+    for (nombre, ancho, limite) in medidas {
+        assert!(
+            ancho <= limite + 0.01,
+            "{nombre}: {ancho:.1} DIP no cabe en {limite:.1} DIP"
+        );
+    }
+}
+
+#[test]
+fn tareas_layout_y_scroll() {
+    let size = (448.0, 224.0);
+    assert_eq!(
+        content_area(Shape::for_tab(TabId::Running)),
+        Rect::new(16.0, 64.0, 448.0, 224.0)
+    );
+    let vacio = running_layout(size, 0, 0);
+    assert_eq!(vacio.viewport_y, 32.0);
+    assert_eq!(vacio.viewport_h, 192.0);
+    assert_eq!(vacio.content_h, 4.0);
+    assert_eq!(vacio.max_scroll, 0.0);
+    // 2 activas + 3 recientes: 2*54 + 5 + 6 + 24 + 3*32 + 4 = 243 DIP; 51 de scroll.
+    let dos_tres = running_layout(size, 2, 3);
+    assert_eq!(dos_tres.content_h, 243.0);
+    assert_eq!(dos_tres.max_scroll, 51.0);
+    // 8 activas: 8*54 + 7*5 + 4 = 471 DIP; 279 de scroll.
+    let muchas = running_layout(size, 8, 0);
+    assert_eq!(muchas.content_h, 471.0);
+    assert_eq!(muchas.max_scroll, 279.0);
+    // Solo recientes: 24 + 5*32 + 4 = 188 DIP, cabe sin scroll.
+    let solo_recientes = running_layout(size, 0, 5);
+    assert_eq!(solo_recientes.content_h, 188.0);
+    assert_eq!(solo_recientes.max_scroll, 0.0);
+    // El contenido crece de forma monótona con las activas y las recientes.
+    let mut prev = 0.0;
+    for active in 0..10 {
+        let layout = running_layout(size, active, 0);
+        assert!(layout.content_h >= prev);
+        prev = layout.content_h;
+    }
+    let mut prev = 0.0;
+    for recent in 0..10 {
+        let layout = running_layout(size, 2, recent);
+        assert!(layout.content_h > prev);
+        prev = layout.content_h;
+    }
+    // Tamaños degenerados no producen pánicos.
+    assert_eq!(running_layout((0.0, 0.0), 3, 3).max_scroll, 0.0);
+    assert_eq!(running_layout((-5.0, -5.0), 3, 3).viewport_h, 0.0);
+}
+
+#[test]
+fn tareas_pinta_activas_recientes_y_scroll() {
+    let size = (448.0, 224.0);
+    let recientes = recientes_ejemplo();
+    let tareas = tareas_ejemplo();
+    for theme in [Theme::dark(), Theme::light()] {
+        // 2 activas + 3 recientes sin desplazar.
+        let view = vista(textos(), &tareas, &[], None, &[], &recientes, 0.0);
+        let view = View {
+            tab: Tab::Tasks,
+            ..view
+        };
+        let Some(hits) = pintar_running(&theme, size, &view) else {
+            return;
+        };
+        let cancels = regiones(&hits, TASK_CANCEL);
+        assert_eq!(cancels.len(), 2);
+        let mut ids: Vec<u64> = cancels.iter().map(|region| region.extra).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(regiones(&hits, CANCEL_ALL).len(), 1);
+        assert_eq!(regiones(&hits, RECENT_CLEAR).len(), 1);
+        for region in hits.regions() {
+            assert!(region.rect.x >= 0.0 && region.rect.y >= 0.0, "{region:?}");
+            assert!(
+                region.rect.x + region.rect.w <= size.0 + 0.001,
+                "{region:?}"
+            );
+            assert!(
+                region.rect.y + region.rect.h <= size.1 + 0.001,
+                "{region:?}"
+            );
+            if matches!(region.id, TASK_CANCEL | RECENT_CLEAR) {
+                assert!(
+                    region.rect.y >= RUN_LIST_Y - 0.001,
+                    "región fuera del viewport: {region:?}"
+                );
+            }
+        }
+
+        // Desplazado al máximo: la primera tarjeta queda cortada arriba (sin botón
+        // clicable fuera del viewport) y se ven las tres filas de Recientes.
+        let layout = running_layout(size, 2, 3);
+        let scrolled = View {
+            running_scroll: layout.max_scroll,
+            ..view
+        };
+        let Some(hits) = pintar_running(&theme, size, &scrolled) else {
+            return;
+        };
+        let cancels = regiones(&hits, TASK_CANCEL);
+        assert_eq!(
+            cancels.len(),
+            1,
+            "solo la tarjeta completamente visible es clicable"
+        );
+        assert_eq!(cancels[0].extra, 2);
+        assert_eq!(regiones(&hits, RECENT_CLEAR).len(), 1);
+        for region in hits.regions() {
+            assert!(
+                region.rect.x >= 0.0
+                    && region.rect.y >= 0.0
+                    && region.rect.x + region.rect.w <= size.0 + 0.001
+                    && region.rect.y + region.rect.h <= size.1 + 0.001,
+                "región fuera de la vista: {region:?}"
+            );
+            if matches!(region.id, TASK_CANCEL | RECENT_CLEAR) {
+                assert!(
+                    region.rect.y >= RUN_LIST_Y - 0.001
+                        && region.rect.y + region.rect.h <= size.1 + 0.001,
+                    "región de la lista fuera del viewport desplazado: {region:?}"
+                );
+            }
+        }
+
+        // Un scroll mayor que el máximo se acota al máximo (no pinta fuera de rango).
+        let clamped = View {
+            running_scroll: 9999.0,
+            ..view
+        };
+        let Some(hits_clamped) = pintar_running(&theme, size, &clamped) else {
+            return;
+        };
+        assert_eq!(regiones(&hits_clamped, TASK_CANCEL).len(), 1);
+        let Some(hits_scroll) = pintar_running(&theme, size, &scrolled) else {
+            return;
+        };
+        assert_eq!(
+            regiones(&hits_scroll, TASK_CANCEL)[0].rect,
+            regiones(&hits_clamped, TASK_CANCEL)[0].rect
+        );
+
+        // Muchas activas: solo se registran los botones de las tarjetas visibles.
+        let muchas: Vec<TaskItem> = (1..=8)
+            .map(|id| TaskItem {
+                id,
+                title: format!("Trabajo largo número {id}"),
+                fraction: Some(id as f32 / 10.0),
+                message: Some("En curso".into()),
+            })
+            .collect();
+        let layout = running_layout(size, muchas.len(), 0);
+        let view_muchas = vista(
+            textos(),
+            &muchas,
+            &[],
+            None,
+            &[],
+            &[],
+            layout.max_scroll / 2.0,
+        );
+        let view_muchas = View {
+            tab: Tab::Tasks,
+            ..view_muchas
+        };
+        let Some(hits) = pintar_running(&theme, size, &view_muchas) else {
+            return;
+        };
+        let cancels = regiones(&hits, TASK_CANCEL);
+        assert!(
+            (2..=4).contains(&cancels.len()),
+            "tarjetas visibles inesperadas: {}",
+            cancels.len()
+        );
+        for region in &cancels {
+            assert!(region.rect.y >= RUN_LIST_Y - 0.001);
+            assert!(region.rect.y + region.rect.h <= size.1 + 0.001);
+            let (cx, cy) = (
+                region.rect.x + region.rect.w / 2.0,
+                region.rect.y + region.rect.h / 2.0,
+            );
+            let hit = hits.hit_region(cx, cy).expect("cancelar clicable");
+            assert_eq!(hit.id, TASK_CANCEL);
+            assert_eq!(hit.extra, region.extra);
+        }
+        assert_eq!(regiones(&hits, CANCEL_ALL).len(), 1);
+        assert!(regiones(&hits, RECENT_CLEAR).is_empty());
+    }
+}
+
+#[test]
+fn tareas_vacia_y_solo_recientes() {
+    let size = (448.0, 224.0);
+    let theme = Theme::dark();
+    let recientes = recientes_ejemplo();
+    // Vacío: estado útil sin regiones de acción.
+    let vacia = vista(textos(), &[], &[], None, &[], &[], 0.0);
+    let vacia = View {
+        tab: Tab::Tasks,
+        ..vacia
+    };
+    let Some(hits) = pintar_running(&theme, size, &vacia) else {
+        return;
+    };
+    assert!(
+        hits.regions().is_empty(),
+        "el estado vacío no registra acciones"
+    );
+    // Solo recientes: cabecera "0 en curso" sin "Cancelar todas", sección Recientes y Limpiar.
+    let solo = vista(textos(), &[], &[], None, &[], &recientes, 0.0);
+    let solo = View {
+        tab: Tab::Tasks,
+        ..solo
+    };
+    let Some(hits) = pintar_running(&theme, size, &solo) else {
+        return;
+    };
+    assert!(regiones(&hits, CANCEL_ALL).is_empty());
+    assert!(regiones(&hits, TASK_CANCEL).is_empty());
+    assert_eq!(regiones(&hits, RECENT_CLEAR).len(), 1);
+    for region in hits.regions() {
+        assert!(region.rect.y >= RUN_LIST_Y - 0.001);
+        assert!(region.rect.y + region.rect.h <= size.1 + 0.001);
+    }
+    // Tamaño degenerado: no rompe ni registra regiones.
+    let Some(hits) = pintar_running(&theme, (0.0, 0.0), &solo) else {
+        return;
+    };
+    assert!(hits.regions().is_empty());
+}
+
+#[test]
+fn isla_completa_registra_regiones_de_inicio_y_tareas() {
+    let tiles = tiles_ejemplo();
+    let clima = clima_ejemplo();
+    let eventos = eventos_ejemplo();
+    let recientes = recientes_ejemplo();
+    let tareas = tareas_ejemplo();
+    // Inicio con tarea: "Ver tareas" dentro del área de contenido de la isla.
+    let home = vista(
+        textos(),
+        &tareas,
+        &tiles,
+        Some(&clima),
+        &eventos,
+        &recientes,
+        0.0,
+    );
+    let shape = Shape::for_tab(TabId::Home);
+    let Some(hits) = pintar(&Theme::dark(), shape, Content::Expanded, &home) else {
+        return;
+    };
+    let area = content_area(shape);
+    let ver = regiones(&hits, VIEW_TASKS);
+    assert_eq!(ver.len(), 1);
+    assert!(ver[0].rect.x >= area.x && ver[0].rect.y >= area.y);
+    assert!(ver[0].rect.x + ver[0].rect.w <= area.x + area.w + 0.001);
+    assert!(ver[0].rect.y + ver[0].rect.h <= area.y + area.h + 0.001);
+    // La pestaña Tareas conserva su botón de cancelar dentro del área de contenido.
+    let tasks_shape = Shape::for_tab(TabId::Running);
+    let tasks_view = View {
+        tab: Tab::Tasks,
+        ..home
+    };
+    let Some(hits) = pintar(&Theme::dark(), tasks_shape, Content::Expanded, &tasks_view) else {
+        return;
+    };
+    let area = content_area(tasks_shape);
+    for region in regiones(&hits, TASK_CANCEL) {
+        assert!(region.rect.x >= area.x && region.rect.y >= area.y);
+        assert!(region.rect.x + region.rect.w <= area.x + area.w + 0.001);
+        assert!(region.rect.y + region.rect.h <= area.y + area.h + 0.001);
+    }
+}
+
+#[test]
+#[ignore = "genera capturas de Inicio y Tareas en capturas-home-r19/"]
+fn capturas_r19_home_y_tareas() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use std::path::Path;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capturas-home-r19");
+    std::fs::create_dir_all(&dir).expect("crear carpeta de capturas");
+    let dwrite = dwrite_factory().expect("DirectWrite");
+    let scale = 2.0_f32;
+    let guardar = |theme: &Theme, shape: Shape, content: Content, view: &View<'_>, name: &str| {
+        let width = (shape.width * scale).round() as u32;
+        let height = (shape.height * scale).round() as u32;
+        let target = BitmapTarget::new(width, height).expect("bitmap");
+        target
+            .draw(|render_target| {
+                crate::paint_target(render_target, &dwrite, scale, |painter| {
+                    draw(painter, theme, shape, content, view)
+                })
+            })
+            .expect("dibujo");
+        target.save_png(&dir.join(name)).expect("guardar PNG");
+    };
+    let tiles = tiles_ejemplo();
+    let sin_datos = tiles_sin_datos();
+    let clima = clima_ejemplo();
+    let eventos = eventos_ejemplo();
+    let recientes = recientes_ejemplo();
+    let tareas = tareas_ejemplo();
+    for (nombre, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        // Inicio con 5 indicadores, clima, 2 eventos y tarea en curso.
+        let home = vista(
+            textos(),
+            &tareas,
+            &tiles,
+            Some(&clima),
+            &eventos,
+            &recientes,
+            0.0,
+        );
+        guardar(
+            &theme,
+            Shape::for_tab(TabId::Home),
+            Content::Expanded,
+            &home,
+            &format!("inicio-{nombre}.png"),
+        );
+        // Inicio sin clima, sin eventos, sensores "—" y sin tareas (atajos rápidos).
+        let vacio = vista(textos(), &[], &sin_datos, None, &[], &[], 0.0);
+        guardar(
+            &theme,
+            Shape::for_tab(TabId::Home),
+            Content::Expanded,
+            &vacio,
+            &format!("inicio-sin-datos-{nombre}.png"),
+        );
+        // Tareas: 2 activas + 3 recientes.
+        let tareas_view = View {
+            tab: Tab::Tasks,
+            ..home
+        };
+        guardar(
+            &theme,
+            Shape::for_tab(TabId::Running),
+            Content::Expanded,
+            &tareas_view,
+            &format!("tareas-activas-{nombre}.png"),
+        );
+        // Tareas desplazadas hasta el final (Recientes a la vista) y barra de scroll.
+        let max_scroll = running_layout((448.0, 224.0), tareas.len(), recientes.len()).max_scroll;
+        let scroll_view = View {
+            running_scroll: max_scroll,
+            ..tareas_view
+        };
+        guardar(
+            &theme,
+            Shape::for_tab(TabId::Running),
+            Content::Expanded,
+            &scroll_view,
+            &format!("tareas-scroll-{nombre}.png"),
+        );
+        // Tareas vacías.
+        let vacia = vista(textos(), &[], &[], None, &[], &[], 0.0);
+        let vacia = View {
+            tab: Tab::Tasks,
+            ..vacia
+        };
+        guardar(
+            &theme,
+            Shape::for_tab(TabId::Running),
+            Content::Expanded,
+            &vacia,
+            &format!("tareas-vacio-{nombre}.png"),
+        );
+    }
 }

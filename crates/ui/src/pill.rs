@@ -30,6 +30,12 @@ pub const VIEW_TASKS: &str = "home.tasks";
 pub const TASK_CANCEL: &str = "task.cancel";
 /// Botón "Cancelar todas" de la pestaña Tareas.
 pub const CANCEL_ALL: &str = "task.cancel_all";
+/// Acceso rápido "Buscar" del estado "Todo al día" de Inicio.
+pub const HOME_GO_SEARCH: &str = "home.search";
+/// Acceso rápido "Herramientas" del estado "Todo al día" de Inicio.
+pub const HOME_GO_TOOLS: &str = "home.tools";
+/// Botón "Limpiar" de la sección Recientes de Tareas.
+pub const RECENT_CLEAR: &str = "task.recent_clear";
 
 // Glifos de Segoe Fluent Icons / Segoe MDL2 Assets.
 const ICON_SETTINGS: &str = "\u{E713}";
@@ -37,6 +43,9 @@ const ICON_CLOSE: &str = "\u{E711}";
 const ICON_CHECK: &str = "\u{E73E}";
 const ICON_INFO: &str = "\u{E946}";
 const ICON_RIGHT: &str = "\u{E76C}";
+const ICON_SEARCH: &str = "\u{E721}";
+const ICON_TOOLS: &str = "\u{E90F}";
+const ICON_TASK: &str = "\u{E8FD}";
 
 /// Margen horizontal del área de contenido bajo la cabecera.
 pub const CONTENT_X: f32 = 16.0;
@@ -74,15 +83,39 @@ const BUTTON_R: f32 = 10.0;
 const BUTTON_RIGHT: f32 = 14.0;
 const BUTTON_GAP: f32 = 8.0;
 
-// Contenido local de Inicio y Tareas en curso.
-const MAX_TASK_ROWS: usize = 3;
-const CARD_H: f32 = 46.0;
+// Contenido local de Inicio: cabecera, resumen del sistema, clima/eventos y tarea.
+const HOME_HEADER_H: f32 = 18.0;
+const HOME_SUMMARY_LABEL_Y: f32 = 21.0;
+const HOME_SUMMARY_LABEL_H: f32 = 11.0;
+const HOME_TILES_Y: f32 = 34.0;
+const HOME_TILE_H: f32 = 54.0;
+const HOME_TILE_GAP: f32 = 6.0;
+const HOME_MID_Y: f32 = 94.0;
+const HOME_MID_H: f32 = 56.0;
+const HOME_TASK_H: f32 = 58.0;
+const HOME_CARD_GAP: f32 = 6.0;
+const HOME_WEATHER_W: f32 = 132.0;
+const HOME_TILE_LABEL_SIZE: f32 = 9.5;
+const HOME_TILE_VALUE_SIZE: f32 = 17.0;
+const HOME_TILE_NOTE_SIZE: f32 = 8.5;
+const HOME_NET_SIZE: f32 = 11.0;
+/// Filas de eventos próximos que caben en la tarjeta de Inicio.
+const HOME_EVENT_ROWS: usize = 2;
+const HOME_EVENT_ROW_H: f32 = 16.0;
+
+// Contenido local de Tareas en curso (activas y recientes con scroll común).
+const CARD_H: f32 = 54.0;
 const CARD_GAP: f32 = 5.0;
-const HOME_CARD_H: f32 = 112.0;
-const HOME_TOAST_GAP: f32 = 10.0;
-const TOAST_H: f32 = 40.0;
-const FOOTER_H: f32 = 26.0;
-const FOOTER_GAP: f32 = 6.0;
+const RUN_HEADER_H: f32 = 26.0;
+const RUN_LIST_Y: f32 = 32.0;
+const RUN_RECENT_HEADER_H: f32 = 24.0;
+const RUN_RECENT_ROW_H: f32 = 32.0;
+const RUN_SECTION_GAP: f32 = 6.0;
+const RUN_BOTTOM_PAD: f32 = 4.0;
+const RUN_SCROLLBAR_W: f32 = 3.0;
+const RUN_SCROLLBAR_RESERVED: f32 = 8.0;
+/// Avance de la lista de Tareas con una muesca de rueda o una flecha.
+pub const RUNNING_SCROLL_STEP: f32 = 54.0;
 
 /// Tamaño mínimo de la isla por pestaña.
 const MIN_TAB_WIDTH: f32 = 460.0;
@@ -320,6 +353,78 @@ pub struct TaskItem {
     pub message: Option<String>,
 }
 
+/// Valor ya formateado de un indicador del resumen del sistema de Inicio.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TileValue {
+    /// Porcentaje con mini barra y nota opcional (CPU, Memoria, Disco, GPU).
+    Percent {
+        text: String,
+        fraction: Option<f32>,
+        note: Option<String>,
+        missing: bool,
+    },
+    /// Tasa sin barra (disco en E/S cuando el proveedor no da porcentaje de uso).
+    Rate { text: String, missing: bool },
+    /// Red: velocidades ya formateadas sin flecha; `None` si no hay dato.
+    Net {
+        down: Option<String>,
+        up: Option<String>,
+    },
+}
+
+/// Indicador del resumen del sistema en Inicio (etiqueta corta y valor formateado).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SummaryTile {
+    pub label: String,
+    pub value: TileValue,
+}
+
+/// Clima compacto de Inicio; solo se muestra si Varios lo tiene activo y con datos.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeatherItem {
+    /// Temperatura ya formateada ("23°").
+    pub temp: String,
+    pub city: String,
+    pub condition: String,
+}
+
+/// Próximo evento de Calendario para Inicio.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EventItem {
+    pub title: String,
+    /// Momento relativo ya formateado ("Hoy 18:00", "Mañana 09:30", "lun 10:00").
+    pub when: String,
+}
+
+/// Estado de un trabajo reciente de la sesión.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecentStatus {
+    Finished,
+    Failed,
+    Cancelled,
+}
+
+/// Trabajo terminado de la sesión que se muestra en la sección Recientes de Tareas.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecentItem {
+    pub id: u64,
+    pub title: String,
+    pub status: RecentStatus,
+    /// Hora corta ya formateada ("12:34").
+    pub time: String,
+    /// Detalle corto opcional (resumen, error o estado).
+    pub detail: Option<String>,
+}
+
+/// Medidas de la lista de Tareas (activas y recientes) para el scroll.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RunningLayout {
+    pub viewport_y: f32,
+    pub viewport_h: f32,
+    pub content_h: f32,
+    pub max_scroll: f32,
+}
+
 /// Textos ya traducidos que la app pasa a la isla.
 #[derive(Clone, Copy, Debug)]
 pub struct Texts<'a> {
@@ -329,14 +434,34 @@ pub struct Texts<'a> {
     pub tasks: &'a str,
     /// Texto cuando no hay tareas ("No hay tareas en curso").
     pub no_tasks: &'a str,
-    /// Frase de apoyo cuando no hay tareas ni avisos.
-    pub empty_hint: &'a str,
+    /// Frase de apoyo del estado "Todo al día" de Inicio.
+    pub all_done_hint: &'a str,
     /// Etiqueta del botón "Ver tareas" de la pestaña Inicio.
     pub view_tasks: &'a str,
     /// Etiqueta del botón para cancelar todas ("Cancelar todas").
     pub cancel_all: &'a str,
     /// Resumen de tareas activas ya formateado ("2 tareas activas").
     pub active_tasks: &'a str,
+    /// Resumen de la cabecera de Tareas ("2 en curso", "0 en curso").
+    pub running_now: &'a str,
+    /// Título de la sección de trabajos terminados ("Recientes").
+    pub recent: &'a str,
+    /// Botón para vaciar la sección de recientes ("Limpiar").
+    pub clear: &'a str,
+    /// Estado vacío de Inicio ("Todo al día").
+    pub all_done: &'a str,
+    /// Acceso rápido del estado vacío de Inicio ("Buscar").
+    pub go_search: &'a str,
+    /// Acceso rápido del estado vacío de Inicio ("Herramientas").
+    pub go_tools: &'a str,
+    /// Rótulo del resumen del sistema ("Resumen del sistema").
+    pub summary: &'a str,
+    /// Rótulo de la tarjeta de eventos ("Próximos eventos").
+    pub events: &'a str,
+    /// Texto cuando no hay eventos futuros ("Sin eventos próximos").
+    pub no_events: &'a str,
+    /// Ayuda del estado vacío de Tareas.
+    pub running_hint: &'a str,
 }
 
 /// Datos de un fotograma para [`draw`], [`draw_home`] y [`draw_running`].
@@ -351,7 +476,7 @@ pub struct View<'a> {
     /// Tareas activas, de la más reciente a la más antigua; la primera es la que
     /// resume la pill cerrada.
     pub tasks: &'a [TaskItem],
-    /// Aviso interno que sustituye a la hora en Collapsed/Slim y sale como tarjeta en Home.
+    /// Aviso interno que sustituye a la hora en Collapsed/Slim y a la cabecera de Inicio.
     pub toast: Option<&'a str>,
     /// Fase 0..=1 para las barras indeterminadas.
     pub phase: f32,
@@ -359,6 +484,20 @@ pub struct View<'a> {
     /// usa la fracción cruda de la tarea (indeterminada si tampoco la tiene).
     pub bar_progress: Option<f32>,
     pub texts: Texts<'a>,
+    /// Saludo de Inicio según la hora ("Buenos días").
+    pub greeting: &'a str,
+    /// Fecha larga de Inicio ("viernes, 26 de diciembre").
+    pub long_date: &'a str,
+    /// Cinco indicadores del resumen del sistema (CPU, memoria, disco, red y GPU).
+    pub summary: &'a [SummaryTile],
+    /// Clima compacto si Varios lo tiene activo y con datos.
+    pub weather: Option<&'a WeatherItem>,
+    /// Próximos eventos de Calendario (los más cercanos primero).
+    pub events: &'a [EventItem],
+    /// Trabajos recientes de la sesión (el más nuevo primero).
+    pub recent: &'a [RecentItem],
+    /// Desplazamiento vertical de la lista de Tareas en DIPs.
+    pub running_scroll: f32,
 }
 
 /// Estado visual de la cabecera del shell.
@@ -716,11 +855,6 @@ fn task_message(task: &TaskItem) -> Option<&str> {
     task.message.as_deref().filter(|text| !text.is_empty())
 }
 
-/// Resumen "+N" cuando hay más tareas que filas visibles.
-fn hidden_tasks(total: usize, visible: usize) -> Option<String> {
-    (total > visible).then(|| format!("+{}", total - visible))
-}
-
 /// Franja inferior fina recortada por las esquinas redondeadas de la pill.
 fn bottom_bar_rect(shape: Shape, thickness: f32) -> Rect {
     let h = thickness.clamp(0.0, shape.height);
@@ -988,10 +1122,573 @@ fn draw_slim(
     Ok(())
 }
 
-/// Pestaña Inicio dibujada en coordenadas locales dentro del área de contenido.
-///
-/// Muestra la primera tarea activa sobre una tarjeta de vidrio (o el estado vacío),
-/// el aviso interno como tarjeta y registra `VIEW_TASKS` en el botón "Ver tareas".
+/// Zonas de la vista de Inicio en coordenadas locales del área de contenido.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HomeLayout {
+    header: Rect,
+    summary_label: Rect,
+    tiles: Rect,
+    mid: Rect,
+    task: Rect,
+    weather: Option<Rect>,
+    events: Rect,
+}
+
+/// Calcula las zonas de Inicio: cabecera, rótulo y tira de 5 indicadores, fila de
+/// clima/eventos y tarjeta de tarea anclada al pie. Sin clima, eventos ocupa toda la fila.
+fn home_layout(size: (f32, f32), has_weather: bool, _tile_count: usize) -> HomeLayout {
+    let (width, height) = size;
+    let header = Rect::new(0.0, 0.0, width, HOME_HEADER_H);
+    let summary_label = Rect::new(0.0, HOME_SUMMARY_LABEL_Y, width, HOME_SUMMARY_LABEL_H);
+    let tiles_h = HOME_TILE_H.min((height - HOME_TILES_Y).max(0.0));
+    let tiles = Rect::new(0.0, HOME_TILES_Y, width, tiles_h);
+    let task_y = (height - HOME_TASK_H).max(HOME_TILES_Y + tiles_h + HOME_CARD_GAP);
+    let task = Rect::new(0.0, task_y, width, HOME_TASK_H);
+    let mid_y = HOME_MID_Y.min(task_y - HOME_MID_H - HOME_CARD_GAP);
+    let mid = Rect::new(0.0, mid_y, width, HOME_MID_H);
+    let (weather, events) = if has_weather {
+        let weather_w = HOME_WEATHER_W.min(width);
+        let weather = Rect::new(0.0, mid_y, weather_w, HOME_MID_H);
+        let events_x = weather_w + HOME_CARD_GAP;
+        let events = Rect::new(events_x, mid_y, (width - events_x).max(0.0), HOME_MID_H);
+        (Some(weather), events)
+    } else {
+        (None, Rect::new(0.0, mid_y, width, HOME_MID_H))
+    };
+    HomeLayout {
+        header,
+        summary_label,
+        tiles,
+        mid,
+        task,
+        weather,
+        events,
+    }
+}
+
+/// Rectángulo del indicador `index` de `count` en la tira de resumen.
+fn home_tile_rect(tiles: Rect, count: usize, index: usize) -> Rect {
+    let count = count.max(1) as f32;
+    let gap = HOME_TILE_GAP;
+    let w = ((tiles.w - gap * (count - 1.0)) / count).max(0.0);
+    Rect::new(tiles.x + (w + gap) * index as f32, tiles.y, w, tiles.h)
+}
+
+/// Color semántico suave de una barra de uso: carga normal, aviso desde 90 % y
+/// peligro desde 97 %.
+fn gauge_color(theme: &Theme, fraction: f32) -> Rgba {
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if fraction >= 0.97 {
+        theme.danger
+    } else if fraction >= 0.90 {
+        theme.warning()
+    } else {
+        theme.load
+    }
+}
+
+/// Dibuja una línea de red (`↓` o `↑` con su velocidad) o "—" si esa dirección no
+/// tiene dato.
+fn draw_net_line(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    x: f32,
+    y: f32,
+    width: f32,
+    arrow: &str,
+    speed: Option<&str>,
+) -> Result<()> {
+    let arrow_w = painter
+        .measure_text(arrow, HOME_NET_SIZE, 700)
+        .min(width)
+        .max(0.0);
+    if arrow_w > 0.0 {
+        painter.text(
+            arrow,
+            Rect::new(x, y, arrow_w + 1.0, 12.5),
+            TextStyle::new(HOME_NET_SIZE, 700, theme.info(), Align::Left),
+        )?;
+    }
+    let gap = 2.0;
+    let text_x = x + arrow_w + gap;
+    let text_w = (width - arrow_w - gap).max(0.0);
+    if text_w <= 0.0 {
+        return Ok(());
+    }
+    match speed {
+        Some(speed) => {
+            let fitted = fit_text(painter, speed, HOME_NET_SIZE, 700, text_w);
+            painter.text(
+                &fitted,
+                Rect::new(text_x, y, text_w, 12.5),
+                TextStyle::new(HOME_NET_SIZE, 700, theme.text, Align::Left),
+            )
+        }
+        None => painter.text(
+            "—",
+            Rect::new(text_x, y, text_w, 12.5),
+            TextStyle::new(HOME_NET_SIZE, 700, theme.muted_faint, Align::Left),
+        ),
+    }
+}
+
+fn draw_summary_tile(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    tile: &SummaryTile,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Ok(());
+    }
+    widgets::glass_card(painter, theme, rect, 14.0, None)?;
+    let pad = 10.0_f32.min(rect.w / 4.0);
+    let inner_x = rect.x + pad;
+    let inner_w = (rect.w - pad * 2.0).max(0.0);
+    let label = fit_text(
+        painter,
+        &tile.label.to_uppercase(),
+        HOME_TILE_LABEL_SIZE,
+        700,
+        inner_w,
+    );
+    painter.text(
+        &label,
+        Rect::new(inner_x, rect.y + 6.0, inner_w, 12.0),
+        TextStyle::new(HOME_TILE_LABEL_SIZE, 700, theme.muted, Align::Left),
+    )?;
+    match &tile.value {
+        TileValue::Percent {
+            text,
+            fraction,
+            note,
+            missing,
+        } => {
+            let color = if *missing {
+                theme.muted_faint
+            } else {
+                theme.text
+            };
+            let fitted = fit_text(painter, text, HOME_TILE_VALUE_SIZE, 700, inner_w);
+            painter.text(
+                &fitted,
+                Rect::new(inner_x, rect.y + 16.0, inner_w, 21.0),
+                TextStyle::new(HOME_TILE_VALUE_SIZE, 700, color, Align::Left),
+            )?;
+            if let Some(note) = note.as_deref().filter(|note| !note.is_empty()) {
+                let note = fit_text(painter, note, HOME_TILE_NOTE_SIZE, 500, inner_w);
+                painter.text(
+                    &note,
+                    Rect::new(inner_x, rect.y + 34.0, inner_w, 11.0),
+                    TextStyle::new(HOME_TILE_NOTE_SIZE, 500, theme.muted, Align::Left),
+                )?;
+            }
+            let bar_rect = Rect::new(inner_x, rect.y + rect.h - 8.5, inner_w, 3.0);
+            match fraction.filter(|value| value.is_finite() && !*missing) {
+                Some(fraction) => {
+                    let fraction = fraction.clamp(0.0, 1.0);
+                    painter.rounded_rect(bar_rect, 1.5, theme.glass_strong)?;
+                    let fill_w = bar_rect.w * fraction;
+                    if fill_w > 0.5 {
+                        painter.rounded_rect(
+                            Rect::new(bar_rect.x, bar_rect.y, fill_w, bar_rect.h),
+                            1.5,
+                            gauge_color(theme, fraction),
+                        )?;
+                    }
+                }
+                None => {
+                    painter.rounded_rect(bar_rect, 1.5, theme.glass)?;
+                }
+            }
+        }
+        TileValue::Rate { text, missing } => {
+            let color = if *missing {
+                theme.muted_faint
+            } else {
+                theme.text
+            };
+            let fitted = fit_text(painter, text, 15.0, 700, inner_w);
+            painter.text(
+                &fitted,
+                Rect::new(inner_x, rect.y + 17.0, inner_w, 21.0),
+                TextStyle::new(15.0, 700, color, Align::Left),
+            )?;
+        }
+        TileValue::Net { down, up } => {
+            if down.is_none() && up.is_none() {
+                painter.text(
+                    "—",
+                    Rect::new(inner_x, rect.y + 16.0, inner_w, 22.0),
+                    TextStyle::new(HOME_TILE_VALUE_SIZE, 700, theme.muted_faint, Align::Left),
+                )?;
+            } else {
+                draw_net_line(
+                    painter,
+                    theme,
+                    inner_x,
+                    rect.y + 18.0,
+                    inner_w,
+                    "↓",
+                    down.as_deref(),
+                )?;
+                draw_net_line(
+                    painter,
+                    theme,
+                    inner_x,
+                    rect.y + 30.5,
+                    inner_w,
+                    "↑",
+                    up.as_deref(),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Cabecera de Inicio: saludo y fecha larga o, si hay aviso activo, el aviso con su icono.
+fn draw_home_header(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    view: &View<'_>,
+) -> Result<()> {
+    if rect.w <= 0.0 {
+        return Ok(());
+    }
+    if let Some(toast) = view.toast.filter(|text| !text.is_empty()) {
+        let icon_w = 16.0_f32.min(rect.w);
+        painter.icon(
+            ICON_INFO,
+            Rect::new(rect.x, rect.y, icon_w, rect.h),
+            12.0,
+            theme.accent,
+            Align::Left,
+        )?;
+        let text_x = rect.x + icon_w + 2.0;
+        let text_w = (rect.x + rect.w - text_x).max(0.0);
+        let fitted = fit_text(painter, toast, 12.0, 600, text_w);
+        return painter.text(
+            &fitted,
+            Rect::new(text_x, rect.y, text_w, rect.h),
+            TextStyle::new(12.0, 600, theme.text, Align::Left),
+        );
+    }
+    let mut x = rect.x;
+    let greeting = view.greeting.trim();
+    if !greeting.is_empty() {
+        let fitted = fit_text(painter, greeting, 13.0, 600, rect.w);
+        let width = painter.measure_text(&fitted, 13.0, 600).min(rect.w);
+        painter.text(
+            &fitted,
+            Rect::new(x, rect.y, width + 2.0, rect.h),
+            TextStyle::new(13.0, 600, theme.text, Align::Left),
+        )?;
+        x += width + 6.0;
+    }
+    let remaining = (rect.x + rect.w - x).max(0.0);
+    if remaining > 12.0 && !view.long_date.is_empty() {
+        let date = fit_text(painter, view.long_date, 11.5, 500, remaining);
+        painter.text(
+            &date,
+            Rect::new(x, rect.y, remaining, rect.h),
+            TextStyle::new(11.5, 500, theme.muted, Align::Left),
+        )?;
+    }
+    Ok(())
+}
+
+fn draw_home_weather(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    weather: &WeatherItem,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Ok(());
+    }
+    widgets::glass_card(painter, theme, rect, 14.0, None)?;
+    let temp_w = 46.0_f32.min((rect.w - 24.0).max(0.0));
+    let temp = fit_text(painter, &weather.temp, 21.0, 700, temp_w);
+    painter.text(
+        &temp,
+        Rect::new(rect.x + 12.0, rect.y + 11.0, temp_w, 34.0),
+        TextStyle::new(21.0, 700, theme.text, Align::Left),
+    )?;
+    let text_x = rect.x + 12.0 + temp_w + 4.0;
+    let text_w = (rect.x + rect.w - 10.0 - text_x).max(0.0);
+    if text_w > 8.0 {
+        let city = fit_text(painter, &weather.city, 11.5, 600, text_w);
+        painter.text(
+            &city,
+            Rect::new(text_x, rect.y + 11.0, text_w, 17.0),
+            TextStyle::new(11.5, 600, theme.text, Align::Left),
+        )?;
+        let condition = fit_text(painter, &weather.condition, 10.0, 500, text_w);
+        painter.text(
+            &condition,
+            Rect::new(text_x, rect.y + 28.0, text_w, 15.0),
+            TextStyle::new(10.0, 500, theme.muted, Align::Left),
+        )?;
+    }
+    Ok(())
+}
+
+fn draw_home_events(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    view: &View<'_>,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Ok(());
+    }
+    widgets::glass_card(painter, theme, rect, 14.0, None)?;
+    let pad_x = 12.0_f32.min(rect.w / 4.0);
+    let inner_x = rect.x + pad_x;
+    let inner_w = (rect.w - pad_x * 2.0).max(0.0);
+    let header = fit_text(
+        painter,
+        &view.texts.events.to_uppercase(),
+        HOME_TILE_LABEL_SIZE,
+        700,
+        inner_w,
+    );
+    painter.text(
+        &header,
+        Rect::new(inner_x, rect.y + 5.0, inner_w, 12.0),
+        TextStyle::new(HOME_TILE_LABEL_SIZE, 700, theme.muted, Align::Left),
+    )?;
+    if view.events.is_empty() {
+        let empty = fit_text(painter, view.texts.no_events, 11.5, 500, inner_w);
+        return painter.text(
+            &empty,
+            Rect::new(inner_x, rect.y + 22.0, inner_w, 18.0),
+            TextStyle::new(11.5, 500, theme.muted, Align::Left),
+        );
+    }
+    let fit_rows = ((rect.h - 18.0 - 3.0) / HOME_EVENT_ROW_H).floor().max(0.0) as usize;
+    let rows = HOME_EVENT_ROWS.min(view.events.len()).min(fit_rows);
+    for (index, event) in view.events.iter().take(rows).enumerate() {
+        let y = rect.y + 18.0 + index as f32 * HOME_EVENT_ROW_H;
+        let dot = 4.0;
+        painter.rounded_rect(
+            Rect::new(inner_x, y + (HOME_EVENT_ROW_H - dot) / 2.0, dot, dot),
+            dot / 2.0,
+            theme.accent,
+        )?;
+        let when_w = painter
+            .measure_text(&event.when, 10.5, 500)
+            .min(inner_w * 0.5);
+        let when_x = rect.x + rect.w - pad_x - when_w;
+        let title_x = inner_x + dot + 6.0;
+        let title_w = (when_x - 6.0 - title_x).max(0.0);
+        let title = fit_text(painter, &event.title, 11.5, 600, title_w);
+        painter.text(
+            &title,
+            Rect::new(title_x, y, title_w, HOME_EVENT_ROW_H),
+            TextStyle::new(11.5, 600, theme.text, Align::Left),
+        )?;
+        let when = fit_text(painter, &event.when, 10.5, 500, when_w);
+        painter.text(
+            &when,
+            Rect::new(when_x, y, when_w, HOME_EVENT_ROW_H),
+            TextStyle::new(10.5, 500, theme.muted, Align::Right),
+        )?;
+    }
+    Ok(())
+}
+
+fn draw_quick_button(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    id: &'static str,
+    rect: Rect,
+    glyph: &str,
+    label: &str,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Ok(());
+    }
+    let radius = rect.h / 2.0;
+    painter.rounded_rect(rect, radius, theme.glass_strong)?;
+    painter.round_rect_stroke(rect, radius, 1.0, theme.border)?;
+    let icon_w = 12.0;
+    let text_w = (rect.w - 22.0 - icon_w - 4.0).max(0.0);
+    painter.icon(
+        glyph,
+        Rect::new(rect.x + 11.0, rect.y, icon_w, rect.h),
+        11.0,
+        theme.text,
+        Align::Center,
+    )?;
+    let fitted = fit_text(painter, label, 11.5, 600, text_w);
+    painter.text(
+        &fitted,
+        Rect::new(rect.x + 11.0 + icon_w + 4.0, rect.y, text_w, rect.h),
+        TextStyle::new(11.5, 600, theme.text, Align::Left),
+    )?;
+    painter.region(id, rect);
+    Ok(())
+}
+
+fn draw_home_task(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    view: &View<'_>,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Ok(());
+    }
+    widgets::glass_card(painter, theme, rect, 14.0, None)?;
+    let pad = 14.0_f32.min(rect.w / 6.0);
+    let inner_x = rect.x + pad;
+    let inner_w = (rect.w - pad * 2.0).max(0.0);
+    if let Some(task) = view.tasks.first() {
+        let accent = theme.load;
+        let pct_w = 56.0_f32.min(inner_w * 0.3);
+        let pct = task
+            .fraction
+            .filter(|value| value.is_finite())
+            .map(percent_label)
+            .unwrap_or_else(|| "…".to_string());
+        let title_w = (inner_w - pct_w - 8.0).max(0.0);
+        let title = fit_text(painter, &task.title, 14.0, 600, title_w);
+        painter.text(
+            &title,
+            Rect::new(inner_x, rect.y + 6.0, title_w, 20.0),
+            TextStyle::new(14.0, 600, theme.text, Align::Left),
+        )?;
+        painter.text(
+            &pct,
+            Rect::new(rect.x + rect.w - pad - pct_w, rect.y + 6.0, pct_w, 20.0),
+            TextStyle::new(14.0, 700, accent, Align::Right),
+        )?;
+        bar(
+            painter,
+            theme,
+            Rect::new(inner_x, rect.y + 29.0, inner_w, 3.5),
+            task.fraction,
+            view.phase,
+            accent,
+        )?;
+        let label = view.texts.view_tasks;
+        let button_w = (painter.measure_text(label, 11.5, 600) + 34.0)
+            .max(92.0)
+            .min(inner_w);
+        let button_h = 20.0;
+        let button = Rect::new(
+            rect.x + rect.w - pad - button_w,
+            rect.y + rect.h - 5.0 - button_h,
+            button_w,
+            button_h,
+        );
+        let info_w = (button.x - 8.0 - inner_x).max(0.0);
+        let info_text = task_message(task).unwrap_or(view.texts.active_tasks);
+        let info = fit_text(painter, info_text, 11.0, 500, info_w);
+        painter.text(
+            &info,
+            Rect::new(inner_x, button.y, info_w, button_h),
+            TextStyle::new(11.0, 500, theme.muted, Align::Left),
+        )?;
+        if button.w > 1.0 {
+            let radius = button.h / 2.0;
+            painter.rounded_rect(button, radius, theme.glass_strong)?;
+            painter.round_rect_stroke(button, radius, 1.0, theme.border)?;
+            let icon_w = 12.0;
+            let text_w = (button.w - 16.0 - icon_w - 2.0).max(0.0);
+            let fitted = fit_text(painter, label, 11.5, 600, text_w);
+            painter.text(
+                &fitted,
+                Rect::new(button.x + 8.0, button.y, text_w, button.h),
+                TextStyle::new(11.5, 600, theme.text, Align::Left),
+            )?;
+            painter.icon(
+                ICON_RIGHT,
+                Rect::new(
+                    button.x + button.w - 8.0 - icon_w,
+                    button.y,
+                    icon_w,
+                    button.h,
+                ),
+                9.0,
+                theme.text,
+                Align::Center,
+            )?;
+            painter.region(VIEW_TASKS, button);
+        }
+    } else {
+        // Estado "Todo al día": check, título y accesos rápidos a Buscar y Herramientas.
+        let accent = theme.load;
+        let side = 32.0_f32.min((rect.h - 12.0).max(0.0));
+        let circle = Rect::new(inner_x, rect.y + (rect.h - side) / 2.0, side, side);
+        painter.rounded_rect(circle, side / 2.0, accent.with_alpha(46))?;
+        painter.icon(ICON_CHECK, circle, 14.0, accent, Align::Center)?;
+        let search_w = (painter.measure_text(view.texts.go_search, 11.5, 600) + 22.0 + 12.0 + 4.0)
+            .max(70.0)
+            .min(inner_w);
+        let tools_w = (painter.measure_text(view.texts.go_tools, 11.5, 600) + 22.0 + 12.0 + 4.0)
+            .max(70.0)
+            .min(inner_w);
+        let gap = 6.0;
+        let h = 24.0;
+        let btn_y = rect.y + (rect.h - h) / 2.0;
+        let tools_rect = Rect::new(
+            (rect.x + rect.w - pad - tools_w).max(rect.x),
+            btn_y,
+            tools_w,
+            h,
+        );
+        let search_rect = Rect::new(
+            (tools_rect.x - gap - search_w).max(rect.x),
+            btn_y,
+            search_w,
+            h,
+        );
+        let text_x = inner_x + side + 12.0;
+        let text_w = (search_rect.x - 8.0 - text_x).max(0.0);
+        let title = fit_text(painter, view.texts.all_done, 13.5, 600, text_w);
+        painter.text(
+            &title,
+            Rect::new(text_x, rect.y + 8.0, text_w, 20.0),
+            TextStyle::new(13.5, 600, theme.text, Align::Left),
+        )?;
+        let hint = fit_text(painter, view.texts.all_done_hint, 11.0, 500, text_w);
+        painter.text(
+            &hint,
+            Rect::new(text_x, rect.y + 29.0, text_w, 16.0),
+            TextStyle::new(11.0, 500, theme.muted, Align::Left),
+        )?;
+        draw_quick_button(
+            painter,
+            theme,
+            HOME_GO_SEARCH,
+            search_rect,
+            ICON_SEARCH,
+            view.texts.go_search,
+        )?;
+        draw_quick_button(
+            painter,
+            theme,
+            HOME_GO_TOOLS,
+            tools_rect,
+            ICON_TOOLS,
+            view.texts.go_tools,
+        )?;
+    }
+    Ok(())
+}
+
+/// Pestaña Inicio: vistazo de estado. Cabecera con saludo y fecha (o el aviso activo),
+/// resumen del sistema de cinco indicadores (CPU, memoria, disco, red y GPU), clima
+/// compacto, próximos eventos y la tarea principal o el estado "Todo al día" con
+/// accesos rápidos a Buscar y Herramientas.
 pub fn draw_home(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -1002,122 +1699,281 @@ pub fn draw_home(
     if width <= 0.0 || height <= 0.0 || !width.is_finite() || !height.is_finite() {
         return Ok(());
     }
-    let accent = theme.load;
-    let card_h = HOME_CARD_H.min(height);
-    let card = Rect::new(0.0, 0.0, width, card_h);
-    widgets::glass_card(painter, theme, card, 14.0, None)?;
-    if let Some(task) = view.tasks.first() {
-        let pct = task
-            .fraction
-            .filter(|value| value.is_finite())
-            .map(percent_label)
-            .unwrap_or_else(|| "…".to_string());
-        let inner_w = (width - 32.0).max(0.0);
-        let pct_w = 64.0_f32.min(inner_w);
-        let title_w = (inner_w - pct_w - 8.0).max(0.0);
-        let title = fit_text(painter, &task.title, 15.0, 600, title_w);
-        painter.text(
-            &title,
-            Rect::new(16.0, 14.0, title_w, 26.0),
-            TextStyle::new(15.0, 600, theme.text, Align::Left),
-        )?;
-        painter.text(
-            &pct,
-            Rect::new(width - 16.0 - pct_w, 14.0, pct_w, 26.0),
-            TextStyle::new(14.0, 700, accent, Align::Right),
-        )?;
-        bar(
-            painter,
-            theme,
-            Rect::new(16.0, 48.0, inner_w, 6.0),
-            task.fraction,
-            view.phase,
-            accent,
-        )?;
-        let label = view.texts.view_tasks;
-        let button_w = (painter.measure_text(label, 12.0, 600) + 46.0)
-            .max(104.0)
-            .min(inner_w);
-        let button_h = 28.0_f32.min((card_h - 66.0).max(0.0));
-        let button = Rect::new(
-            (width - 16.0 - button_w).max(0.0),
-            66.0_f32.min((card_h - button_h).max(0.0)),
-            button_w,
-            button_h,
-        );
-        let info_w = (width - 32.0 - button_w - 8.0).max(0.0);
-        painter.text(
-            view.texts.active_tasks,
-            Rect::new(16.0, button.y, info_w, button.h),
-            TextStyle::new(11.5, 500, theme.muted, Align::Left),
-        )?;
-        if button.w > 0.0 && button.h > 0.0 {
-            let radius = button.h / 2.0;
-            painter.rounded_rect(button, radius, theme.glass_strong)?;
-            widgets::sheen(painter, button, radius)?;
-            painter.round_rect_stroke(button, radius, 1.0, theme.border)?;
-            painter.text(
-                label,
-                Rect::new(button.x, button.y, (button.w - 14.0).max(0.0), button.h),
-                TextStyle::new(12.0, 600, theme.text, Align::Center),
-            )?;
-            painter.icon(
-                ICON_RIGHT,
-                Rect::new(button.x + button.w - 26.0, button.y, 14.0, button.h),
-                10.0,
-                theme.text,
-                Align::Center,
-            )?;
-            painter.region(VIEW_TASKS, button);
-        }
-    } else {
-        let side = 38.0_f32.min(card_h);
-        let circle = Rect::new(18.0_f32.min(width), (card_h - side) / 2.0, side, side);
-        painter.rounded_rect(circle, side / 2.0, accent.with_alpha(46))?;
-        painter.icon(ICON_CHECK, circle, 16.0, accent, Align::Center)?;
-        let text_x = 70.0_f32.min(width);
-        let text_w = (width - text_x - 16.0).max(0.0);
-        painter.text(
-            view.texts.no_tasks,
-            Rect::new(text_x, card_h / 2.0 - 21.0, text_w, 24.0),
-            TextStyle::new(15.0, 600, theme.text, Align::Left),
-        )?;
-        let hint = fit_text(painter, view.texts.empty_hint, 11.5, 500, text_w);
-        painter.text(
-            &hint,
-            Rect::new(text_x, card_h / 2.0 + 5.0, text_w, 18.0),
-            TextStyle::new(11.5, 500, theme.muted, Align::Left),
-        )?;
+    let layout = home_layout(size, view.weather.is_some(), view.summary.len());
+    draw_home_header(painter, theme, layout.header, view)?;
+    let label = fit_text(
+        painter,
+        &view.texts.summary.to_uppercase(),
+        HOME_TILE_LABEL_SIZE,
+        700,
+        layout.summary_label.w,
+    );
+    painter.text(
+        &label,
+        layout.summary_label,
+        TextStyle::new(HOME_TILE_LABEL_SIZE, 700, theme.muted, Align::Left),
+    )?;
+    let count = view.summary.len();
+    for (index, tile) in view.summary.iter().enumerate() {
+        let rect = home_tile_rect(layout.tiles, count, index);
+        draw_summary_tile(painter, theme, rect, tile)?;
     }
-
-    if let Some(toast) = view.toast.filter(|text| !text.is_empty()) {
-        let y = card_h + HOME_TOAST_GAP;
-        if y + TOAST_H <= height + 0.5 {
-            let toast_card = Rect::new(0.0, y, width, TOAST_H);
-            widgets::glass_card(painter, theme, toast_card, 14.0, None)?;
-            painter.icon(
-                ICON_INFO,
-                Rect::new(14.0, y, 16.0, TOAST_H),
-                13.0,
-                theme.accent,
-                Align::Left,
-            )?;
-            let text_w = (width - 38.0 - 14.0).max(0.0);
-            let fitted = fit_text(painter, toast, 12.5, 600, text_w);
-            painter.text(
-                &fitted,
-                Rect::new(38.0, y, text_w, TOAST_H),
-                TextStyle::new(12.5, 600, theme.text, Align::Left),
-            )?;
-        }
+    if let (Some(weather), Some(rect)) = (view.weather, layout.weather) {
+        draw_home_weather(painter, theme, rect, weather)?;
     }
+    draw_home_events(painter, theme, layout.events, view)?;
+    draw_home_task(painter, theme, layout.task, view)?;
     Ok(())
 }
 
-/// Pestaña Tareas en curso dibujada en coordenadas locales dentro del área de contenido.
-///
-/// Cada tarea es una tarjeta de vidrio con porcentaje y barra en el acento turquesa de
-/// Running, botón de cancelar (`TASK_CANCEL`, `extra = id`) y pie con `CANCEL_ALL`.
+/// Medidas de la lista de Tareas (tarjetas activas + sección Recientes) con el
+/// desplazamiento acotado a `0..=max_scroll`.
+pub fn running_layout(size: (f32, f32), active: usize, recent: usize) -> RunningLayout {
+    let (_width, height) = size;
+    let viewport_y = RUN_LIST_Y;
+    let viewport_h = (height - viewport_y).max(0.0);
+    let mut content_h = 0.0;
+    if active > 0 {
+        content_h += active as f32 * CARD_H + (active - 1) as f32 * CARD_GAP;
+    }
+    if recent > 0 {
+        if active > 0 {
+            content_h += RUN_SECTION_GAP;
+        }
+        content_h += RUN_RECENT_HEADER_H + recent as f32 * RUN_RECENT_ROW_H;
+    }
+    let content_h = content_h + RUN_BOTTOM_PAD;
+    let max_scroll = if viewport_h > 0.0 {
+        (content_h - viewport_h).max(0.0)
+    } else {
+        0.0
+    };
+    RunningLayout {
+        viewport_y,
+        viewport_h,
+        content_h,
+        max_scroll,
+    }
+}
+
+/// Verdadero si `inner` cae por completo dentro de `outer` (con 0,01 DIP de holgura).
+fn rect_inside(outer: Rect, inner: Rect) -> bool {
+    inner.x >= outer.x - 0.01
+        && inner.y >= outer.y - 0.01
+        && inner.x + inner.w <= outer.x + outer.w + 0.01
+        && inner.y + inner.h <= outer.y + outer.h + 0.01
+}
+
+fn draw_running_card(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    task: &TaskItem,
+    viewport: Rect,
+    phase: f32,
+    accent: Rgba,
+) -> Result<()> {
+    widgets::glass_card(painter, theme, rect, 14.0, None)?;
+    let cancel_size = 24.0;
+    let cancel = Rect::new(
+        rect.x + rect.w - 10.0 - cancel_size,
+        rect.y + 6.0,
+        cancel_size,
+        cancel_size,
+    );
+    let badge = 28.0;
+    let badge_rect = Rect::new(rect.x + 10.0, rect.y + (rect.h - badge) / 2.0, badge, badge);
+    painter.rounded_rect(badge_rect, 9.0, accent.with_alpha(46))?;
+    painter.icon(ICON_TASK, badge_rect, 14.0, accent, Align::Center)?;
+    let pct_w = 52.0;
+    let text_x = badge_rect.x + badge + 10.0;
+    let pct_x = cancel.x - 6.0 - pct_w;
+    let title_w = (pct_x - 6.0 - text_x).max(0.0);
+    let title = fit_text(painter, &task.title, 13.0, 600, title_w);
+    painter.text(
+        &title,
+        Rect::new(text_x, rect.y + 5.0, title_w, 19.0),
+        TextStyle::new(13.0, 600, theme.text, Align::Left),
+    )?;
+    if let Some(fraction) = task.fraction.filter(|value| value.is_finite()) {
+        let pct = percent_label(fraction);
+        painter.text(
+            &pct,
+            Rect::new(pct_x, rect.y + 5.0, pct_w, 19.0),
+            TextStyle::mono(11.5, 700, accent, Align::Right),
+        )?;
+    }
+    painter.rounded_rect(cancel, 8.0, theme.glass_strong)?;
+    painter.icon(ICON_CLOSE, cancel, 10.0, theme.muted, Align::Center)?;
+    // Solo es clicable si el botón queda entero dentro del viewport (la lista se recorta).
+    if rect_inside(viewport, cancel) {
+        painter.region_with(TASK_CANCEL, cancel, task.id);
+    }
+    let sub_w = (cancel.x - 6.0 - text_x).max(0.0);
+    if let Some(message) = task_message(task) {
+        let sub = fit_text(painter, message, 10.5, 500, sub_w);
+        painter.text(
+            &sub,
+            Rect::new(text_x, rect.y + 23.0, sub_w, 15.0),
+            TextStyle::new(10.5, 500, theme.muted, Align::Left),
+        )?;
+    }
+    bar(
+        painter,
+        theme,
+        Rect::new(
+            text_x,
+            rect.y + 42.0,
+            (rect.w - 12.0 - text_x).max(0.0),
+            3.0,
+        ),
+        task.fraction,
+        phase,
+        accent,
+    )?;
+    Ok(())
+}
+
+fn draw_recent_row(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    list_w: f32,
+    y: f32,
+    item: &RecentItem,
+) -> Result<()> {
+    let badge = 22.0;
+    let badge_rect = Rect::new(8.0, y + (RUN_RECENT_ROW_H - badge) / 2.0, badge, badge);
+    match item.status {
+        RecentStatus::Finished => {
+            let color = theme.success();
+            painter.rounded_rect(badge_rect, badge / 2.0, color.with_alpha(40))?;
+            painter.icon(ICON_CHECK, badge_rect, 10.5, color, Align::Center)?;
+        }
+        RecentStatus::Failed => {
+            let color = theme.danger;
+            painter.rounded_rect(badge_rect, badge / 2.0, color.with_alpha(40))?;
+            painter.icon(ICON_CLOSE, badge_rect, 10.0, color, Align::Center)?;
+        }
+        RecentStatus::Cancelled => {
+            painter.rounded_rect(badge_rect, badge / 2.0, theme.glass_strong)?;
+            let dot = 6.0;
+            painter.rounded_rect(
+                Rect::new(
+                    badge_rect.x + (badge - dot) / 2.0,
+                    badge_rect.y + (badge - dot) / 2.0,
+                    dot,
+                    dot,
+                ),
+                dot / 2.0,
+                theme.muted,
+            )?;
+        }
+    }
+    let time_w = painter.measure_text(&item.time, 10.5, 500).min(64.0);
+    let time_x = list_w - 10.0 - time_w;
+    let text_x = badge_rect.x + badge + 8.0;
+    let title_w = (time_x - 8.0 - text_x).max(0.0);
+    let title = fit_text(painter, &item.title, 12.0, 600, title_w);
+    painter.text(
+        &title,
+        Rect::new(text_x, y + 2.0, title_w, 15.0),
+        TextStyle::new(12.0, 600, theme.text, Align::Left),
+    )?;
+    let when = fit_text(painter, &item.time, 10.5, 500, time_w);
+    painter.text(
+        &when,
+        Rect::new(time_x, y + 2.0, time_w, 15.0),
+        TextStyle::new(10.5, 500, theme.muted, Align::Right),
+    )?;
+    if let Some(detail) = item.detail.as_deref().filter(|text| !text.is_empty()) {
+        let detail_w = (list_w - 10.0 - text_x).max(0.0);
+        let fitted = fit_text(painter, detail, 10.5, 500, detail_w);
+        painter.text(
+            &fitted,
+            Rect::new(text_x, y + 16.0, detail_w, 14.0),
+            TextStyle::new(10.5, 500, theme.muted, Align::Left),
+        )?;
+    }
+    painter.hline(
+        text_x,
+        y + RUN_RECENT_ROW_H - 1.0,
+        (list_w - 10.0 - text_x).max(0.0),
+        1.0,
+        theme.line,
+    )
+}
+
+fn draw_running_scrollbar(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    width: f32,
+    layout: &RunningLayout,
+    scroll: f32,
+) -> Result<()> {
+    if layout.max_scroll <= 0.0 || layout.viewport_h <= 0.0 || layout.content_h <= 0.0 {
+        return Ok(());
+    }
+    let x = (width - RUN_SCROLLBAR_W - 1.0).max(0.0);
+    let radius = RUN_SCROLLBAR_W / 2.0;
+    painter.rounded_rect(
+        Rect::new(x, layout.viewport_y, RUN_SCROLLBAR_W, layout.viewport_h),
+        radius,
+        theme.glass,
+    )?;
+    let thumb_h = (layout.viewport_h * layout.viewport_h / layout.content_h)
+        .clamp(24.0_f32.min(layout.viewport_h), layout.viewport_h);
+    let travel = (layout.viewport_h - thumb_h).max(0.0);
+    let ratio = (scroll / layout.max_scroll).clamp(0.0, 1.0);
+    painter.rounded_rect(
+        Rect::new(
+            x,
+            layout.viewport_y + travel * ratio,
+            RUN_SCROLLBAR_W,
+            thumb_h,
+        ),
+        radius,
+        theme.muted.with_alpha(150),
+    )
+}
+
+fn draw_running_empty(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    size: (f32, f32),
+    view: &View<'_>,
+) -> Result<()> {
+    let (width, height) = size;
+    let card_h = 156.0_f32.min(height);
+    let card_y = ((height - card_h) / 2.0).max(0.0);
+    let card = Rect::new(0.0, card_y, width, card_h);
+    widgets::glass_card(painter, theme, card, 16.0, None)?;
+    let accent = theme.load;
+    let side = 42.0_f32.min(card_h * 0.4);
+    let circle = Rect::new((width - side) / 2.0, card.y + 22.0, side, side);
+    painter.rounded_rect(circle, side / 2.0, accent.with_alpha(46))?;
+    painter.icon(ICON_TASK, circle, 18.0, accent, Align::Center)?;
+    let title_y = circle.y + side + 12.0;
+    let title_w = (width - 32.0).max(0.0);
+    let title = fit_text(painter, view.texts.no_tasks, 15.0, 600, title_w);
+    painter.text(
+        &title,
+        Rect::new(16.0, title_y, title_w, 22.0),
+        TextStyle::new(15.0, 600, theme.text, Align::Center),
+    )?;
+    let hint_w = (width - 48.0).max(0.0);
+    let hint = fit_text(painter, view.texts.running_hint, 11.5, 500, hint_w);
+    painter.text(
+        &hint,
+        Rect::new(24.0, title_y + 23.0, hint_w, 17.0),
+        TextStyle::new(11.5, 500, theme.muted, Align::Center),
+    )
+}
+
+/// Pestaña Tareas: gestor completo de trabajos. Cabecera con "N en curso" y "Cancelar
+/// todas" (si hay activas), lista con scroll de todas las tareas activas (tarjeta con
+/// ficha, título, porcentaje, mensaje, barra y botón `TASK_CANCEL` con `extra = id`) y,
+/// debajo, la sección "Recientes" con los últimos terminados de la sesión (y su botón
+/// `RECENT_CLEAR`). Sin activas ni recientes muestra un estado vacío útil.
 pub fn draw_running(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -1128,105 +1984,118 @@ pub fn draw_running(
     if width <= 0.0 || height <= 0.0 || !width.is_finite() || !height.is_finite() {
         return Ok(());
     }
-    let accent = theme.load;
-    if view.tasks.is_empty() {
-        let card_h = 148.0_f32.min(height);
-        let card = Rect::new(0.0, 0.0, width, card_h);
-        widgets::glass_card(painter, theme, card, 14.0, None)?;
-        let side = 38.0_f32.min(card_h);
-        let circle = Rect::new(
-            ((width - side) / 2.0).max(0.0),
-            (card_h - 96.0).max(0.0) / 2.0 + 8.0,
-            side,
-            side,
-        );
-        painter.rounded_rect(circle, side / 2.0, accent.with_alpha(46))?;
-        painter.icon(ICON_CHECK, circle, 16.0, accent, Align::Center)?;
-        let no_tasks_y = (circle.y + side + 8.0).min((card_h - 44.0).max(0.0));
-        painter.text(
-            view.texts.no_tasks,
-            Rect::new(12.0, no_tasks_y, (width - 24.0).max(0.0), 22.0),
-            TextStyle::new(15.0, 600, theme.text, Align::Center),
-        )?;
-        let hint = fit_text(
-            painter,
-            view.texts.empty_hint,
-            11.5,
-            500,
-            (width - 40.0).max(0.0),
-        );
-        painter.text(
-            &hint,
-            Rect::new(20.0, no_tasks_y + 24.0, (width - 40.0).max(0.0), 18.0),
-            TextStyle::new(11.5, 500, theme.muted, Align::Center),
-        )?;
-        return Ok(());
+    if view.tasks.is_empty() && view.recent.is_empty() {
+        return draw_running_empty(painter, theme, size, view);
     }
-
-    let footer_y = (height - FOOTER_H).max(0.0);
-    let available = (footer_y - FOOTER_GAP).max(0.0);
-    let fit_rows = (((available + CARD_GAP) / (CARD_H + CARD_GAP)).floor() as usize).max(1);
-    let rows = view.tasks.len().min(MAX_TASK_ROWS).min(fit_rows);
-    for (index, task) in view.tasks.iter().take(rows).enumerate() {
-        let y = index as f32 * (CARD_H + CARD_GAP);
-        let card = Rect::new(0.0, y, width, CARD_H);
-        widgets::glass_card(painter, theme, card, 14.0, None)?;
-        let right_w = 24.0 + 8.0 + 44.0;
-        let text_w = (width - 12.0 - 12.0 - right_w - 6.0).max(0.0);
-        let title = fit_text(painter, &task.title, 13.0, 600, text_w);
+    let accent = theme.load;
+    let layout = running_layout(size, view.tasks.len(), view.recent.len());
+    let header = Rect::new(0.0, 0.0, width, RUN_HEADER_H);
+    let count_w = (width - 140.0).max(0.0);
+    let count_text = fit_text(painter, view.texts.running_now, 13.0, 700, count_w);
+    painter.text(
+        &count_text,
+        header,
+        TextStyle::new(
+            13.0,
+            700,
+            if view.tasks.is_empty() {
+                theme.muted
+            } else {
+                theme.text
+            },
+            Align::Left,
+        ),
+    )?;
+    if !view.tasks.is_empty() {
+        let label = view.texts.cancel_all;
+        let button_w = (painter.measure_text(label, 11.5, 600) + 30.0)
+            .max(96.0)
+            .min((width - 120.0).max(0.0));
+        let button = Rect::new((width - button_w).max(0.0), 1.0, button_w, 24.0);
+        let radius = button.h / 2.0;
+        painter.rounded_rect(button, radius, theme.glass)?;
+        painter.round_rect_stroke(button, radius, 1.0, theme.border)?;
+        let fitted = fit_text(painter, label, 11.5, 600, (button.w - 16.0).max(0.0));
         painter.text(
-            &title,
-            Rect::new(12.0, y + 4.0, text_w, 21.0),
-            TextStyle::new(13.0, 600, theme.text, Align::Left),
+            &fitted,
+            button,
+            TextStyle::new(11.5, 600, theme.danger, Align::Center),
         )?;
-        if let Some(fraction) = task.fraction.filter(|value| value.is_finite()) {
-            let pct = percent_label(fraction);
-            painter.text(
-                &pct,
-                Rect::new(width - 12.0 - right_w, y + 4.0, 44.0, 21.0),
-                TextStyle::new(11.5, 600, accent, Align::Right),
-            )?;
+        painter.region(CANCEL_ALL, button);
+    }
+    let list_w = (width - RUN_SCROLLBAR_RESERVED).max(0.0);
+    let viewport = Rect::new(0.0, layout.viewport_y, list_w, layout.viewport_h);
+    let scroll = crate::kit::clamp_scroll(view.running_scroll, layout.content_h, layout.viewport_h);
+    let viewport_bottom = layout.viewport_y + layout.viewport_h;
+    painter.push_clip(Rect::new(0.0, layout.viewport_y, width, layout.viewport_h));
+    let mut cursor = layout.viewport_y - scroll;
+    for (index, task) in view.tasks.iter().enumerate() {
+        let y = cursor + index as f32 * (CARD_H + CARD_GAP);
+        if y + CARD_H < layout.viewport_y || y > viewport_bottom {
+            continue;
         }
-        let cancel = Rect::new(width - 12.0 - 24.0, y + 4.0, 24.0, 24.0);
-        painter.rounded_rect(cancel, 8.0, theme.glass_strong)?;
-        painter.icon(ICON_CLOSE, cancel, 10.5, theme.muted, Align::Center)?;
-        painter.region_with(TASK_CANCEL, cancel, task.id);
-        if let Some(message) = task_message(task) {
-            let sub = fit_text(painter, message, 11.0, 500, text_w);
-            painter.text(
-                &sub,
-                Rect::new(12.0, y + 23.0, text_w, 16.0),
-                TextStyle::new(11.0, 500, theme.muted, Align::Left),
-            )?;
-        }
-        bar(
+        draw_running_card(
             painter,
             theme,
-            Rect::new(12.0, y + CARD_H - 5.0, (width - 24.0).max(0.0), 2.5),
-            task.fraction,
+            Rect::new(0.0, y, list_w, CARD_H),
+            task,
+            viewport,
             view.phase,
             accent,
         )?;
     }
-
-    let button_w = (painter.measure_text(view.texts.cancel_all, 12.0, 600) + 34.0)
-        .max(100.0)
-        .min(width);
-    let button = Rect::new(0.0, footer_y, button_w, FOOTER_H);
-    painter.rounded_rect(button, FOOTER_H / 2.0, theme.glass)?;
-    painter.round_rect_stroke(button, FOOTER_H / 2.0, 1.0, theme.border)?;
-    painter.text(
-        view.texts.cancel_all,
-        button,
-        TextStyle::new(12.0, 600, theme.danger, Align::Center),
-    )?;
-    painter.region(CANCEL_ALL, button);
-    if let Some(more) = hidden_tasks(view.tasks.len(), rows) {
-        painter.text(
-            &more,
-            Rect::new((width - 50.0).max(0.0), footer_y, 50.0, FOOTER_H),
-            TextStyle::new(11.5, 600, theme.muted, Align::Right),
-        )?;
+    if !view.tasks.is_empty() {
+        cursor += view.tasks.len() as f32 * CARD_H + (view.tasks.len() - 1) as f32 * CARD_GAP;
+    }
+    if !view.recent.is_empty() {
+        if !view.tasks.is_empty() {
+            cursor += RUN_SECTION_GAP;
+        }
+        let header_rect = Rect::new(0.0, cursor, list_w, RUN_RECENT_HEADER_H);
+        if header_rect.y + header_rect.h > layout.viewport_y && header_rect.y < viewport_bottom {
+            let label_w = (list_w - 90.0).max(0.0);
+            let label = fit_text(
+                painter,
+                &view.texts.recent.to_uppercase(),
+                HOME_TILE_LABEL_SIZE,
+                700,
+                label_w,
+            );
+            painter.text(
+                &label,
+                Rect::new(10.0, cursor, label_w, RUN_RECENT_HEADER_H),
+                TextStyle::new(HOME_TILE_LABEL_SIZE, 700, theme.muted, Align::Left),
+            )?;
+            let clear_label = view.texts.clear;
+            let clear_w = (painter.measure_text(clear_label, 10.5, 600) + 20.0)
+                .max(56.0)
+                .min(list_w);
+            let clear = Rect::new(list_w - 10.0 - clear_w, cursor + 2.0, clear_w, 20.0);
+            let radius = clear.h / 2.0;
+            painter.rounded_rect(clear, radius, theme.glass)?;
+            painter.round_rect_stroke(clear, radius, 1.0, theme.border)?;
+            let fitted = fit_text(painter, clear_label, 10.5, 600, (clear.w - 12.0).max(0.0));
+            painter.text(
+                &fitted,
+                clear,
+                TextStyle::new(10.5, 600, theme.muted, Align::Center),
+            )?;
+            if rect_inside(viewport, clear) {
+                painter.region(RECENT_CLEAR, clear);
+            }
+        }
+        cursor += RUN_RECENT_HEADER_H;
+        for (index, item) in view.recent.iter().enumerate() {
+            let y = cursor + index as f32 * RUN_RECENT_ROW_H;
+            if y + RUN_RECENT_ROW_H < layout.viewport_y || y > viewport_bottom {
+                continue;
+            }
+            draw_recent_row(painter, theme, list_w, y, item)?;
+        }
+    }
+    painter.pop_clip();
+    if layout.max_scroll > 0.0 {
+        draw_running_scrollbar(painter, theme, width, &layout, scroll)?;
     }
     Ok(())
 }
