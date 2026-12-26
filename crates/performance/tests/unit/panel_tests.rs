@@ -1057,61 +1057,30 @@ fn formato_de_valor_con_na_traducido() {
 }
 
 #[test]
-fn boton_fps_emite_start_stop_y_no_emite_en_curso() {
+fn fps_sin_boton_y_con_estado_actualizable() {
     let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
     let mut panel = PerformancePanel::new(monitor, None);
     assert_eq!(panel.fps_ui_state(), &FpsUiState::Inactive);
-    assert_eq!(FPS_BUTTON, "performance.fps.toggle");
-    assert_eq!(FPS_START_TARGET, "fps:start");
-    assert_eq!(FPS_STOP_TARGET, "fps:stop");
 
-    // Inactivo: el clic pasa a Starting y pide arrancar.
-    panel
-        .hits
-        .add(FPS_BUTTON, Rect::new(100.0, 200.0, 110.0, 24.0), 0);
-    assert_eq!(
-        panel.click(120.0, 210.0),
-        Some(PanelAction::Open(FPS_START_TARGET.to_string()))
-    );
+    // La captura la decide la app según la superposición; el panel solo refleja el estado.
+    panel.set_fps_ui_state(FpsUiState::Starting);
     assert_eq!(panel.fps_ui_state(), &FpsUiState::Starting);
-
-    // Starting: no emite nada ni sale de Starting (evita dobles clics).
-    assert_eq!(panel.click(120.0, 210.0), None);
-    assert_eq!(panel.fps_ui_state(), &FpsUiState::Starting);
-
-    // Activo: el clic pasa a Stopping y pide detener.
     panel.set_fps_ui_state(FpsUiState::Active {
         source: Some(FpsSource::FrameView),
     });
     assert_eq!(
-        panel.click(120.0, 210.0),
-        Some(PanelAction::Open(FPS_STOP_TARGET.to_string()))
+        panel.fps_ui_state(),
+        &FpsUiState::Active {
+            source: Some(FpsSource::FrameView)
+        }
     );
-    assert_eq!(panel.fps_ui_state(), &FpsUiState::Stopping);
-
-    // Stopping: tampoco emite.
-    assert_eq!(panel.click(120.0, 210.0), None);
-    assert_eq!(panel.fps_ui_state(), &FpsUiState::Stopping);
-
-    // Fallo: el botón reintenta el arranque.
     panel.set_fps_ui_state(FpsUiState::Failed("access denied".into()));
     assert_eq!(
-        panel.click(120.0, 210.0),
-        Some(PanelAction::Open(FPS_START_TARGET.to_string()))
-    );
-    assert_eq!(panel.fps_ui_state(), &FpsUiState::Starting);
-
-    // Un clic fuera del botón no cambia el estado ni emite.
-    panel.set_fps_ui_state(FpsUiState::Inactive);
-    assert_eq!(panel.click(500.0, 500.0), None);
-    assert_eq!(panel.fps_ui_state(), &FpsUiState::Inactive);
-
-    // Recetas de la app: Ok deja Activo con la fuente, Err guarda el mensaje.
-    assert_eq!(
         panel.fps_ui_state(),
-        &FpsUiState::Inactive,
-        "set_fps_ui_state solo cambia el estado"
+        &FpsUiState::Failed("access denied".into())
     );
+    panel.set_fps_ui_state(FpsUiState::Inactive);
+    assert_eq!(panel.fps_ui_state(), &FpsUiState::Inactive);
     assert_eq!(FpsSource::FrameView.label(), "FrameView");
     assert_eq!(FpsSource::PresentMon.label(), "PresentMon");
 }
@@ -1239,35 +1208,23 @@ fn fila_fps_se_dibuja_en_todos_los_estados_y_vistas() {
     let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
     let mut panel = PerformancePanel::new(monitor, None);
     let states = [
-        (FpsUiState::Inactive, true),
-        (FpsUiState::Starting, false),
-        (
-            FpsUiState::Active {
-                source: Some(FpsSource::FrameView),
-            },
-            true,
+        FpsUiState::Inactive,
+        FpsUiState::Starting,
+        FpsUiState::Active {
+            source: Some(FpsSource::FrameView),
+        },
+        FpsUiState::Active {
+            source: Some(FpsSource::PresentMon),
+        },
+        FpsUiState::Active { source: None },
+        FpsUiState::Stopping,
+        FpsUiState::Failed(
+            "PresentMon no pudo iniciar la captura: failed to start trace session: access denied"
+                .into(),
         ),
-        (
-            FpsUiState::Active {
-                source: Some(FpsSource::PresentMon),
-            },
-            true,
-        ),
-        (FpsUiState::Active { source: None }, true),
-        (FpsUiState::Stopping, false),
-        (
-            FpsUiState::Failed(
-                "PresentMon no pudo iniciar la captura: failed to start trace session: access denied"
-                    .into(),
-            ),
-            true,
-        ),
-        (
-            FpsUiState::Failed(format!("fallo largo {}", "z".repeat(240))),
-            true,
-        ),
+        FpsUiState::Failed(format!("fallo largo {}", "z".repeat(240))),
     ];
-    for (state, button_expected) in states {
+    for state in states {
         panel.set_fps_ui_state(state.clone());
         for compact in [false, true] {
             panel.set_compact(compact);
@@ -1279,31 +1236,18 @@ fn fila_fps_se_dibuja_en_todos_los_estados_y_vistas() {
                 };
                 let regions =
                     render_panel(&mut panel, &theme, size, embedded).expect("bitmap de pruebas");
-                let buttons: Vec<&Region> = regions.iter().filter(|r| r.id == FPS_BUTTON).collect();
-                assert_eq!(
-                    !buttons.is_empty(),
-                    button_expected,
+                // Sin botón de FPS: la captura depende de la superposición, no del panel.
+                assert!(
+                    regions.iter().all(|r| r.id != "performance.fps.toggle"),
                     "{state:?} compacta={compact} embebido={embedded}"
                 );
-                for region in buttons {
-                    let r = region.rect;
-                    assert!(r.w > 0.0 && r.h > 0.0, "{state:?}");
-                    assert!(r.x >= 14.0 && r.x + r.w <= size.0 - 14.0 + 0.5, "{state:?}");
-                    assert!(r.y >= 44.0, "la fila de FPS no invade la barra: {state:?}");
-                    assert!(r.y + r.h <= size.1 - 2.0 + 0.5, "{state:?}");
-                }
+                assert!(
+                    regions
+                        .iter()
+                        .any(|r| r.id == if compact { VIEW_COMPACT } else { VIEW_EXTENDED }),
+                    "{state:?} compacta={compact} embebido={embedded}"
+                );
             }
         }
     }
-    // La vista compacta también conserva el botón (se dibuja igual que la extendida).
-    panel.set_compact(true);
-    panel.set_fps_ui_state(FpsUiState::Inactive);
-    let regions = render_panel(&mut panel, &theme, (628.0, 294.0), true).expect("bitmap");
-    assert!(regions.iter().any(|r| r.id == FPS_BUTTON));
-    assert!(
-        regions
-            .iter()
-            .any(|r| r.id == VIEW_EXTENDED && r.rect.w > 0.0),
-        "la barra superior sigue presente"
-    );
 }

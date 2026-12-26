@@ -1140,7 +1140,8 @@ impl App {
             Event::DropFiles(paths) => self.drop_files(overlay, paths)?,
             Event::Timer(TIMER_MODULE) => {
                 let ticked = self.tick_active_module();
-                if ticked {
+                let fps_changed = self.sync_fps_capture(overlay.waker());
+                if ticked || fps_changed {
                     self.render(overlay)?;
                 } else {
                     self.arm_module_timer(overlay);
@@ -1282,6 +1283,10 @@ impl App {
             }
         };
         self.tabs[index] = Some(module);
+        if tab == TabId::Performance {
+            // Con la superposición activa y FPS entre sus métricas, la captura arranca sola.
+            self.sync_fps_capture(overlay.waker());
+        }
         true
     }
 
@@ -2595,17 +2600,7 @@ impl App {
                 clipboard::set_text(&text);
             }
             ModuleAction::Open(target) => {
-                if target == dux_performance::FPS_START_TARGET {
-                    self.start_fps_job(overlay.waker());
-                } else if target == dux_performance::FPS_STOP_TARGET {
-                    self.stop_fps_job(overlay.waker());
-                } else if target == "fps:toggle" {
-                    if dux_sensors::fps_capture_running() {
-                        self.stop_fps_job(overlay.waker());
-                    } else {
-                        self.start_fps_job(overlay.waker());
-                    }
-                } else if target == "taskmanager:" || target == "setting:taskmanager" {
+                if target == "taskmanager:" || target == "setting:taskmanager" {
                     self.open_performance(overlay, PerfSection::Processes)?;
                 } else if let Some(rest) = target.strip_prefix("setting:") {
                     self.open_settings(overlay)?;
@@ -2666,6 +2661,7 @@ impl App {
             self.tasks.cancel(run.task_id);
         }
         self.launch_pending_probe(overlay.waker());
+        self.sync_fps_capture(overlay.waker());
         self.arm_module_timer(overlay);
         Ok(())
     }
@@ -2760,27 +2756,46 @@ impl App {
         self.set_performance_fps_state(state);
     }
 
-    /// Alinea el estado del panel con la captura real cuando no hay trabajo en curso
-    /// (por ejemplo, si el sidecar termina solo).
-    fn sync_fps_liveness(&mut self) {
+    /// Sincroniza la captura de FPS con los ajustes de Rendimiento: solo se captura cuando
+    /// la superposición está activa y FPS está entre sus métricas. Si el arranque falla no
+    /// se reintenta en bucle: hace falta apagar y volver a encender la condición.
+    /// Devuelve si cambió el estado visible del panel (para repintar).
+    fn sync_fps_capture(&mut self, waker: dux_platform::Waker) -> bool {
         if self.fps_job.is_some() {
-            return;
+            return false;
         }
-        let actual = initial_fps_state(
-            dux_sensors::fps_capture_running(),
-            dux_sensors::fps_backend(),
-        );
-        let Some(Module::Performance(panel)) = self.module_mut(TabId::Performance) else {
-            return;
+        let (desired, state) = match self.module_mut(TabId::Performance) {
+            Some(Module::Performance(panel)) => (
+                panel.settings().wants_fps_capture(),
+                panel.fps_ui_state().clone(),
+            ),
+            _ => return false,
         };
-        let next = match (panel.fps_ui_state(), &actual) {
-            (FpsUiState::Active { .. }, FpsUiState::Inactive) => Some(FpsUiState::Inactive),
-            (FpsUiState::Inactive, FpsUiState::Active { .. }) => Some(actual),
-            _ => None,
-        };
-        if let Some(state) = next {
-            panel.set_fps_ui_state(state);
+        let running = dux_sensors::fps_capture_running();
+        if !desired {
+            if running {
+                self.stop_fps_job(waker);
+                return true;
+            }
+            if !matches!(state, FpsUiState::Inactive) {
+                self.set_performance_fps_state(FpsUiState::Inactive);
+                return true;
+            }
+            return false;
         }
+        if running {
+            if !matches!(state, FpsUiState::Active { .. }) {
+                let actual = initial_fps_state(true, dux_sensors::fps_backend());
+                self.set_performance_fps_state(actual);
+                return true;
+            }
+            return false;
+        }
+        if matches!(state, FpsUiState::Failed(_)) {
+            return false;
+        }
+        self.start_fps_job(waker);
+        true
     }
 
     fn launch_pending_probe(&mut self, waker: dux_platform::Waker) {
@@ -2922,6 +2937,7 @@ impl App {
         }
 
         self.poll_fps_job();
+        let _ = self.sync_fps_capture(overlay.waker());
 
         self.render(overlay)?;
         Ok(())
@@ -3047,18 +3063,14 @@ impl App {
             TabId::Home | TabId::Running => false,
             TabId::Performance => match self.perf_section {
                 PerfSection::Overview => {
-                    let ticked = self.module_mut(TabId::Performance).is_some_and(|module| {
+                    self.module_mut(TabId::Performance).is_some_and(|module| {
                         if module.wants_ticks() {
                             module.tick();
                             true
                         } else {
                             false
                         }
-                    });
-                    if ticked {
-                        self.sync_fps_liveness();
-                    }
-                    ticked
+                    })
                 }
                 PerfSection::Storage => self.storage.as_mut().is_some_and(|panel| {
                     if panel.wants_ticks() {

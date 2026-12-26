@@ -11,11 +11,11 @@ pub use overlay::{
     overlay_fields, overlay_label, overlay_size,
 };
 pub use panel::{
-    FPS_BUTTON, FPS_ERROR_MAX_CHARS, FPS_START_TARGET, FPS_STOP_TARGET, FpsSource, FpsUiState,
-    HUD_BUTTON, HUD_POPOVER, METRIC_TOGGLE, METRICS_BUTTON, MetricAlert, MetricGroup,
-    OVERLAY_ANCHOR, OVERLAY_ANCHORS, OVERLAY_LABELS_WHITE, OVERLAY_METRIC, OVERLAY_METRICS_BUTTON,
-    OVERLAY_TOGGLE, OVERLAY_TRANSPARENCIES, OVERLAY_TRANSPARENCY, PanelAction, PerformancePanel,
-    VIEW_COMPACT, VIEW_EXTENDED, fps_error_key, fps_failure_text, metric_alert, metric_group,
+    FPS_ERROR_MAX_CHARS, FpsSource, FpsUiState, HUD_BUTTON, HUD_POPOVER, METRIC_TOGGLE,
+    METRICS_BUTTON, MetricAlert, MetricGroup, OVERLAY_ANCHOR, OVERLAY_ANCHORS,
+    OVERLAY_LABELS_WHITE, OVERLAY_METRIC, OVERLAY_METRICS_BUTTON, OVERLAY_TOGGLE,
+    OVERLAY_TRANSPARENCIES, OVERLAY_TRANSPARENCY, PanelAction, PerformancePanel, VIEW_COMPACT,
+    VIEW_EXTENDED, fps_error_key, fps_failure_text, metric_alert, metric_group,
 };
 pub use storage::{
     STORAGE_ALERT_PERCENT, STORAGE_REFRESH, STORAGE_REFRESH_INTERVAL, STORAGE_ROW, StorageDrive,
@@ -367,6 +367,11 @@ impl PerformanceSettings {
 
     pub fn is_overlay_visible(&self, kind: MetricKind) -> bool {
         self.overlay_visible.contains(&kind)
+    }
+
+    /// La captura de FPS solo se hace con la superposición activa y FPS entre sus métricas.
+    pub fn wants_fps_capture(&self) -> bool {
+        self.overlay && self.is_overlay_visible(MetricKind::Fps)
     }
 
     /// Añade la métrica a la superposición en su posición canónica o la quita si ya estaba.

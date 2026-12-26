@@ -81,19 +81,10 @@ const POPOVER_TRANSPARENCY_LABEL_W: f32 = 78.0;
 /// Separación horizontal entre chips del popover.
 const POPOVER_CHIP_GAP: f32 = 4.0;
 
-/// Región del botón de la fila de FPS (activar/desactivar la captura). No se registra
-/// mientras hay un trabajo en curso (`Starting`/`Stopping`): el botón está deshabilitado.
-pub const FPS_BUTTON: &str = "performance.fps.toggle";
-/// Objetivo de [`PanelAction::Open`] que pide iniciar la captura de FPS.
-pub const FPS_START_TARGET: &str = "fps:start";
-/// Objetivo de [`PanelAction::Open`] que pide detener la captura de FPS.
-pub const FPS_STOP_TARGET: &str = "fps:stop";
 /// Recorte máximo (en caracteres) del error en el mensaje `performance.fps.failed`.
 pub const FPS_ERROR_MAX_CHARS: usize = 90;
-/// Alto de la fila de captura de FPS al pie del panel.
+/// Alto de la fila de estado de la captura de FPS al pie del panel.
 const FPS_ROW_H: f32 = 26.0;
-/// Alto del botón de FPS dentro de su fila.
-const FPS_BUTTON_H: f32 = 24.0;
 /// Separación entre la fila de FPS y la nota de métricas sin dato.
 const FPS_ROW_GAP: f32 = 4.0;
 /// Radio del punto de estado de la fila de FPS.
@@ -119,19 +110,20 @@ impl FpsSource {
 }
 
 /// Estado de la captura de FPS tal como lo presenta el panel. La app lo actualiza con
-/// [`PerformancePanel::set_fps_ui_state`] según el resultado del trabajo en segundo plano.
+/// [`PerformancePanel::set_fps_ui_state`] según los ajustes de la superposición y el
+/// resultado del trabajo en segundo plano.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum FpsUiState {
-    /// Sin captura: el botón ofrece activarla.
+    /// Sin captura: la fila de estado no se muestra.
     #[default]
     Inactive,
-    /// Arranque en curso: botón deshabilitado y sin acción al pulsar.
+    /// Arranque en curso: fila atenuada con "Activando FPS…".
     Starting,
-    /// Capturando: el botón ofrece detenerla y el estado muestra la fuente si se conoce.
+    /// Capturando: fila con el indicador y la fuente si se conoce.
     Active { source: Option<FpsSource> },
-    /// Parada en curso: botón deshabilitado y sin acción al pulsar.
+    /// Parada en curso: la fila deja de mostrarse.
     Stopping,
-    /// El arranque falló; se muestra el mensaje mapeado y el botón reintenta.
+    /// El arranque falló; la fila muestra el mensaje mapeado hasta que se apague la condición.
     Failed(String),
 }
 
@@ -1208,24 +1200,6 @@ impl PerformancePanel {
             OVERLAY_LABELS_WHITE => {
                 self.toggle_overlay_labels_white();
             }
-            FPS_BUTTON => {
-                // El panel deja el estado en curso y devuelve el objetivo a la app, que lanza
-                // el trabajo en un hilo; los modificadores `Starting`/`Stopping` no emiten.
-                self.show_metrics = false;
-                self.show_overlay_metrics = false;
-                self.show_hud_popover = false;
-                match &self.fps_ui {
-                    FpsUiState::Inactive | FpsUiState::Failed(_) => {
-                        self.fps_ui = FpsUiState::Starting;
-                        return Some(PanelAction::Open(FPS_START_TARGET.to_string()));
-                    }
-                    FpsUiState::Active { .. } => {
-                        self.fps_ui = FpsUiState::Stopping;
-                        return Some(PanelAction::Open(FPS_STOP_TARGET.to_string()));
-                    }
-                    FpsUiState::Starting | FpsUiState::Stopping => {}
-                }
-            }
             HUD_POPOVER => {}
             _ => {
                 self.show_metrics = false;
@@ -1314,9 +1288,9 @@ impl PerformancePanel {
     ///   rótulo de 10 DIP. La rejilla empieza justo bajo la barra y hace scroll con rueda.
     /// - Popover del HUD (`HUD_POPOVER`) anclado bajo el botón HUD y alineado a la derecha;
     ///   lo pinta [`Self::draw_hud_popover`] después de la rejilla.
-    /// - Fila de captura de FPS al pie (`FPS_BUTTON`), encima de la nota de métricas sin dato:
-    ///   visible en vista extendida y compacta; la app la actualiza con
-    ///   [`Self::set_fps_ui_state`] y recibe `fps:start`/`fps:stop` al pulsar el botón.
+    /// - Fila de estado de la captura de FPS al pie, encima de la nota de métricas sin dato:
+    ///   solo se muestra al iniciar, capturar o fallar; la app la actualiza con
+    ///   [`Self::set_fps_ui_state`] y decide la captura según la superposición.
     /// - Selectores de métricas (panel o HUD) de 4 columnas × hasta 6 filas, encima de todo.
     ///
     /// Regiones: `VIEW_EXTENDED`, `VIEW_COMPACT`, `HUD_BUTTON`, `METRICS_BUTTON`,
@@ -1537,11 +1511,20 @@ impl PerformancePanel {
         let capturing = matches!(self.fps_ui, FpsUiState::Active { .. });
         let note_hidden = note_hidden_kinds(&hidden, capturing);
         let show_footer = count > 0 && !note_hidden.is_empty();
+        // La fila de FPS solo ocupa sitio mientras se inicia, captura o falla.
+        let show_fps_row = matches!(
+            self.fps_ui,
+            FpsUiState::Starting | FpsUiState::Active { .. } | FpsUiState::Failed(_)
+        );
         let bottom_margin = if embedded { 6.0 } else { 22.0 };
         let footer_h = if show_footer { 18.0 } else { 0.0 };
         let footer_gap = if show_footer { FPS_ROW_GAP } else { 0.0 };
-        // Al pie se reservan la fila de FPS y, debajo, la nota de métricas sin dato.
-        let bottom_reserved = FPS_ROW_H + footer_h + footer_gap;
+        // Al pie se reservan la fila de FPS (si se muestra) y, debajo, la nota de sin datos.
+        let bottom_reserved = if show_fps_row {
+            FPS_ROW_H + footer_gap
+        } else {
+            0.0
+        } + footer_h;
         let grid_rect = Rect::new(
             margin,
             grid_top,
@@ -1657,8 +1640,10 @@ impl PerformancePanel {
             }
         }
 
-        // Fila de captura de FPS al pie (siempre visible, también en vista compacta).
-        self.draw_fps_row(painter, theme, margin, inner_w, fps_y, embedded)?;
+        // Fila de estado de la captura de FPS al pie (solo si está activa, iniciándose o falló).
+        if show_fps_row {
+            self.draw_fps_row(painter, theme, margin, inner_w, fps_y, embedded)?;
+        }
 
         // Pie con las métricas visibles que este equipo no sabe medir (con captura de FPS
         // activa no se enumera FPS: de su estado se encarga la fila superior).
@@ -1807,13 +1792,10 @@ impl PerformancePanel {
         Ok(())
     }
 
-    /// Fila de captura de FPS al pie del panel.
-    ///
-    /// A la izquierda, un punto de estado y un texto: `FPS` atenuado en reposo o mientras hay
-    /// un trabajo en curso, "Capturando FPS · fuente" con `theme.load` si la captura está
-    /// activa, o el mensaje de fallo en `theme.danger`. A la derecha, un botón pill fantasma
-    /// con "Activar FPS" (glifo de reproducir) o "Desactivar FPS" (glifo de stop) que registra
-    /// [`FPS_BUTTON`]; en `Starting`/`Stopping` el botón se pinta deshabilitado sin región.
+    /// Fila de estado de la captura de FPS al pie del panel (solo al iniciar, capturar o
+    /// fallar; en reposo no se muestra). Punto de color y texto: "Activando FPS…",
+    /// "Capturando FPS · fuente" con `theme.load`, o el mensaje de fallo en `theme.danger`.
+    /// Sin botón: la captura la decide la superposición (activa y con FPS entre sus métricas).
     fn draw_fps_row(
         &mut self,
         painter: &mut Painter<'_>,
@@ -1828,98 +1810,17 @@ impl PerformancePanel {
             return Ok(());
         }
         let font = if embedded { 11.0 } else { 12.0 };
-        let (label, glyph, enabled) = match &self.fps_ui {
-            FpsUiState::Inactive | FpsUiState::Failed(_) => (
-                tr("performance.fps.activate", "Activar FPS"),
-                Some("\u{E768}"),
-                true,
-            ),
-            FpsUiState::Starting => (
-                tr("performance.fps.starting", "Activando FPS…"),
-                None,
-                false,
-            ),
-            FpsUiState::Active { .. } => (
-                tr("performance.fps.deactivate", "Desactivar FPS"),
-                Some("\u{E71A}"),
-                true,
-            ),
-            FpsUiState::Stopping => (
-                tr("performance.fps.stopping", "Deteniendo FPS…"),
-                None,
-                false,
-            ),
-        };
-
-        // Botón a la derecha; el texto de estado ocupa el resto.
-        let label_w = painter.measure_text(&label, font, 600);
-        let text_slot = if glyph.is_some() { 15.0 } else { 0.0 };
-        let cap = (inner_w * 0.55).max(0.0);
-        let desired = label_w + text_slot + 24.0;
-        let button_w = desired.max(96.0_f32.min(cap)).min(cap);
-        let button_h = FPS_BUTTON_H.min(row.h);
-        let button = Rect::new(
-            row.x + row.w - button_w,
-            row.y + (row.h - button_h) / 2.0,
-            button_w,
-            button_h,
-        );
-        if enabled {
-            let (fill, color) = if embedded {
-                (theme.glass_strong, theme.text)
-            } else {
-                (theme.card, theme.text)
-            };
-            painter.rounded_rect(button, button_h / 2.0, fill)?;
-            painter.round_rect_stroke(button, button_h / 2.0, 1.0, theme.border)?;
-            let short = ellipsize(
-                painter,
-                &label,
-                font,
-                600,
-                (button.w - text_slot - 18.0).max(0.0),
-            );
-            let shown_w = painter.measure_text(&short, font, 600);
-            let icon_w = if glyph.is_some() { text_slot } else { 0.0 };
-            let gx = button.x + (button.w - icon_w - shown_w) / 2.0;
-            if let Some(glyph) = glyph {
-                painter.icon(
-                    glyph,
-                    Rect::new(gx, button.y, 13.0, button.h),
-                    11.0,
-                    color,
-                    Align::Center,
-                )?;
-            }
-            painter.text(
-                &short,
-                Rect::new(gx + icon_w, button.y, (shown_w + 2.0).max(0.0), button.h),
-                TextStyle::new(font, 600, color, Align::Left),
-            )?;
-            self.hits.add_painted(painter, FPS_BUTTON, button, 0);
-        } else {
-            painter.rounded_rect(button, button_h / 2.0, theme.glass)?;
-            painter.round_rect_stroke(button, button_h / 2.0, 1.0, theme.line)?;
-            let short = ellipsize(painter, &label, font, 500, (button.w - 16.0).max(0.0));
-            painter.text(
-                &short,
-                button,
-                TextStyle::new(font, 500, theme.muted, Align::Center),
-            )?;
-        }
-
-        // Punto de estado y texto a la izquierda del botón.
         let text_x = row.x + 14.0;
-        let status_w = (button.x - 8.0 - text_x).max(0.0);
+        let status_w = (row.w - 18.0).max(0.0);
         if status_w <= 8.0 {
             return Ok(());
         }
         let cy = row.y + row.h / 2.0;
         let dot_color = match &self.fps_ui {
-            FpsUiState::Inactive => theme.muted.with_alpha(120),
-            FpsUiState::Starting | FpsUiState::Stopping => theme.load.with_alpha(220),
+            FpsUiState::Starting => theme.load.with_alpha(220),
             FpsUiState::Active { .. } => theme.load,
             FpsUiState::Failed(_) => theme.danger,
+            FpsUiState::Inactive | FpsUiState::Stopping => return Ok(()),
         };
         painter.rounded_rect(
             Rect::new(
@@ -1932,8 +1833,9 @@ impl PerformancePanel {
             dot_color,
         )?;
         match &self.fps_ui {
-            FpsUiState::Inactive | FpsUiState::Starting | FpsUiState::Stopping => {
-                let short = ellipsize(painter, &metric_label(MetricKind::Fps), font, 500, status_w);
+            FpsUiState::Starting => {
+                let label = tr("performance.fps.starting", "Activando FPS…");
+                let short = ellipsize(painter, &label, font, 500, status_w);
                 painter.text(
                     &short,
                     Rect::new(text_x, row.y, status_w, row.h),
@@ -1971,6 +1873,7 @@ impl PerformancePanel {
                     TextStyle::new(font, 500, theme.danger, Align::Left),
                 )?;
             }
+            FpsUiState::Inactive | FpsUiState::Stopping => {}
         }
         Ok(())
     }

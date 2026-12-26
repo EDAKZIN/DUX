@@ -791,3 +791,23 @@ fn formato_del_tiempo_encendido() {
     let no_finito = MetricSample::new(MetricKind::Uptime, Some(f32::INFINITY), "");
     assert_eq!(display_value(&no_finito), "N/D");
 }
+
+#[test]
+fn captura_de_fps_solo_con_superposicion_y_fps_visible() {
+    // Por defecto la superposición está apagada: no se captura.
+    let mut settings = PerformanceSettings::default();
+    assert!(!settings.wants_fps_capture());
+    // Superposición activa: las métricas por defecto incluyen FPS.
+    settings.set_overlay(true);
+    assert!(settings.is_overlay_visible(MetricKind::Fps));
+    assert!(settings.wants_fps_capture());
+    // Quitar FPS de las métricas de la superposición detiene la captura.
+    settings.toggle_overlay_metric(MetricKind::Fps);
+    assert!(!settings.wants_fps_capture());
+    // Volver a añadirlo la reactiva.
+    settings.toggle_overlay_metric(MetricKind::Fps);
+    assert!(settings.wants_fps_capture());
+    // Con la superposición apagada no importa que FPS siga marcado.
+    settings.set_overlay(false);
+    assert!(!settings.wants_fps_capture());
+}
