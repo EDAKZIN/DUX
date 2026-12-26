@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use windows::Foundation::Numerics::{Vector2, Vector3};
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
@@ -27,8 +27,9 @@ use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_CONTROL, VK_SHIFT,
+    GetKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey,
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
+    VK_CONTROL, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -38,10 +39,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Error, Interface, PCWSTR, Result, w};
 
@@ -58,6 +60,10 @@ pub const WM_APP_PANEL: u32 = WM_APP + 3;
 pub const WM_APP_TASKS: u32 = WM_APP + 4;
 /// Margen superior por defecto entre el área de trabajo y la ventana, en DIPs.
 const TOP_MARGIN: f32 = 8.0;
+/// Modificadores del atajo global de DUX: Ctrl+Alt+Espacio sin repetición automática.
+pub const HOTKEY_OPEN_MODIFIERS: u32 = MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0;
+/// Tecla virtual del atajo global de DUX (Espacio).
+pub const HOTKEY_OPEN_VK: u32 = VK_SPACE.0 as u32;
 
 /// Redondea una longitud en DIPs a píxeles enteros del monitor.
 pub fn round_px(dip: f32, scale: f32) -> i32 {
@@ -183,6 +189,9 @@ pub enum Event {
     DragOver { x: f32, y: f32 },
     /// El arrastre salió de la ventana o se canceló.
     DragLeave,
+    /// Se pulsó un atajo global registrado con [`Overlay::register_hotkey`]; `id` es el
+    /// identificador con el que se registró.
+    GlobalHotkey { id: i32 },
 }
 
 /// Despierta la ventana overlay desde cualquier hilo.
@@ -291,6 +300,8 @@ pub struct Overlay {
     drop_target: Option<IDropTarget>,
     /// `OleInitialize` se llamó con éxito en el hilo de UI y toca `OleUninitialize`.
     ole_initialized: bool,
+    /// Ids de atajos globales registrados con la ventana; se dan de baja al cerrarla.
+    hotkeys: Mutex<Vec<i32>>,
 }
 
 impl Overlay {
@@ -396,6 +407,7 @@ impl Overlay {
                 top_margin: TOP_MARGIN,
                 drop_target,
                 ole_initialized,
+                hotkeys: Mutex::new(Vec::new()),
             })
         }
     }
@@ -708,6 +720,52 @@ impl Overlay {
         }
     }
 
+    /// Registra un atajo global que Windows enviará a esta ventana como
+    /// `Event::GlobalHotkey { id }`. Devuelve `false` si el sistema lo rechaza (por ejemplo
+    /// porque la combinación ya está en uso por otra aplicación).
+    pub fn register_hotkey(&self, id: i32, modifiers: u32, vk: u32) -> bool {
+        let registered = unsafe {
+            RegisterHotKey(Some(self.state.hwnd), id, HOT_KEY_MODIFIERS(modifiers), vk).is_ok()
+        };
+        if registered {
+            let mut ids = self
+                .hotkeys
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        registered
+    }
+
+    /// Da de baja un atajo global registrado con [`Self::register_hotkey`].
+    pub fn unregister_hotkey(&self, id: i32) {
+        unsafe {
+            let _ = UnregisterHotKey(Some(self.state.hwnd), id);
+        }
+        let mut ids = self
+            .hotkeys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ids.retain(|registered| *registered != id);
+    }
+
+    /// Da de baja todos los atajos globales que sigan registrados con la ventana.
+    fn unregister_all_hotkeys(&self) {
+        let ids = std::mem::take(
+            &mut *self
+                .hotkeys
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for id in ids {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.state.hwnd), id);
+            }
+        }
+    }
+
     /// Muestra u oculta la ventana sin activarla ni robar el foco.
     pub fn set_visible(&self, visible: bool) {
         unsafe {
@@ -737,10 +795,12 @@ impl Overlay {
         }
     }
 
-    /// Deja de recibir arrastres OLE y cierra la ventana terminando el bucle de mensajes.
+    /// Deja de recibir arrastres OLE, da de baja los atajos globales y cierra la ventana
+    /// terminando el bucle de mensajes.
     pub fn close(&mut self) {
         if self.alive() {
             self.unregister_drop();
+            self.unregister_all_hotkeys();
             unsafe {
                 let _ = DestroyWindow(self.state.hwnd);
             }
@@ -796,6 +856,7 @@ impl Drop for Overlay {
     fn drop(&mut self) {
         if self.alive() {
             self.unregister_drop();
+            self.unregister_all_hotkeys();
             unsafe {
                 let _ = DestroyWindow(self.state.hwnd);
             }
@@ -928,6 +989,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TIMER => {
             state.push(Event::Timer(wparam.0));
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            state.push(Event::GlobalHotkey {
+                id: wparam.0 as i32,
+            });
             LRESULT(0)
         }
         WM_DPICHANGED => {

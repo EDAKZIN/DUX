@@ -324,3 +324,46 @@ fn pestanas_desactivadas_se_normalizan_y_persisten() {
     std::fs::write(&old, "[general]\nlanguage = \"es\"\n").unwrap();
     assert!(load(&old).unwrap().tabs.disabled.is_empty());
 }
+
+#[test]
+fn atajos_por_defecto_desactivados_y_toml_antiguo() {
+    let defaults = AppConfig::default();
+    assert!(!defaults.hotkeys.global_open);
+    assert!(!defaults.hotkeys.arrow_tabs);
+    assert_eq!(defaults.hotkeys, HotkeysConfig::default());
+
+    // Un config.toml anterior (sin [hotkeys]) carga con ambos atajos desactivados.
+    let path = temp_file("hotkeys-old");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "[general]\nlanguage = \"es\"\n").unwrap();
+    let old = load(&path).unwrap();
+    assert_eq!(old.hotkeys, HotkeysConfig::default());
+    assert!(!old.hotkeys.global_open);
+    assert!(!old.hotkeys.arrow_tabs);
+
+    // Un [hotkeys] parcial conserva el otro atajo desactivado.
+    fs::write(&path, "[hotkeys]\nglobal_open = true\n").unwrap();
+    let partial = load(&path).unwrap();
+    assert!(partial.hotkeys.global_open);
+    assert!(!partial.hotkeys.arrow_tabs);
+}
+
+#[test]
+fn atajo_global_se_guarda_y_relee() {
+    let path = temp_file("hotkeys-roundtrip");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut store = ConfigStore::open(&path);
+    let mut config = store.current().clone();
+    config.hotkeys.global_open = true;
+    store.set(config.clone()).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("hotkeys.global_open"));
+    assert!(text.contains("hotkeys.arrow_tabs"));
+    assert!(text.contains("[hotkeys]"));
+    assert!(text.contains("global_open = true"));
+    assert!(text.contains("arrow_tabs = false"));
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded, config);
+    assert!(loaded.hotkeys.global_open);
+    assert!(!loaded.hotkeys.arrow_tabs);
+}

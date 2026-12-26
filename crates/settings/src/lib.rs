@@ -19,6 +19,7 @@ pub const SIZE: (f32, f32) = (820.0, 560.0);
 pub enum Section {
     General,
     Island,
+    Hotkeys,
     Tabs,
     Extras,
     ScreenTime,
@@ -28,6 +29,7 @@ pub enum Section {
 /// Ids de región de navegación y opciones.
 pub const NAV_GENERAL: &str = "nav.general";
 pub const NAV_ISLAND: &str = "nav.island";
+pub const NAV_HOTKEYS: &str = "nav.hotkeys";
 pub const NAV_TABS: &str = "nav.tabs";
 pub const NAV_EXTRAS: &str = "nav.extras";
 pub const NAV_SCREENTIME: &str = "nav.screentime";
@@ -42,6 +44,9 @@ pub const TOGGLE_SHOW_CLOCK: &str = "toggle.show_clock";
 pub const TOGGLE_SHOW_DATE: &str = "toggle.show_date";
 pub const TOGGLE_HIDE_FULLSCREEN: &str = "toggle.hide_fullscreen";
 pub const TOGGLE_EXPAND_FROM_NOTCH: &str = "toggle.expand_from_notch";
+/// Interruptores de atajos opcionales (desactivados por defecto).
+pub const TOGGLE_GLOBAL_HOTKEY: &str = "hotkeys.global_open";
+pub const TOGGLE_ARROW_TABS: &str = "hotkeys.arrow_tabs";
 pub const TOGGLE_SCREENTIME: &str = "toggle.screentime";
 /// Interruptores de los widgets de la pestaña Varios.
 pub const TOGGLE_WEATHER: &str = "extras.weather";
@@ -396,6 +401,10 @@ impl SettingsView {
                 self.section = Section::Island;
                 None
             }
+            NAV_HOTKEYS => {
+                self.section = Section::Hotkeys;
+                None
+            }
             NAV_TABS => {
                 self.section = Section::Tabs;
                 None
@@ -438,6 +447,14 @@ impl SettingsView {
             }
             TOGGLE_EXPAND_FROM_NOTCH => {
                 self.config.island.expand_from_notch = !self.config.island.expand_from_notch;
+                Some(self.config.clone())
+            }
+            TOGGLE_GLOBAL_HOTKEY => {
+                self.config.hotkeys.global_open = !self.config.hotkeys.global_open;
+                Some(self.config.clone())
+            }
+            TOGGLE_ARROW_TABS => {
+                self.config.hotkeys.arrow_tabs = !self.config.hotkeys.arrow_tabs;
                 Some(self.config.clone())
             }
             TOGGLE_SCREENTIME => {
@@ -550,6 +567,7 @@ impl SettingsView {
         let (title_key, desc_key) = match self.section {
             Section::General => ("settings.general", "settings.general.hint"),
             Section::Island => ("settings.island", "settings.island.hint"),
+            Section::Hotkeys => ("settings.hotkeys", "settings.hotkeys.hint"),
             Section::Tabs => ("settings.tabs", "settings.tabs.hint"),
             Section::Extras => ("settings.extras", "settings.extras.hint"),
             Section::ScreenTime => ("settings.screentime", "settings.screentime.desc"),
@@ -612,6 +630,13 @@ impl SettingsView {
                 Section::Island,
             ),
             (
+                NAV_HOTKEYS,
+                "\u{E765}",
+                "nav.hotkeys",
+                "nav.hotkeys.hint",
+                Section::Hotkeys,
+            ),
+            (
                 NAV_TABS,
                 "\u{E8FD}",
                 "nav.tabs",
@@ -672,6 +697,7 @@ impl SettingsView {
         match self.section {
             Section::General => self.draw_general(painter, theme, x, width),
             Section::Island => self.draw_island(painter, theme, x, width),
+            Section::Hotkeys => self.draw_hotkeys(painter, theme, x, width),
             Section::Tabs => self.draw_tabs(painter, theme, x, width),
             Section::Extras => self.draw_extras(painter, theme, x, width),
             Section::ScreenTime => self.draw_screentime(painter, theme, x, width),
@@ -993,6 +1019,59 @@ impl SettingsView {
             &i18n::t("settings.hide_fullscreen.hint"),
             self.config.island.hide_in_fullscreen,
         )
+    }
+
+    /// Sección Atajos: atajo global para abrir la isla y flechas entre apartados, ambos
+    /// opcionales y desactivados por defecto.
+    fn draw_hotkeys(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        x: f32,
+        width: f32,
+    ) -> Result<()> {
+        let top = self.draw_group_label_text(
+            painter,
+            theme,
+            x,
+            width,
+            CONTENT_Y,
+            &settings_text("settings.group.hotkeys"),
+        )?;
+        let rows: [(&'static str, bool, &str, &str); 2] = [
+            (
+                TOGGLE_GLOBAL_HOTKEY,
+                self.config.hotkeys.global_open,
+                "settings.hotkeys.global_open",
+                "settings.hotkeys.global_open.hint",
+            ),
+            (
+                TOGGLE_ARROW_TABS,
+                self.config.hotkeys.arrow_tabs,
+                "settings.hotkeys.arrow_tabs",
+                "settings.hotkeys.arrow_tabs.hint",
+            ),
+        ];
+        let card = Rect::new(x, top, width, ROW_H * rows.len() as f32);
+        draw_card(painter, theme, card)?;
+        for (index, (id, on, title_key, hint_key)) in rows.into_iter().enumerate() {
+            let y = card.y + ROW_H * index as f32;
+            if index > 0 {
+                draw_separator(painter, theme, x, y, width)?;
+            }
+            self.draw_toggle_row(
+                painter,
+                theme,
+                x,
+                y,
+                width,
+                id,
+                &tr(title_key, settings_hotkeys_fallback(title_key)),
+                &tr(hint_key, settings_hotkeys_fallback(hint_key)),
+                on,
+            )?;
+        }
+        Ok(())
     }
 
     fn draw_screentime(
@@ -1738,14 +1817,37 @@ fn settings_extras_fallback(key: &str) -> &'static str {
     }
 }
 
+/// Respaldo en español de las claves de Ajustes → Atajos mientras no estén en los locales.
+fn settings_hotkeys_fallback(key: &str) -> &'static str {
+    match key {
+        "settings.hotkeys" => "Atajos",
+        "settings.hotkeys.hint" => {
+            "Opciones de teclado opcionales; todas desactivadas por defecto."
+        }
+        "nav.hotkeys" => "Atajos",
+        "nav.hotkeys.hint" => "Atajos opcionales de teclado",
+        "settings.group.hotkeys" => "Teclado",
+        "settings.hotkeys.global_open" => "Atajo global para abrir DUX",
+        "settings.hotkeys.global_open.hint" => {
+            "Ctrl+Alt+Espacio · funciona con DUX en segundo plano."
+        }
+        "settings.hotkeys.arrow_tabs" => "Cambiar de apartado con ← →",
+        "settings.hotkeys.arrow_tabs.hint" => "Con la isla abierta y sin escribir en un campo.",
+        _ => "",
+    }
+}
+
 /// Texto de una clave de Ajustes con respaldo en español para las claves nuevas.
 fn settings_text(key: &str) -> String {
     let fallback = settings_extras_fallback(key);
-    if fallback.is_empty() {
-        i18n::t(key)
-    } else {
-        tr(key, fallback)
+    if !fallback.is_empty() {
+        return tr(key, fallback);
     }
+    let fallback = settings_hotkeys_fallback(key);
+    if !fallback.is_empty() {
+        return tr(key, fallback);
+    }
+    i18n::t(key)
 }
 
 /// Texto traducido de una clave nueva con respaldo en español mientras no esté en los locales.

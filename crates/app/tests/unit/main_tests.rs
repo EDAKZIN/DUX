@@ -639,3 +639,95 @@ fn herramientas_usa_tick_rapido_solo_mientras_necesita_ticks() {
     assert_eq!(module_tick_ms(true, true, true), Some(MUSIC_TICK_MS));
     assert_eq!(module_tick_ms(false, false, false), None);
 }
+
+#[test]
+fn flechas_recorren_solo_apartados_visibles_en_ciclo() {
+    let visible = vec![TabId::Home, TabId::Tools, TabId::Music, TabId::Extras];
+    // Avanza y retrocede en ciclo.
+    assert_eq!(
+        step_visible_tab(&visible, TabId::Home, 1),
+        Some(TabId::Tools)
+    );
+    assert_eq!(
+        step_visible_tab(&visible, TabId::Tools, 1),
+        Some(TabId::Music)
+    );
+    assert_eq!(
+        step_visible_tab(&visible, TabId::Extras, 1),
+        Some(TabId::Home)
+    );
+    assert_eq!(
+        step_visible_tab(&visible, TabId::Home, -1),
+        Some(TabId::Extras)
+    );
+    assert_eq!(
+        step_visible_tab(&visible, TabId::Extras, -1),
+        Some(TabId::Music)
+    );
+    // Con la activa fuera de las visibles: la primera al avanzar, la ultima al retroceder.
+    assert_eq!(
+        step_visible_tab(&visible, TabId::Notes, 1),
+        Some(TabId::Home)
+    );
+    assert_eq!(
+        step_visible_tab(&visible, TabId::Notes, -1),
+        Some(TabId::Extras)
+    );
+    // Lista vacia, una sola pestana y delta cero.
+    assert_eq!(step_visible_tab(&[], TabId::Home, 1), None);
+    assert_eq!(step_visible_tab(&[], TabId::Home, -1), None);
+    let one = [TabId::Home];
+    assert_eq!(step_visible_tab(&one, TabId::Home, 1), Some(TabId::Home));
+    assert_eq!(step_visible_tab(&one, TabId::Home, -1), Some(TabId::Home));
+    assert_eq!(step_visible_tab(&visible, TabId::Home, 0), None);
+    // Las flechas solo mapean izquierda/derecha.
+    assert_eq!(arrow_delta(VK_LEFT), Some(-1));
+    assert_eq!(arrow_delta(VK_RIGHT), Some(1));
+    assert_eq!(arrow_delta(VK_ESCAPE), None);
+    assert_eq!(arrow_delta(VK_C), None);
+}
+
+#[test]
+fn flechas_entre_apartados_respetan_ajuste_escritura_y_consumo() {
+    let visible = vec![TabId::Home, TabId::Tools, TabId::Music];
+    // Con el ajuste activo y sin escribir ni consumir, cambia de apartado.
+    assert_eq!(
+        arrow_target(&visible, TabId::Home, 1, true, false, false),
+        Some(TabId::Tools)
+    );
+    assert_eq!(
+        arrow_target(&visible, TabId::Home, -1, true, false, false),
+        Some(TabId::Music)
+    );
+    // Desactivado (por defecto): no hace nada.
+    assert_eq!(
+        arrow_target(&visible, TabId::Home, 1, false, false, false),
+        None
+    );
+    // Escribiendo en un campo: no cambia de apartado.
+    assert_eq!(
+        arrow_target(&visible, TabId::Tools, 1, true, true, false),
+        None
+    );
+    // El modulo consumio la tecla (scroll, listas, etc.): no cambia de apartado.
+    assert_eq!(
+        arrow_target(&visible, TabId::Tools, 1, true, false, true),
+        None
+    );
+    // En Inicio/Tareas no hay modulo que consuma: las flechas si cambian de apartado.
+    let config = AppConfig::default();
+    let visibles = visible_tabs(&config.tabs.disabled);
+    assert_eq!(
+        arrow_target(&visibles, TabId::Home, 1, true, false, false),
+        Some(TabId::Running)
+    );
+    assert_eq!(
+        arrow_target(&visibles, TabId::Home, -1, true, false, false),
+        Some(TabId::Extras)
+    );
+    // Ambos atajos nacen desactivados; el atajo global usa Ctrl+Alt+Espacio.
+    assert!(!config.hotkeys.global_open);
+    assert!(!config.hotkeys.arrow_tabs);
+    assert_eq!(dux_platform::overlay::HOTKEY_OPEN_MODIFIERS, 0x4003);
+    assert_eq!(dux_platform::overlay::HOTKEY_OPEN_VK, 0x20);
+}

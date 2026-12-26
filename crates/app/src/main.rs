@@ -35,7 +35,7 @@ use dux_performance::{
 };
 use dux_platform::gfx::{BitmapTarget, Device, dwrite_factory};
 use dux_platform::hud::{Anchor, Hud};
-use dux_platform::overlay::{even_px, round_px};
+use dux_platform::overlay::{HOTKEY_OPEN_MODIFIERS, HOTKEY_OPEN_VK, even_px, round_px};
 use dux_platform::tray::{self, MenuEntry, Tray};
 use dux_platform::window::{Panel, PanelEvent};
 use dux_platform::{
@@ -129,9 +129,13 @@ const PERF_SEG_H: f32 = 26.0;
 const PERF_SEG_W: f32 = 360.0;
 const PERF_CONTENT_Y: f32 = 30.0;
 const VK_ESCAPE: u32 = 0x1B;
+const VK_LEFT: u32 = 0x25;
+const VK_RIGHT: u32 = 0x27;
 const VK_C: u32 = 0x43;
 const VK_V: u32 = 0x56;
 const HUD_REFRESH_MS: u32 = 1000;
+/// Identificador local del atajo global que abre o cierra la isla.
+const HOTKEY_OPEN_ID: i32 = 0x4455;
 
 /// Subvista activa de la pestana Rendimiento.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -197,6 +201,48 @@ fn can_expand(presence: Presence, expanded: bool, expand_from_notch: bool) -> bo
         Presence::Notch => expand_from_notch,
         Presence::Hidden => false,
     }
+}
+
+/// Desplazamiento entre apartados segun la flecha horizontal pulsada (+1 derecha, -1
+/// izquierda); `None` para cualquier otra tecla.
+fn arrow_delta(vk: u32) -> Option<isize> {
+    match vk {
+        VK_LEFT => Some(-1),
+        VK_RIGHT => Some(1),
+        _ => None,
+    }
+}
+
+/// Siguiente pestana visible en sentido ciclico (`delta` > 0 avanza, < 0 retrocede). Si la
+/// pestana activa no esta entre las visibles devuelve la primera (avanzar) o la ultima
+/// (retroceder); sin pestanas visibles, `None`. Con `delta` 0 no hay destino.
+fn step_visible_tab(visible: &[TabId], active: TabId, delta: isize) -> Option<TabId> {
+    let count = visible.len() as isize;
+    if count == 0 || delta == 0 {
+        return None;
+    }
+    let step = delta.signum();
+    match visible.iter().position(|tab| *tab == active) {
+        Some(index) => Some(visible[((index as isize + step).rem_euclid(count)) as usize]),
+        None if step < 0 => Some(visible[(count - 1) as usize]),
+        None => Some(visible[0]),
+    }
+}
+
+/// Destino de una flecha entre apartados: solo si el ajuste esta activo, no se escribe en
+/// un campo y el modulo activo no consumio la tecla. `None` si no aplica.
+fn arrow_target(
+    visible: &[TabId],
+    active: TabId,
+    delta: isize,
+    enabled: bool,
+    typing: bool,
+    consumed: bool,
+) -> Option<TabId> {
+    if !enabled || typing || consumed {
+        return None;
+    }
+    step_visible_tab(visible, active, delta)
 }
 
 /// Una isla abierta se cierra si la presencia confirmada cambia a otra que no es la
@@ -964,6 +1010,8 @@ struct App {
     /// Si `TIMER_PROGRESS` esta armado.
     progress_armed: bool,
     progress_last: Instant,
+    /// El atajo global Ctrl+Alt+Espacio esta registrado con la ventana del overlay.
+    hotkey_armed: bool,
     started: bool,
     smoke: bool,
 }
@@ -1036,6 +1084,7 @@ impl App {
             bar_task: None,
             progress_armed: false,
             progress_last: Instant::now(),
+            hotkey_armed: false,
             started: false,
             smoke,
         };
@@ -1293,6 +1342,7 @@ impl App {
             Event::Tasks => self.handle_tasks(overlay)?,
             Event::Panel => self.handle_panel_events(overlay)?,
             Event::ThemeChanged => self.retheme(overlay)?,
+            Event::GlobalHotkey { id } => self.global_hotkey(overlay, id)?,
         }
         Ok(())
     }
@@ -1539,6 +1589,51 @@ impl App {
         self.animate_to(overlay, shape, margin, true)
     }
 
+    /// Aplica la preferencia del atajo global: lo registra al activarse y lo da de baja al
+    /// desactivarse. Si Windows lo rechaza (combinacion ocupada) avisa con un toast y un
+    /// aviso en el log; no se reintenta en cada repintado, solo al cambiar la configuracion.
+    fn apply_hotkeys(&mut self, overlay: &Overlay) {
+        let wanted = self.config.current().hotkeys.global_open;
+        if wanted && !self.hotkey_armed {
+            if overlay.register_hotkey(HOTKEY_OPEN_ID, HOTKEY_OPEN_MODIFIERS, HOTKEY_OPEN_VK) {
+                self.hotkey_armed = true;
+                logging::info("atajo global Ctrl+Alt+Espacio activado");
+            } else {
+                self.hotkey_armed = false;
+                logging::warn(
+                    "no se pudo activar el atajo global Ctrl+Alt+Espacio; puede estar en uso por otra aplicacion",
+                );
+                self.toast = Some(Toast {
+                    text: text_or(
+                        "hotkeys.register_failed",
+                        "No se pudo activar el atajo global; puede estar en uso por otra app.",
+                    ),
+                    until: Instant::now() + Duration::from_millis(TOAST_MS),
+                });
+            }
+        } else if !wanted && self.hotkey_armed {
+            overlay.unregister_hotkey(HOTKEY_OPEN_ID);
+            self.hotkey_armed = false;
+        }
+    }
+
+    /// Atajo global: alterna la isla como un clic en la pill (colapsa si esta abierta; si
+    /// esta cerrada la abre cuando la presencia lo permite). No activa la ventana por si mismo.
+    fn global_hotkey(&mut self, overlay: &mut Overlay, id: i32) -> AnyResult<()> {
+        if id != HOTKEY_OPEN_ID {
+            return Ok(());
+        }
+        if self.expanded {
+            return self.collapse(overlay);
+        }
+        let expand_from_notch = self.config.current().island.expand_from_notch;
+        if can_expand(self.presence, self.expanded, expand_from_notch) {
+            self.hover_tab = None;
+            self.expand(overlay)?;
+        }
+        Ok(())
+    }
+
     /// Fija la forma de la pestaña sin animar el tamaño: evita el temblequeo al cambiar de sección.
     fn snap_to_tab(&mut self, overlay: &mut Overlay, tab: TabId) -> AnyResult<()> {
         self.shape = Shape::for_tab(tab);
@@ -1699,14 +1794,12 @@ impl App {
             }
             return Ok(());
         }
-        if matches!(self.active, TabId::Home | TabId::Running) {
-            return Ok(());
-        }
+        let has_module = !matches!(self.active, TabId::Home | TabId::Running);
         let processes =
             self.active == TabId::Performance && self.perf_section == PerfSection::Processes;
         let storage =
             self.active == TabId::Performance && self.perf_section == PerfSection::Storage;
-        if ctrl && vk == VK_C {
+        if has_module && ctrl && vk == VK_C {
             let text = if storage {
                 None
             } else if processes {
@@ -1719,7 +1812,7 @@ impl App {
             }
             return Ok(());
         }
-        if ctrl && vk == VK_V {
+        if has_module && ctrl && vk == VK_V {
             if let Some(text) = clipboard::get_text() {
                 let changed = if storage {
                     false
@@ -1740,7 +1833,9 @@ impl App {
             }
             return Ok(());
         }
-        let consumed = if storage {
+        let consumed = if !has_module {
+            false
+        } else if storage {
             self.storage
                 .as_mut()
                 .is_some_and(|panel| panel.key(vk, ctrl, shift))
@@ -1752,6 +1847,31 @@ impl App {
             self.module_mut(self.active)
                 .is_some_and(|module| module.key(vk, ctrl, shift))
         };
+        // Flechas izquierda/derecha: cambian de apartado visible (opcional, desactivado por
+        // defecto) si no se escribe, no hay modificadores y el modulo no consumio la tecla.
+        if !ctrl
+            && !shift
+            && let Some(delta) = arrow_delta(vk)
+        {
+            let config = self.config.current();
+            let visible = visible_tabs(&config.tabs.disabled);
+            let typing = self.active_is_typing();
+            if let Some(next) = arrow_target(
+                &visible,
+                self.active,
+                delta,
+                config.hotkeys.arrow_tabs,
+                typing,
+                consumed,
+            ) {
+                self.select_tab(overlay, next)?;
+                return Ok(());
+            }
+        }
+        // En Inicio y Tareas no hay modulo: el resto de teclas no hace nada.
+        if !has_module {
+            return Ok(());
+        }
         if vk == VK_ESCAPE && !consumed {
             self.collapse(overlay)?;
             return Ok(());
@@ -2466,6 +2586,7 @@ impl App {
     fn apply_config(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
         let config = self.config.current().clone();
         i18n::set_language(&config.general.language);
+        self.apply_hotkeys(overlay);
         self.tray.set_visible(config.general.show_tray_icon);
         self.screentime.set_enabled(config.screentime.enabled);
         self.screentime
@@ -2549,7 +2670,10 @@ impl App {
         match command {
             CMD_SETTINGS => self.open_settings(overlay)?,
             CMD_QUIT => {
-                // Cierra ventanas y cancela las tareas antes de terminar el bucle de mensajes.
+                // Cierra ventanas, da de baja el atajo global y cancela las tareas antes de
+                // terminar el bucle de mensajes.
+                overlay.unregister_hotkey(HOTKEY_OPEN_ID);
+                self.hotkey_armed = false;
                 self.preview = None;
                 self.settings = None;
                 self.taskmanager = None;
@@ -3968,6 +4092,7 @@ fn run(smoke: bool, demo: bool, initial_tab: Option<TabId>) -> AnyResult<u8> {
     // Varios se crea desde el arranque para que cronometro, recordatorios y apagado
     // sigan corriendo aunque la isla este cerrada o en otra pestana.
     app.ensure_extras(&mut overlay);
+    app.apply_hotkeys(&overlay);
     if let Some(tab) = initial_tab {
         // Diagnostico (`--tab`): abre la isla directamente en la pestana indicada.
         app.active = tab;

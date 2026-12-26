@@ -11,6 +11,8 @@ fn bool_field(config: &AppConfig, hit: &str) -> bool {
         TOGGLE_SHOW_DATE => config.island.show_date,
         TOGGLE_HIDE_FULLSCREEN => config.island.hide_in_fullscreen,
         TOGGLE_EXPAND_FROM_NOTCH => config.island.expand_from_notch,
+        TOGGLE_GLOBAL_HOTKEY => config.hotkeys.global_open,
+        TOGGLE_ARROW_TABS => config.hotkeys.arrow_tabs,
         TOGGLE_SCREENTIME => config.screentime.enabled,
         TOGGLE_WEATHER => config.extras.weather_enabled,
         TOGGLE_STOPWATCH => config.extras.stopwatch_enabled,
@@ -29,6 +31,10 @@ fn navegacion_cambia_seccion_y_no_devuelve_config() {
     assert_eq!(view.section(), Section::Island);
     assert_eq!(view.click(NAV_ISLAND), None);
     assert_eq!(view.section(), Section::Island);
+    assert_eq!(view.click(NAV_HOTKEYS), None);
+    assert_eq!(view.section(), Section::Hotkeys);
+    assert_eq!(view.click(NAV_TABS), None);
+    assert_eq!(view.section(), Section::Tabs);
     assert_eq!(view.click(NAV_EXTRAS), None);
     assert_eq!(view.section(), Section::Extras);
     assert_eq!(view.click(NAV_SCREENTIME), None);
@@ -82,6 +88,8 @@ fn cada_toggle_alterna_su_opcion() {
         TOGGLE_SHOW_DATE,
         TOGGLE_HIDE_FULLSCREEN,
         TOGGLE_EXPAND_FROM_NOTCH,
+        TOGGLE_GLOBAL_HOTKEY,
+        TOGGLE_ARROW_TABS,
         TOGGLE_SCREENTIME,
         TOGGLE_WEATHER,
         TOGGLE_STOPWATCH,
@@ -121,6 +129,90 @@ fn screentime_se_desactiva_y_vuelve_a_activar() {
     assert!(!off.screentime.enabled);
     assert_eq!(view.click(TOGGLE_SCREENTIME).unwrap(), AppConfig::default());
     assert!(view.config.screentime.enabled);
+}
+
+#[test]
+fn seccion_atajos_navega_alterna_y_dibuja() {
+    assert_eq!(NAV_HOTKEYS, "nav.hotkeys");
+    assert_eq!(TOGGLE_GLOBAL_HOTKEY, "hotkeys.global_open");
+    assert_eq!(TOGGLE_ARROW_TABS, "hotkeys.arrow_tabs");
+    let mut view = SettingsView::new(&AppConfig::default());
+    // Ambos atajos empiezan desactivados.
+    assert!(!view.config.hotkeys.global_open);
+    assert!(!view.config.hotkeys.arrow_tabs);
+    assert_eq!(view.click(NAV_HOTKEYS), None);
+    assert_eq!(view.section(), Section::Hotkeys);
+    // Cada interruptor alterna solo su opcion y devuelve la config nueva.
+    let next = view
+        .click(TOGGLE_GLOBAL_HOTKEY)
+        .expect("debe activar el atajo global");
+    assert!(next.hotkeys.global_open);
+    assert!(!next.hotkeys.arrow_tabs);
+    let next = view
+        .click(TOGGLE_ARROW_TABS)
+        .expect("debe activar las flechas");
+    assert!(next.hotkeys.global_open);
+    assert!(next.hotkeys.arrow_tabs);
+    let next = view
+        .click(TOGGLE_GLOBAL_HOTKEY)
+        .expect("debe desactivar el atajo global");
+    assert!(!next.hotkeys.global_open);
+    assert!(next.hotkeys.arrow_tabs);
+    let next = view
+        .click(TOGGLE_ARROW_TABS)
+        .expect("debe desactivar las flechas");
+    assert_eq!(next, AppConfig::default());
+
+    // Textos de respaldo en español (las claves aún no están en los locales).
+    assert_eq!(settings_text("settings.hotkeys"), "Atajos");
+    assert_eq!(settings_text("nav.hotkeys"), "Atajos");
+    assert_eq!(settings_text("settings.group.hotkeys"), "Teclado");
+    assert_eq!(
+        settings_hotkeys_fallback("settings.hotkeys.global_open"),
+        "Atajo global para abrir DUX"
+    );
+    assert_eq!(
+        settings_hotkeys_fallback("settings.hotkeys.arrow_tabs"),
+        "Cambiar de apartado con ← →"
+    );
+    assert!("← →".contains('←'));
+    assert!(settings_text("settings.hotkeys.hint").contains("desactivadas por defecto"));
+
+    // Dibujo con y sin hover en ambos temas y en tamaños reducidos: sin pánico.
+    view.set_hover(Some(TOGGLE_ARROW_TABS));
+    for theme in [Theme::dark(), Theme::light()] {
+        render_settings(&view, &theme);
+    }
+    for size in [(420.0, 360.0), (320.0, 300.0)] {
+        render_settings_size(&view, &Theme::dark(), size);
+    }
+}
+
+/// Captura manual de Ajustes → Atajos: `cargo test -p dux-settings snapshot_ajustes_atajos -- --ignored`.
+#[test]
+#[ignore]
+fn snapshot_ajustes_atajos() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let mut view = SettingsView::new(&AppConfig::default());
+    let _ = view.click(NAV_HOTKEYS);
+    view.set_hover(Some(TOGGLE_GLOBAL_HOTKEY));
+    let out_dir =
+        std::path::Path::new(r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-hotkeys-r17");
+    std::fs::create_dir_all(out_dir).expect("carpeta de capturas");
+    for (name, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        let target = BitmapTarget::new(SIZE.0 as u32, SIZE.1 as u32).expect("bitmap");
+        let dwrite = dwrite_factory().expect("dwrite");
+        target
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, 1.0, |painter| view.draw(painter, &theme, SIZE))
+            })
+            .expect("dibujo");
+        target
+            .save_png(&out_dir.join(format!("ajustes-atajos-{name}.png")))
+            .expect("guardar png");
+    }
 }
 
 #[test]

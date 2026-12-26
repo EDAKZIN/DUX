@@ -23,6 +23,7 @@ pub struct AppConfig {
     pub performance: PerformanceConfig,
     pub extras: ExtrasConfig,
     pub tabs: TabsConfig,
+    pub hotkeys: HotkeysConfig,
 }
 
 /// Claves de las pestañas que se pueden desactivar desde Ajustes (Inicio queda fija).
@@ -46,6 +47,16 @@ pub const TOGGLEABLE_TAB_KEYS: [&str; 11] = [
 pub struct TabsConfig {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub disabled: Vec<String>,
+}
+
+/// Atajos de teclado opcionales; todos desactivados por defecto.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HotkeysConfig {
+    /// Atajo global Ctrl+Alt+Espacio para abrir o cerrar la isla.
+    pub global_open: bool,
+    /// Flechas izquierda/derecha para cambiar de apartado visible.
+    pub arrow_tabs: bool,
 }
 
 /// Normaliza las pestañas desactivadas: minúsculas, solo claves conocidas, sin Inicio,
@@ -318,7 +329,9 @@ pub fn save(path: &Path, config: &AppConfig) -> Result<(), ConfigError> {
          # screentime.hidden_apps: apps excluidas del registro (minúsculas, sin ruta ni .exe).\n\
          # extras.weather_enabled, stopwatch_enabled, shortcuts_enabled, reminders_enabled, shutdown_enabled: widgets visibles en Varios.\n\
          # extras.weather_city: ciudad manual para el clima (vacío = detectar por IP).\n\
-         # tabs.disabled: pestañas desactivadas de la isla (running, tools, notes, calendar, search, music, performance, downloads, screentime, ports, extras).\n\n{body}"
+         # tabs.disabled: pestañas desactivadas de la isla (running, tools, notes, calendar, search, music, performance, downloads, screentime, ports, extras).\n\
+         # hotkeys.global_open: atajo global Ctrl+Alt+Espacio para abrir/cerrar la isla (opcional, desactivado por defecto).\n\
+         # hotkeys.arrow_tabs: cambiar de apartado con las flechas izquierda/derecha (opcional).\n\n{body}"
     );
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| ConfigError::Io(error.to_string()))?;
