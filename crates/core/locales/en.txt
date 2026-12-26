@@ -1678,3 +1678,5 @@ performance.overlay.available_empty = All metrics are in the overlay
 performance.overlay.remove = Remove from overlay
 performance.overlay.add = Add to overlay
 performance.overlay.order_close = Close
+tools.panel.raw_toggle = View as text
+tools.panel.view_toggle = View as visual

@@ -1678,3 +1678,5 @@ performance.overlay.available_empty = Todas las métricas están en la superposi
 performance.overlay.remove = Quitar de la superposición
 performance.overlay.add = Añadir a la superposición
 performance.overlay.order_close = Cerrar
+tools.panel.raw_toggle = Ver como texto
+tools.panel.view_toggle = Ver como vista
