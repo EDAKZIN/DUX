@@ -20,7 +20,7 @@ use dux_contracts::tool::{Category, FieldKind, ToolDescriptor, ToolField, ToolIn
 use dux_core::{i18n, logging, storage};
 use dux_platform::dialog;
 use dux_tools::ToolRegistry;
-use dux_ui::form::{FormAction, FormState, PickKind};
+use dux_ui::form::{FormAction, FormState, PickKind, VK_BACK};
 use dux_ui::input::{Key, TextField};
 use dux_ui::kit;
 use dux_ui::painter::{Align, Painter, Rect, Region, TextStyle};
@@ -48,6 +48,8 @@ pub const FILE_ID: &str = "tools.file";
 pub const FOLDER_ID: &str = "tools.folder";
 /// Enlace discreto de la cabecera del resultado para alternar entre vista y texto plano.
 pub const RAW_TOGGLE_ID: &str = "tools.raw_toggle";
+/// Región clicable de cada tecla del teclado en pantalla; `extra` es el índice de la tecla.
+pub const KEYPAD_ID: &str = "tools.keypad";
 
 const PAD: f32 = 12.0;
 const HEADER_Y: f32 = 8.0;
@@ -71,6 +73,257 @@ const MAX_WRAP_LINES: usize = 320;
 const RECENT_LIMIT: usize = 12;
 const MAX_LINKS: usize = 4;
 const TXT_FILTER: &[&str] = &["txt"];
+
+// Medidas y textos del teclado en pantalla de las calculadoras (en DIP).
+/// Campo de expresion que edita el teclado.
+const KEYPAD_FIELD: &str = "expression";
+/// Separacion entre el formulario y el teclado cuando van lado a lado.
+const KEYPAD_GAP: f32 = 12.0;
+/// Ancho minimo reservado al formulario cuando el teclado va a su derecha.
+const KEYPAD_MIN_FORM_W: f32 = 170.0;
+/// Ancho minimo del area para colocar el teclado junto al formulario; si no, va debajo.
+const KEYPAD_SIDE_MIN_W: f32 = 400.0;
+const KEYPAD_KEY_H_MIN: f32 = 24.0;
+const KEYPAD_KEY_H_MAX: f32 = 32.0;
+const KEYPAD_RADIUS: f32 = 8.0;
+
+/// Accion que ejecuta cada tecla del teclado en pantalla.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeypadAction {
+    Insert(&'static str),
+    Backspace,
+    Clear,
+    Execute,
+}
+
+/// Tecla del teclado en pantalla: etiqueta visible y accion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeypadKey {
+    label: &'static str,
+    action: KeypadAction,
+}
+
+/// Descripcion de un teclado: filas de teclas y medidas preferidas.
+struct KeypadSpec {
+    rows: &'static [&'static [KeypadKey]],
+    key_w: f32,
+    min_key_w: f32,
+    gap: f32,
+}
+
+const fn ins(label: &'static str, text: &'static str) -> KeypadKey {
+    KeypadKey {
+        label,
+        action: KeypadAction::Insert(text),
+    }
+}
+
+const KEY_BACK: KeypadKey = KeypadKey {
+    label: "⌫",
+    action: KeypadAction::Backspace,
+};
+const KEY_CLEAR: KeypadKey = KeypadKey {
+    label: "C",
+    action: KeypadAction::Clear,
+};
+const KEY_EQUALS: KeypadKey = KeypadKey {
+    label: "=",
+    action: KeypadAction::Execute,
+};
+
+const KEYPAD_BASIC_ROWS: &[&[KeypadKey]] = &[
+    &[
+        ins("7", "7"),
+        ins("8", "8"),
+        ins("9", "9"),
+        ins("÷", "÷"),
+        KEY_BACK,
+    ],
+    &[
+        ins("4", "4"),
+        ins("5", "5"),
+        ins("6", "6"),
+        ins("×", "×"),
+        KEY_CLEAR,
+    ],
+    &[
+        ins("1", "1"),
+        ins("2", "2"),
+        ins("3", "3"),
+        ins("−", "−"),
+        ins("(", "("),
+    ],
+    &[
+        ins("0", "0"),
+        ins(".", "."),
+        KEY_EQUALS,
+        ins("+", "+"),
+        ins(")", ")"),
+    ],
+    &[ins("%", "%"), ins("^", "^")],
+];
+
+const KEYPAD_SCIENTIFIC_ROWS: &[&[KeypadKey]] = &[
+    &[
+        ins("sin", "sin("),
+        ins("cos", "cos("),
+        ins("tan", "tan("),
+        ins("asin", "asin("),
+        ins("acos", "acos("),
+        ins("atan", "atan("),
+        ins("√", "sqrt("),
+    ],
+    &[
+        ins("7", "7"),
+        ins("8", "8"),
+        ins("9", "9"),
+        ins("÷", "÷"),
+        ins("ln", "ln("),
+        ins("log", "log("),
+        ins("π", "pi"),
+    ],
+    &[
+        ins("4", "4"),
+        ins("5", "5"),
+        ins("6", "6"),
+        ins("×", "×"),
+        ins("e", "e"),
+        ins("(", "("),
+        ins(")", ")"),
+    ],
+    &[
+        ins("1", "1"),
+        ins("2", "2"),
+        ins("3", "3"),
+        ins("−", "−"),
+        ins("x^y", "^"),
+        ins("%", "%"),
+        KEY_BACK,
+    ],
+    &[
+        ins("0", "0"),
+        ins(".", "."),
+        KEY_EQUALS,
+        ins("+", "+"),
+        KEY_CLEAR,
+        ins("abs", "abs("),
+        ins("cbrt", "cbrt("),
+    ],
+];
+
+const KEYPAD_BASIC: KeypadSpec = KeypadSpec {
+    rows: KEYPAD_BASIC_ROWS,
+    key_w: 50.0,
+    min_key_w: 32.0,
+    gap: 5.0,
+};
+const KEYPAD_SCIENTIFIC: KeypadSpec = KeypadSpec {
+    rows: KEYPAD_SCIENTIFIC_ROWS,
+    key_w: 44.0,
+    min_key_w: 30.0,
+    gap: 4.0,
+};
+
+/// Teclado correspondiente a la herramienta abierta (solo las dos calculadoras).
+fn keypad_spec(tool_id: &str) -> Option<&'static KeypadSpec> {
+    match tool_id {
+        "calc.basic" => Some(&KEYPAD_BASIC),
+        "calc.scientific" => Some(&KEYPAD_SCIENTIFIC),
+        _ => None,
+    }
+}
+
+/// Tecla con el indice lineal indicado (orden de filas y columnas).
+fn keypad_key_at(spec: &KeypadSpec, index: usize) -> Option<KeypadKey> {
+    spec.rows
+        .iter()
+        .flat_map(|row| row.iter())
+        .nth(index)
+        .copied()
+}
+
+/// Reparto del area del formulario entre los campos y el teclado.
+#[derive(Clone, Copy, Debug, Default)]
+struct KeypadLayout {
+    /// Zona disponible para `FormState::draw`.
+    form: Rect,
+    /// Caja que ocupa el teclado (dentro del area del formulario).
+    keypad: Rect,
+    key_w: f32,
+    key_h: f32,
+    gap: f32,
+    /// Verdadero si el teclado va a la derecha del formulario.
+    beside: bool,
+}
+
+/// Calcula el reparto: teclado a la derecha si el ancho lo permite; si no, debajo.
+fn keypad_layout(spec: &KeypadSpec, area: Rect) -> KeypadLayout {
+    let cols = spec
+        .rows
+        .iter()
+        .map(|row| row.len())
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
+    let rows = spec.rows.len().max(1) as f32;
+    let gap = spec.gap;
+    if !area.w.is_finite() || !area.h.is_finite() || area.w <= 0.0 || area.h <= 0.0 {
+        return KeypadLayout {
+            form: area,
+            keypad: Rect::new(area.x, area.y, 0.0, 0.0),
+            key_w: 0.0,
+            key_h: 0.0,
+            gap,
+            beside: false,
+        };
+    }
+    let natural_w = cols * spec.key_w + (cols - 1.0) * gap;
+    let min_w = cols * spec.min_key_w + (cols - 1.0) * gap;
+    if area.w >= KEYPAD_SIDE_MIN_W {
+        let budget = natural_w.min((area.w - KEYPAD_MIN_FORM_W - KEYPAD_GAP).max(min_w));
+        let key_w = ((budget - (cols - 1.0) * gap) / cols).clamp(spec.min_key_w, spec.key_w);
+        let kp_w = cols * key_w + (cols - 1.0) * gap;
+        let avail_h = (area.h - 8.0).max(0.0);
+        let key_h =
+            ((avail_h - (rows - 1.0) * gap) / rows).clamp(KEYPAD_KEY_H_MIN, KEYPAD_KEY_H_MAX);
+        let kp_h = rows * key_h + (rows - 1.0) * gap;
+        let form_w = (area.w - kp_w - KEYPAD_GAP).max(0.0);
+        KeypadLayout {
+            form: Rect::new(area.x, area.y, form_w, area.h),
+            keypad: Rect::new(
+                area.x + (area.w - kp_w).max(0.0),
+                area.y + ((area.h - kp_h) / 2.0).max(0.0),
+                kp_w,
+                kp_h,
+            ),
+            key_w,
+            key_h,
+            gap,
+            beside: true,
+        }
+    } else {
+        let key_w =
+            ((area.w - (cols - 1.0) * gap) / cols).clamp(16.0_f32.min(spec.key_w), spec.key_w);
+        let kp_w = cols * key_w + (cols - 1.0) * gap;
+        let key_h = ((area.h * 0.45 - (rows - 1.0) * gap) / rows).clamp(16.0, 26.0);
+        let kp_h = rows * key_h + (rows - 1.0) * gap;
+        let visible_h = kp_h.min(area.h);
+        let form_h = (area.h - kp_h - 6.0).max(0.0);
+        KeypadLayout {
+            form: Rect::new(area.x, area.y, area.w, form_h),
+            keypad: Rect::new(
+                area.x + ((area.w - kp_w) / 2.0).max(0.0),
+                area.y + area.h - visible_h,
+                kp_w,
+                visible_h,
+            ),
+            key_w,
+            key_h,
+            gap,
+            beside: false,
+        }
+    }
+}
 
 // Medidas de las vistas de resultado (en DIP).
 const SECTION_TITLE_H: f32 = 18.0;
@@ -1118,6 +1371,135 @@ impl ToolsPanel {
         Ok(())
     }
 
+    /// Dibuja el teclado en pantalla dentro de `clip` y registra cada tecla como
+    /// `tools.keypad` con `extra` = indice lineal de la tecla.
+    fn draw_keypad(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        clip: Rect,
+        layout: KeypadLayout,
+        spec: &'static KeypadSpec,
+    ) -> Result<()> {
+        let keypad = layout.keypad;
+        if keypad.w <= 0.0
+            || keypad.h <= 0.0
+            || layout.key_w <= 0.0
+            || layout.key_h <= 0.0
+            || clip.w <= 0.0
+            || clip.h <= 0.0
+        {
+            return Ok(());
+        }
+        painter.push_clip(clip);
+        if layout.beside {
+            let sep_x = keypad.x - KEYPAD_GAP / 2.0;
+            painter.rounded_rect(
+                Rect::new(sep_x - 0.5, clip.y + 4.0, 1.0, (clip.h - 8.0).max(0.0)),
+                0.5,
+                theme.line,
+            )?;
+        }
+        let mut index = 0usize;
+        let mut y = keypad.y;
+        for row in spec.rows {
+            let row_w =
+                row.len() as f32 * layout.key_w + row.len().saturating_sub(1) as f32 * layout.gap;
+            let mut x = keypad.x + ((keypad.w - row_w) / 2.0).max(0.0);
+            for key in *row {
+                let rect = Rect::new(x, y, layout.key_w, layout.key_h);
+                if rect.y >= clip.y - 0.5
+                    && rect.y + rect.h <= clip.y + clip.h + 0.5
+                    && rect.x >= clip.x - 0.5
+                    && rect.x + rect.w <= clip.x + clip.w + 0.5
+                {
+                    self.draw_keypad_key(painter, theme, rect, *key)?;
+                    self.register(KEYPAD_ID, rect, index as u64);
+                }
+                index += 1;
+                x += layout.key_w + layout.gap;
+            }
+            y += layout.key_h + layout.gap;
+        }
+        painter.pop_clip();
+        Ok(())
+    }
+
+    /// Pinta una tecla: vidrio con borde, hover con `glass_hover` y realce suave en `=`.
+    fn draw_keypad_key(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        key: KeypadKey,
+    ) -> Result<()> {
+        let hovered = self.is_hovered(rect);
+        let execute = matches!(key.action, KeypadAction::Execute);
+        let fill = if hovered {
+            theme.glass_hover
+        } else if execute {
+            theme.accent_soft
+        } else {
+            theme.glass_strong
+        };
+        painter.rounded_rect(rect, KEYPAD_RADIUS, fill)?;
+        let border = if hovered {
+            theme.text.with_alpha(70)
+        } else if execute {
+            theme.accent.with_alpha(110)
+        } else {
+            theme.border
+        };
+        painter.round_rect_stroke(rect, KEYPAD_RADIUS, 1.0, border)?;
+        let font = if key.label.chars().count() > 2 {
+            11.0
+        } else {
+            13.0
+        };
+        painter.text(
+            key.label,
+            rect,
+            TextStyle::new(font, 600, theme.text, Align::Center),
+        )
+    }
+
+    /// Aplica una tecla del teclado de la calculadora abierta.
+    fn press_keypad(&mut self, index: usize) {
+        let Some(tool_id) = self.selected_id else {
+            return;
+        };
+        let Some(spec) = keypad_spec(tool_id) else {
+            return;
+        };
+        let Some(key) = keypad_key_at(spec, index) else {
+            return;
+        };
+        if self.is_result_view() || self.is_running_view() {
+            return;
+        }
+        self.search_focused = false;
+        match key.action {
+            KeypadAction::Insert(text) => {
+                if let Some(form) = &mut self.form {
+                    form.insert_text(KEYPAD_FIELD, text);
+                }
+            }
+            KeypadAction::Backspace => {
+                if let Some(form) = &mut self.form {
+                    form.focus_field(KEYPAD_FIELD);
+                    form.key(VK_BACK, false, false);
+                }
+            }
+            KeypadAction::Clear => {
+                if let Some(form) = &mut self.form {
+                    form.focus_field(KEYPAD_FIELD);
+                    form.set_value(KEYPAD_FIELD, "");
+                }
+            }
+            KeypadAction::Execute => self.execute_selected(),
+        }
+    }
+
     /// Herramienta abierta: cabecera con volver, ficha, nombre, descripcion y estrella;
     /// cuerpo con formulario, ejecucion o resultado; pie con acciones fijas.
     fn draw_tool(
@@ -1288,7 +1670,11 @@ impl ToolsPanel {
                 (card.w - 24.0).max(0.0),
                 (card.h - 16.0).max(0.0),
             );
-            self.form_area = inner;
+            // Las calculadoras basicas y cientifica reservan sitio para su teclado en
+            // pantalla junto al campo de expresion (o debajo si el area es estrecha).
+            let keypad = keypad_spec(descriptor.id).map(|spec| (keypad_layout(spec, inner), spec));
+            let form_rect = keypad.map_or(inner, |(layout, _)| layout.form);
+            self.form_area = form_rect;
             if descriptor.fields.is_empty() {
                 // Herramientas sin campos (overlays, acciones directas): descripcion completa
                 // envuelta para que se entienda como usarlas, no solo un aviso generico.
@@ -1297,16 +1683,19 @@ impl ToolsPanel {
                 draw_no_fields(
                     painter,
                     theme,
-                    inner,
+                    form_rect,
                     descriptor_icon(&descriptor),
                     accent,
                     &description,
                     &hint,
                 )?;
             } else if let Some(form) = &mut self.form {
-                form.draw(painter, &field_theme, &descriptor, inner, &|key| {
+                form.draw(painter, &field_theme, &descriptor, form_rect, &|key| {
                     i18n::t(key)
                 })?;
+            }
+            if let Some((layout, spec)) = keypad {
+                self.draw_keypad(painter, theme, inner, layout, spec)?;
             }
             let clear_label = i18n::t("tools.panel.clear");
             let execute_label = i18n::t("tools.panel.execute");
@@ -2528,6 +2917,11 @@ impl ToolsPanel {
                 }
                 BACK_ID => self.back_to_catalog(),
                 EXECUTE_ID => self.execute_selected(),
+                KEYPAD_ID => {
+                    if !self.is_result_view() && !self.is_running_view() {
+                        self.press_keypad(region.extra as usize);
+                    }
+                }
                 CANCEL_ID => {
                     if self.cancel_supported && self.is_running_view() {
                         self.cancel_requested = true;

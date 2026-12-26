@@ -3,6 +3,7 @@ use dux_contracts::result::{
     BarRowView, FileItemView, KeyValueGroup, KeyValueRow, PaletteColor, StatItem,
 };
 use dux_core::i18n::translate;
+use dux_ui::form::{VK_END, VK_HOME};
 
 fn translate_es(key: &str) -> String {
     translate("es", key)
@@ -1550,6 +1551,456 @@ fn tools_views_demo_capturas() {
             &format!("piloto-speedtest-{suffix}.png"),
             &theme,
             &mut panel,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Teclado en pantalla de calculadoras (calc.basic / calc.scientific)
+// ---------------------------------------------------------------------------
+
+fn keypad_region_count(panel: &ToolsPanel) -> usize {
+    panel
+        .regions
+        .iter()
+        .filter(|region| region.id == KEYPAD_ID)
+        .count()
+}
+
+fn keypad_extra_for(tool_id: &str, label: &str) -> u64 {
+    let spec = keypad_spec(tool_id).expect("teclado de la calculadora");
+    (0..)
+        .map_while(|index| keypad_key_at(spec, index).map(|key| (index, key)))
+        .find(|(_, key)| key.label == label)
+        .map(|(index, _)| index as u64)
+        .unwrap_or_else(|| panic!("tecla {label} en {tool_id}"))
+}
+
+fn keypad_rect(panel: &ToolsPanel, extra: u64) -> Option<Rect> {
+    panel
+        .regions
+        .iter()
+        .rev()
+        .find(|region| region.id == KEYPAD_ID && region.extra == extra)
+        .map(|region| region.rect)
+}
+
+fn click_keypad_index(panel: &mut ToolsPanel, index: u64) -> Option<ToolsAction> {
+    let rect = keypad_rect(panel, index).expect("tecla sin region");
+    panel.click(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+}
+
+fn click_keypad(panel: &mut ToolsPanel, tool_id: &str, label: &str) -> Option<ToolsAction> {
+    let extra = keypad_extra_for(tool_id, label);
+    click_keypad_index(panel, extra)
+}
+
+fn expression(panel: &ToolsPanel) -> Option<&str> {
+    panel.form.as_ref()?.value("expression")
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+#[test]
+fn teclado_solo_en_calculadoras_y_solo_en_formulario() {
+    for (tool_id, keys) in [("calc.basic", 22usize), ("calc.scientific", 35)] {
+        let mut panel = panel("keypad-visible");
+        assert!(panel.select_tool(tool_id));
+        render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+        let mut extras: Vec<u64> = panel
+            .regions
+            .iter()
+            .filter(|region| region.id == KEYPAD_ID)
+            .map(|region| region.extra)
+            .collect();
+        extras.sort_unstable();
+        assert_eq!(extras, (0..keys as u64).collect::<Vec<_>>(), "{tool_id}");
+
+        // Ejecutando y en resultado el teclado desaparece.
+        panel.execute_selected();
+        render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+        assert_eq!(keypad_region_count(&panel), 0);
+        panel.set_result(Ok(ToolOutput::text("ok")));
+        render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+        assert_eq!(keypad_region_count(&panel), 0);
+    }
+
+    for tool_id in [
+        "text.word_count",
+        "dev.json.format",
+        "calc.percentage",
+        "calc.discount",
+    ] {
+        let mut panel = panel("keypad-ausente");
+        assert!(panel.select_tool(tool_id));
+        render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+        assert_eq!(keypad_region_count(&panel), 0, "{tool_id}");
+    }
+}
+
+#[test]
+fn teclado_basico_inserta_respeta_caret_borra_limpia_y_ejecuta() {
+    let mut panel = panel("keypad-basic");
+    assert!(panel.select_tool("calc.basic"));
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert_eq!(expression(&panel), Some(""));
+
+    // Insercion al final y foco en el campo de expresion.
+    assert!(click_keypad(&mut panel, "calc.basic", "7").is_none());
+    assert_eq!(expression(&panel), Some("7"));
+    assert_eq!(panel.form.as_ref().unwrap().focused(), Some("expression"));
+    assert!(panel.is_typing());
+    assert!(click_keypad(&mut panel, "calc.basic", "×").is_none());
+    assert!(click_keypad(&mut panel, "calc.basic", "8").is_none());
+    assert_eq!(expression(&panel), Some("7×8"));
+
+    // Respeta la posicion del cursor: Inicio y luego una tecla inserta delante.
+    assert!(panel.key(VK_HOME, false, false));
+    assert!(click_keypad(&mut panel, "calc.basic", "(").is_none());
+    assert_eq!(expression(&panel), Some("(7×8"));
+    // El teclado fisico sigue funcionando en el campo enfocado.
+    assert!(panel.char_input('9'));
+    assert_eq!(expression(&panel), Some("(97×8"));
+    assert!(panel.key(VK_BACK, false, false));
+    assert_eq!(expression(&panel), Some("(7×8"));
+
+    // Borrar con la tecla del teclado en pantalla.
+    assert!(click_keypad(&mut panel, "calc.basic", "⌫").is_none());
+    assert_eq!(expression(&panel), Some("7×8"));
+    assert!(panel.key(VK_END, false, false));
+    assert!(click_keypad(&mut panel, "calc.basic", "⌫").is_none());
+    assert_eq!(expression(&panel), Some("7×"));
+
+    // C limpia solo la expresion y conserva el foco.
+    assert!(click_keypad(&mut panel, "calc.basic", "C").is_none());
+    assert_eq!(expression(&panel), Some(""));
+    assert_eq!(panel.form.as_ref().unwrap().focused(), Some("expression"));
+
+    // Secuencia completa: 2 + 3 × 4 y "=" ejecuta igual que el boton Ejecutar.
+    for label in ["2", "+", "3", "×", "4"] {
+        assert!(click_keypad(&mut panel, "calc.basic", label).is_none());
+    }
+    assert_eq!(expression(&panel), Some("2+3×4"));
+    assert!(click_keypad(&mut panel, "calc.basic", "=").is_none());
+    let request = panel.take_run_request().expect("peticion al pulsar =");
+    assert_eq!(request.id, "calc.basic");
+    assert_eq!(request.input.text("expression"), "2+3×4");
+    assert!(panel.is_running_view());
+    assert!(panel.take_run_request().is_none());
+
+    // En resultado no hay teclado; Editar vuelve al formulario con teclado y valores.
+    panel.set_result(Ok(ToolOutput::text("14")));
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert_eq!(keypad_region_count(&panel), 0);
+    assert!(click_region(&mut panel, EDIT_ID).is_none());
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert_eq!(keypad_region_count(&panel), 22);
+    assert_eq!(expression(&panel), Some("2+3×4"));
+
+    // El boton Ejecutar del pie sigue funcionando con el teclado visible.
+    assert!(click_region(&mut panel, EXECUTE_ID).is_none());
+    let request = panel.take_run_request().expect("peticion de Ejecutar");
+    assert_eq!(request.id, "calc.basic");
+    assert_eq!(request.input.text("expression"), "2+3×4");
+    panel.set_result(Ok(ToolOutput::text("14")));
+
+    // Limpiar desde el resultado vuelve al formulario limpio y con teclado.
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(click_region(&mut panel, CLEAR_ID).is_none());
+    assert!(!panel.is_result_view());
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert_eq!(keypad_region_count(&panel), 22);
+    assert_eq!(expression(&panel), Some(""));
+    assert_eq!(panel.form.as_ref().unwrap().value("expression"), Some(""));
+
+    // Limpiar desde el formulario tambien reinicia la expresion.
+    assert!(click_keypad(&mut panel, "calc.basic", "5").is_none());
+    assert_eq!(expression(&panel), Some("5"));
+    assert!(click_region(&mut panel, CLEAR_ID).is_none());
+    assert_eq!(expression(&panel), Some(""));
+    // Y las teclas siguen respondiendo tras el reinicio.
+    assert!(click_keypad(&mut panel, "calc.basic", "%").is_none());
+    assert_eq!(expression(&panel), Some("%"));
+    assert!(click_keypad(&mut panel, "calc.basic", "C").is_none());
+    assert!(click_keypad(&mut panel, "calc.basic", "^").is_none());
+    assert_eq!(expression(&panel), Some("^"));
+}
+
+#[test]
+fn teclado_cientifico_funciones_constantes_y_vista() {
+    let mut panel = panel("keypad-sci");
+    assert!(panel.select_tool("calc.scientific"));
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert_eq!(keypad_region_count(&panel), 35);
+
+    // sin(30) en grados (por defecto) da 0.5 al ejecutar con "=".
+    for label in ["sin", "3", "0", ")"] {
+        assert!(click_keypad(&mut panel, "calc.scientific", label).is_none());
+    }
+    assert_eq!(expression(&panel), Some("sin(30)"));
+    assert!(click_keypad(&mut panel, "calc.scientific", "=").is_none());
+    let request = panel.take_run_request().expect("peticion cientifica");
+    assert_eq!(request.id, "calc.scientific");
+    assert_eq!(request.input.text("expression"), "sin(30)");
+    assert_eq!(request.input.text("angle"), "deg");
+    let registry = ToolRegistry::with_builtin();
+    let ctx = dux_tools::SimpleContext::new(std::env::temp_dir());
+    let output = registry
+        .get(request.id)
+        .expect("calculadora cientifica")
+        .run(&request.input, &ctx)
+        .expect("evaluar sin(30)");
+    assert_eq!(output.text.as_deref(), Some("0.5"));
+    panel.set_result(Ok(output));
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert_eq!(keypad_region_count(&panel), 0);
+
+    // El toggle de vista del resultado (vista/texto) no interfiere con el teclado.
+    assert!(region_for(&panel, RAW_TOGGLE_ID).is_some());
+    assert!(click_region(&mut panel, RAW_TOGGLE_ID).is_none());
+    assert!(panel.show_raw);
+    assert_eq!(keypad_region_count(&panel), 0);
+    assert!(click_region(&mut panel, RAW_TOGGLE_ID).is_none());
+    assert!(!panel.show_raw);
+
+    // Editar devuelve el formulario con teclado y expresion intacta.
+    assert!(click_region(&mut panel, EDIT_ID).is_none());
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert_eq!(keypad_region_count(&panel), 35);
+    assert_eq!(expression(&panel), Some("sin(30)"));
+    assert!(click_keypad(&mut panel, "calc.scientific", "C").is_none());
+    assert_eq!(expression(&panel), Some(""));
+
+    // Cada tecla Insert escribe exactamente el texto que espera el evaluador.
+    let spec = keypad_spec("calc.scientific").expect("teclado cientifico");
+    let mut inserted = 0usize;
+    for index in 0..keypad_region_count(&panel) {
+        let key = keypad_key_at(spec, index).expect("tecla");
+        if !matches!(key.action, KeypadAction::Insert(_)) {
+            continue;
+        }
+        inserted += 1;
+        panel.form.as_mut().unwrap().set_value("expression", "");
+        assert!(
+            keypad_extra_for("calc.scientific", key.label) == index as u64,
+            "indice de {}",
+            key.label
+        );
+        assert!(click_keypad_index(&mut panel, index as u64).is_none());
+        let expected = match key.action {
+            KeypadAction::Insert(text) => text,
+            _ => unreachable!(),
+        };
+        assert_eq!(expression(&panel), Some(expected), "tecla {}", key.label);
+        assert_eq!(panel.form.as_ref().unwrap().focused(), Some("expression"));
+    }
+    assert_eq!(inserted, 32);
+
+    // x^y, pi, e y raiz se insertan con su texto evaluable.
+    for (labels, expected) in [
+        (&["2", "x^y", "3"][..], "2^3"),
+        (&["π"][..], "pi"),
+        (&["e"][..], "e"),
+        (&["√", "1", "6", ")"][..], "sqrt(16)"),
+        (&["ln", "e", ")"][..], "ln(e)"),
+        (&["abs", "−", "5", ")"][..], "abs(−5)"),
+        (&["cbrt", "8", ")"][..], "cbrt(8)"),
+        (&["asin", "1", ")"][..], "asin(1)"),
+    ] {
+        assert!(click_keypad(&mut panel, "calc.scientific", "C").is_none());
+        for label in labels {
+            assert!(click_keypad(&mut panel, "calc.scientific", label).is_none());
+        }
+        assert_eq!(expression(&panel), Some(expected));
+    }
+}
+
+#[test]
+fn teclado_cabe_sin_solapes_en_tamanos_embebidos() {
+    for (width, height) in [
+        (648.0, 342.0),
+        (648.0, 324.0),
+        (628.0, 294.0),
+        (700.0, 360.0),
+        (460.0, 342.0),
+    ] {
+        for tool_id in ["calc.basic", "calc.scientific"] {
+            for theme in [Theme::dark(), Theme::light()] {
+                let mut panel = panel("keypad-layout");
+                assert!(panel.select_tool(tool_id));
+                render_panel(&mut panel, &theme, width, height);
+                let expected = if tool_id == "calc.basic" { 22 } else { 35 };
+                let keypad: Vec<Rect> = panel
+                    .regions
+                    .iter()
+                    .filter(|region| region.id == KEYPAD_ID)
+                    .map(|region| region.rect)
+                    .collect();
+                assert_eq!(keypad.len(), expected, "{tool_id} {width}x{height}");
+
+                let header_bottom = CONTENT_TOP;
+                let footer_y = height - PAD - FOOTER_H;
+                let card_bottom = footer_y - 8.0;
+                let inner_left = PAD + 12.0;
+                let inner_right = width - PAD - 12.0;
+                for rect in &keypad {
+                    assert!(rect.w >= 28.0, "{tool_id} {width}x{height}: {rect:?}");
+                    assert!(rect.h >= 24.0, "{tool_id} {width}x{height}: {rect:?}");
+                    assert!(rect.x >= inner_left - 0.5, "izquierda {rect:?}");
+                    assert!(rect.x + rect.w <= inner_right + 0.5, "derecha {rect:?}");
+                    assert!(rect.y >= header_bottom + 8.0 - 0.5, "cabecera {rect:?}");
+                    assert!(
+                        rect.y + rect.h <= card_bottom + 0.5,
+                        "pie/card {tool_id} {width}x{height}: {rect:?}"
+                    );
+                    assert!(rect.y + rect.h <= footer_y - 8.0 + 0.5);
+                }
+                for (i, first) in keypad.iter().enumerate() {
+                    for second in &keypad[i + 1..] {
+                        assert!(!rects_overlap(*first, *second), "teclas solapadas");
+                    }
+                }
+
+                // El campo de expresion (y el selector de angulo) quedan a la izquierda,
+                // sin solaparse con las teclas.
+                let form = panel.form.as_ref().unwrap();
+                let field_regions: Vec<Rect> = form
+                    .hits()
+                    .regions()
+                    .iter()
+                    .filter(|region| region.id == dux_ui::form::FORM_FIELD)
+                    .map(|region| region.rect)
+                    .collect();
+                assert_eq!(
+                    field_regions.len(),
+                    if tool_id == "calc.basic" { 1 } else { 2 }
+                );
+                for field in &field_regions {
+                    for rect in &keypad {
+                        assert!(!rects_overlap(*field, *rect), "{tool_id} campo/tecla");
+                    }
+                }
+
+                // Los botones del pie siguen fuera del teclado.
+                for id in [CLEAR_ID, EXECUTE_ID] {
+                    let button = region_for(&panel, id).expect("boton del pie");
+                    for rect in &keypad {
+                        assert!(!rects_overlap(button, *rect), "{id} sobre teclado");
+                    }
+                }
+            }
+        }
+    }
+
+    // Areas pequenas no deben provocar panico ni dibujar fuera de la tarjeta.
+    for (width, height) in [(460.0, 260.0), (360.0, 230.0), (300.0, 220.0)] {
+        for tool_id in ["calc.basic", "calc.scientific"] {
+            let mut panel = panel("keypad-tiny");
+            assert!(panel.select_tool(tool_id));
+            render_panel(&mut panel, &Theme::dark(), width, height);
+            let footer_y = height - PAD - FOOTER_H;
+            for region in panel.regions.iter().filter(|region| region.id == KEYPAD_ID) {
+                assert!(
+                    region.rect.y + region.rect.h <= footer_y - 8.0 + 0.5,
+                    "teclado sobre el pie en {tool_id} {width}x{height}: {:?}",
+                    region.rect
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "genera capturas del teclado en capturas-keypad/"]
+fn tools_keypad_demo_capturas() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capturas-keypad");
+    fs::create_dir_all(&dir).expect("crear carpeta de capturas");
+
+    let save = |name: &str, theme: &Theme, tool_id: &str, expr: &str, width: u32, height: u32| {
+        let mut panel = panel("captura-keypad");
+        assert!(panel.select_tool(tool_id));
+        if !expr.is_empty() {
+            let form = panel.form.as_mut().expect("formulario");
+            form.set_value("expression", expr);
+            form.focus_field("expression");
+        }
+        let target = BitmapTarget::new(width, height).expect("bitmap");
+        let dwrite = dwrite_factory().expect("dwrite");
+        target
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, 1.0, |painter| {
+                    painter.rounded_rect(
+                        Rect::new(0.0, 0.0, width as f32, height as f32),
+                        0.0,
+                        theme.window,
+                    )?;
+                    painter.rounded_rect(
+                        Rect::new(0.0, 0.0, width as f32, height as f32),
+                        22.0,
+                        theme.surface_top,
+                    )?;
+                    panel.draw_embedded(painter, theme, (width as f32, height as f32))
+                })
+            })
+            .expect("pintar panel");
+        target.save_png(&dir.join(name)).expect("guardar captura");
+    };
+
+    for (suffix, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        save(
+            &format!("calc-basic-{suffix}.png"),
+            &theme,
+            "calc.basic",
+            "",
+            648,
+            342,
+        );
+        save(
+            &format!("calc-scientific-{suffix}.png"),
+            &theme,
+            "calc.scientific",
+            "",
+            648,
+            342,
+        );
+    }
+    save(
+        "calc-basic-ejemplo-oscuro.png",
+        &Theme::dark(),
+        "calc.basic",
+        "2+3×4",
+        648,
+        342,
+    );
+    save(
+        "calc-scientific-ejemplo-oscuro.png",
+        &Theme::dark(),
+        "calc.scientific",
+        "sin(30)+sqrt(16)",
+        648,
+        342,
+    );
+    for (width, height) in [(628, 294), (700, 360)] {
+        save(
+            &format!("calc-basic-{width}x{height}.png"),
+            &Theme::dark(),
+            "calc.basic",
+            "12×8",
+            width,
+            height,
+        );
+        save(
+            &format!("calc-scientific-{width}x{height}.png"),
+            &Theme::dark(),
+            "calc.scientific",
+            "2^3+pi",
+            width,
+            height,
         );
     }
 }

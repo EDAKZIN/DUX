@@ -706,6 +706,50 @@ fn resumen_de_rutas_separa_nombre_carpeta_y_cuenta() {
 }
 
 #[test]
+fn focus_field_e_insert_text_respetan_cursor_seleccion_y_tipo() {
+    let desc = sample();
+    let mut form = FormState::new(&desc);
+    form.layout_hits(&desc, AREA);
+    assert!(!form.focus_field("inexistente"));
+
+    // insert_text enfoca el campo, inserta al final si estaba vacío y conserva el foco.
+    assert!(form.insert_text("nombre", "hola"));
+    assert_eq!(form.focused(), Some("nombre"));
+    assert_eq!(form.value("nombre"), Some("hola"));
+    assert!(!form.focus_field("nombre"), "ya tenía el foco");
+    assert!(form.focus_field("notas"));
+    assert_eq!(form.focused(), Some("notas"));
+
+    // Respeta el caret: Inicio lleva el cursor al principio y la inserción va delante.
+    assert!(form.insert_text("nombre", "!"));
+    assert_eq!(form.focused(), Some("nombre"));
+    assert_eq!(form.value("nombre"), Some("hola!"));
+    assert!(form.key(VK_HOME, false, false));
+    assert!(form.insert_text("nombre", ">"));
+    assert_eq!(form.value("nombre"), Some(">hola!"));
+
+    // Sustituye la selección y se deshace como un solo paso.
+    assert!(form.key(0x41, true, false));
+    assert!(form.insert_text("nombre", "adiós"));
+    assert_eq!(form.value("nombre"), Some("adiós"));
+    assert!(form.key(0x5A, true, false));
+    assert_eq!(form.value("nombre"), Some(">hola!"));
+
+    // Multilínea: inserta en el cursor; los campos que no son de texto no se tocan.
+    assert!(form.insert_text("notas", "a"));
+    assert_eq!(form.value("notas"), Some("a"));
+    assert!(form.insert_text("notas", "\nb"));
+    assert_eq!(form.value("notas"), Some("a\nb"));
+    assert!(!form.insert_text("activo", "true"));
+    assert_eq!(form.focused(), Some("notas"));
+    assert!(!form.insert_text("modo", "a"));
+    assert_eq!(form.focused(), Some("notas"));
+    assert!(!form.insert_text("desconocido", "x"));
+    assert!(!form.insert_text("nombre", ""));
+    assert_eq!(form.value("nombre"), Some(">hola!"));
+}
+
+#[test]
 fn geometria_de_botones_de_ruta_y_pegar() {
     let control = Rect::new(10.0, 20.0, 400.0, 38.0);
     let pick = path_pick_rect(control).unwrap();

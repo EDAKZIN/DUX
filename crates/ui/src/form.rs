@@ -300,6 +300,39 @@ impl FormState {
         input
     }
 
+    /// Enfoca el campo `key` si existe (y cierra el desplegable abierto). Devuelve si el
+    /// foco cambió.
+    pub fn focus_field(&mut self, key: &str) -> bool {
+        let Some(index) = self.fields.iter().position(|field| field.key == key) else {
+            return false;
+        };
+        self.move_focus(Some(index))
+    }
+
+    /// Enfoca el campo de texto `key` e inserta `text` en la posición del cursor
+    /// (sustituyendo la selección si la hay) como un solo paso de deshacer. Devuelve si
+    /// el texto cambió; los campos que no son de texto no se tocan ni reciben foco.
+    pub fn insert_text(&mut self, key: &str, text: &str) -> bool {
+        let Some(index) = self.fields.iter().position(|field| field.key == key) else {
+            return false;
+        };
+        if !matches!(
+            self.fields.get(index).map(|field| &field.control),
+            Some(Control::Text(_) | Control::Area(_))
+        ) {
+            return false;
+        }
+        self.move_focus(Some(index));
+        let Some(state) = self.fields.get_mut(index) else {
+            return false;
+        };
+        match &mut state.control {
+            Control::Text(field) => field.edit.insert_str(text),
+            Control::Area(area) => area.edit.insert_str(text),
+            _ => false,
+        }
+    }
+
     /// Clave del campo enfocado.
     pub fn focused(&self) -> Option<&'static str> {
         self.focus
