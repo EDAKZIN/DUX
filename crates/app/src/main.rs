@@ -2471,10 +2471,12 @@ impl App {
         let theme = self.theme;
         // El historial del servicio se refresca en cada repintado de Ajustes.
         let app_totals = self.screentime.app_totals();
+        let app_icons = self.screentime.app_icons();
         let Some(win) = self.settings.as_mut() else {
             return Ok(());
         };
         win.view.set_app_totals(app_totals);
+        win.view.set_app_icons(app_icons);
         win.panel
             .sync_size()
             .map_err(|e| format!("tamaño de ajustes: {e}"))?;
