@@ -1,21 +1,25 @@
 //! Panel de Descargas: análisis de URL, selector de formatos, cola activa e historial.
 //!
-//! El panel nunca bloquea el hilo de interfaz: al pulsar "Analizar" guarda la URL pendiente y la
-//! aplicación debe leerla con [`DownloadsPanel::pending_probe`], ejecutar
-//! `Engine::probe_cancellable` en un hilo de trabajo y devolver el resultado con
-//! [`DownloadsPanel::set_probe_result`]. Para toda URL entregada por `pending_probe` la aplicación
-//! debe llamar antes o después a `set_probe_result` (aunque descarte el trabajo), porque el panel
-//! no inicia otro análisis hasta recibir ese resultado.
+//! El panel nunca bloquea el hilo de interfaz: al analizar una URL (Enter, clic en "Analizar"
+//! o al pegar un enlace válido) guarda la URL pendiente y la aplicación debe leerla con
+//! [`DownloadsPanel::pending_probe`], ejecutar `Engine::probe_cancellable` en un hilo de trabajo
+//! y devolver el resultado con [`DownloadsPanel::set_probe_result`]. Para toda URL entregada por
+//! `pending_probe` la aplicación debe llamar antes o después a `set_probe_result` (aunque descarte
+//! el trabajo), porque el panel no inicia otro análisis hasta recibir ese resultado.
+//!
+//! El hover de botones y filas se actualiza con [`DownloadsPanel::mouse_move`]; si la aplicación
+//! no lo reenvía, el panel sigue siendo plenamente funcional (solo se pierde el resaltado).
 
+use std::path::Path;
 use std::sync::mpsc::Receiver;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dux_contracts::download::DownloadFormat;
+use dux_contracts::download::{DownloadFormat, DownloadKind};
 use dux_core::format::{human_bytes, human_speed};
 use dux_ui::input::{Key, TextField};
 use dux_ui::painter::{Align, Painter, Rect, Region, TextStyle};
 use dux_ui::widgets;
-use dux_ui::{Result, Theme};
+use dux_ui::{Result, Rgba, Theme};
 
 use crate::Engine;
 use crate::model::{DownloadEntry, DownloadEvent, DownloadId, DownloadState};
@@ -27,6 +31,8 @@ pub const ANALYZE: &str = "downloads.analyze";
 pub const FORMAT: &str = "downloads.format";
 pub const DOWNLOAD: &str = "downloads.download";
 pub const CLEAR_HISTORY: &str = "downloads.clear_history";
+/// Reintenta el análisis de la URL actual tras un error.
+pub const RETRY_PROBE: &str = "downloads.retry_probe";
 /// Fila de una descarga; `extra = id.0`.
 pub const ROW: &str = "downloads.row";
 pub const PAUSE: &str = "downloads.pause";
@@ -35,31 +41,50 @@ pub const CANCEL: &str = "downloads.cancel";
 pub const RETRY: &str = "downloads.retry";
 pub const REMOVE: &str = "downloads.remove";
 pub const OPEN: &str = "downloads.open";
+/// Abre la carpeta que contiene el archivo completado.
+pub const REVEAL: &str = "downloads.reveal";
 
 /// Acciones que el panel delega en la aplicación.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PanelAction {
     Copy(String),
-    /// Abrir la ruta del archivo completado (`file_path`) en el explorador.
+    /// Abrir una ruta: el archivo completado (`Open`) o su carpeta (`Reveal`).
     Open(String),
 }
 
-const URL_Y: f32 = 84.0;
-const URL_H: f32 = 36.0;
-const MSG_Y: f32 = 124.0;
-const MSG_H: f32 = 20.0;
-const CONTENT_Y: f32 = 150.0;
-const FORMAT_HEADER_H: f32 = 36.0;
-const FORMAT_ROW_H: f32 = 30.0;
-const FORMAT_MAX_ROWS: usize = 4;
-const ROW_H: f32 = 86.0;
-const DIVIDER_H: f32 = 16.0;
+// Glifos de Segoe Fluent Icons / MDL2.
+const GLYPH_DOWNLOAD: &str = "\u{E896}";
+const GLYPH_VIDEO: &str = "\u{E714}";
+const GLYPH_AUDIO: &str = "\u{E8D6}";
+const GLYPH_IMAGES: &str = "\u{E8B9}";
+const GLYPH_FILE: &str = "\u{E7C3}";
+const GLYPH_PLAYLIST: &str = "\u{E8FD}";
+const GLYPH_FOLDER: &str = "\u{E8B7}";
+const GLYPH_TRASH: &str = "\u{E74D}";
+const GLYPH_ERROR: &str = "\u{E783}";
 
-// Modo embebido dentro de la isla: sin cabecera, margen lateral 14 y filas más bajas.
-const EMBED_PAD: f32 = 14.0;
-const EMBED_TOP: f32 = 6.0;
-const EMBED_BOTTOM: f32 = 6.0;
+// Medidas del modo embebido (área de 628x304 DIP dentro de la isla de 660x378).
+const EMBED_PAD: f32 = 6.0;
 const EMBED_URL_H: f32 = 34.0;
+const EMBED_STATUS_H: f32 = 16.0;
+const EMBED_ROW_H: f32 = 56.0;
+const EMBED_GROUP_H: f32 = 20.0;
+const EMBED_CARD_HEADER: f32 = 30.0;
+const EMBED_CHIP_H: f32 = 24.0;
+const EMBED_FORMAT_HEADER: f32 = 26.0;
+// Medidas del modo ventana (760x480 DIP).
+const WIN_HEADER_BOTTOM: f32 = 72.0;
+const WIN_URL_H: f32 = 38.0;
+const WIN_STATUS_H: f32 = 18.0;
+const WIN_ROW_H: f32 = 66.0;
+const WIN_GROUP_H: f32 = 24.0;
+const WIN_CARD_HEADER: f32 = 38.0;
+const WIN_CHIP_H: f32 = 28.0;
+const WIN_FORMAT_HEADER: f32 = 32.0;
+
+const SECTION_GAP: f32 = 8.0;
+const CHIP_GAP: f32 = 5.0;
+const CORNER: f32 = 14.0;
 
 /// Regiones de la última vista dibujada; la última registrada tiene prioridad.
 #[derive(Default)]
@@ -125,6 +150,19 @@ fn ellipsize(painter: &Painter<'_>, text: &str, size: f32, weight: u16, max_w: f
     out
 }
 
+fn blend_over(base: Rgba, top: Rgba) -> Rgba {
+    let a = u32::from(top.3);
+    let inv = 255 - a;
+    let channel =
+        |b: u8, t: u8| -> u8 { ((u32::from(t) * a + u32::from(b) * inv) / 255).min(255) as u8 };
+    Rgba(
+        channel(base.0, top.0),
+        channel(base.1, top.1),
+        channel(base.2, top.2),
+        255,
+    )
+}
+
 fn draw_header(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -133,19 +171,19 @@ fn draw_header(
     subtitle: &str,
     width: f32,
 ) -> Result<()> {
-    let icon_box = Rect::new(24.0, 18.0, 38.0, 38.0);
+    let icon_box = Rect::new(24.0, 16.0, 38.0, 38.0);
     painter.rounded_rect(icon_box, 11.0, theme.accent_soft)?;
     painter.icon(glyph, icon_box, 19.0, theme.accent, Align::Center)?;
     let text_w = (width - 74.0 - 24.0).max(0.0);
     painter.text(
         title,
-        Rect::new(74.0, 15.0, text_w, 34.0),
-        TextStyle::new(26.0, 700, theme.text, Align::Left),
+        Rect::new(74.0, 14.0, text_w, 30.0),
+        TextStyle::new(23.0, 700, theme.text, Align::Left),
     )?;
     painter.text(
         subtitle,
-        Rect::new(74.0, 48.0, text_w, 18.0),
-        TextStyle::new(12.5, 400, theme.muted, Align::Left),
+        Rect::new(74.0, 44.0, text_w, 18.0),
+        TextStyle::new(12.0, 400, theme.muted, Align::Left),
     )?;
     Ok(())
 }
@@ -195,6 +233,17 @@ fn engine_has_active(engine: &Engine) -> bool {
         .any(|entry| matches!(entry.state, DownloadState::Queued | DownloadState::Running))
 }
 
+/// Texto de un enlace http(s) completo y sin espacios (para el análisis automático al pegar).
+fn is_http_url_text(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.contains(char::is_whitespace) {
+        return false;
+    }
+    url::Url::parse(text).is_ok_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+    })
+}
+
 /// Etiqueta traducida del estado de una descarga (`downloads.state.*`).
 pub fn state_label(state: DownloadState) -> String {
     let key = format!("downloads.state.{}", state.as_str());
@@ -209,6 +258,202 @@ pub fn state_label(state: DownloadState) -> String {
     tr(&key, fallback)
 }
 
+/// Nombre legible del tipo de contenido descargado.
+pub fn kind_label(kind: DownloadKind) -> String {
+    match kind {
+        DownloadKind::Video => tr("downloads.kind.video", "Vídeo"),
+        DownloadKind::Audio => tr("downloads.kind.audio", "Audio"),
+        DownloadKind::Images => tr("downloads.kind.images", "Imágenes"),
+        DownloadKind::File => tr("downloads.kind.file", "Archivo"),
+        DownloadKind::Playlist => tr("downloads.kind.playlist", "Lista"),
+    }
+}
+
+fn kind_glyph(kind: DownloadKind) -> &'static str {
+    match kind {
+        DownloadKind::Video => GLYPH_VIDEO,
+        DownloadKind::Audio => GLYPH_AUDIO,
+        DownloadKind::Images => GLYPH_IMAGES,
+        DownloadKind::File => GLYPH_FILE,
+        DownloadKind::Playlist => GLYPH_PLAYLIST,
+    }
+}
+
+fn is_numeric_id(text: &str) -> bool {
+    let text = text.trim();
+    text.len() >= 4 && text.chars().all(|ch| ch.is_ascii_digit())
+}
+
+/// Dominio legible de una URL (sin `www.`).
+fn host_label(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?.trim_start_matches("www.");
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+fn url_last_segment(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    parsed
+        .path_segments()
+        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
+        .map(str::to_string)
+}
+
+/// Título propio de la entrada si aporta algo legible (no un id numérico ni el dominio).
+fn informative_title(entry: &DownloadEntry) -> Option<String> {
+    let title = entry.title.trim();
+    if title.is_empty()
+        || is_numeric_id(title)
+        || title.starts_with("http://")
+        || title.starts_with("https://")
+    {
+        return None;
+    }
+    if host_label(&entry.url).is_some_and(|host| {
+        host.eq_ignore_ascii_case(title)
+            || title
+                .strip_prefix("www.")
+                .is_some_and(|stripped| stripped.eq_ignore_ascii_case(&host))
+    }) {
+        return None;
+    }
+    if url_last_segment(&entry.url).is_some_and(|segment| segment.eq_ignore_ascii_case(title))
+        && matches!(
+            title.to_ascii_lowercase().as_str(),
+            "watch" | "video" | "videos" | "reel" | "reels" | "shorts" | "p" | "status"
+        )
+    {
+        return None;
+    }
+    Some(title.to_string())
+}
+
+/// Título visible de una descarga: nombre del archivo si terminó, título real si existe o
+/// una descripción legible del tipo y el dominio (nunca un id numérico como nombre).
+pub fn entry_title(entry: &DownloadEntry) -> String {
+    if entry.state == DownloadState::Completed
+        && let Some(path) = &entry.file_path
+        && let Some(stem) = path.file_stem()
+    {
+        let stem = stem.to_string_lossy();
+        let stem = stem.trim();
+        if !stem.is_empty() {
+            return stem.to_string();
+        }
+    }
+    if let Some(title) = informative_title(entry) {
+        return title;
+    }
+    let kind = kind_label(entry.kind);
+    match host_label(&entry.url) {
+        Some(host) => format!("{kind} · {host}"),
+        None => kind,
+    }
+}
+
+/// Texto secundario con el origen cuando no hay título real: URL sin esquema ni `www.`.
+pub fn entry_source(entry: &DownloadEntry) -> Option<String> {
+    if informative_title(entry).is_some() {
+        return None;
+    }
+    if entry.state == DownloadState::Completed
+        && entry
+            .file_path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .is_some()
+    {
+        return None;
+    }
+    let url = entry.url.trim();
+    let without_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let without_www = without_scheme
+        .strip_prefix("www.")
+        .unwrap_or(without_scheme);
+    let trimmed = without_www.trim_end_matches('/');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Resumen humano de un error técnico de descarga (el detalle queda en el log).
+pub fn human_error(error: Option<&str>) -> String {
+    let raw = error.unwrap_or("").trim();
+    let lower = raw.to_lowercase();
+    if raw.is_empty() {
+        return tr(
+            "downloads.error.generic",
+            "No se pudo completar la descarga",
+        );
+    }
+    if lower.contains("no se encontró el archivo") || lower.contains("no se encontro el archivo") {
+        tr("downloads.error.not_saved", "No se pudo guardar el archivo")
+    } else if lower.contains("sin red")
+        || lower.contains("conexión")
+        || lower.contains("conexion")
+        || lower.contains("connection")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("dns")
+    {
+        tr(
+            "downloads.error.network",
+            "Sin conexión. Comprueba tu red e inténtalo de nuevo",
+        )
+    } else if lower.contains("404")
+        || lower.contains("not found")
+        || lower.contains("no disponible")
+        || lower.contains("unavailable")
+    {
+        tr(
+            "downloads.error.unavailable",
+            "El archivo ya no está disponible",
+        )
+    } else if lower.contains("403") || lower.contains("forbidden") || lower.contains("acceso") {
+        tr(
+            "downloads.error.forbidden",
+            "No se puede acceder a este archivo",
+        )
+    } else if lower.contains("espacio") || lower.contains("disk") {
+        tr(
+            "downloads.error.no_space",
+            "No hay espacio suficiente en el disco",
+        )
+    } else if lower.contains("cancelad") {
+        tr("downloads.state.cancelled", "Cancelada")
+    } else {
+        tr(
+            "downloads.error.generic",
+            "No se pudo completar la descarga",
+        )
+    }
+}
+
+fn human_probe_error(message: &str) -> String {
+    let lower = message.to_lowercase();
+    let trimmed = message.trim();
+    if lower.contains("solo se admiten urls") {
+        tr(
+            "downloads.error.invalid_url",
+            "Escribe un enlace válido que empiece por http:// o https://",
+        )
+    } else if trimmed.is_empty()
+        || lower.contains("yt-dlp")
+        || lower.contains("gallery-dl")
+        || lower.contains("sidecar")
+        || lower.contains("json")
+        || lower.contains("formatos")
+    {
+        tr(
+            "downloads.error.probe_generic",
+            "No se pudo analizar el enlace. Comprueba que sea correcto",
+        )
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Acción disponible en la fila de una descarga.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowAction {
@@ -218,6 +463,7 @@ pub enum RowAction {
     Retry,
     Remove,
     Open,
+    Reveal,
 }
 
 impl RowAction {
@@ -230,6 +476,7 @@ impl RowAction {
             RowAction::Retry => RETRY,
             RowAction::Remove => REMOVE,
             RowAction::Open => OPEN,
+            RowAction::Reveal => REVEAL,
         }
     }
 
@@ -241,7 +488,8 @@ impl RowAction {
             RowAction::Cancel => tr("downloads.action.cancel", "Cancelar"),
             RowAction::Retry => tr("downloads.action.retry", "Reintentar"),
             RowAction::Remove => tr("downloads.action.remove", "Eliminar"),
-            RowAction::Open => tr("downloads.action.open", "Abrir carpeta"),
+            RowAction::Open => tr("downloads.action.open_file", "Abrir"),
+            RowAction::Reveal => tr("downloads.action.reveal", "Mostrar en carpeta"),
         }
     }
 
@@ -269,6 +517,7 @@ pub fn actions_for(entry: &DownloadEntry) -> Vec<RowAction> {
             let mut actions = Vec::new();
             if entry.file_path.is_some() {
                 actions.push(RowAction::Open);
+                actions.push(RowAction::Reveal);
             }
             actions.push(RowAction::Remove);
             actions
@@ -302,49 +551,43 @@ pub fn format_meta(format: &DownloadFormat) -> String {
     parts.join(" · ")
 }
 
-/// Línea informativa de una entrada: formato, bytes/porcentaje/velocidad, nombre del archivo o error.
+fn percent_text(fraction: Option<f32>) -> Option<String> {
+    let fraction = fraction?;
+    fraction
+        .is_finite()
+        .then(|| format!("{:.0} %", fraction.clamp(0.0, 1.0) * 100.0))
+}
+
+fn bytes_text(entry: &DownloadEntry) -> Option<String> {
+    if entry.total_bytes.is_some_and(|total| total > 0) {
+        let total = entry.total_bytes.unwrap_or(0);
+        Some(format!(
+            "{} de {}",
+            human_bytes(entry.downloaded_bytes),
+            human_bytes(total)
+        ))
+    } else if entry.downloaded_bytes > 0 {
+        Some(human_bytes(entry.downloaded_bytes))
+    } else {
+        None
+    }
+}
+
+/// Línea informativa de una entrada sin el estado: progreso, tamaño, velocidad o error humano.
 pub fn entry_meta(entry: &DownloadEntry) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if !entry.format_label.trim().is_empty() {
-        parts.push(entry.format_label.trim().to_string());
-    }
-    let bytes_part = || -> Option<String> {
-        if entry.state == DownloadState::Completed
-            && let Some(path) = &entry.file_path
-            && let Some(name) = path.file_name()
-        {
-            let name = name.to_string_lossy();
-            if !name.is_empty() {
-                return Some(name.into_owned());
-            }
-        }
-        if entry.downloaded_bytes > 0 || entry.total_bytes.is_some() {
-            Some(match entry.total_bytes {
-                Some(total) if total > 0 => format!(
-                    "{} / {}",
-                    human_bytes(entry.downloaded_bytes),
-                    human_bytes(total)
-                ),
-                _ => human_bytes(entry.downloaded_bytes),
-            })
-        } else {
-            None
-        }
-    };
-    let percent_part = || -> Option<String> {
-        let fraction = entry.fraction?;
-        fraction
-            .is_finite()
-            .then(|| format!("{:.0} %", fraction.clamp(0.0, 1.0) * 100.0))
-    };
     match entry.state {
-        DownloadState::Queued => {}
-        DownloadState::Running => {
-            if let Some(bytes) = bytes_part() {
-                parts.push(bytes);
+        DownloadState::Queued => {
+            if !entry.format_label.trim().is_empty() {
+                parts.push(entry.format_label.trim().to_string());
             }
-            if let Some(percent) = percent_part() {
+        }
+        DownloadState::Running => {
+            if let Some(percent) = percent_text(entry.fraction) {
                 parts.push(percent);
+            }
+            if let Some(bytes) = bytes_text(entry) {
+                parts.push(bytes);
             }
             if let Some(speed) = entry.speed_bps
                 && speed.is_finite()
@@ -354,176 +597,482 @@ pub fn entry_meta(entry: &DownloadEntry) -> String {
             }
         }
         DownloadState::Paused => {
-            if let Some(bytes) = bytes_part() {
-                parts.push(bytes);
-            }
-            if let Some(percent) = percent_part() {
+            if let Some(percent) = percent_text(entry.fraction) {
                 parts.push(percent);
+            }
+            if let Some(bytes) = bytes_text(entry) {
+                parts.push(bytes);
             }
         }
         DownloadState::Completed => {
-            if let Some(bytes) = bytes_part() {
-                parts.push(bytes);
+            if !entry.format_label.trim().is_empty() {
+                parts.push(entry.format_label.trim().to_string());
+            }
+            let size = entry
+                .file_path
+                .as_ref()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .map(|meta| meta.len())
+                .filter(|len| *len > 0)
+                .or(entry.total_bytes)
+                .unwrap_or(entry.downloaded_bytes);
+            if size > 0 {
+                parts.push(human_bytes(size));
             }
         }
-        DownloadState::Failed => {
-            let error = entry
-                .error
-                .as_deref()
-                .map(str::trim)
-                .filter(|error| !error.is_empty());
-            match error {
-                Some(error) => parts.push(error.to_string()),
-                None => parts.push(state_label(DownloadState::Failed)),
-            }
-        }
+        DownloadState::Failed => parts.push(human_error(entry.error.as_deref())),
         DownloadState::Cancelled => {
-            if let Some(bytes) = bytes_part() {
+            if let Some(bytes) = bytes_text(entry) {
                 parts.push(bytes);
-            } else {
-                parts.push(state_label(DownloadState::Cancelled));
             }
         }
     }
-    if parts.is_empty() {
-        state_label(entry.state)
-    } else {
-        parts.join(" · ")
+    parts.join(" · ")
+}
+
+fn state_color(theme: &Theme, state: DownloadState) -> Rgba {
+    match state {
+        DownloadState::Running => theme.load,
+        DownloadState::Paused => theme.warning(),
+        DownloadState::Completed => theme.success(),
+        DownloadState::Failed => theme.danger,
+        DownloadState::Queued | DownloadState::Cancelled => theme.muted,
     }
 }
 
+/// Botón fantasma de texto: sin fondo salvo al pasar el cursor.
+#[allow(clippy::too_many_arguments)]
+fn ghost_text_button(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    label: &str,
+    size: f32,
+    color: Rgba,
+    hovered: bool,
+    embedded: bool,
+    destructive: bool,
+) -> Result<()> {
+    if hovered {
+        let fill = if embedded {
+            theme.glass_hover
+        } else {
+            theme.track
+        };
+        painter.rounded_rect(rect, rect.h / 2.0, fill)?;
+    }
+    let text_color = if destructive {
+        theme.danger
+    } else if hovered {
+        theme.text
+    } else {
+        color
+    };
+    let fitted = ellipsize(painter, label, size, 600, (rect.w - 10.0).max(0.0));
+    painter.text(
+        &fitted,
+        rect,
+        TextStyle::new(size, 600, text_color, Align::Center),
+    )
+}
+
+struct ChipLayout {
+    rects: Vec<Rect>,
+    rows: usize,
+    height: f32,
+}
+
+fn layout_format_chips(
+    painter: &Painter<'_>,
+    formats: &[DownloadFormat],
+    max_w: f32,
+    chip_h: f32,
+    gap: f32,
+    label_size: f32,
+    meta_size: f32,
+) -> ChipLayout {
+    let mut rects = Vec::with_capacity(formats.len());
+    let mut x = 0.0_f32;
+    let mut y = 0.0_f32;
+    let mut rows = 0usize;
+    for format in formats {
+        let label = format_label(format);
+        let meta = format_meta(format);
+        let mut width = 20.0 + painter.measure_text(&label, label_size, 600);
+        if !meta.is_empty() {
+            width += 6.0 + painter.measure_text(&meta, meta_size, 500);
+        }
+        let width = width.min(max_w).max(1.0);
+        if x > 0.0 && x + width > max_w + 0.01 {
+            x = 0.0;
+            y += chip_h + gap;
+        }
+        if rects
+            .last()
+            .is_none_or(|last: &Rect| (last.y - y).abs() > 0.01)
+        {
+            rows += 1;
+        }
+        rects.push(Rect::new(x, y, width, chip_h));
+        x += width + gap;
+    }
+    let height = if rows == 0 {
+        0.0
+    } else {
+        rows as f32 * chip_h + (rows - 1) as f32 * gap
+    };
+    ChipLayout {
+        rects,
+        rows,
+        height,
+    }
+}
+
+/// Dibuja el chip de un formato y devuelve si se pintó completo (para registrar la región).
+#[allow(clippy::too_many_arguments)]
+fn draw_format_chip(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    format: &DownloadFormat,
+    selected: bool,
+    hovered: bool,
+    embedded: bool,
+    label_size: f32,
+    meta_size: f32,
+) -> Result<()> {
+    let radius = rect.h / 2.0;
+    let (fill, stroke) = if selected {
+        (theme.accent, theme.accent)
+    } else {
+        let base = if embedded {
+            theme.glass_strong
+        } else {
+            theme.track
+        };
+        let fill = if hovered {
+            if embedded {
+                theme.glass_hover
+            } else {
+                blend_over(theme.track, Rgba(255, 255, 255, 28))
+            }
+        } else {
+            base
+        };
+        (fill, theme.border)
+    };
+    painter.rounded_rect(rect, radius, fill)?;
+    if !selected {
+        painter.round_rect_stroke(rect, radius, 1.0, stroke)?;
+    }
+    let (label_color, meta_color) = if selected {
+        (theme.on_accent, theme.on_accent.with_alpha(190))
+    } else {
+        (theme.text, theme.muted)
+    };
+    let inner = Rect::new(rect.x + 10.0, rect.y, (rect.w - 20.0).max(0.0), rect.h);
+    if inner.w <= 0.0 {
+        return Ok(());
+    }
+    painter.push_clip(inner);
+    let label = format_label(format);
+    let label_w = painter.measure_text(&label, label_size, 600);
+    painter.text(
+        &label,
+        Rect::new(inner.x, inner.y, label_w.max(1.0) + 2.0, inner.h),
+        TextStyle::new(label_size, 600, label_color, Align::Left),
+    )?;
+    let meta = format_meta(format);
+    if !meta.is_empty() {
+        painter.text(
+            &meta,
+            Rect::new(inner.x + label_w + 6.0, inner.y, inner.w, inner.h),
+            TextStyle::new(meta_size, 500, meta_color, Align::Left),
+        )?;
+    }
+    painter.pop_clip();
+    Ok(())
+}
+
+struct ActionButton {
+    action: RowAction,
+    rect: Rect,
+    icon: bool,
+}
+
+/// Dibuja una fila de descarga: icono por tipo, título legible, estado con color, progreso
+/// y acciones contextuales (fantasma salvo "Abrir" de la última completada).
+#[allow(clippy::too_many_arguments)]
 fn draw_entry(
     painter: &mut Painter<'_>,
     theme: &Theme,
     hits: &mut Hits,
     rect: Rect,
     entry: &DownloadEntry,
-    compact: bool,
+    embedded: bool,
+    latest_completed: Option<u64>,
+    hover: Option<Region>,
+    row_hovered: bool,
+    viewport: Rect,
 ) -> Result<()> {
-    let pad = if compact { 12.0 } else { 14.0 };
     let id = entry.id.0;
-
-    // Título y chip de estado.
-    let chip_text = state_label(entry.state);
-    let chip_size = if compact { 10.0 } else { 11.0 };
-    let chip_h = if compact { 18.0 } else { 20.0 };
-    let chip_w = (painter.measure_text(&chip_text, chip_size, 600)
-        + if compact { 14.0 } else { 18.0 })
-    .max(if compact { 48.0 } else { 54.0 });
-    let chip_rect = Rect::new(
-        rect.x + rect.w - pad - chip_w,
-        rect.y + if compact { 7.0 } else { 11.0 },
-        chip_w,
-        chip_h,
-    );
-    let title_w = (rect.w - pad * 2.0 - chip_w - 10.0).max(20.0);
-    let title = if entry.title.trim().is_empty() {
-        tr("downloads.untitled", "Descarga")
-    } else {
-        entry.title.clone()
-    };
-    let title_size = if compact { 13.0 } else { 13.5 };
-    let title = ellipsize(painter, &title, title_size, 600, title_w);
-    let title_rect = if compact {
-        Rect::new(rect.x + pad, rect.y + 3.0, title_w, 24.0)
-    } else {
-        Rect::new(rect.x + pad, rect.y + 7.0, title_w, 28.0)
-    };
-    painter.text(
-        &title,
-        title_rect,
-        TextStyle::new(title_size, 600, theme.text, Align::Left),
-    )?;
-    let (chip_fill, chip_color) = match entry.state {
-        DownloadState::Running | DownloadState::Completed => (theme.accent_soft, theme.accent),
-        DownloadState::Failed => (theme.danger.with_alpha(32), theme.danger),
-        _ => (theme.track, theme.muted),
-    };
-    painter.rounded_rect(chip_rect, chip_h / 2.0, chip_fill)?;
-    painter.text(
-        &chip_text,
-        chip_rect,
-        TextStyle::new(chip_size, 600, chip_color, Align::Center),
-    )?;
-
-    // Barra de progreso: fracción si se conoce, animada mientras descarga sin fracción.
-    let bar_h = if compact { 5.0 } else { 6.0 };
-    let bar = Rect::new(
-        rect.x + pad,
-        rect.y + if compact { 29.0 } else { 38.0 },
-        (rect.w - pad * 2.0).max(0.0),
-        bar_h,
-    );
-    let phase = (now_ms() % 1600) as f32 / 1600.0;
-    match entry.state {
-        DownloadState::Running => widgets::progress(painter, theme, bar, entry.fraction, phase)?,
-        DownloadState::Paused => widgets::progress(
-            painter,
-            theme,
-            bar,
-            Some(entry.fraction.unwrap_or(0.0)),
-            0.0,
-        )?,
-        DownloadState::Completed => widgets::progress(painter, theme, bar, Some(1.0), 0.0)?,
-        _ => painter.rounded_rect(bar, bar_h / 2.0, theme.track)?,
+    if row_hovered {
+        let fill = if embedded {
+            theme.glass_hover.with_alpha(30)
+        } else {
+            theme.track
+        };
+        painter.rounded_rect(
+            Rect::new(
+                rect.x + 2.0,
+                rect.y + 1.0,
+                (rect.w - 4.0).max(0.0),
+                (rect.h - 2.0).max(0.0),
+            ),
+            10.0,
+            fill,
+        )?;
     }
-
-    // Fila inferior: texto informativo a la izquierda y botones a la derecha.
+    let pad_l = if embedded { 10.0 } else { 12.0 };
+    let badge = if embedded { 30.0 } else { 34.0 };
+    let gap = if embedded { 10.0 } else { 12.0 };
+    let text_x = rect.x + pad_l + badge + gap;
+    let action_h = if embedded { 24.0 } else { 28.0 };
+    let action_size = if embedded { 11.0 } else { 12.0 };
+    let action_gap = if embedded { 4.0 } else { 6.0 };
     let actions = actions_for(entry);
-    let action_y = rect.y + if compact { 37.0 } else { 52.0 };
-    let action_h = if compact { 22.0 } else { 26.0 };
-    let action_size = if compact { 10.5 } else { 11.5 };
-    let action_gap = if compact { 6.0 } else { 8.0 };
-    let mut buttons: Vec<(RowAction, Rect)> = Vec::new();
-    let mut x = rect.x + rect.w - pad;
+
+    // Acciones alineadas a la derecha; se calculan antes para reservar el ancho del texto.
+    let mut buttons: Vec<ActionButton> = Vec::new();
+    let mut cursor_x = rect.x + rect.w - pad_l;
     for action in actions.iter().rev() {
-        let label = action.label();
-        let width = (painter.measure_text(&label, action_size, 600)
-            + if compact { 18.0 } else { 24.0 })
-        .max(if compact { 54.0 } else { 62.0 });
-        let button = Rect::new(x - width, action_y, width, action_h);
-        x -= width + action_gap;
-        buttons.push((*action, button));
+        let icon = *action == RowAction::Reveal
+            || (*action == RowAction::Remove && entry.state == DownloadState::Completed);
+        let width = if icon {
+            action_h
+        } else {
+            let label = action.label();
+            (painter.measure_text(&label, action_size, 600) + if embedded { 18.0 } else { 22.0 })
+                .max(44.0)
+        };
+        let button = Rect::new(
+            cursor_x - width,
+            rect.y + (rect.h - action_h) / 2.0,
+            width,
+            action_h,
+        );
+        cursor_x -= width + action_gap;
+        buttons.push(ActionButton {
+            action: *action,
+            rect: button,
+            icon,
+        });
     }
     buttons.reverse();
-    let buttons_left = buttons
+    let actions_left = buttons
         .first()
-        .map_or(rect.x + rect.w - pad, |(_, button)| button.x);
-    let meta_gap = if compact { 8.0 } else { 10.0 };
-    let meta_w = (buttons_left - meta_gap - (rect.x + pad)).max(0.0);
+        .map_or(rect.x + rect.w - pad_l, |button| button.rect.x);
+    let text_w = (actions_left - if embedded { 8.0 } else { 10.0 } - text_x).max(20.0);
+
+    // Icono por tipo con color semántico según el estado.
+    let color = state_color(theme, entry.state);
+    let badge_rect = Rect::new(
+        rect.x + pad_l,
+        rect.y + (rect.h - badge) / 2.0,
+        badge,
+        badge,
+    );
+    painter.rounded_rect(
+        badge_rect,
+        if embedded { 9.0 } else { 10.0 },
+        color.with_alpha(if theme.is_light { 28 } else { 30 }),
+    )?;
+    painter.icon(
+        kind_glyph(entry.kind),
+        badge_rect,
+        if embedded { 14.0 } else { 16.0 },
+        color,
+        Align::Center,
+    )?;
+
+    let title = entry_title(entry);
     let meta = entry_meta(entry);
-    let meta_size = if compact { 11.0 } else { 12.0 };
-    if meta_w > 10.0 && !meta.is_empty() {
-        let meta_text = ellipsize(painter, &meta, meta_size, 400, meta_w);
-        let meta_color = if entry.state == DownloadState::Failed {
-            theme.danger
-        } else {
-            theme.muted
-        };
+    let source = entry_source(entry);
+    let has_bar = matches!(entry.state, DownloadState::Running | DownloadState::Paused);
+    let has_source = source.is_some();
+    let title_size = if embedded { 12.5 } else { 13.5 };
+    let meta_size = if embedded { 11.0 } else { 11.5 };
+    let source_size = if embedded { 10.0 } else { 10.5 };
+    let (title_y, meta_y, source_y, bar_y) = if has_bar || has_source {
+        (
+            rect.y + if embedded { 5.0 } else { 7.0 },
+            rect.y + if embedded { 21.5 } else { 26.0 },
+            rect.y + if embedded { 36.0 } else { 43.0 },
+            rect.y + rect.h - if embedded { 6.0 } else { 8.0 },
+        )
+    } else {
+        (
+            rect.y + if embedded { 10.0 } else { 13.0 },
+            rect.y + if embedded { 28.0 } else { 34.0 },
+            0.0,
+            0.0,
+        )
+    };
+
+    let fitted_title = ellipsize(painter, &title, title_size, 600, text_w);
+    painter.text(
+        &fitted_title,
+        Rect::new(text_x, title_y, text_w, 17.0),
+        TextStyle::new(title_size, 600, theme.text, Align::Left),
+    )?;
+
+    // Línea de estado (color semántico) + detalle atenuado.
+    let state_text = state_label(entry.state);
+    let state_w = painter.measure_text(&state_text, meta_size, 600);
+    let meta_rect = Rect::new(text_x, meta_y, text_w, 16.0);
+    painter.push_clip(meta_rect);
+    painter.text(
+        &state_text,
+        Rect::new(text_x, meta_y, state_w + 2.0, 16.0),
+        TextStyle::new(meta_size, 600, color, Align::Left),
+    )?;
+    if !meta.is_empty() {
+        let rest_rect = Rect::new(text_x + state_w, meta_y, (text_w - state_w).max(0.0), 16.0);
+        let rest = ellipsize(painter, &format!(" · {meta}"), meta_size, 400, rest_rect.w);
         painter.text(
-            &meta_text,
-            Rect::new(rect.x + pad, action_y, meta_w, action_h),
-            TextStyle::new(meta_size, 400, meta_color, Align::Left),
+            &rest,
+            rest_rect,
+            TextStyle::new(meta_size, 400, theme.muted, Align::Left),
         )?;
     }
-    for (action, button) in &buttons {
-        let (fill, color) = if action.primary() {
-            (theme.accent, theme.on_accent)
-        } else if action.destructive() {
-            (theme.track, theme.danger)
-        } else {
-            (theme.track, theme.text)
-        };
-        painter.rounded_rect(*button, action_h / 2.0, fill)?;
-        let label = action.label();
+    painter.pop_clip();
+
+    if let Some(source) = source {
+        let fitted_source = ellipsize(painter, &source, source_size, 400, text_w);
         painter.text(
-            &label,
-            *button,
-            TextStyle::new(action_size, 600, color, Align::Center),
+            &fitted_source,
+            Rect::new(text_x, source_y, text_w, 14.0),
+            TextStyle::new(source_size, 400, theme.muted_faint, Align::Left),
         )?;
-        hits.add_painted(painter, action.region_id(), *button, id);
+    }
+
+    if has_bar {
+        let bar = Rect::new(text_x, bar_y, text_w, if embedded { 3.5 } else { 4.5 });
+        let phase = (now_ms() % 1400) as f32 / 1400.0;
+        match entry.state {
+            DownloadState::Running => widgets::progress_colored(
+                painter,
+                bar,
+                entry.fraction,
+                phase,
+                theme.track,
+                theme.load,
+            )?,
+            _ => widgets::progress_colored(
+                painter,
+                bar,
+                Some(entry.fraction.unwrap_or(0.0).clamp(0.0, 1.0)),
+                0.0,
+                theme.track,
+                theme.muted,
+            )?,
+        }
+    }
+
+    for button in &buttons {
+        let action = button.action;
+        let hovered =
+            hover.is_some_and(|region| region.id == action.region_id() && region.extra == id);
+        let highlighted = action == RowAction::Open && latest_completed == Some(id);
+        if highlighted {
+            painter.rounded_rect(button.rect, action_h / 2.0, theme.accent)?;
+            if hovered {
+                painter.round_rect_stroke(button.rect, action_h / 2.0, 1.0, theme.text)?;
+            }
+            let label = action.label();
+            let fitted = ellipsize(
+                painter,
+                &label,
+                action_size,
+                600,
+                (button.rect.w - 12.0).max(0.0),
+            );
+            painter.text(
+                &fitted,
+                button.rect,
+                TextStyle::new(action_size, 600, theme.on_accent, Align::Center),
+            )?;
+        } else {
+            if hovered {
+                let fill = if embedded {
+                    theme.glass_hover
+                } else {
+                    theme.track
+                };
+                painter.rounded_rect(button.rect, action_h / 2.0, fill)?;
+            }
+            let color = if action.destructive() {
+                theme.danger
+            } else {
+                theme.text
+            };
+            if button.icon {
+                let glyph = match action {
+                    RowAction::Reveal => GLYPH_FOLDER,
+                    _ => GLYPH_TRASH,
+                };
+                painter.icon(
+                    glyph,
+                    button.rect,
+                    if embedded { 13.0 } else { 15.0 },
+                    color,
+                    Align::Center,
+                )?;
+            } else {
+                let label = action.label();
+                let fitted = ellipsize(
+                    painter,
+                    &label,
+                    action_size,
+                    600,
+                    (button.rect.w - if embedded { 10.0 } else { 14.0 }).max(0.0),
+                );
+                painter.text(
+                    &fitted,
+                    button.rect,
+                    TextStyle::new(action_size, 600, color, Align::Center),
+                )?;
+            }
+        }
+        let top = button.rect.y.max(viewport.y);
+        let bottom = (button.rect.y + button.rect.h).min(viewport.y + viewport.h);
+        if bottom > top {
+            hits.add_painted(
+                painter,
+                action.region_id(),
+                Rect::new(button.rect.x, top, button.rect.w, bottom - top),
+                id,
+            );
+        }
     }
     Ok(())
+}
+
+fn draw_group_header(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    caption: &str,
+    count: usize,
+    embedded: bool,
+) -> Result<()> {
+    let size = if embedded { 10.0 } else { 10.5 };
+    let text = format!("{} · {}", caption.to_uppercase(), count);
+    painter.text(
+        &text,
+        rect,
+        TextStyle::new(size, 600, theme.muted_faint, Align::Left),
+    )
 }
 
 /// Destino de la rueda: la lista de formatos o la de descargas (la última sobre la que se hizo clic).
@@ -543,6 +1092,7 @@ pub struct DownloadsPanel {
     url: TextField,
     probing: bool,
     probe_ignore: bool,
+    probe_retry_after_discard: bool,
     pending_probe: Option<String>,
     probe_url: Option<String>,
     formats: Vec<DownloadFormat>,
@@ -550,15 +1100,15 @@ pub struct DownloadsPanel {
     formats_scroll: f32,
     formats_view_h: f32,
     formats_content_h: f32,
-    formats_rows: usize,
-    /// Alto de fila de formatos de la última vista (30 en ventana, 28 embebido).
-    format_row_h: f32,
+    /// Posición vertical (inicio, fin) de cada chip de formato respecto a la lista.
+    format_chip_tops: Vec<(f32, f32)>,
     error: Option<String>,
     list_scroll: f32,
     list_view_h: f32,
     list_content_h: f32,
     wheel_focus: WheelTarget,
     has_active: bool,
+    hover: Option<Region>,
     hits: Hits,
 }
 
@@ -572,6 +1122,7 @@ impl DownloadsPanel {
             url: TextField::new(true),
             probing: false,
             probe_ignore: false,
+            probe_retry_after_discard: false,
             pending_probe: None,
             probe_url: None,
             formats: Vec::new(),
@@ -579,14 +1130,14 @@ impl DownloadsPanel {
             formats_scroll: 0.0,
             formats_view_h: 0.0,
             formats_content_h: 0.0,
-            formats_rows: FORMAT_MAX_ROWS,
-            format_row_h: FORMAT_ROW_H,
+            format_chip_tops: Vec::new(),
             error: None,
             list_scroll: 0.0,
             list_view_h: 0.0,
             list_content_h: 0.0,
             wheel_focus: WheelTarget::Downloads,
             has_active,
+            hover: None,
             hits: Hits::default(),
         }
     }
@@ -631,6 +1182,11 @@ impl DownloadsPanel {
         self.error.as_deref()
     }
 
+    /// Región bajo el cursor en la última vista dibujada (para pruebas y depuración).
+    pub fn hovered_region(&self) -> Option<Region> {
+        self.hover
+    }
+
     /// Entrega el resultado del análisis en segundo plano. Un resultado tardío o de una URL
     /// editada mientras tanto se descarta.
     pub fn set_probe_result(&mut self, result: std::result::Result<Vec<DownloadFormat>, String>) {
@@ -642,8 +1198,12 @@ impl DownloadsPanel {
         if self.probe_ignore {
             self.probe_ignore = false;
             self.probe_url = None;
+            if std::mem::take(&mut self.probe_retry_after_discard) {
+                self.start_probe();
+            }
             return;
         }
+        self.probe_retry_after_discard = false;
         match result {
             Ok(formats) if !formats.is_empty() => {
                 self.formats = formats;
@@ -662,13 +1222,11 @@ impl DownloadsPanel {
                 ));
             }
             Err(message) => {
+                dux_core::logging::warn(&format!("análisis de descarga falló: {message}"));
                 self.formats.clear();
                 self.selected_format = None;
                 self.probe_url = None;
-                self.error = Some(format!(
-                    "{}: {message}",
-                    tr("downloads.probe_failed", "No se pudo analizar el enlace")
-                ));
+                self.error = Some(human_probe_error(&message));
             }
         }
     }
@@ -677,6 +1235,7 @@ impl DownloadsPanel {
         self.formats.clear();
         self.selected_format = None;
         self.formats_scroll = 0.0;
+        self.format_chip_tops.clear();
         self.probe_url = None;
     }
 
@@ -685,6 +1244,7 @@ impl DownloadsPanel {
         if self.pending_probe.take().is_some() {
             self.probing = false;
             self.probe_ignore = false;
+            self.probe_retry_after_discard = false;
             self.probe_url = None;
         } else if self.probing {
             self.probe_ignore = true;
@@ -694,6 +1254,7 @@ impl DownloadsPanel {
     fn on_url_changed(&mut self) {
         self.reset_formats();
         self.error = None;
+        self.probe_retry_after_discard = false;
         self.wheel_focus = WheelTarget::Downloads;
         self.cancel_probe_request();
     }
@@ -706,12 +1267,13 @@ impl DownloadsPanel {
         if url.is_empty() {
             self.error = Some(tr(
                 "downloads.error.empty_url",
-                "Escribe una URL para analizar",
+                "Escribe un enlace para analizar",
             ));
             return true;
         }
         self.probing = true;
         self.probe_ignore = false;
+        self.probe_retry_after_discard = false;
         self.error = None;
         self.reset_formats();
         self.probe_url = Some(url.clone());
@@ -754,14 +1316,19 @@ impl DownloadsPanel {
             return false;
         }
         self.selected_format = Some(next);
-        // Mantiene visible la fila seleccionada dentro de la lista de formatos.
-        let visible_h = self.formats_rows.max(1) as f32 * self.format_row_h;
-        let top = next as f32 * self.format_row_h;
-        let bottom = top + self.format_row_h;
-        if top < self.formats_scroll {
-            self.formats_scroll = top;
-        } else if bottom > self.formats_scroll + visible_h {
-            self.formats_scroll = bottom - visible_h;
+        if let Some(&(top, bottom)) = self.format_chip_tops.get(next) {
+            let visible_h = self.formats_view_h.max(0.0);
+            if top < self.formats_scroll {
+                self.formats_scroll = top;
+            } else if visible_h > 0.0 && bottom > self.formats_scroll + visible_h {
+                self.formats_scroll = bottom - visible_h;
+            }
+            let max_scroll = (self.formats_content_h - visible_h).max(0.0);
+            self.formats_scroll = if self.formats_scroll.is_finite() {
+                self.formats_scroll.clamp(0.0, max_scroll)
+            } else {
+                0.0
+            };
         }
         self.wheel_focus = WheelTarget::Formats;
         true
@@ -783,14 +1350,68 @@ impl DownloadsPanel {
         false
     }
 
-    /// Pide repintado periódico mientras haya descargas en cola o en curso.
+    /// Pide repintado periódico mientras haya descargas activas o un análisis en curso.
     pub fn wants_ticks(&self) -> bool {
-        self.has_active
+        self.has_active || self.probing || self.pending_probe.is_some()
     }
 
     /// Actualiza el indicador de actividad (la lista se lee del motor en cada dibujo).
     pub fn tick(&mut self) {
         self.has_active = engine_has_active(&self.engine);
+    }
+
+    /// Actualiza la región bajo el cursor para pintar el resaltado. Devuelve si cambió.
+    pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
+        let hit = self.hits.hit(x, y);
+        if hit == self.hover {
+            return false;
+        }
+        self.hover = hit;
+        true
+    }
+
+    fn perform_row_action(&mut self, id: DownloadId, action: RowAction) -> Option<PanelAction> {
+        match action {
+            RowAction::Pause => {
+                self.engine.pause(id);
+            }
+            RowAction::Resume => {
+                self.engine.resume(id);
+            }
+            RowAction::Cancel => {
+                self.engine.cancel(id);
+            }
+            RowAction::Retry => {
+                self.engine.retry(id);
+            }
+            RowAction::Remove => {
+                self.engine.remove(id);
+            }
+            RowAction::Open => {
+                let entry = self.engine.entry(id)?;
+                let path = entry.file_path?;
+                return Some(PanelAction::Open(path.to_string_lossy().into_owned()));
+            }
+            RowAction::Reveal => {
+                let entry = self.engine.entry(id)?;
+                let path = entry.file_path?;
+                let folder = path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| entry.output_dir.clone());
+                return Some(PanelAction::Open(folder.to_string_lossy().into_owned()));
+            }
+        }
+        None
+    }
+
+    /// Ejecuta una acción de fila sobre una descarga. Devuelve la acción que debe atender la
+    /// aplicación (`Open` del archivo o de su carpeta) si procede.
+    pub fn row_action(&mut self, id: DownloadId, action: RowAction) -> Option<PanelAction> {
+        let result = self.perform_row_action(id, action);
+        self.has_active = engine_has_active(&self.engine);
+        self.wheel_focus = WheelTarget::Downloads;
+        result
     }
 
     /// Aplica un clic en coordenadas del panel usando las regiones de la última vista dibujada.
@@ -801,7 +1422,7 @@ impl DownloadsPanel {
         };
         match hit.id {
             URL => {}
-            ANALYZE => {
+            ANALYZE | RETRY_PROBE => {
                 self.start_probe();
             }
             FORMAT => {
@@ -819,35 +1440,24 @@ impl DownloadsPanel {
                 self.wheel_focus = WheelTarget::Downloads;
                 self.engine.clear_history();
             }
-            ROW | PAUSE | RESUME | CANCEL | RETRY | REMOVE => {
+            ROW | PAUSE | RESUME | CANCEL | RETRY | REMOVE | OPEN | REVEAL => {
                 self.wheel_focus = WheelTarget::Downloads;
                 let id = DownloadId(hit.extra);
-                match hit.id {
-                    PAUSE => {
-                        self.engine.pause(id);
-                    }
-                    RESUME => {
-                        self.engine.resume(id);
-                    }
-                    CANCEL => {
-                        self.engine.cancel(id);
-                    }
-                    RETRY => {
-                        self.engine.retry(id);
-                    }
-                    REMOVE => {
-                        self.engine.remove(id);
-                    }
-                    _ => {}
-                }
-            }
-            OPEN => {
-                self.wheel_focus = WheelTarget::Downloads;
-                if let Some(entry) = self.engine.entry(DownloadId(hit.extra))
-                    && let Some(path) = entry.file_path
+                let action = match hit.id {
+                    PAUSE => Some(RowAction::Pause),
+                    RESUME => Some(RowAction::Resume),
+                    CANCEL => Some(RowAction::Cancel),
+                    RETRY => Some(RowAction::Retry),
+                    REMOVE => Some(RowAction::Remove),
+                    OPEN => Some(RowAction::Open),
+                    REVEAL => Some(RowAction::Reveal),
+                    _ => None,
+                };
+                if let Some(action) = action
+                    && let Some(result) = self.perform_row_action(id, action)
                 {
                     self.has_active = engine_has_active(&self.engine);
-                    return Some(PanelAction::Open(path.to_string_lossy().into_owned()));
+                    return Some(result);
                 }
             }
             _ => {}
@@ -882,7 +1492,12 @@ impl DownloadsPanel {
         }
         if !ctrl && !shift {
             match vk {
-                0x0D => return self.start_probe(),
+                0x0D => {
+                    if !self.formats.is_empty() && !self.probing {
+                        return self.enqueue_selected();
+                    }
+                    return self.start_probe();
+                }
                 0x1B => return self.escape(),
                 0x26 => return self.move_format_selection(-1),
                 0x28 => return self.move_format_selection(1),
@@ -910,7 +1525,7 @@ impl DownloadsPanel {
 
     /// Rueda: desplaza la lista de formatos o la de descargas según el último clic.
     pub fn wheel(&mut self, delta: i32) -> bool {
-        let formats_overflow = self.formats.len() > self.formats_rows.max(1);
+        let formats_overflow = self.formats_content_h > self.formats_view_h + 0.5;
         let use_formats = self.wheel_focus == WheelTarget::Formats && formats_overflow;
         let (scroll, view_h, content_h) = if use_formats {
             (
@@ -940,11 +1555,26 @@ impl DownloadsPanel {
         *scroll != before
     }
 
-    /// Pega texto en la caja de URL.
+    /// Pega texto en la caja de URL. Un enlace http(s) completo sustituye el contenido
+    /// anterior y se analiza automáticamente.
     pub fn paste(&mut self, text: &str) -> bool {
+        let url_like = is_http_url_text(text);
+        if url_like {
+            let _ = self.url.edit.select_all();
+        }
         let changed = self.url.edit.paste(text);
         if changed {
             self.on_url_changed();
+        }
+        if url_like && is_http_url_text(self.url.edit.text()) {
+            if self.probing {
+                // Hay un análisis en vuelo que se descartará; se relanza al recibirlo.
+                self.probe_ignore = true;
+                self.probe_retry_after_discard = true;
+            } else {
+                self.start_probe();
+            }
+            return true;
         }
         changed
     }
@@ -964,7 +1594,7 @@ impl DownloadsPanel {
         self.url.blink_on = on;
     }
 
-    /// Dibuja la vista completa en `size` DIPs.
+    /// Dibuja la vista completa en `size` DIPs (ventana opcional de 760x480).
     pub fn draw(
         &mut self,
         painter: &mut Painter<'_>,
@@ -986,6 +1616,7 @@ impl DownloadsPanel {
         self.draw_view(painter, theme, size, true)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn draw_view(
         &mut self,
         painter: &mut Painter<'_>,
@@ -997,13 +1628,14 @@ impl DownloadsPanel {
         while self.events.try_recv().is_ok() {}
 
         let (width, height) = size;
+        let hover = self.hover;
         self.hits.clear();
 
         if !embedded {
             draw_header(
                 painter,
                 theme,
-                "\u{E896}",
+                GLYPH_DOWNLOAD,
                 &tr("downloads.title", "Descargas"),
                 &tr(
                     "downloads.subtitle",
@@ -1015,43 +1647,50 @@ impl DownloadsPanel {
 
         let margin = if embedded { EMBED_PAD } else { 24.0 };
         let inner_w = (width - margin * 2.0).max(0.0);
-        if inner_w < 200.0 || height < if embedded { 120.0 } else { 300.0 } {
+        if inner_w < 220.0 || height < if embedded { 160.0 } else { 300.0 } {
             return Ok(());
         }
 
-        let url_y = if embedded { EMBED_TOP } else { URL_Y };
-        let url_h = if embedded { EMBED_URL_H } else { URL_H };
-        let msg_y = if embedded { url_y + url_h + 4.0 } else { MSG_Y };
-        let msg_h = if embedded { 16.0 } else { MSG_H };
-        let content_top = if embedded {
-            msg_y + msg_h + 4.0
-        } else {
-            CONTENT_Y
-        };
+        let entries = self.engine.list();
+        self.has_active = entries
+            .iter()
+            .any(|entry| matches!(entry.state, DownloadState::Queued | DownloadState::Running));
+        let latest_completed: Option<u64> = entries
+            .iter()
+            .find(|entry| entry.state == DownloadState::Completed && entry.file_path.is_some())
+            .map(|entry| entry.id.0);
+        let active: Vec<&DownloadEntry> = entries
+            .iter()
+            .filter(|entry| entry.state.is_active())
+            .collect();
+        let terminal: Vec<&DownloadEntry> = entries
+            .iter()
+            .filter(|entry| entry.state.is_terminal())
+            .collect();
 
-        // Fila superior: caja de URL y botón Analizar.
-        let analyze_w = if embedded {
-            104.0_f32.min(inner_w * 0.35)
+        let url_y = if embedded { 0.0 } else { WIN_HEADER_BOTTOM };
+        let url_h = if embedded { EMBED_URL_H } else { WIN_URL_H };
+        let status_y = url_y + url_h + if embedded { 4.0 } else { 8.0 };
+        let status_h = if embedded {
+            EMBED_STATUS_H
         } else {
-            118.0_f32.min(inner_w * 0.35)
+            WIN_STATUS_H
         };
-        let url_w = (inner_w - analyze_w - if embedded { 8.0 } else { 10.0 }).max(60.0);
+        let content_top = status_y + status_h + if embedded { 4.0 } else { 8.0 };
+        let bottom = height - if embedded { 2.0 } else { 20.0 };
+        if bottom - content_top < 40.0 {
+            return Ok(());
+        }
+
+        // Fila superior: campo de URL y botón "Analizar" discreto (fantasma con borde).
+        let analyze_w = if embedded { 88.0 } else { 104.0 };
+        let row_gap = if embedded { 6.0 } else { 8.0 };
+        let url_w = (inner_w - analyze_w - row_gap).max(80.0);
         let url_rect = Rect::new(margin, url_y, url_w, url_h);
-        let placeholder = tr("downloads.url_hint", "Pega o escribe una URL (https://...)");
-        // En la isla la caja usa vidrio en vez de la tarjeta opaca del campo; el relleno
-        // debe ser opaco para tapar el borde de foco pintado debajo.
+        let placeholder = tr("downloads.url_placeholder", "Pega o escribe un enlace");
         let mut field_theme = *theme;
         if embedded {
-            let base = theme.window;
-            let top = theme.glass_strong;
-            let a = u32::from(top.3);
-            let inv = 255 - a;
-            field_theme.card = dux_ui::Rgba(
-                ((u32::from(top.0) * a + u32::from(base.0) * inv) / 255) as u8,
-                ((u32::from(top.1) * a + u32::from(base.1) * inv) / 255) as u8,
-                ((u32::from(top.2) * a + u32::from(base.2) * inv) / 255) as u8,
-                255,
-            );
+            field_theme.card = blend_over(theme.card, theme.glass_strong);
         }
         self.url.draw(
             painter,
@@ -1063,117 +1702,176 @@ impl DownloadsPanel {
         )?;
         self.hits.add(URL, url_rect, 0);
 
-        let analyze_rect = Rect::new(margin + inner_w - analyze_w, url_y, analyze_w, url_h);
-        let probing_label = tr("downloads.probing", "Analizando…");
-        let analyze_label = tr("downloads.analyze", "Analizar");
-        let (fill, color, label) = if self.probing {
-            (theme.track, theme.muted, probing_label.as_str())
+        let analyze_h = if embedded { 32.0 } else { 36.0 };
+        let analyze_rect = Rect::new(
+            margin + inner_w - analyze_w,
+            url_y + (url_h - analyze_h) / 2.0,
+            analyze_w,
+            analyze_h,
+        );
+        let analyze_hovered = hover.is_some_and(|region| region.id == ANALYZE && region.extra == 0);
+        let analyze_label = if self.probing {
+            tr("downloads.probing_short", "Analizando…")
         } else {
-            (theme.accent, theme.on_accent, analyze_label.as_str())
+            tr("downloads.analyze", "Analizar")
         };
-        painter.rounded_rect(analyze_rect, url_h / 2.0, fill)?;
-        let analyze_size = if embedded { 12.0 } else { 13.0 };
-        let label_owned = ellipsize(painter, label, analyze_size, 600, analyze_w - 16.0);
+        let (analyze_fill, analyze_color) = if self.probing {
+            (theme.track, theme.muted)
+        } else if analyze_hovered {
+            (theme.glass_hover, theme.text)
+        } else {
+            (theme.glass_strong, theme.text)
+        };
+        painter.rounded_rect(analyze_rect, analyze_h / 2.0, analyze_fill)?;
+        painter.round_rect_stroke(analyze_rect, analyze_h / 2.0, 1.0, theme.border)?;
+        let analyze_size = if embedded { 11.5 } else { 12.5 };
+        let fitted_analyze = ellipsize(
+            painter,
+            &analyze_label,
+            analyze_size,
+            600,
+            (analyze_w - 14.0).max(0.0),
+        );
         painter.text(
-            &label_owned,
+            &fitted_analyze,
             analyze_rect,
-            TextStyle::new(analyze_size, 600, color, Align::Center),
+            TextStyle::new(analyze_size, 600, analyze_color, Align::Center),
         )?;
         self.hits.add_painted(painter, ANALYZE, analyze_rect, 0);
 
-        // Línea de estado: error, análisis en curso o formatos encontrados.
-        let message_rect = Rect::new(margin + 4.0, msg_y, (inner_w - 8.0).max(0.0), msg_h);
-        let message_size = if embedded { 11.5 } else { 12.5 };
+        // Línea de estado: error con Reintentar, análisis en curso o formatos encontrados.
+        let status_rect = Rect::new(margin + 2.0, status_y, (inner_w - 4.0).max(0.0), status_h);
+        let status_size = if embedded { 11.5 } else { 12.0 };
         if let Some(error) = &self.error {
-            let text = ellipsize(painter, error, message_size, 500, message_rect.w);
-            painter.text(
-                &text,
-                message_rect,
-                TextStyle::new(message_size, 500, theme.danger, Align::Left),
+            let retry_label = tr("downloads.action.retry", "Reintentar");
+            let can_retry = !self.url.edit.text().trim().is_empty() && !self.probing;
+            let retry_size = if embedded { 11.0 } else { 11.5 };
+            let retry_w = if can_retry {
+                (painter.measure_text(&retry_label, retry_size, 600) + 18.0).max(58.0)
+            } else {
+                0.0
+            };
+            let retry_rect = Rect::new(
+                status_rect.x + status_rect.w - retry_w,
+                status_y - 2.0,
+                retry_w,
+                status_h + 4.0,
+            );
+            let text_w =
+                (status_rect.w - 18.0 - if can_retry { retry_w + 6.0 } else { 0.0 }).max(0.0);
+            painter.icon(
+                GLYPH_ERROR,
+                Rect::new(status_rect.x, status_y, 14.0, status_h),
+                12.0,
+                theme.danger,
+                Align::Left,
             )?;
-        } else if self.probing {
+            let fitted = ellipsize(painter, error, status_size, 500, text_w);
             painter.text(
-                &probing_label,
-                message_rect,
-                TextStyle::new(message_size, 500, theme.accent, Align::Left),
+                &fitted,
+                Rect::new(status_rect.x + 18.0, status_y, text_w, status_h),
+                TextStyle::new(status_size, 500, theme.danger, Align::Left),
+            )?;
+            if can_retry {
+                let hovered =
+                    hover.is_some_and(|region| region.id == RETRY_PROBE && region.extra == 0);
+                ghost_text_button(
+                    painter,
+                    theme,
+                    retry_rect,
+                    &retry_label,
+                    retry_size,
+                    theme.muted,
+                    hovered,
+                    embedded,
+                    false,
+                )?;
+                self.hits.add_painted(painter, RETRY_PROBE, retry_rect, 0);
+            }
+        } else if self.probing {
+            let angle = (now_ms() % 900) as f32 / 900.0 * 360.0;
+            let center = (status_rect.x + 7.0, status_y + status_h / 2.0);
+            painter.arc(center, 5.0, angle, 270.0, 1.7, theme.load)?;
+            let label = tr("downloads.searching", "Buscando formatos…");
+            painter.text(
+                &label,
+                Rect::new(
+                    status_rect.x + 20.0,
+                    status_y,
+                    (status_rect.w - 20.0).max(0.0),
+                    status_h,
+                ),
+                TextStyle::new(status_size, 500, theme.muted, Align::Left),
             )?;
         } else if !self.formats.is_empty() {
             let text = format!(
                 "{}: {}",
-                tr("downloads.formats_found", "Formatos encontrados"),
+                tr("downloads.formats_available", "Formatos disponibles"),
                 self.formats.len()
             );
             painter.text(
                 &text,
-                message_rect,
-                TextStyle::new(
-                    if embedded { 11.0 } else { 12.0 },
-                    400,
-                    theme.muted,
-                    Align::Left,
-                ),
+                status_rect,
+                TextStyle::new(status_size - 0.5, 400, theme.muted, Align::Left),
             )?;
         }
 
-        // Alturas compactas o de ventana según el modo.
-        let format_header_h = if embedded {
-            FORMAT_HEADER_H - 4.0
-        } else {
-            FORMAT_HEADER_H
-        };
-        let format_row_h = if embedded {
-            FORMAT_ROW_H - 2.0
-        } else {
-            FORMAT_ROW_H
-        };
-        let row_h = if embedded { ROW_H - 22.0 } else { ROW_H };
-        let divider_h = if embedded { DIVIDER_H - 2.0 } else { DIVIDER_H };
-        self.format_row_h = format_row_h;
-
-        // Tarjeta de formatos encontrados (si los hay).
+        // Tarjeta de formatos (solo mientras haya un análisis con resultados).
         let mut content_y = content_top;
         if !self.formats.is_empty() {
-            let downloads_min = if embedded {
-                34.0 + 6.0 + row_h + 6.0
+            let chip_h = if embedded { EMBED_CHIP_H } else { WIN_CHIP_H };
+            let inner_pad = if embedded { 10.0 } else { 14.0 };
+            let chips_w = (inner_w - inner_pad * 2.0).max(0.0);
+            let label_size = if embedded { 11.0 } else { 12.0 };
+            let meta_size = if embedded { 10.0 } else { 11.0 };
+            let layout = layout_format_chips(
+                painter,
+                &self.formats,
+                chips_w,
+                chip_h,
+                CHIP_GAP,
+                label_size,
+                meta_size,
+            );
+            let max_rows = if embedded { 2 } else { 3 };
+            let visible_rows = layout.rows.min(max_rows).max(1);
+            let view_h =
+                visible_rows as f32 * chip_h + (visible_rows.saturating_sub(1)) as f32 * CHIP_GAP;
+            self.formats_view_h = view_h;
+            self.formats_content_h = layout.height;
+            self.format_chip_tops = layout
+                .rects
+                .iter()
+                .map(|rect| (rect.y, rect.y + rect.h))
+                .collect();
+            let max_scroll = (layout.height - view_h).max(0.0);
+            self.formats_scroll = if self.formats_scroll.is_finite() {
+                self.formats_scroll.clamp(0.0, max_scroll)
             } else {
-                46.0 + 10.0 + ROW_H + 10.0
+                0.0
             };
-            let gap_after_formats = if embedded { 8.0 } else { 12.0 };
-            let bottom_margin = if embedded { EMBED_BOTTOM } else { 20.0 };
-            let max_formats_h =
-                (height - content_top - gap_after_formats - downloads_min - bottom_margin).max(
-                    if embedded {
-                        26.0 + format_row_h
-                    } else {
-                        42.0 + FORMAT_ROW_H
-                    },
-                );
-            let rows_fit = ((max_formats_h - format_header_h - if embedded { 4.0 } else { 6.0 })
-                / format_row_h)
-                .floor() as usize;
-            let rows = rows_fit.clamp(1, FORMAT_MAX_ROWS).min(self.formats.len());
-            self.formats_rows = rows;
-            let list_h = rows as f32 * format_row_h + 4.0;
-            let card_h = format_header_h + list_h + 2.0;
+            let pad_top = if embedded { 5.0 } else { 8.0 };
+            let header_h = if embedded {
+                EMBED_FORMAT_HEADER
+            } else {
+                WIN_FORMAT_HEADER
+            };
+            let bottom_pad = if embedded { 6.0 } else { 10.0 };
+            let card_h = pad_top + header_h + view_h + bottom_pad;
             let card = Rect::new(margin, content_top, inner_w, card_h);
             if embedded {
-                glass_card(painter, theme, card, 14.0)?;
+                glass_card(painter, theme, card, CORNER)?;
             } else {
                 painter.rounded_rect(card, 16.0, theme.card)?;
             }
 
-            // Cabecera: título y botón Descargar.
-            let download_w = if embedded {
-                96.0_f32.min(card.w * 0.4)
-            } else {
-                112.0_f32.min(card.w * 0.4)
-            };
-            let download_h = if embedded { 24.0 } else { 28.0 };
-            let download_rect = Rect::new(
-                card.x + card.w - if embedded { 10.0 } else { 14.0 } - download_w,
-                card.y + if embedded { 4.0 } else { 5.0 },
-                download_w,
-                download_h,
+            let dl_w = if embedded { 78.0 } else { 96.0 };
+            let dl_h = if embedded { 24.0 } else { 28.0 };
+            let dl_rect = Rect::new(
+                card.x + card.w - inner_pad - dl_w,
+                card.y + pad_top + (header_h - dl_h) / 2.0,
+                dl_w,
+                dl_h,
             );
             let can_download = self
                 .selected_format
@@ -1185,11 +1883,18 @@ impl DownloadsPanel {
             } else {
                 (theme.track, theme.muted)
             };
-            painter.rounded_rect(download_rect, download_h / 2.0, btn_fill)?;
+            painter.rounded_rect(dl_rect, dl_h / 2.0, btn_fill)?;
             let download_label = tr("downloads.download", "Descargar");
-            painter.text(
+            let fitted_download = ellipsize(
+                painter,
                 &download_label,
-                download_rect,
+                if embedded { 11.5 } else { 12.5 },
+                600,
+                (dl_w - 14.0).max(0.0),
+            );
+            painter.text(
+                &fitted_download,
+                dl_rect,
                 TextStyle::new(
                     if embedded { 11.5 } else { 12.5 },
                     600,
@@ -1197,10 +1902,11 @@ impl DownloadsPanel {
                     Align::Center,
                 ),
             )?;
-            self.hits.add_painted(painter, DOWNLOAD, download_rect, 0);
-            let title_x = card.x + if embedded { 14.0 } else { 18.0 };
-            let title_w = (download_rect.x - 10.0 - title_x).max(0.0);
-            let title_size = if embedded { 12.5 } else { 13.5 };
+            self.hits.add_painted(painter, DOWNLOAD, dl_rect, 0);
+
+            let title_x = card.x + inner_pad + 2.0;
+            let title_w = (dl_rect.x - 8.0 - title_x).max(0.0);
+            let title_size = if embedded { 12.0 } else { 13.0 };
             let title = ellipsize(
                 painter,
                 &tr("downloads.formats_title", "Formatos"),
@@ -1210,90 +1916,51 @@ impl DownloadsPanel {
             );
             painter.text(
                 &title,
-                Rect::new(
-                    title_x,
-                    card.y + if embedded { 2.0 } else { 4.0 },
-                    title_w,
-                    if embedded { 26.0 } else { 30.0 },
-                ),
+                Rect::new(title_x, card.y + pad_top, title_w, header_h),
                 TextStyle::new(title_size, 600, theme.text, Align::Left),
             )?;
 
             let list_rect = Rect::new(
-                card.x + 10.0,
-                card.y + format_header_h,
-                card.w - 20.0,
-                list_h,
+                card.x + inner_pad,
+                card.y + pad_top + header_h,
+                chips_w,
+                view_h,
             );
-            self.formats_view_h = list_rect.h;
-            self.formats_content_h = self.formats.len() as f32 * format_row_h;
-            let max_scroll = (self.formats_content_h - list_rect.h).max(0.0);
-            self.formats_scroll = if self.formats_scroll.is_finite() {
-                self.formats_scroll.clamp(0.0, max_scroll)
-            } else {
-                0.0
-            };
-            let row_label_size = if embedded { 11.5 } else { 12.5 };
-            let row_meta_size = if embedded { 10.5 } else { 11.5 };
             painter.push_clip(list_rect);
-            for index in 0..self.formats.len() {
-                let row_y = list_rect.y + index as f32 * format_row_h - self.formats_scroll;
-                if row_y + format_row_h <= list_rect.y || row_y >= list_rect.y + list_rect.h {
+            for (index, format) in self.formats.iter().enumerate() {
+                let Some(rel) = layout.rects.get(index) else {
+                    continue;
+                };
+                let chip = Rect::new(
+                    list_rect.x + rel.x,
+                    list_rect.y + rel.y - self.formats_scroll,
+                    rel.w,
+                    rel.h,
+                );
+                if chip.y + chip.h <= list_rect.y || chip.y >= list_rect.y + list_rect.h {
                     continue;
                 }
-                let row = Rect::new(list_rect.x, row_y, list_rect.w, format_row_h);
-                if self.selected_format == Some(index) {
-                    painter.rounded_rect(
-                        Rect::new(
-                            row.x + 2.0,
-                            row.y + 1.0,
-                            row.w - 4.0,
-                            (row.h - 2.0).max(0.0),
-                        ),
-                        8.0,
-                        theme.accent_soft,
-                    )?;
-                }
-                let meta = format_meta(&self.formats[index]);
-                let meta_w = if meta.is_empty() {
-                    0.0
-                } else {
-                    (painter.measure_text(&meta, row_meta_size, 500) + 4.0).min(180.0)
-                };
-                if !meta.is_empty() {
-                    painter.text(
-                        &meta,
-                        Rect::new(row.x + row.w - 10.0 - meta_w, row.y, meta_w, row.h),
-                        TextStyle::new(row_meta_size, 500, theme.muted, Align::Right),
-                    )?;
-                }
-                let label_w = (row.w - 24.0 - meta_w).max(0.0);
-                let label = ellipsize(
-                    painter,
-                    &format_label(&self.formats[index]),
-                    row_label_size,
-                    500,
-                    label_w,
-                );
-                painter.text(
-                    &label,
-                    Rect::new(row.x + 12.0, row.y, label_w, row.h),
-                    TextStyle::new(row_label_size, 500, theme.text, Align::Left),
+                let selected = self.selected_format == Some(index);
+                let hovered =
+                    hover.is_some_and(|region| region.id == FORMAT && region.extra == index as u64);
+                draw_format_chip(
+                    painter, theme, chip, format, selected, hovered, embedded, label_size,
+                    meta_size,
                 )?;
-                let top = row_y.max(list_rect.y);
-                let bottom = (row_y + format_row_h).min(list_rect.y + list_rect.h);
+                let top = chip.y.max(list_rect.y);
+                let bottom = (chip.y + chip.h).min(list_rect.y + list_rect.h);
                 self.hits.add_painted(
                     painter,
                     FORMAT,
-                    Rect::new(row.x, top, row.w, bottom - top),
+                    Rect::new(chip.x, top, chip.w, (bottom - top).max(0.0)),
                     index as u64,
                 );
             }
             painter.pop_clip();
             if max_scroll > 0.0 {
                 let track = list_rect.h;
-                let content = self.formats_content_h;
-                let thumb = (track * track / content).clamp(20.0_f32.min(track), track);
+                let content = layout.height;
+                let thumb = (track * track / content).clamp(18.0_f32.min(track), track);
                 let y = list_rect.y + (track - thumb) * (self.formats_scroll / max_scroll);
                 painter.rounded_rect(
                     Rect::new(list_rect.x + list_rect.w - 4.0, y, 4.0, thumb),
@@ -1301,116 +1968,148 @@ impl DownloadsPanel {
                     theme.muted.with_alpha(110),
                 )?;
             }
-            content_y = content_top + card_h + gap_after_formats;
+            content_y = content_top + card_h + SECTION_GAP;
         } else {
             self.formats_view_h = 0.0;
             self.formats_content_h = 0.0;
             self.formats_scroll = 0.0;
-            self.formats_rows = FORMAT_MAX_ROWS;
+            self.format_chip_tops.clear();
         }
 
-        // Tarjeta de descargas: activas primero, después el historial.
-        let bottom_margin = if embedded { EMBED_BOTTOM } else { 20.0 };
-        let card_h = (height - content_y - bottom_margin).max(0.0);
-        if card_h < if embedded { 44.0 } else { 60.0 } {
+        // Tarjeta de descargas: grupo "En curso" y después "Historial".
+        let card_h = (bottom - content_y).max(0.0);
+        if card_h < 44.0 {
             return Ok(());
         }
         let card = Rect::new(margin, content_y, inner_w, card_h);
         if embedded {
-            glass_card(painter, theme, card, 14.0)?;
+            glass_card(painter, theme, card, CORNER)?;
         } else {
             painter.rounded_rect(card, 16.0, theme.card)?;
         }
-
-        let entries = self.engine.list();
-        self.has_active = entries
-            .iter()
-            .any(|entry| matches!(entry.state, DownloadState::Queued | DownloadState::Running));
-        let active_count = entries
-            .iter()
-            .filter(|entry| entry.state.is_active())
-            .count();
-        let terminal_count = entries.len() - active_count;
-
-        let list_header_h = if embedded { 34.0 } else { 44.0 };
-        let card_pad = if embedded { 14.0 } else { 18.0 };
-        let clear_label = tr("downloads.clear_history", "Limpiar historial");
-        let clear_size = if embedded { 11.0 } else { 11.5 };
-        let clear_h = if embedded { 24.0 } else { 28.0 };
-        let clear_w = (painter.measure_text(&clear_label, clear_size, 600)
-            + if embedded { 20.0 } else { 26.0 })
-        .max(if embedded { 80.0 } else { 90.0 });
-        let clear_rect = Rect::new(
-            card.x + card.w - if embedded { 10.0 } else { 14.0 } - clear_w,
-            card.y + if embedded { 5.0 } else { 9.0 },
-            clear_w,
-            clear_h,
-        );
-        let (clear_fill, clear_color) = if terminal_count > 0 {
-            (theme.track, theme.text)
+        let header_h = if embedded {
+            EMBED_CARD_HEADER
         } else {
-            (theme.track.with_alpha(70), theme.muted)
+            WIN_CARD_HEADER
         };
-        painter.rounded_rect(clear_rect, clear_h / 2.0, clear_fill)?;
-        painter.text(
-            &clear_label,
-            clear_rect,
-            TextStyle::new(clear_size, 600, clear_color, Align::Center),
-        )?;
-        if terminal_count > 0 {
-            self.hits.add_painted(painter, CLEAR_HISTORY, clear_rect, 0);
-        }
-        let title_size = if embedded { 12.5 } else { 13.5 };
-        let title_w = (clear_rect.x - 10.0 - (card.x + card_pad)).max(0.0);
-        let list_title = ellipsize(
-            painter,
-            &tr("downloads.list_title", "Descargas e historial"),
-            title_size,
-            600,
-            title_w,
-        );
+        let card_pad = if embedded { 12.0 } else { 16.0 };
+        let list_title = tr("downloads.list_heading", "Descargas");
+        let list_title_size = if embedded { 12.0 } else { 13.0 };
+        let title_w = (card.w - card_pad * 2.0).max(0.0);
         painter.text(
             &list_title,
-            Rect::new(
-                card.x + card_pad,
-                card.y + if embedded { 2.0 } else { 8.0 },
-                title_w,
-                if embedded { 26.0 } else { 30.0 },
-            ),
-            TextStyle::new(title_size, 600, theme.text, Align::Left),
+            Rect::new(card.x + card_pad, card.y + 2.0, title_w, header_h - 4.0),
+            TextStyle::new(list_title_size, 600, theme.text, Align::Left),
         )?;
 
+        if !terminal.is_empty() {
+            let clear_label = tr("downloads.clear_history", "Limpiar historial");
+            let clear_size = if embedded { 11.0 } else { 11.5 };
+            let clear_w = (painter.measure_text(&clear_label, clear_size, 600) + 20.0).max(74.0);
+            let clear_h = if embedded { 24.0 } else { 28.0 };
+            let clear_rect = Rect::new(
+                card.x + card.w - card_pad - clear_w,
+                card.y + (header_h - clear_h) / 2.0,
+                clear_w,
+                clear_h,
+            );
+            let hovered =
+                hover.is_some_and(|region| region.id == CLEAR_HISTORY && region.extra == 0);
+            ghost_text_button(
+                painter,
+                theme,
+                clear_rect,
+                &clear_label,
+                clear_size,
+                theme.muted,
+                hovered,
+                embedded,
+                false,
+            )?;
+            self.hits.add_painted(painter, CLEAR_HISTORY, clear_rect, 0);
+        }
+
         let list_rect = Rect::new(
-            card.x + 8.0,
-            card.y + list_header_h,
-            card.w - 16.0,
-            (card.h - list_header_h - 8.0).max(0.0),
+            card.x + 6.0,
+            card.y + header_h,
+            (card.w - 12.0).max(0.0),
+            (card.h - header_h - 6.0).max(0.0),
         );
         self.list_view_h = list_rect.h;
 
-        let ordered: Vec<&DownloadEntry> = entries
-            .iter()
-            .filter(|entry| entry.state.is_active())
-            .chain(entries.iter().filter(|entry| entry.state.is_terminal()))
-            .collect();
-        if ordered.is_empty() {
+        if entries.is_empty() {
             self.list_content_h = 0.0;
             self.list_scroll = 0.0;
+            let total_h = 26.0 + 8.0 + 18.0 + 4.0 + 15.0;
+            let top = list_rect.y + ((list_rect.h - total_h) * 0.5).max(0.0);
+            let center_x = list_rect.x + list_rect.w / 2.0;
+            painter.icon(
+                GLYPH_DOWNLOAD,
+                Rect::new(center_x - 20.0, top, 40.0, 26.0),
+                24.0,
+                theme.muted_faint,
+                Align::Center,
+            )?;
+            let (empty_title, empty_hint) = if self.formats.is_empty() {
+                (
+                    tr("downloads.empty_title", "Pega un enlace para descargarlo"),
+                    tr("downloads.empty_hint", "Ej.: https://ejemplo.com/video.mp4"),
+                )
+            } else {
+                (
+                    tr("downloads.empty_pending_title", "Aún no hay descargas"),
+                    tr(
+                        "downloads.empty_pending_hint",
+                        "Elige una calidad y pulsa Descargar",
+                    ),
+                )
+            };
+            let fitted = ellipsize(
+                painter,
+                &empty_title,
+                13.0,
+                600,
+                (list_rect.w - 24.0).max(0.0),
+            );
             painter.text(
-                &tr("downloads.empty", "Sin descargas todavía"),
-                list_rect,
-                TextStyle::new(
-                    if embedded { 12.0 } else { 13.0 },
-                    400,
-                    theme.muted,
-                    Align::Center,
+                &fitted,
+                Rect::new(
+                    list_rect.x + 12.0,
+                    top + 34.0,
+                    (list_rect.w - 24.0).max(0.0),
+                    18.0,
                 ),
+                TextStyle::new(13.0, 600, theme.text, Align::Center),
+            )?;
+            let fitted_hint = ellipsize(
+                painter,
+                &empty_hint,
+                11.5,
+                400,
+                (list_rect.w - 24.0).max(0.0),
+            );
+            painter.text(
+                &fitted_hint,
+                Rect::new(
+                    list_rect.x + 12.0,
+                    top + 56.0,
+                    (list_rect.w - 24.0).max(0.0),
+                    15.0,
+                ),
+                TextStyle::new(11.5, 400, theme.muted, Align::Center),
             )?;
             return Ok(());
         }
 
-        let divider = active_count > 0 && terminal_count > 0;
-        let content_h = ordered.len() as f32 * row_h + if divider { divider_h } else { 0.0 };
+        let row_h = if embedded { EMBED_ROW_H } else { WIN_ROW_H };
+        let group_h = if embedded { EMBED_GROUP_H } else { WIN_GROUP_H };
+        let mut content_h = 0.0;
+        if !active.is_empty() {
+            content_h += group_h + active.len() as f32 * row_h;
+        }
+        if !terminal.is_empty() {
+            content_h += group_h + terminal.len() as f32 * row_h;
+        }
         self.list_content_h = content_h;
         let max_scroll = (content_h - list_rect.h).max(0.0);
         self.list_scroll = if self.list_scroll.is_finite() {
@@ -1419,70 +2118,85 @@ impl DownloadsPanel {
             0.0
         };
         let has_scroll = max_scroll > 0.0;
-        let row_w = list_rect.w - if has_scroll { 8.0 } else { 0.0 };
+        let row_w = (list_rect.w - if has_scroll { 8.0 } else { 0.0 }).max(0.0);
+        let hover_row = hover.and_then(|region| {
+            matches!(
+                region.id,
+                ROW | PAUSE | RESUME | CANCEL | RETRY | REMOVE | OPEN | REVEAL
+            )
+            .then_some(region.extra)
+        });
 
         painter.push_clip(list_rect);
         let mut y = list_rect.y - self.list_scroll;
-        let mut divider_drawn = false;
-        for entry in ordered.iter().copied() {
-            if divider && !divider_drawn && entry.state.is_terminal() {
-                if y + divider_h > list_rect.y && y < list_rect.y + list_rect.h {
-                    painter.hline(
-                        list_rect.x + 14.0,
-                        y + divider_h / 2.0,
-                        list_rect.w - 28.0,
-                        1.0,
-                        theme.line,
-                    )?;
-                    let caption = tr("downloads.section.history", "Historial");
-                    let caption_size = if embedded { 10.0 } else { 11.0 };
-                    let cap_w = painter.measure_text(&caption, caption_size, 600) + 16.0;
-                    let cap_rect = Rect::new(
-                        list_rect.x + 12.0,
-                        y + 1.0,
-                        cap_w,
-                        (divider_h - 2.0).max(0.0),
+        let draw_rows = |painter: &mut Painter<'_>,
+                         hits: &mut Hits,
+                         y: &mut f32,
+                         entries: &[&DownloadEntry]|
+         -> Result<()> {
+            for entry in entries {
+                if *y + row_h > list_rect.y && *y < list_rect.y + list_rect.h {
+                    let row = Rect::new(list_rect.x, *y, row_w, row_h);
+                    let top = (*y).max(list_rect.y);
+                    let bottom = (*y + row_h).min(list_rect.y + list_rect.h);
+                    hits.add(
+                        ROW,
+                        Rect::new(row.x, top, row.w, (bottom - top).max(0.0)),
+                        entry.id.0,
                     );
-                    painter.rounded_rect(
-                        cap_rect,
-                        6.0,
-                        if embedded {
-                            theme.glass_strong
-                        } else {
-                            theme.card
-                        },
-                    )?;
-                    painter.text(
-                        &caption,
-                        Rect::new(
-                            cap_rect.x + 8.0,
-                            cap_rect.y,
-                            (cap_w - 12.0).max(0.0),
-                            cap_rect.h,
-                        ),
-                        TextStyle::new(caption_size, 600, theme.muted, Align::Left),
+                    draw_entry(
+                        painter,
+                        theme,
+                        hits,
+                        row,
+                        entry,
+                        embedded,
+                        latest_completed,
+                        hover,
+                        hover_row == Some(entry.id.0),
+                        list_rect,
                     )?;
                 }
-                y += divider_h;
-                divider_drawn = true;
+                *y += row_h;
             }
-            if y + row_h > list_rect.y && y < list_rect.y + list_rect.h {
-                let row = Rect::new(list_rect.x, y, row_w, row_h);
-                let top = y.max(list_rect.y);
-                let bottom = (y + row_h).min(list_rect.y + list_rect.h);
-                self.hits
-                    .add(ROW, Rect::new(row.x, top, row.w, bottom - top), entry.id.0);
-                draw_entry(painter, theme, &mut self.hits, row, entry, embedded)?;
+            Ok(())
+        };
+
+        if !active.is_empty() {
+            if y + group_h > list_rect.y && y < list_rect.y + list_rect.h {
+                draw_group_header(
+                    painter,
+                    theme,
+                    Rect::new(list_rect.x + 10.0, y, (row_w - 20.0).max(0.0), group_h),
+                    &tr("downloads.group.active", "En curso"),
+                    active.len(),
+                    embedded,
+                )?;
             }
-            y += row_h;
+            y += group_h;
+            draw_rows(painter, &mut self.hits, &mut y, &active)?;
+        }
+        if !terminal.is_empty() {
+            if y + group_h > list_rect.y && y < list_rect.y + list_rect.h {
+                draw_group_header(
+                    painter,
+                    theme,
+                    Rect::new(list_rect.x + 10.0, y, (row_w - 20.0).max(0.0), group_h),
+                    &tr("downloads.section.history", "Historial"),
+                    terminal.len(),
+                    embedded,
+                )?;
+            }
+            y += group_h;
+            draw_rows(painter, &mut self.hits, &mut y, &terminal)?;
         }
         painter.pop_clip();
         if has_scroll {
             let track = list_rect.h;
             let thumb = (track * track / content_h).clamp(20.0_f32.min(track), track);
-            let y = list_rect.y + (track - thumb) * (self.list_scroll / max_scroll);
+            let thumb_y = list_rect.y + (track - thumb) * (self.list_scroll / max_scroll);
             painter.rounded_rect(
-                Rect::new(list_rect.x + list_rect.w - 4.0, y, 4.0, thumb),
+                Rect::new(list_rect.x + list_rect.w - 4.0, thumb_y, 4.0, thumb),
                 2.0,
                 theme.muted.with_alpha(110),
             )?;

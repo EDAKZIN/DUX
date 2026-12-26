@@ -14,3 +14,14 @@ chrono = { workspace = true, features = ["serde"] }
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 url = "2.5.9"
 m3u8-rs = "6.0.1"
+
+[dev-dependencies]
+dux-platform = { path = "../platform" }
+windows = { workspace = true, features = ["Win32_System_Com"] }
+
+[[bin]]
+name = "dux-fake-ytdlp"
+path = "tests/fixtures/fake_ytdlp.rs"
+test = false
+doc = false
+bench = false

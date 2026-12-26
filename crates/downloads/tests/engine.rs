@@ -121,8 +121,9 @@ fn concurrencia_dos_inicia_dos_y_encola_la_tercera() {
     let body = payload(b"", 160 * 1024);
     let handler_body = body.clone();
     let server = TestServer::start(move |req| {
+        // Descarga más lenta para que la tercera entrada siga en cola aunque la máquina cargue.
         file_response(req, &handler_body, "application/octet-stream")
-            .throttled(8 * 1024, Duration::from_millis(15))
+            .throttled(4 * 1024, Duration::from_millis(25))
     });
     let tmp = TempDir::new("engine-conc2");
     let (engine, rx) = Engine::new(tmp.join("descargas.json"), tmp.join("out"), 2);

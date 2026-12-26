@@ -535,6 +535,9 @@ impl EngineInner {
             }
             self.idle.notify_all();
         }
+        if let Some(error) = &failed {
+            dux_core::logging::warn(&format!("descarga {id} fallida: {error}"));
+        }
         self.persist();
         if let Some(path) = completed {
             self.emit(DownloadEvent::Completed { id, path });
@@ -990,6 +993,21 @@ impl Engine {
     /// Detiene la cola y los hilos en curso (hasta 5 s) dejando lo interrumpido en `Paused`.
     pub fn shutdown(&self) {
         self.inner.shutdown();
+    }
+
+    /// Inserta o reemplaza entradas en el estado del motor (solo pruebas unitarias del crate).
+    #[cfg(test)]
+    pub(crate) fn insert_test_entries(&self, entries: Vec<DownloadEntry>) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for entry in entries {
+            state.entries.retain(|current| current.id != entry.id);
+            state.next_id = state.next_id.max(entry.id.0 + 1);
+            state.entries.push(entry);
+        }
     }
 }
 

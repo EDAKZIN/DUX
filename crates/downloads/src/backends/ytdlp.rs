@@ -3,8 +3,11 @@
 //!
 //! Toda la lógica de parseo es pura y está cubierta con fixtures sin red.
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dux_contracts::download::{
     DownloadBackend, DownloadError, DownloadFormat, DownloadKind, DownloadProgress, DownloadRequest,
@@ -14,6 +17,13 @@ use dux_core::process::{self, CommandSpec, ProcessError};
 use serde_json::Value;
 
 use super::{has_direct_extension, is_hls_url, is_http_url, require_sidecar};
+
+/// Margen de tolerancia al comparar la fecha de modificación con el inicio de la descarga.
+const RECENT_SLACK: Duration = Duration::from_secs(2);
+/// Profundidad máxima de subcarpetas revisadas al buscar el archivo final.
+const MAX_SCAN_DEPTH: u32 = 4;
+/// Desfase máximo admitido entre la hora del sistema y la del archivo.
+const FUTURE_SLACK: Duration = Duration::from_secs(5);
 
 /// Máximo de calidades de vídeo ofrecidas.
 const MAX_VIDEO_FORMATS: usize = 6;
@@ -127,6 +137,17 @@ fn looks_like_absolute_path(text: &str) -> bool {
     text.starts_with("\\\\") || text.starts_with('/')
 }
 
+fn clean_path_text(text: &str) -> Option<PathBuf> {
+    let cleaned = text
+        .trim()
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim();
+    (!cleaned.is_empty()).then(|| PathBuf::from(cleaned))
+}
+
 /// Interpretación de una línea de salida de yt-dlp.
 #[derive(Clone, Debug, PartialEq)]
 pub enum YtDlpLine {
@@ -140,47 +161,300 @@ pub enum YtDlpLine {
 
 /// Parsea una línea de la salida de yt-dlp.
 pub fn parse_output_line(line: &str) -> YtDlpLine {
-    let trimmed = line.trim();
+    let trimmed = line.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return YtDlpLine::Other;
     }
     if let Some(rest) = trimmed.strip_prefix("[download] ") {
         let rest = rest.trim_start();
-        if let Some(path) = rest.strip_prefix("Destination: ") {
-            let path = path.trim();
-            if !path.is_empty() {
-                return YtDlpLine::Destination(PathBuf::from(path));
+        if let Some(path) = rest.strip_prefix("Destination: ").and_then(clean_path_text) {
+            return YtDlpLine::Destination(path);
+        }
+        for suffix in [
+            " has already been downloaded and merged",
+            " has already been downloaded",
+        ] {
+            if let Some(path) = rest.strip_suffix(suffix).and_then(clean_path_text) {
+                return YtDlpLine::Destination(path);
             }
-        }
-        if let Some(path) = rest.strip_suffix(" has already been downloaded and merged") {
-            return YtDlpLine::Destination(PathBuf::from(path.trim()));
-        }
-        if let Some(path) = rest.strip_suffix(" has already been downloaded") {
-            return YtDlpLine::Destination(PathBuf::from(path.trim()));
         }
         if let Some(progress) = parse_progress_line(rest) {
             return YtDlpLine::Progress(progress);
         }
         return YtDlpLine::Other;
     }
-    if let Some(rest) = trimmed.strip_prefix("[Merger] Merging formats into ") {
-        let path = rest.trim().trim_matches('"').trim();
-        if !path.is_empty() {
-            return YtDlpLine::Merged(PathBuf::from(path));
+    // Etiquetas de posprocesado: `[Merger] Merging formats into "..."`,
+    // `[ExtractAudio] Destination: ...` y similares.
+    if let Some(end) = trimmed.strip_prefix('[').and_then(|rest| rest.find(']')) {
+        let rest = trimmed[end + 2..].trim();
+        if let Some(path) = rest.strip_prefix("Destination: ").and_then(clean_path_text) {
+            return YtDlpLine::Destination(path);
+        }
+        if let Some(path) = rest
+            .strip_prefix("Merging formats into ")
+            .and_then(clean_path_text)
+        {
+            return YtDlpLine::Merged(path);
         }
         return YtDlpLine::Other;
     }
-    if let Some(rest) = trimmed.strip_prefix("[ExtractAudio] Destination: ") {
-        let path = rest.trim();
-        if !path.is_empty() {
-            return YtDlpLine::Destination(PathBuf::from(path));
-        }
-        return YtDlpLine::Other;
-    }
-    if !trimmed.starts_with('[') && looks_like_absolute_path(trimmed) {
-        return YtDlpLine::FinalPath(PathBuf::from(trimmed));
+    if looks_like_absolute_path(trimmed)
+        && let Some(path) = clean_path_text(trimmed)
+    {
+        return YtDlpLine::FinalPath(path);
     }
     YtDlpLine::Other
+}
+
+/// Rutas impresas por yt-dlp, agrupadas por procedencia y en orden de aparición.
+#[derive(Debug, Default)]
+struct PrintedPaths {
+    finals: Vec<PathBuf>,
+    merged: Vec<PathBuf>,
+    destinations: Vec<PathBuf>,
+}
+
+impl PrintedPaths {
+    fn record(&mut self, line: YtDlpLine) {
+        match line {
+            YtDlpLine::FinalPath(path) => self.finals.push(path),
+            YtDlpLine::Merged(path) => self.merged.push(path),
+            YtDlpLine::Destination(path) => self.destinations.push(path),
+            YtDlpLine::Progress(_) | YtDlpLine::Other => {}
+        }
+    }
+
+    /// Parsea la salida completa (separando también por `\r` por si yt-dlp reescribió líneas).
+    fn parse_text(&mut self, text: &str) {
+        for line in text.split(['\n', '\r']) {
+            if !line.trim().is_empty() {
+                self.record(parse_output_line(line));
+            }
+        }
+    }
+
+    /// Candidatos en orden de preferencia: ruta final, fusión y destinos intermedios.
+    fn ordered(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        paths.extend(self.finals.iter().rev().cloned());
+        paths.extend(self.merged.iter().rev().cloned());
+        paths.extend(self.destinations.iter().rev().cloned());
+        paths
+    }
+}
+
+fn is_partial_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with('.')
+        || lower.ends_with(".part")
+        || lower.ends_with(".ytdl")
+        || lower.ends_with(".tmp")
+        || lower.ends_with(".temp")
+        || lower.ends_with(".aria2")
+        || lower.contains(".part-frag")
+        || lower.contains(".tmp.")
+}
+
+/// Extensiones de medio que puede dejar yt-dlp (vídeo, audio o imagen).
+fn is_media_extension(ext: &str) -> bool {
+    let ext = ext.to_ascii_lowercase();
+    is_audio_extension(&ext)
+        || matches!(
+            ext.as_str(),
+            "mp4"
+                | "mkv"
+                | "webm"
+                | "mov"
+                | "m4v"
+                | "avi"
+                | "flv"
+                | "ts"
+                | "m2ts"
+                | "mpg"
+                | "mpeg"
+                | "wmv"
+                | "3gp"
+                | "ogv"
+                | "jpg"
+                | "jpeg"
+                | "png"
+                | "webp"
+                | "gif"
+                | "bmp"
+                | "avif"
+                | "heic"
+        )
+}
+
+fn is_media_output_name(name: &str) -> bool {
+    if name.is_empty() || is_partial_name(name) {
+        return false;
+    }
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(is_media_extension)
+}
+
+/// Archivo final válido: existe, es regular, no está vacío y no es un parcial.
+fn usable_file(path: &Path) -> Option<u64> {
+    let name = path.file_name()?.to_string_lossy();
+    if is_partial_name(&name) {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    (meta.is_file() && meta.len() > 0).then_some(meta.len())
+}
+
+/// Estado de la carpeta de salida antes de lanzar yt-dlp.
+type Snapshot = HashMap<PathBuf, (u64, Option<SystemTime>)>;
+
+fn collect_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    if depth > MAX_SCAN_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            collect_files(&path, depth + 1, out);
+        } else if kind.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+fn snapshot_dir(dir: &Path) -> Snapshot {
+    let mut files = Vec::new();
+    collect_files(dir, 0, &mut files);
+    let mut map = HashMap::with_capacity(files.len());
+    for path in files {
+        if let Ok(meta) = fs::metadata(&path) {
+            map.insert(path, (meta.len(), meta.modified().ok()));
+        }
+    }
+    map
+}
+
+/// Archivo temporal donde yt-dlp deja la ruta final en UTF-8 (`--print-to-file`).
+fn print_file_path(output_dir: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    output_dir.join(format!(
+        ".dux-ytdlp-{}-{nanos}-{sequence}.path",
+        std::process::id()
+    ))
+}
+
+/// Identificador largo presente en la URL (último segmento o parámetro `v`), si lo hay.
+fn url_id_hint(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    let last = parsed
+        .path_segments()
+        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()));
+    if let Some(segment) = last
+        && segment.len() >= 6
+        && segment.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return Some(segment.to_string());
+    }
+    for (key, value) in parsed.query_pairs() {
+        if key == "v" && value.len() >= 6 {
+            return Some(value.into_owned());
+        }
+    }
+    None
+}
+
+fn resolve_download_path(
+    output_dir: &Path,
+    url: &str,
+    requested_ext: &str,
+    before: &Snapshot,
+    started: SystemTime,
+    printed: &PrintedPaths,
+) -> Option<PathBuf> {
+    // 1. Rutas impresas por yt-dlp (se prueba también el nombre dentro de `output_dir`).
+    for path in printed.ordered() {
+        if let Some(valid) = usable_file(&path).map(|_| path.clone()) {
+            return Some(valid);
+        }
+        if let Some(name) = path.file_name() {
+            let candidate = output_dir.join(name);
+            if usable_file(&candidate).is_some() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // 2. Reserva: archivo nuevo o reciente en `output_dir` (incluidas subcarpetas).
+    let mut files = Vec::new();
+    collect_files(output_dir, 0, &mut files);
+    let now = SystemTime::now();
+    let started_limit = started.checked_sub(RECENT_SLACK).unwrap_or(started);
+    let future_limit = now + FUTURE_SLACK;
+    let requested_ext = requested_ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    let id_hint = url_id_hint(url);
+
+    // (id_match, changed, modified, ext_match, len, ruta)
+    type Rank = (bool, bool, SystemTime, bool, u64, PathBuf);
+    let mut best: Option<Rank> = None;
+    for path in files {
+        let Some(name) = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        if !is_media_output_name(&name) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let modified = meta.modified().ok();
+        let changed = match before.get(&path) {
+            None => true,
+            Some((old_len, old_modified)) => *old_len != meta.len() || *old_modified != modified,
+        };
+        let recent = modified.is_none_or(|time| time >= started_limit && time <= future_limit);
+        let id_match = id_hint.as_deref().is_some_and(|id| name.contains(id));
+        if !changed && !recent && !id_match {
+            continue;
+        }
+        let ext = Path::new(&name)
+            .extension()
+            .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let ext_match = !requested_ext.is_empty() && ext == requested_ext;
+        let rank = (
+            id_match,
+            changed,
+            modified.unwrap_or(started),
+            ext_match,
+            meta.len(),
+            path,
+        );
+        if best.as_ref().is_none_or(|current| rank > *current) {
+            best = Some(rank);
+        }
+    }
+    best.map(|(_, _, _, _, _, path)| path)
 }
 
 #[derive(Debug, Clone)]
@@ -472,17 +746,34 @@ fn last_error_summary(stderr: &str) -> String {
 }
 
 /// Backend para plataformas y vídeos/audios que resuelve el sidecar `yt-dlp`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct YtDlpBackend;
+#[derive(Clone, Debug, Default)]
+pub struct YtDlpBackend {
+    /// Ruta explícita del ejecutable; `None` resuelve el sidecar propio del proyecto.
+    program: Option<PathBuf>,
+}
 
 impl YtDlpBackend {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Usa un ejecutable concreto en lugar del sidecar (pruebas con un yt-dlp simulado).
+    pub fn with_program(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: Some(program.into()),
+        }
     }
 
     /// Comprueba que el sidecar existe (para rutado sin lanzar procesos).
     pub fn available() -> bool {
         dux_core::sidecars::resolve("yt-dlp").is_some()
+    }
+
+    fn program_path(&self) -> Result<PathBuf, DownloadError> {
+        match &self.program {
+            Some(path) => Ok(path.clone()),
+            None => require_sidecar("yt-dlp"),
+        }
     }
 }
 
@@ -501,7 +792,7 @@ impl DownloadBackend for YtDlpBackend {
                 "URL no soportada por yt-dlp: {url}"
             )));
         }
-        let program = require_sidecar("yt-dlp")?;
+        let program = self.program_path()?;
         if ctx.is_cancelled() {
             return Err(cancelled());
         }
@@ -538,7 +829,7 @@ impl DownloadBackend for YtDlpBackend {
                 request.url
             )));
         }
-        let program = require_sidecar("yt-dlp")?;
+        let program = self.program_path()?;
         if ctx.is_cancelled() {
             return Err(cancelled());
         }
@@ -554,6 +845,9 @@ impl DownloadBackend for YtDlpBackend {
             request.format.id.trim()
         };
         let output_template = "%(title)s.%(ext)s";
+        // La copia en archivo de la ruta final evita perderla si la consola de Windows la
+        // entrega en otra codificación (cp1252) o mezclada con el progreso.
+        let print_file = print_file_path(&request.output_dir);
         let spec = CommandSpec::new(program)
             .arg("--no-playlist")
             .arg("--newline")
@@ -562,6 +856,9 @@ impl DownloadBackend for YtDlpBackend {
             .arg("--progress")
             .arg("--print")
             .arg("after_move:filepath")
+            .arg("--print-to-file")
+            .arg("after_move:filepath")
+            .arg(print_file.to_string_lossy().into_owned())
             .arg("-P")
             .arg(request.output_dir.to_string_lossy().into_owned())
             .arg("-o")
@@ -570,21 +867,24 @@ impl DownloadBackend for YtDlpBackend {
             .arg(format_id)
             .arg(request.url.trim());
 
-        let mut destination: Option<PathBuf> = None;
-        let mut merged: Option<PathBuf> = None;
-        let mut final_path: Option<PathBuf> = None;
+        // La ruta impresa por yt-dlp puede llegar corrupta (otra codificación en Windows),
+        // antes de tiempo o no llegar; se guarda una foto de la carpeta para localizarlo.
+        let before = snapshot_dir(&request.output_dir);
+        let started = SystemTime::now();
+        let mut printed = PrintedPaths::default();
         let result =
             process::run(
                 &spec,
                 &ctx.cancel_token(),
                 &mut |_stream, line| match parse_output_line(line) {
                     YtDlpLine::Progress(progress) => on_progress(progress),
-                    YtDlpLine::Destination(path) => destination = Some(path),
-                    YtDlpLine::Merged(path) => merged = Some(path),
-                    YtDlpLine::FinalPath(path) => final_path = Some(path),
-                    YtDlpLine::Other => {}
+                    other => printed.record(other),
                 },
             );
+        if let Ok(text) = fs::read_to_string(&print_file) {
+            printed.parse_text(&text);
+        }
+        let _ = fs::remove_file(&print_file);
         match result {
             Err(ProcessError::Cancelled) => Err(cancelled()),
             Err(error) => Err(DownloadError::new(format!(
@@ -594,12 +894,21 @@ impl DownloadBackend for YtDlpBackend {
                 "yt-dlp falló: {}",
                 last_error_summary(&output.stderr)
             ))),
-            Ok(_) => {
-                let candidates: Vec<PathBuf> = [final_path, merged, destination]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                let Some(path) = candidates.iter().find(|path| path.is_file()).cloned() else {
+            Ok(output) => {
+                printed.parse_text(&output.stdout);
+                printed.parse_text(&output.stderr);
+                let Some(path) = resolve_download_path(
+                    &request.output_dir,
+                    &request.url,
+                    &request.format.extension,
+                    &before,
+                    started,
+                    &printed,
+                ) else {
+                    dux_core::logging::warn(&format!(
+                        "yt-dlp: no se localizó el archivo final en {} tras terminar con éxito",
+                        request.output_dir.display()
+                    ));
                     return Err(DownloadError::new(
                         "yt-dlp terminó pero no se encontró el archivo descargado",
                     ));

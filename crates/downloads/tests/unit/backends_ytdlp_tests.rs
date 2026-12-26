@@ -205,6 +205,224 @@ fn resumen_de_error_prioriza_linea_error() {
 }
 
 #[test]
+fn parsea_rutas_de_posprocesado_y_impresas() {
+    assert_eq!(
+        parse_output_line(
+            "[Merger] Merging formats into \"C:\\Descargas\\Título con espacios.mp4\""
+        ),
+        YtDlpLine::Merged(PathBuf::from(r"C:\Descargas\Título con espacios.mp4"))
+    );
+    assert_eq!(
+        parse_output_line("[ExtractAudio] Destination: C:\\Descargas\\canción.mp3"),
+        YtDlpLine::Destination(PathBuf::from(r"C:\Descargas\canción.mp3"))
+    );
+    assert_eq!(
+        parse_output_line("[VideoConvertor] Destination: C:\\Descargas\\convertido.mkv"),
+        YtDlpLine::Destination(PathBuf::from(r"C:\Descargas\convertido.mkv"))
+    );
+    assert_eq!(
+        parse_output_line("\u{feff}  C:\\Descargas\\video.webm  "),
+        YtDlpLine::FinalPath(PathBuf::from(r"C:\Descargas\video.webm"))
+    );
+    assert_eq!(
+        parse_output_line(
+            "[download] C:\\Descargas\\viejo.mp4 has already been downloaded and merged"
+        ),
+        YtDlpLine::Destination(PathBuf::from(r"C:\Descargas\viejo.mp4"))
+    );
+    assert_eq!(
+        parse_output_line("https://x.test/video.mp4"),
+        YtDlpLine::Other
+    );
+}
+
+fn temp_out(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("dux-ytdlp-{name}-{nanos}"));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn resolve_in_dir(
+    dir: &Path,
+    url: &str,
+    requested_ext: &str,
+    before: &Snapshot,
+    started: SystemTime,
+    printed: &PrintedPaths,
+) -> Option<PathBuf> {
+    resolve_download_path(dir, url, requested_ext, before, started, printed)
+}
+
+#[test]
+fn reserva_localiza_archivos_nuevos_con_nombres_dificiles() {
+    // Sin ninguna ruta impresa: archivo normal, Unicode con emojis, otra extensión y subcarpeta.
+    let dir = temp_out("reserva");
+    let before = snapshot_dir(&dir);
+    let started = SystemTime::now();
+    let normal = dir.join("Video de prueba.mp4");
+    fs::write(&normal, vec![b'x'; 64]).unwrap();
+    let printed = PrintedPaths::default();
+    assert_eq!(
+        resolve_in_dir(
+            &dir,
+            "https://www.tiktok.com/@usuario/video/2136814757755621618",
+            "mp4",
+            &before,
+            started,
+            &printed
+        ),
+        Some(normal)
+    );
+
+    // Otro directorio limpio por escenario para no mezclar candidatos.
+    for (name, requested, url) in [
+        ("Canción 🎵 ñandú (oficial).mp4", "mp4", "https://x.test/v"),
+        ("Clip final.webm", "mp4", "https://x.test/v"),
+        ("subcarpeta/Video dentro.mp4", "mp4", "https://x.test/v"),
+    ] {
+        let dir = temp_out("reserva-caso");
+        let before = snapshot_dir(&dir);
+        let started = SystemTime::now();
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, vec![b'x'; 128]).unwrap();
+        let found = resolve_in_dir(
+            &dir,
+            url,
+            requested,
+            &before,
+            started,
+            &PrintedPaths::default(),
+        );
+        assert_eq!(found.as_deref(), Some(path.as_path()), "caso {name}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn reserva_ignora_parciales_y_archivos_vacios() {
+    let dir = temp_out("parciales");
+    let before = snapshot_dir(&dir);
+    let started = SystemTime::now();
+    fs::write(dir.join("Video.mp4.part"), vec![b'x'; 512]).unwrap();
+    fs::write(dir.join("Video.mp4.ytdl"), vec![b'x'; 512]).unwrap();
+    fs::write(dir.join("Video.mp4"), Vec::new()).unwrap();
+    fs::write(dir.join("notas.txt"), b"hola").unwrap();
+    let found = resolve_in_dir(
+        &dir,
+        "https://x.test/v",
+        "mp4",
+        &before,
+        started,
+        &PrintedPaths::default(),
+    );
+    assert_eq!(found, None, "no debe aceptar .part, .ytdl, vacíos ni .txt");
+
+    // Un archivo previo que no cambió y es antiguo no se acepta como resultado nuevo.
+    let old = dir.join("viejo.mp4");
+    fs::write(&old, vec![b'x'; 80]).unwrap();
+    let before = snapshot_dir(&dir);
+    let future_start = SystemTime::now() + Duration::from_secs(30);
+    let found = resolve_in_dir(
+        &dir,
+        "https://x.test/v",
+        "mp4",
+        &before,
+        future_start,
+        &PrintedPaths::default(),
+    );
+    assert_eq!(found, None);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn reserva_prefiere_el_mas_reciente_y_el_id_de_la_url() {
+    let dir = temp_out("prioridad");
+    let before = snapshot_dir(&dir);
+    let started = SystemTime::now();
+    let first = dir.join("uno.mp4");
+    fs::write(&first, vec![b'a'; 40]).unwrap();
+    std::thread::sleep(Duration::from_millis(40));
+    let second = dir.join("dos.mp4");
+    fs::write(&second, vec![b'b'; 60]).unwrap();
+    let printed = PrintedPaths::default();
+    assert_eq!(
+        resolve_in_dir(&dir, "https://x.test/v", "mp4", &before, started, &printed),
+        Some(second.clone()),
+        "el más reciente gana"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+
+    // Si un candidato lleva el id largo de la URL, se prefiere aunque el otro sea más reciente.
+    let dir = temp_out("prioridad-id");
+    let before = snapshot_dir(&dir);
+    let started = SystemTime::now();
+    let with_id = dir.join("2136814757755621618.mp4");
+    fs::write(&with_id, vec![b'a'; 40]).unwrap();
+    std::thread::sleep(Duration::from_millis(40));
+    fs::write(dir.join("otro.mp4"), vec![b'b'; 60]).unwrap();
+    assert_eq!(
+        resolve_in_dir(
+            &dir,
+            "https://www.tiktok.com/@usuario/video/2136814757755621618",
+            "mp4",
+            &before,
+            started,
+            &printed
+        ),
+        Some(with_id)
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn ruta_impresa_corrupta_o_ausente_cae_en_la_busqueda() {
+    let dir = temp_out("impresa");
+    let before = snapshot_dir(&dir);
+    let started = SystemTime::now();
+    let real = dir.join("Canción ñandú.mp4");
+    fs::write(&real, vec![b'x'; 100]).unwrap();
+    let mut printed = PrintedPaths::default();
+    // Ruta impresa con caracteres de reemplazo (bytes que no eran UTF-8) y otra inexistente.
+    printed.parse_text(
+        "C:\\Descargas\\Canci\u{fffd}n \u{fffd}and\u{fffd}.mp4\nC:\\otra\\No existe.mp4\n",
+    );
+    assert_eq!(
+        resolve_in_dir(&dir, "https://x.test/v", "mp4", &before, started, &printed),
+        Some(real.clone())
+    );
+
+    // Si la ruta impresa es válida pero apunta a otra carpeta, se prueba su nombre en output_dir.
+    let dir2 = temp_out("impresa-nombre");
+    let before2 = snapshot_dir(&dir2);
+    let started2 = SystemTime::now();
+    let actual = dir2.join("video.mp4");
+    fs::write(&actual, vec![b'x'; 100]).unwrap();
+    let mut printed2 = PrintedPaths::default();
+    printed2.parse_text("D:\\OtraCarpeta\\video.mp4\n");
+    assert_eq!(
+        resolve_in_dir(
+            &dir2,
+            "https://x.test/v",
+            "mp4",
+            &before2,
+            started2,
+            &printed2
+        ),
+        Some(actual)
+    );
+    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&dir2).unwrap();
+}
+
+#[test]
 fn candidato_sin_altura_no_rompe() {
     let json = r#"{"formats":[
         {"format_id":"hls","ext":"mp4","vcodec":"avc1","acodec":"mp4a","tbr":800},
