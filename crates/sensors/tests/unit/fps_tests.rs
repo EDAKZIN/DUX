@@ -17,8 +17,7 @@ fn cabeceras_v1_v2_y_bom() {
     let v1 = CsvHeader::parse("Application,ProcessID,MsBetweenPresents").expect("v1");
     assert_eq!(v1.ms_between, 2);
 
-    let con_bom =
-        CsvHeader::parse("\u{feff}Application,ProcessID,MsBetweenPresents").expect("bom");
+    let con_bom = CsvHeader::parse("\u{feff}Application,ProcessID,MsBetweenPresents").expect("bom");
     assert_eq!(con_bom.app, Some(0));
 
     assert!(CsvHeader::parse("foo,bar,baz").is_none());
@@ -29,8 +28,8 @@ fn cabeceras_v1_v2_y_bom() {
 #[test]
 fn filas_validas_comillas_y_descartes() {
     let header = header_v2();
-    let row = parse_csv_row("\"Juego, S.A.\",4321,0x1,D3D11,16.6667,0.12", &header)
-        .expect("fila valida");
+    let row =
+        parse_csv_row("\"Juego, S.A.\",4321,0x1,D3D11,16.6667,0.12", &header).expect("fila valida");
     assert_eq!(row.app, "Juego, S.A.");
     assert_eq!(row.pid, 4321);
     assert!((row.ms_between - 16.6667).abs() < 1e-9);

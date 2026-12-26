@@ -1094,4 +1094,3 @@ fn finish_capture(mut capture: Capture) {
 #[cfg(test)]
 #[path = "../tests/unit/fps_tests.rs"]
 mod tests;
-

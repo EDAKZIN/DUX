@@ -144,4 +144,3 @@ pub fn start_cpu_temp_helper() -> Result<(), String> {
 #[cfg(test)]
 #[path = "../tests/unit/helper_tests.rs"]
 mod tests;
-

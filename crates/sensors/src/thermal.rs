@@ -286,4 +286,3 @@ unsafe fn variant_to_tenths(value: &VARIANT) -> Option<u32> {
 #[cfg(test)]
 #[path = "../tests/unit/thermal_tests.rs"]
 mod tests;
-

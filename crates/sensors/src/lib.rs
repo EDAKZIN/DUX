@@ -604,4 +604,3 @@ fn vram_from_adapter(
 #[cfg(test)]
 #[path = "../tests/unit/lib_tests.rs"]
 mod tests;
-

@@ -194,4 +194,3 @@ where
 #[cfg(test)]
 #[path = "../tests/unit/calc_tests.rs"]
 mod tests;
-

@@ -137,4 +137,3 @@ pub(crate) fn start() {
 #[cfg(test)]
 #[path = "../tests/unit/ping_tests.rs"]
 mod tests;
-

@@ -2,11 +2,7 @@ use super::*;
 use std::fs::FileTimes;
 use std::time::UNIX_EPOCH;
 
-fn archivo_temporal(
-    nombre: &str,
-    contenido: &str,
-    modificado: SystemTime,
-) -> (PathBuf, PathBuf) {
+fn archivo_temporal(nombre: &str, contenido: &str, modificado: SystemTime) -> (PathBuf, PathBuf) {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -50,8 +46,7 @@ fn parsea_y_valida_el_archivo_del_helper() {
 #[test]
 fn acepta_solo_archivos_frescos_por_mtime() {
     let ahora = SystemTime::now();
-    let (dir_fresco, fresco) =
-        archivo_temporal("fresco", "58.2\n", ahora - Duration::from_secs(9));
+    let (dir_fresco, fresco) = archivo_temporal("fresco", "58.2\n", ahora - Duration::from_secs(9));
     assert_eq!(read_helper_celsius_at(&fresco, ahora), Some(58.2));
     // Justo en el límite de 10 s todavía vale.
     let (dir_limite, limite) = archivo_temporal("limite", "61.0\n", ahora - HELPER_MAX_AGE);

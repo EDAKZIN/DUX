@@ -43,8 +43,8 @@ fn cache_lee_el_ultimo_rtt_o_none() {
 #[ignore = "requiere red; mide RTT real a 1.1.1.1 sin administrador"]
 fn sonda_real_ping_1_1_1_1() {
     let payload = echo_payload(PING_PAYLOAD_LEN);
-    let rtt = ping_once(PING_TARGET, PING_TIMEOUT_MS, &payload)
-        .expect("sin respuesta ICMP de 1.1.1.1");
+    let rtt =
+        ping_once(PING_TARGET, PING_TIMEOUT_MS, &payload).expect("sin respuesta ICMP de 1.1.1.1");
     println!("Ping real a {PING_TARGET}: {rtt} ms (sin administrador)");
     assert!(rtt <= PING_TIMEOUT_MS, "RTT fuera de rango: {rtt}");
 }
