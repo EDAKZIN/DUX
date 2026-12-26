@@ -110,6 +110,61 @@ fn mayusculas_y_minusculas() {
 }
 
 #[test]
+fn transformaciones_exportan_vista_de_codigo() {
+    let out = run(&Uppercase, ToolInput::new().with("text", "Hola ñandú 123")).unwrap();
+    assert_eq!(out.text.as_deref(), Some("HOLA ÑANDÚ 123"));
+    assert_eq!(
+        out.view,
+        Some(ResultView::Code(CodeView {
+            title: None,
+            source: "HOLA ÑANDÚ 123".to_string(),
+        }))
+    );
+
+    let out = run(&Lowercase, ToolInput::new().with("text", "HOLA Ñandú 123")).unwrap();
+    assert_eq!(out.text.as_deref(), Some("hola ñandú 123"));
+    assert_eq!(
+        out.view,
+        Some(ResultView::Code(CodeView {
+            title: None,
+            source: "hola ñandú 123".to_string(),
+        }))
+    );
+
+    let out = run(
+        &FindReplace,
+        ToolInput::new()
+            .with("text", "El gato y GATO2 y gato")
+            .with("find", "gato")
+            .with("replace", "perro"),
+    )
+    .unwrap();
+    let replacements = format!("{}: 3", es("tools.text.find_replace.out.replacements"));
+    assert_eq!(
+        out.text.as_deref(),
+        Some(format!("El perro y perro2 y perro\n\n{replacements}").as_str())
+    );
+    assert_eq!(
+        out.view,
+        Some(ResultView::Code(CodeView {
+            title: Some(replacements),
+            source: "El perro y perro2 y perro".to_string(),
+        }))
+    );
+
+    let out = run(&LoremIpsum, ToolInput::new().with("paragraphs", "2")).unwrap();
+    let lorem = out.text.clone().unwrap();
+    assert_eq!(lorem.split("\n\n").count(), 2);
+    assert_eq!(
+        out.view,
+        Some(ResultView::Code(CodeView {
+            title: None,
+            source: lorem,
+        }))
+    );
+}
+
+#[test]
 fn buscar_y_reemplazar_con_opciones() {
     let tool = FindReplace;
     let out = text_of(

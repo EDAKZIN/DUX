@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use dux_contracts::result::{DiffView, ResultView, StatItem, StatsView};
+use dux_contracts::result::{CodeView, DiffView, ResultView, StatItem, StatsView};
 use dux_contracts::tool::{
     Category, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
@@ -21,6 +21,14 @@ fn labeled(label_key: &str, value: impl std::fmt::Display) -> String {
 fn single_stat(label: String, value: usize) -> ResultView {
     ResultView::Stats(StatsView {
         items: vec![StatItem::new(label, value.to_string()).hero()],
+    })
+}
+
+/// Vista de texto monoespaciado con título opcional.
+fn code_view(title: Option<String>, source: &str) -> ResultView {
+    ResultView::Code(CodeView {
+        title,
+        source: source.to_string(),
     })
 }
 
@@ -221,7 +229,8 @@ impl Tool for Uppercase {
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let text = non_empty(input, "text", "el texto está vacío")?;
-        Ok(ToolOutput::text(&text.to_uppercase()))
+        let converted = text.to_uppercase();
+        Ok(ToolOutput::text(&converted).with_view(code_view(None, &converted)))
     }
 }
 
@@ -252,7 +261,8 @@ impl Tool for Lowercase {
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let text = non_empty(input, "text", "el texto está vacío")?;
-        Ok(ToolOutput::text(&text.to_lowercase()))
+        let converted = text.to_lowercase();
+        Ok(ToolOutput::text(&converted).with_view(code_view(None, &converted)))
     }
 }
 
@@ -318,11 +328,9 @@ impl Tool for FindReplace {
         let whole_word = input.bool("whole_word");
         let (replaced, count) =
             find_and_replace(text, find, replacement, case_sensitive, whole_word);
-        let output = format!(
-            "{replaced}\n\n{}",
-            labeled("tools.text.find_replace.out.replacements", count)
-        );
-        Ok(ToolOutput::text(&output))
+        let count_label = labeled("tools.text.find_replace.out.replacements", count);
+        let output = format!("{replaced}\n\n{count_label}");
+        Ok(ToolOutput::text(&output).with_view(code_view(Some(count_label), &replaced)))
     }
 }
 
@@ -522,7 +530,8 @@ impl Tool for LoremIpsum {
                 "la cantidad de párrafos debe estar entre 1 y 50",
             ));
         }
-        Ok(ToolOutput::text(&lorem_paragraphs(count as usize)))
+        let lorem = lorem_paragraphs(count as usize);
+        Ok(ToolOutput::text(&lorem).with_view(code_view(None, &lorem)))
     }
 }
 
