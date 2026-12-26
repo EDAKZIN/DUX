@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use dux_contracts::result::{ColorView, KeyValueRow, ResultView};
 use dux_contracts::tool::{
     Category, Tool, ToolDescriptor, ToolError, ToolInput, ToolOutput, ToolRunContext,
 };
@@ -81,6 +82,20 @@ pub fn format_color(rgb: [u8; 3], x: i32, y: i32, labels: &ColorLabels<'_>) -> S
     )
 }
 
+/// Vista de color con sus formatos y la posición en una fila extra.
+pub fn format_color_view(rgb: [u8; 3], x: i32, y: i32, position: &str) -> ColorView {
+    let (hue, saturation, lightness) = rgb_to_hsl(rgb);
+    ColorView {
+        red: rgb[0],
+        green: rgb[1],
+        blue: rgb[2],
+        hex: rgb_hex(rgb),
+        rgb: format!("rgb({}, {}, {})", rgb[0], rgb[1], rgb[2]),
+        hsl: Some(format!("hsl({hue:.0}, {saturation:.0}%, {lightness:.0}%)")),
+        extra: vec![KeyValueRow::new(position, format!("{x}, {y}"))],
+    }
+}
+
 struct ColorPicker;
 
 impl Tool for ColorPicker {
@@ -142,7 +157,9 @@ impl Tool for ColorPicker {
             hsl: &hsl_label,
             position: &position_label,
         };
-        Ok(ToolOutput::text(&format_color(rgb, x, y, &labels)))
+        let text = format_color(rgb, x, y, &labels);
+        let view = format_color_view(rgb, x, y, &position_label);
+        Ok(ToolOutput::text(&text).with_view(ResultView::Color(view)))
     }
 }
 

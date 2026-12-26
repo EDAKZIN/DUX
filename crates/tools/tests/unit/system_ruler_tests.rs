@@ -59,6 +59,34 @@ fn conversion_de_dips_ida_y_vuelta() {
 }
 
 #[test]
+fn vista_de_medida_en_clave_valor() {
+    let labels = RulerLabels {
+        width: "Ancho",
+        height: "Alto",
+        diagonal: "Diagonal",
+        dpi: "DPI",
+    };
+    let measure = Measure {
+        width_px: 1920,
+        height_px: 1080,
+        dpi: 144,
+    };
+    let view = format_measure_view(measure, &labels);
+    let ResultView::KeyValues(values) = view else {
+        panic!("se esperaba KeyValues");
+    };
+    assert_eq!(values.groups.len(), 1);
+    let rows = &values.groups[0].rows;
+    let expected = vec![
+        KeyValueRow::new("Ancho", "1920 px (1280.0 DIP)").mono(),
+        KeyValueRow::new("Alto", "1080 px (720.0 DIP)").mono(),
+        KeyValueRow::new("Diagonal", "2202.9 px (1468.6 DIP)").mono(),
+        KeyValueRow::new("DPI", "144").mono(),
+    ];
+    assert_eq!(rows, &expected);
+}
+
+#[test]
 fn descriptor_de_la_herramienta() {
     let tool = tools().remove(0);
     let descriptor = tool.descriptor();

@@ -1,5 +1,7 @@
 use super::*;
 
+use dux_contracts::result::KeyValueRow;
+
 #[test]
 fn lectura_legible() {
     assert_eq!(
@@ -11,6 +13,16 @@ fn lectura_legible() {
         format_reading(-1, 1080, [255, 255, 255]),
         "-1, 1080 · #FFFFFF"
     );
+}
+
+#[test]
+fn vista_de_lectura_con_posicion() {
+    let view = format_reading_view(123, 456, [0xAA, 0xBB, 0xCC], "Posición");
+    assert_eq!((view.red, view.green, view.blue), (0xAA, 0xBB, 0xCC));
+    assert_eq!(view.hex, "#AABBCC");
+    assert_eq!(view.rgb, "rgb(170, 187, 204)");
+    assert_eq!(view.hsl.as_deref(), Some("hsl(210, 25%, 73%)"));
+    assert_eq!(view.extra, vec![KeyValueRow::new("Posición", "123, 456")]);
 }
 
 #[test]

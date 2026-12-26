@@ -6,6 +6,7 @@ use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use dux_contracts::result::{FileItemView, FilesView, ResultView, TableView};
 use dux_contracts::tool::{
     Category, Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
@@ -201,22 +202,19 @@ impl Tool for FileSplit {
             return Err(error);
         }
         ctx.progress(1.0, &message);
-        let lines: Vec<String> = created
-            .iter()
-            .map(|path| {
-                let size = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-                let name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                format!("{name} ({})", human_bytes(size))
-            })
-            .collect();
-        Ok(ToolOutput::mixed(
-            Some(lines.join("\n")),
-            created,
-            Some(folder),
-        ))
+        let mut lines: Vec<String> = Vec::with_capacity(created.len());
+        let mut items: Vec<FileItemView> = Vec::with_capacity(created.len());
+        for path in &created {
+            let size = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            let item = file_item(path, size);
+            lines.push(format!("{} ({})", item.name, human_bytes(size)));
+            items.push(item);
+        }
+        let view = ResultView::Files(FilesView {
+            items,
+            folder: Some(folder.to_string_lossy().into_owned()),
+        });
+        Ok(ToolOutput::mixed(Some(lines.join("\n")), created, Some(folder)).with_view(view))
     }
 }
 
@@ -413,7 +411,16 @@ impl Tool for FileJoin {
             t("tools.files.join.out.files"),
             inputs.len()
         );
-        Ok(ToolOutput::mixed(Some(text), vec![output.clone()], None))
+        let size = fs::metadata(&output).map(|meta| meta.len()).unwrap_or(0);
+        let folder = output
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.to_string_lossy().into_owned());
+        let view = ResultView::Files(FilesView {
+            items: vec![file_item(&output, size)],
+            folder,
+        });
+        Ok(ToolOutput::mixed(Some(text), vec![output.clone()], None).with_view(view))
     }
 }
 
@@ -560,6 +567,49 @@ fn expand_pattern(pattern: &str, name: &str, number: i64) -> Result<String, Tool
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// Tipo legible de un archivo a partir de su extensión en mayúsculas.
+fn file_kind(path: &Path) -> String {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_default()
+}
+
+/// Elemento de lista con nombre, tamaño legible y tipo del archivo.
+fn file_item(path: &Path, size: u64) -> FileItemView {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let readable = human_bytes(size);
+    let kind = file_kind(path);
+    let detail = if kind.is_empty() {
+        readable
+    } else {
+        format!("{readable} · {kind}")
+    };
+    FileItemView {
+        name,
+        detail,
+        glyph: None,
+    }
+}
+
+/// Tabla antes/después de los renombrados en lote.
+fn rename_table(plan: &[(String, String)]) -> ResultView {
+    ResultView::Table(TableView {
+        columns: vec![
+            t("tools.files.bulk_rename.out.old"),
+            t("tools.files.bulk_rename.out.new"),
+        ],
+        rows: plan
+            .iter()
+            .map(|(old_name, new_name)| vec![old_name.clone(), new_name.clone()])
+            .collect(),
+        mono_columns: vec![0, 1],
+    })
 }
 
 struct BulkRename;
@@ -710,7 +760,7 @@ impl Tool for BulkRename {
             .iter()
             .map(|(_, new_name)| folder.join(new_name))
             .collect();
-        Ok(ToolOutput::mixed(Some(preview), outputs, Some(folder)))
+        Ok(ToolOutput::mixed(Some(preview), outputs, Some(folder)).with_view(rename_table(&plan)))
     }
 }
 
@@ -846,7 +896,7 @@ impl Tool for ChangeExtension {
             .iter()
             .map(|(_, new_name)| folder.join(new_name))
             .collect();
-        Ok(ToolOutput::mixed(Some(text), outputs, Some(folder)))
+        Ok(ToolOutput::mixed(Some(text), outputs, Some(folder)).with_view(rename_table(&plan)))
     }
 }
 

@@ -2,6 +2,7 @@
 
 use std::sync::OnceLock;
 
+use dux_contracts::result::{CodeView, ResultView};
 use dux_contracts::tool::{
     Category, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
@@ -151,7 +152,12 @@ impl Tool for RandomNames {
         }
         let mut rng = Rng::seeded();
         let names: Vec<String> = (0..count).map(|_| random_full_name(&mut rng)).collect();
-        Ok(ToolOutput::text(&names.join("\n")))
+        let text = names.join("\n");
+        let view = ResultView::Code(CodeView {
+            title: None,
+            source: text.clone(),
+        });
+        Ok(ToolOutput::text(&text).with_view(view))
     }
 }
 

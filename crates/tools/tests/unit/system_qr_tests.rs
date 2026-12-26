@@ -62,6 +62,13 @@ fn decodifica_qr_desde_archivo_png() {
     save_qr_png(&png, "https://dux.local/hola?x=1", 8, 4);
     let output = run_file(&png).unwrap();
     assert_eq!(output.text.as_deref(), Some("https://dux.local/hola?x=1"));
+    assert_eq!(
+        output.view,
+        Some(ResultView::Code(CodeView {
+            title: None,
+            source: "https://dux.local/hola?x=1".to_string(),
+        }))
+    );
     assert!(output.files.is_empty());
 }
 
@@ -116,11 +123,19 @@ fn decodifica_varios_qr_en_la_misma_imagen() {
     let combined = dir.path().join("combinado.png");
     DynamicImage::ImageRgb8(canvas).save(&combined).unwrap();
     let output = run_file(&combined).unwrap();
+    let view = output.view.clone();
     let text = output.text.unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert!(lines.contains(&"PRIMERO"), "texto: {text}");
     assert!(lines.contains(&"SEGUNDO"), "texto: {text}");
     assert_eq!(lines.len(), 2, "texto: {text}");
+    assert_eq!(
+        view,
+        Some(ResultView::Code(CodeView {
+            title: None,
+            source: text.clone(),
+        }))
+    );
 }
 
 #[test]

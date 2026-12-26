@@ -58,6 +58,38 @@ fn dividir_en_partes_y_reconstruir() {
         .collect();
     assert_eq!(joined, data);
     assert!(output.text.unwrap().contains("grande.bin.part001"));
+    let view = output.view.clone().expect("vista de partes");
+    let ResultView::Files(files_view) = view else {
+        panic!("se esperaba una vista de archivos");
+    };
+    let part_names: Vec<&str> = files_view
+        .items
+        .iter()
+        .map(|item| item.name.as_str())
+        .collect();
+    assert_eq!(
+        part_names,
+        vec![
+            "grande.bin.part001",
+            "grande.bin.part002",
+            "grande.bin.part003"
+        ]
+    );
+    let details: Vec<String> = files_view
+        .items
+        .iter()
+        .map(|item| item.detail.clone())
+        .collect();
+    assert_eq!(
+        details,
+        vec![
+            format!("{} · PART001", human_bytes(sizes[0])),
+            format!("{} · PART002", human_bytes(sizes[1])),
+            format!("{} · PART003", human_bytes(sizes[2])),
+        ]
+    );
+    let folder_text = output_folder.to_string_lossy().into_owned();
+    assert_eq!(files_view.folder.as_deref(), Some(folder_text.as_str()));
     let events = ctx.events();
     assert!(!events.is_empty());
     assert_eq!(events.last().unwrap().fraction, Some(1.0));
@@ -147,7 +179,22 @@ fn unir_por_lista_y_por_carpeta_ordenando_numeros() {
         .unwrap();
     assert_eq!(fs::read(&output_file).unwrap(), b"uno-dos-diez");
     assert_eq!(result.files, vec![output_file.clone()]);
-    assert!(result.text.unwrap().contains("3"));
+    assert!(result.text.as_deref().unwrap().contains("3"));
+    let view = result.view.clone().expect("vista de unión");
+    let ResultView::Files(files_view) = view else {
+        panic!("se esperaba una vista de archivos");
+    };
+    assert_eq!(files_view.items.len(), 1);
+    assert_eq!(files_view.items[0].name, "unido.jpg");
+    assert_eq!(
+        files_view.items[0].detail,
+        format!(
+            "{} · JPG",
+            human_bytes(fs::metadata(&output_file).unwrap().len())
+        )
+    );
+    let folder_text = output_folder.to_string_lossy().into_owned();
+    assert_eq!(files_view.folder.as_deref(), Some(folder_text.as_str()));
     assert_eq!(ctx.events().last().unwrap().fraction, Some(1.0));
 
     // Lista explícita en el orden dado (un archivo por línea).
@@ -242,11 +289,31 @@ fn renombrador_masivo_con_patron_y_extension() {
         file_names(dir.path()),
         vec!["foto_2.txt", "foto_3.txt", "foto_4.txt"]
     );
-    let text = output.text.unwrap();
+    let text = output.text.as_deref().unwrap();
     assert!(text.contains("a.txt -> foto_2.txt"));
     assert!(text.contains("b.txt -> foto_3.txt"));
     assert!(text.contains("c.txt -> foto_4.txt"));
     assert_eq!(output.files.len(), 3);
+    let view = output.view.clone().expect("vista del renombrado");
+    let ResultView::Table(table) = view else {
+        panic!("se esperaba una tabla");
+    };
+    assert_eq!(
+        table.columns,
+        vec![
+            dux_core::i18n::t("tools.files.bulk_rename.out.old"),
+            dux_core::i18n::t("tools.files.bulk_rename.out.new"),
+        ]
+    );
+    assert_eq!(
+        table.rows,
+        vec![
+            vec!["a.txt".to_string(), "foto_2.txt".to_string()],
+            vec!["b.txt".to_string(), "foto_3.txt".to_string()],
+            vec!["c.txt".to_string(), "foto_4.txt".to_string()],
+        ]
+    );
+    assert_eq!(table.mono_columns, vec![0, 1]);
 
     // Patrón con {name} y extensión destino.
     let renames = dir.path().join("renames");
@@ -316,6 +383,22 @@ fn renombrador_masivo_con_patron_y_extension() {
 }
 
 #[test]
+fn renombrado_sin_cambios_no_tiene_vista() {
+    let dir = temp_dir("bulk-no-changes");
+    fs::write(dir.path().join("foto_1.txt"), "x").unwrap();
+    let output = run(
+        &BulkRename,
+        ToolInput::new()
+            .with("folder", dir.path().to_string_lossy())
+            .with("pattern", "foto_{n}"),
+    )
+    .unwrap();
+    let expected = dux_core::i18n::t("tools.files.bulk_rename.out.no_changes");
+    assert_eq!(output.text.as_deref(), Some(expected.as_str()));
+    assert!(output.view.is_none());
+}
+
+#[test]
 fn cambiar_extensiones_en_masa() {
     let dir = temp_dir("change-ext");
     for name in ["a.jpg", "b.JPG", "c.png", "d.txt"] {
@@ -334,6 +417,25 @@ fn cambiar_extensiones_en_masa() {
         file_names(dir.path()),
         vec!["a.jpeg", "b.jpeg", "c.png", "d.txt"]
     );
+    let view = output.view.clone().expect("vista del cambio de extensión");
+    let ResultView::Table(table) = view else {
+        panic!("se esperaba una tabla");
+    };
+    assert_eq!(
+        table.columns,
+        vec![
+            dux_core::i18n::t("tools.files.bulk_rename.out.old"),
+            dux_core::i18n::t("tools.files.bulk_rename.out.new"),
+        ]
+    );
+    assert_eq!(
+        table.rows,
+        vec![
+            vec!["a.jpg".to_string(), "a.jpeg".to_string()],
+            vec!["b.JPG".to_string(), "b.jpeg".to_string()],
+        ]
+    );
+    assert_eq!(table.mono_columns, vec![0, 1]);
     let text = output.text.unwrap();
     assert!(text.starts_with(&format!(
         "{}: 2",
@@ -384,6 +486,7 @@ fn cambiar_extensiones_en_masa() {
     )
     .unwrap();
     assert!(none.text.unwrap().ends_with(": 0"));
+    assert!(none.view.is_none());
     assert!(matches!(
         run(
             &tool,

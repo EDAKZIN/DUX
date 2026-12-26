@@ -8,6 +8,7 @@ pub mod qr;
 pub mod ruler;
 
 #[cfg(test)]
+#[path = "../../tests/unit/system_manual_tests.rs"]
 mod manual_tests;
 
 use dux_contracts::tool::Tool;

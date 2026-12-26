@@ -9,9 +9,17 @@ fn run(input: ToolInput) -> Result<ToolOutput, ToolError> {
 #[test]
 fn nombres_completos_aleatorios() {
     let output = run(ToolInput::new().with("count", "25")).unwrap();
+    let view = output.view.clone().expect("vista de nombres");
     let text = output.text.unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 25);
+    assert_eq!(
+        view,
+        ResultView::Code(CodeView {
+            title: None,
+            source: text.clone(),
+        })
+    );
     for line in &lines {
         let words: Vec<&str> = line.split(' ').collect();
         assert_eq!(words.len(), 3, "nombre: {line}");

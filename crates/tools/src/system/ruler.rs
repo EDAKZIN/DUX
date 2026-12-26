@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use dux_contracts::result::{KeyValueGroup, KeyValueRow, KeyValuesView, ResultView};
 use dux_contracts::tool::{
     Category, Tool, ToolDescriptor, ToolError, ToolInput, ToolOutput, ToolRunContext,
 };
@@ -71,6 +72,45 @@ pub fn format_measure(measure: Measure, labels: &RulerLabels<'_>) -> String {
         labels.dpi,
         dpi
     )
+}
+
+/// Vista clave/valor con las medidas en píxeles y DIP, y el DPI del monitor.
+pub fn format_measure_view(measure: Measure, labels: &RulerLabels<'_>) -> ResultView {
+    let width = f64::from(measure.width_px.max(0));
+    let height = f64::from(measure.height_px.max(0));
+    let diagonal = diagonal_px(width, height);
+    let dpi = if measure.dpi == 0 { 96 } else { measure.dpi };
+    ResultView::KeyValues(KeyValuesView {
+        groups: vec![KeyValueGroup {
+            title: String::new(),
+            rows: vec![
+                KeyValueRow::new(
+                    labels.width,
+                    format!(
+                        "{} px ({:.1} DIP)",
+                        measure.width_px.max(0),
+                        dips(width, dpi)
+                    ),
+                )
+                .mono(),
+                KeyValueRow::new(
+                    labels.height,
+                    format!(
+                        "{} px ({:.1} DIP)",
+                        measure.height_px.max(0),
+                        dips(height, dpi)
+                    ),
+                )
+                .mono(),
+                KeyValueRow::new(
+                    labels.diagonal,
+                    format!("{diagonal:.1} px ({:.1} DIP)", dips(diagonal, dpi)),
+                )
+                .mono(),
+                KeyValueRow::new(labels.dpi, dpi.to_string()).mono(),
+            ],
+        }],
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -162,7 +202,9 @@ impl Tool for ScreenRuler {
             diagonal: &diagonal,
             dpi: &dpi,
         };
-        Ok(ToolOutput::text(&format_measure(measure, &labels)))
+        let text = format_measure(measure, &labels);
+        let view = format_measure_view(measure, &labels);
+        Ok(ToolOutput::text(&text).with_view(view))
     }
 }
 

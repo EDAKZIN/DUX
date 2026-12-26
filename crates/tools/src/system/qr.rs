@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+use dux_contracts::result::{CodeView, ResultView};
 use dux_contracts::tool::{
     Category, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
@@ -141,7 +142,12 @@ impl Tool for QrRead {
             ));
         }
         ctx.progress(1.0, &t("tools.system.qr_read.progress.done"));
-        Ok(ToolOutput::text(&texts.join("\n")))
+        let text = texts.join("\n");
+        let view = ResultView::Code(CodeView {
+            title: None,
+            source: text.clone(),
+        });
+        Ok(ToolOutput::text(&text).with_view(view))
     }
 }
 

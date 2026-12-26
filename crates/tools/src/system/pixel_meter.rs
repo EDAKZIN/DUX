@@ -7,9 +7,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use dux_contracts::result::{ColorView, ResultView};
 use dux_contracts::tool::{
     Category, Tool, ToolDescriptor, ToolError, ToolInput, ToolOutput, ToolRunContext,
 };
+use dux_core::i18n::t;
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 
@@ -26,6 +28,11 @@ type Reading = Rc<RefCell<Option<(i32, i32, [u8; 3])>>>;
 /// Lectura del medidor: `X, Y · #RRGGBB`.
 pub fn format_reading(x: i32, y: i32, rgb: [u8; 3]) -> String {
     format!("{x}, {y} · {}", rgb_hex(rgb))
+}
+
+/// Vista de la lectura: muestra de color con la posición del píxel.
+pub fn format_reading_view(x: i32, y: i32, rgb: [u8; 3], position: &str) -> ColorView {
+    super::color_picker::format_color_view(rgb, x, y, position)
 }
 
 fn escape_pressed() -> bool {
@@ -95,7 +102,10 @@ impl Tool for PixelMeter {
         let Some((x, y, rgb)) = *reading.borrow() else {
             return Err(ToolError::Cancelled);
         };
-        Ok(ToolOutput::text(&format_reading(x, y, rgb)))
+        let text = format_reading(x, y, rgb);
+        let position = t("tools.system.color_picker.out.position");
+        let view = format_reading_view(x, y, rgb, &position);
+        Ok(ToolOutput::text(&text).with_view(ResultView::Color(view)))
     }
 }
 

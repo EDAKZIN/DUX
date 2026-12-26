@@ -44,6 +44,16 @@ fn formato_de_resultado() {
 }
 
 #[test]
+fn vista_de_color_con_posicion() {
+    let view = format_color_view([255, 128, 0], 10, 20, "Posición");
+    assert_eq!((view.red, view.green, view.blue), (255, 128, 0));
+    assert_eq!(view.hex, "#FF8000");
+    assert_eq!(view.rgb, "rgb(255, 128, 0)");
+    assert_eq!(view.hsl.as_deref(), Some("hsl(30, 100%, 50%)"));
+    assert_eq!(view.extra, vec![KeyValueRow::new("Posición", "10, 20")]);
+}
+
+#[test]
 fn descriptor_de_la_herramienta() {
     let tool = tools().remove(0);
     let descriptor = tool.descriptor();
