@@ -202,8 +202,6 @@ pub struct ExtrasConfig {
     pub weather_enabled: bool,
     /// Ciudad manual para el clima; vacío = detectar por IP (sin guardar la detectada).
     pub weather_city: String,
-    /// Mostrar la tarjeta de red (IP local, IP pública y estado).
-    pub network_enabled: bool,
     /// Mostrar el cronómetro.
     pub stopwatch_enabled: bool,
     /// Mostrar los accesos directos.
@@ -219,7 +217,6 @@ impl Default for ExtrasConfig {
         Self {
             weather_enabled: true,
             weather_city: String::new(),
-            network_enabled: true,
             stopwatch_enabled: true,
             shortcuts_enabled: true,
             reminders_enabled: true,
@@ -319,7 +316,7 @@ pub fn save(path: &Path, config: &AppConfig) -> Result<(), ConfigError> {
          # island.expand_from_notch: un clic en la muesca abre la isla.\n\
          # screentime.enabled: registrar el tiempo de uso por aplicación.\n\
          # screentime.hidden_apps: apps excluidas del registro (minúsculas, sin ruta ni .exe).\n\
-         # extras.weather_enabled, network_enabled, stopwatch_enabled, shortcuts_enabled, reminders_enabled, shutdown_enabled: widgets visibles en Varios.\n\
+         # extras.weather_enabled, stopwatch_enabled, shortcuts_enabled, reminders_enabled, shutdown_enabled: widgets visibles en Varios.\n\
          # extras.weather_city: ciudad manual para el clima (vacío = detectar por IP).\n\
          # tabs.disabled: pestañas desactivadas de la isla (running, tools, notes, calendar, search, music, performance, downloads, screentime, ports, extras).\n\n{body}"
     );

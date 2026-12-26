@@ -1,11 +1,9 @@
-//! Persistencia de `extras.json`: accesos directos, recordatorios y caché de red.
+//! Persistencia de `extras.json`: accesos directos y recordatorios.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-
-use crate::network::NetworkInfo;
 
 /// Acceso directo: nombre visible y destino (ruta, URL o aplicación).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,14 +21,12 @@ pub struct Reminder {
     pub deadline_unix: i64,
 }
 
-/// Contenido de `extras.json`; los campos ausentes toman valores vacíos.
+/// Contenido de `extras.json`; los campos ausentes o antiguos (como `network`) se ignoran.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExtrasStore {
     pub shortcuts: Vec<Shortcut>,
     pub reminders: Vec<Reminder>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub network: Option<NetworkInfo>,
 }
 
 /// Lee `extras.json`; si no existe o está corrupto devuelve un almacén vacío.

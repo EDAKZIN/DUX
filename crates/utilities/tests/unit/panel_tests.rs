@@ -1,5 +1,4 @@
 use super::*;
-use crate::network::AdapterKind;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::sleep;
@@ -22,7 +21,6 @@ fn all_off() -> ExtrasConfig {
     ExtrasConfig {
         weather_enabled: false,
         weather_city: String::new(),
-        network_enabled: false,
         stopwatch_enabled: false,
         shortcuts_enabled: false,
         reminders_enabled: false,
@@ -34,14 +32,12 @@ fn only(which: &str) -> ExtrasConfig {
     let mut config = all_off();
     match which {
         "weather" => config.weather_enabled = true,
-        "network" => config.network_enabled = true,
         "stopwatch" => config.stopwatch_enabled = true,
         "shortcuts" => config.shortcuts_enabled = true,
         "reminders" => config.reminders_enabled = true,
         "shutdown" => config.shutdown_enabled = true,
         "all" => {
             config.weather_enabled = true;
-            config.network_enabled = true;
             config.stopwatch_enabled = true;
             config.shortcuts_enabled = true;
             config.reminders_enabled = true;
@@ -88,21 +84,6 @@ fn sample_weather(city: &str, fetched_at: i64) -> WeatherData {
         ],
         fetched_at,
         manual: None,
-    }
-}
-
-fn sample_network(online: bool) -> NetworkInfo {
-    NetworkInfo {
-        local_ip: "192.168.1.42".into(),
-        public_ip: if online {
-            "190.1.2.3".into()
-        } else {
-            String::new()
-        },
-        adapter: "Intel Wi-Fi 6 AX201".into(),
-        adapter_kind: AdapterKind::Wifi,
-        online,
-        fetched_at: now_unix(),
     }
 }
 
@@ -171,15 +152,31 @@ fn counting_weather_fetcher(
 }
 
 #[test]
-fn sin_widgets_activos_muestra_estado_vacio() {
+fn sin_widgets_activos_muestra_estado_vacio_con_boton_de_ajustes() {
     let path = temp_data("empty");
     let mut panel = ExtrasPanel::new(path.clone(), all_off());
     for theme in [Theme::dark(), Theme::light()] {
         assert!(render(&mut panel, &theme, CANVAS).is_some());
+        let btn = hit_rect(&panel, OPEN_SETTINGS, 0).expect("botón Abrir ajustes");
+        assert!(btn.w > 80.0 && btn.h >= 30.0);
     }
-    assert!(panel.hits.is_empty());
+    // Solo hay una región clicable: el botón "Abrir ajustes".
+    assert_eq!(panel.hits.len(), 1);
+    assert_eq!(panel.hits[0].id, OPEN_SETTINGS);
+    // Hover real sobre el botón.
+    let (bx, by) = hit_center(&panel, OPEN_SETTINGS, 0);
+    assert!(panel.mouse_move(bx, by));
+    assert_eq!(panel.hover, Some((OPEN_SETTINGS, 0)));
+    // El clic devuelve la acción de abrir Ajustes en la sección Varios.
+    let action = panel.click(bx, by);
+    assert_eq!(
+        action,
+        Some(PanelAction::Open("settings:extras".to_string()))
+    );
+    assert_eq!(panel.hover, None);
     assert!(!panel.wants_ticks());
     assert_eq!(panel.tick_interval_ms(), None);
+    assert_eq!(panel.background_tick_interval_ms(), None);
     assert!(!panel.wheel(-120));
     assert!(!panel.key(0x28, false, false));
     panel.tick();
@@ -386,23 +383,8 @@ fn edicion_ciudad_cancelar_y_atajo_escape() {
 #[test]
 fn toggles_de_widgets_ocultan_y_gestionan_el_trabajo() {
     let path = temp_data("toggles");
-    let mut panel = ExtrasPanel::new(path.clone(), all_off());
-    let net_calls = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&net_calls);
-    panel.set_network_fetcher(move || {
-        counter.fetch_add(1, Ordering::SeqCst);
-        sample_network(true)
-    });
-    // Red desactivada: no lanza sondeo.
-    assert_eq!(net_calls.load(Ordering::SeqCst), 0);
-    panel.refresh_network();
-    panel.tick();
-    assert_eq!(net_calls.load(Ordering::SeqCst), 0);
-
-    // Activar cada widget por separado y renderizar.
-    panel.set_network_enabled(true);
-    assert!(wait_for(&mut panel, |p| p.network_data().is_some()));
-    assert!(net_calls.load(Ordering::SeqCst) >= 1);
+    let mut panel = ExtrasPanel::new(path, all_off());
+    // Activar cada widget de uno en uno y renderizar.
     panel.set_stopwatch_enabled(true);
     panel.stopwatch_mut().start();
     assert!(panel.wants_ticks());
@@ -427,7 +409,7 @@ fn toggles_de_widgets_ocultan_y_gestionan_el_trabajo() {
     panel.set_weather_enabled(false);
     assert!(!panel.weather.loading);
     assert!(!panel.weather_enabled());
-    assert!(panel.config().network_enabled);
+    assert!(panel.config().shortcuts_enabled);
     assert!(!panel.config().stopwatch_enabled);
 }
 
@@ -439,7 +421,6 @@ fn scroll_con_rueda_teclas_y_clics_desplazados() {
     panel.weather.data = Some(sample_weather("Scroll", now_unix()));
     panel.weather.loading = false;
     panel.weather.offline = false;
-    panel.network.data = Some(sample_network(true));
     render(&mut panel, &Theme::dark(), CANVAS);
     assert!(
         panel.content_height > CANVAS.1,
@@ -727,52 +708,157 @@ fn recordatorios_crear_vencer_alertas_cancelar_y_persistencia() {
     assert_eq!(panel.alert_banner(), Some("Recordatorio: Dos"));
 }
 
-#[test]
-fn red_sondeo_en_hilo_refresco_y_cache() {
-    let path = temp_data("network");
-    let mut panel = ExtrasPanel::new(path.clone(), all_off());
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&calls);
-    let online = Arc::new(Mutex::new(true));
-    let mode = Arc::clone(&online);
-    panel.set_network_fetcher(move || {
-        counter.fetch_add(1, Ordering::SeqCst);
-        sample_network(*mode.lock().unwrap())
-    });
-    panel.set_network_enabled(true);
-    assert!(panel.wants_ticks());
-    assert_eq!(panel.tick_interval_ms(), Some(80));
-    assert!(wait_for(&mut panel, |p| p.network_data().is_some()));
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(panel.network_data().unwrap().online);
-    assert!(!panel.wants_ticks());
-    // La caché de red queda en extras.json.
-    let reopened = ExtrasPanel::new(path.clone(), only("network"));
-    assert_eq!(reopened.network_data().unwrap().public_ip, "190.1.2.3");
-    // La caché fresca (< 60 s) evita un nuevo sondeo al abrir.
-    let mut panel2 = ExtrasPanel::new(path.clone(), only("network"));
-    let calls2 = Arc::new(AtomicUsize::new(0));
-    let counter2 = Arc::clone(&calls2);
-    panel2.set_network_fetcher(move || {
-        counter2.fetch_add(1, Ordering::SeqCst);
-        sample_network(false)
-    });
-    panel2.tick();
-    assert_eq!(calls2.load(Ordering::SeqCst), 0);
-    assert!(!panel2.network.loading);
+/// Ejecutor de apagado falso que siempre acierta (nunca apaga el equipo real).
+struct NoopRunner;
 
-    // Actualizar fuerza el sondeo y refleja el estado sin conexión.
-    *online.lock().unwrap() = false;
-    render(&mut panel, &Theme::dark(), CANVAS);
-    click_region(&mut panel, NETWORK_REFRESH, 0);
-    assert!(wait_for(&mut panel, |p| !p.network.loading
-        && p.network_data().is_some_and(|n| !n.online)));
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert!(!panel.network_data().unwrap().online);
-    assert!(panel.network_data().unwrap().public_ip.is_empty());
-    for theme in [Theme::dark(), Theme::light()] {
-        assert!(render(&mut panel, &theme, CANVAS).is_some());
+impl crate::shutdown::ShutdownRunner for NoopRunner {
+    fn run(&self, _args: &[&str]) -> std::result::Result<(), String> {
+        Ok(())
     }
+}
+
+#[test]
+fn intervalo_de_fondo_segun_el_estado() {
+    let path = temp_data("bg-interval");
+    let mut panel = ExtrasPanel::new(path, all_off());
+    assert_eq!(panel.background_tick_interval_ms(), None);
+    // Cronómetro en marcha: 40 ms.
+    panel.set_stopwatch_enabled(true);
+    panel.stopwatch_mut().start();
+    assert_eq!(panel.background_tick_interval_ms(), Some(40));
+    assert_eq!(panel.tick_interval_ms(), Some(40));
+    assert!(panel.wants_ticks());
+    // Cronómetro en pausa: no necesita ticks.
+    panel.stopwatch_mut().pause();
+    assert_eq!(panel.background_tick_interval_ms(), None);
+    // Clima cargando: 250 ms.
+    panel.set_weather_fetcher(|_| {
+        sleep(Duration::from_millis(120));
+        Ok(sample_weather("Lenta", now_unix()))
+    });
+    panel.set_weather_enabled(true);
+    assert!(panel.weather.loading);
+    assert_eq!(panel.background_tick_interval_ms(), Some(250));
+    // Con el cronómetro en marcha manda la cadencia rápida.
+    panel.stopwatch_mut().start();
+    assert_eq!(panel.background_tick_interval_ms(), Some(40));
+    panel.stopwatch_mut().pause();
+    assert!(wait_for(&mut panel, |p| !p.weather.loading));
+    assert_eq!(panel.background_tick_interval_ms(), None);
+    // Recordatorio activo: 1000 ms; al vencer deja de pedir ticks.
+    panel.set_reminders_enabled(true);
+    panel.reminders.push(Reminder {
+        text: "Pronto".into(),
+        deadline_unix: now_unix() + 300,
+    });
+    assert_eq!(panel.background_tick_interval_ms(), Some(1000));
+    let deadline = panel.reminders[0].deadline_unix;
+    panel.tick_at(deadline + 1);
+    assert_eq!(panel.background_tick_interval_ms(), None);
+    // Cuenta atrás de apagado activa: 1000 ms; al llegar a cero pasa a "Apagando…".
+    panel.set_shutdown_enabled(true);
+    panel.set_shutdown_runner(Arc::new(NoopRunner));
+    panel.shutdown_mut().set_selected(60);
+    panel.shutdown_mut().arm(60, now_unix()).unwrap();
+    assert_eq!(panel.background_tick_interval_ms(), Some(1000));
+    assert_eq!(panel.tick_interval_ms(), Some(1000));
+    let deadline = panel.shutdown().active().unwrap().deadline_unix;
+    panel.tick_at(deadline + 1);
+    assert!(panel.shutdown().is_firing());
+    assert_eq!(panel.background_tick_interval_ms(), None);
+    assert!(!panel.wants_ticks());
+}
+
+#[test]
+fn recordatorio_vencido_al_cargar_dispara_en_el_primer_tick_sin_dibujar() {
+    let path = temp_data("reminder-load");
+    let (_, _, extras_path) = resolve_paths(&path);
+    assert!(save_store(
+        &extras_path,
+        &ExtrasStore {
+            shortcuts: Vec::new(),
+            reminders: vec![Reminder {
+                text: "Vencido".into(),
+                deadline_unix: now_unix() - 5,
+            }],
+        }
+    ));
+    let mut panel = ExtrasPanel::new(path, only("reminders"));
+    // Nunca se dibuja el panel: el primer tick vence el recordatorio y genera el aviso.
+    assert_eq!(panel.reminders().len(), 1);
+    assert!(panel.take_alerts().is_empty());
+    assert!(!panel.take_alert_sound());
+    panel.tick();
+    assert!(panel.reminders().is_empty());
+    assert_eq!(
+        panel.take_alerts(),
+        vec!["Recordatorio: Vencido".to_string()]
+    );
+    assert_eq!(panel.alert_banner(), Some("Recordatorio: Vencido"));
+    assert!(panel.take_alert_sound());
+    assert!(!panel.take_alert_sound());
+    // La baja queda persistida: al reabrir no vuelve a sonar.
+    let mut reopened = ExtrasPanel::new(panel.weather_path().to_path_buf(), only("reminders"));
+    assert!(reopened.reminders().is_empty());
+    reopened.tick();
+    assert!(reopened.take_alerts().is_empty());
+    assert!(!reopened.take_alert_sound());
+}
+
+#[test]
+fn recordatorio_vencido_se_entrega_con_tick_sin_haber_dibujado() {
+    let path = temp_data("reminder-no-draw");
+    let mut panel = ExtrasPanel::new(path, only("reminders"));
+    panel.reminders.push(Reminder {
+        text: "Sin dibujar".into(),
+        deadline_unix: now_unix() - 1,
+    });
+    // Tampoco se mueve el puntero ni se cambia el hover.
+    panel.hover = Some(("extras.reminders.add", 0));
+    panel.tick();
+    assert_eq!(
+        panel.take_alerts(),
+        vec!["Recordatorio: Sin dibujar".to_string()]
+    );
+    assert!(panel.take_alert_sound());
+    assert!(panel.reminders().is_empty());
+    assert_eq!(panel.hover, Some(("extras.reminders.add", 0)));
+}
+
+#[test]
+fn cronometro_sigue_corriendo_entre_ticks_sin_dibujar() {
+    let path = temp_data("stopwatch-bg");
+    let mut panel = ExtrasPanel::new(path, only("stopwatch"));
+    assert_eq!(panel.background_tick_interval_ms(), None);
+    panel.stopwatch_mut().start();
+    assert_eq!(panel.background_tick_interval_ms(), Some(40));
+    let first = panel.stopwatch().elapsed_ms();
+    sleep(Duration::from_millis(25));
+    panel.tick();
+    let second = panel.stopwatch().elapsed_ms();
+    assert!(second > first, "el cronómetro sigue avanzando sin dibujar");
+    assert!(panel.stopwatch().is_running());
+    assert_eq!(panel.background_tick_interval_ms(), Some(40));
+    sleep(Duration::from_millis(12));
+    panel.tick();
+    assert!(panel.stopwatch().elapsed_ms() > second);
+    assert!(panel.stopwatch().is_running());
+}
+
+#[test]
+fn apagado_avanza_con_tick_sin_dibujar() {
+    let path = temp_data("shutdown-bg");
+    let mut panel = ExtrasPanel::new(path, only("shutdown"));
+    panel.set_shutdown_runner(Arc::new(NoopRunner));
+    panel.shutdown_mut().set_selected(60);
+    panel.shutdown_mut().arm(60, now_unix()).unwrap();
+    let deadline = panel.shutdown().active().unwrap().deadline_unix;
+    panel.tick_at(deadline - 10);
+    assert!(panel.shutdown().is_active());
+    assert!(!panel.shutdown().is_firing());
+    panel.tick_at(deadline + 1);
+    assert!(panel.shutdown().is_firing());
+    assert!(!panel.shutdown().wants_ticks());
 }
 
 #[test]
@@ -936,15 +1022,13 @@ fn render_estados_clima_y_temporizador_sin_panico() {
 }
 
 #[test]
-fn render_red_cronometro_recordatorios_y_accesos_en_varios_tamanos() {
+fn render_cronometro_recordatorios_y_accesos_en_varios_tamanos() {
     let path = temp_data("render-cards");
     let mut panel = ExtrasPanel::new(path, all_off());
     panel.set_weather_fetcher(|_| Err("sin red".into()));
-    panel.set_network_fetcher(|| sample_network(true));
     panel.apply_config(&only("all"));
     panel.stop_weather();
     panel.weather.data = Some(sample_weather("Todo", now_unix()));
-    panel.network.data = Some(sample_network(true));
     panel.stopwatch_mut().start();
     sleep(Duration::from_millis(5));
     panel.stopwatch_mut().lap();
@@ -1035,10 +1119,10 @@ fn teclado_sin_foco_no_consume_teclas_ajenas() {
     assert!(render(&mut panel, &Theme::dark(), CANVAS).is_some());
 }
 
-/// Capturas manuales en `capturas-extras/`:
+/// Capturas manuales en `capturas-extras-r16/`:
 /// `cargo test -p dux-utilities captura_extras -- --ignored`.
 #[test]
-#[ignore = "genera capturas PNG en capturas-extras"]
+#[ignore = "genera capturas PNG en capturas-extras-r16"]
 fn captura_extras() {
     use dux_platform::gfx::{BitmapTarget, dwrite_factory};
     use dux_ui::paint_target;
@@ -1046,7 +1130,7 @@ fn captura_extras() {
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let out_dir = PathBuf::from(r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-extras");
+    let out_dir = PathBuf::from(r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-extras-r16");
     std::fs::create_dir_all(&out_dir).expect("crear carpeta de capturas");
 
     let save =
@@ -1133,18 +1217,16 @@ fn captura_extras() {
         let mut panel = ExtrasPanel::new(path, all_off());
         panel.set_shutdown_runner(Arc::new(CaptureRunner));
         panel.set_weather_fetcher(|_| Err("sin red".into()));
-        panel.set_network_fetcher(|| sample_network(true));
         panel.apply_config(&config);
         panel.stop_weather();
         panel
     };
 
-    // 1) Varios con clima + red + apagado inactivo y resto (oscuro y claro, isla completa).
+    // 1) Varios con clima + apagado inactivo y resto (oscuro y claro, isla completa).
     for (suffix, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
         for (size, tag) in [(island, ""), (island_short, "-compacto")] {
             let mut panel = base_panel(&format!("captura-base-{suffix}{tag}"), only("all"));
             panel.weather.data = Some(demo_data("Piura", 2));
-            panel.network.data = Some(sample_network(true));
             panel.shortcuts.push(Shortcut {
                 name: "DUX Web".into(),
                 target: "https://example.com".into(),
@@ -1172,17 +1254,16 @@ fn captura_extras() {
         }
     }
 
-    // 2) Temporizador activo (cuenta atrás) con clima y red.
+    // 2) Temporizador activo (cuenta atrás) con clima.
     for (suffix, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
         let mut panel = base_panel(&format!("captura-shutdown-{suffix}"), only("all"));
         panel.weather.data = Some(demo_data("Piura", 61));
-        panel.network.data = Some(sample_network(true));
         panel.shutdown_mut().set_selected(3900);
         let _ = panel.shutdown_mut().arm(3900, now_unix());
         panel.shutdown_mut().tick(now_unix() + 1200);
-        // Desplaza hasta la tarjeta del temporizador (clima 154 + red 106 + huecos).
+        // Desplaza hasta la tarjeta del temporizador (clima 154 + huecos).
         render(&mut panel, &theme, (628.0, 324.0));
-        panel.scroll_to(280.0);
+        panel.scroll_to(180.0);
         save(
             &format!("varios-temporizador-{suffix}.png"),
             &theme,
@@ -1192,12 +1273,11 @@ fn captura_extras() {
         );
     }
 
-    // 3) Sin clima: solo el resto de widgets visibles (empezando por red y apagado).
+    // 3) Sin clima: solo el resto de widgets visibles (empezando por apagado).
     for (suffix, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
         let mut config = only("all");
         config.weather_enabled = false;
         let mut panel = base_panel(&format!("captura-sin-clima-{suffix}"), config);
-        panel.network.data = Some(sample_network(true));
         save(
             &format!("varios-sin-clima-{suffix}.png"),
             &theme,
@@ -1213,7 +1293,6 @@ fn captura_extras() {
         config.weather_city = "Madrid".into();
         let mut panel = base_panel(&format!("captura-city-{suffix}"), config);
         panel.weather.data = Some(demo_data("Madrid", 3));
-        panel.network.data = Some(sample_network(true));
         panel.begin_city_edit();
         if let Some(field) = &mut panel.city_field {
             field.edit.set_text("Piura");
@@ -1253,7 +1332,6 @@ fn captura_extras() {
     for (suffix, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
         let mut panel = base_panel(&format!("captura-bottom-{suffix}"), only("all"));
         panel.weather.data = Some(demo_data("Piura", 80));
-        panel.network.data = Some(sample_network(true));
         panel.shortcuts.push(Shortcut {
             name: "DUX Web".into(),
             target: "https://example.com".into(),

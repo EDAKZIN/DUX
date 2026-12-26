@@ -45,11 +45,18 @@ pub const TOGGLE_EXPAND_FROM_NOTCH: &str = "toggle.expand_from_notch";
 pub const TOGGLE_SCREENTIME: &str = "toggle.screentime";
 /// Interruptores de los widgets de la pestaña Varios.
 pub const TOGGLE_WEATHER: &str = "extras.weather";
-pub const TOGGLE_NETWORK: &str = "extras.network";
 pub const TOGGLE_STOPWATCH: &str = "extras.stopwatch";
 pub const TOGGLE_SHORTCUTS: &str = "extras.shortcuts";
 pub const TOGGLE_REMINDERS: &str = "extras.reminders";
 pub const TOGGLE_SHUTDOWN: &str = "extras.shutdown";
+/// Los 5 interruptores de Ajustes → Varios en el orden en que se dibujan.
+pub const EXTRAS_TOGGLES: [&str; 5] = [
+    TOGGLE_WEATHER,
+    TOGGLE_STOPWATCH,
+    TOGGLE_SHORTCUTS,
+    TOGGLE_REMINDERS,
+    TOGGLE_SHUTDOWN,
+];
 /// Interruptor de una pestaña de la isla (`extra` = índice en [`TAB_ROWS`]).
 pub const TOGGLE_TAB: &str = "tabs.toggle";
 
@@ -439,10 +446,6 @@ impl SettingsView {
             }
             TOGGLE_WEATHER => {
                 self.config.extras.weather_enabled = !self.config.extras.weather_enabled;
-                Some(self.config.clone())
-            }
-            TOGGLE_NETWORK => {
-                self.config.extras.network_enabled = !self.config.extras.network_enabled;
                 Some(self.config.clone())
             }
             TOGGLE_STOPWATCH => {
@@ -862,47 +865,36 @@ impl SettingsView {
             CONTENT_Y,
             &settings_text("settings.group.extras"),
         )?;
-        let rows: [(&'static str, bool, &str, &str); 6] = [
+        let rows: [(&'static str, bool, &str); 5] = [
             (
                 TOGGLE_WEATHER,
                 self.config.extras.weather_enabled,
                 "settings.extras.weather",
-                "settings.extras.weather.hint",
-            ),
-            (
-                TOGGLE_NETWORK,
-                self.config.extras.network_enabled,
-                "settings.extras.network",
-                "settings.extras.network.hint",
             ),
             (
                 TOGGLE_STOPWATCH,
                 self.config.extras.stopwatch_enabled,
                 "settings.extras.stopwatch",
-                "settings.extras.stopwatch.hint",
             ),
             (
                 TOGGLE_SHORTCUTS,
                 self.config.extras.shortcuts_enabled,
                 "settings.extras.shortcuts",
-                "settings.extras.shortcuts.hint",
             ),
             (
                 TOGGLE_REMINDERS,
                 self.config.extras.reminders_enabled,
                 "settings.extras.reminders",
-                "settings.extras.reminders.hint",
             ),
             (
                 TOGGLE_SHUTDOWN,
                 self.config.extras.shutdown_enabled,
                 "settings.extras.shutdown",
-                "settings.extras.shutdown.hint",
             ),
         ];
         let card = Rect::new(x, top, width, ROW_H * rows.len() as f32);
         draw_card(painter, theme, card)?;
-        for (index, (id, on, title_key, hint_key)) in rows.into_iter().enumerate() {
+        for (index, (id, on, title_key)) in rows.into_iter().enumerate() {
             let y = card.y + ROW_H * index as f32;
             if index > 0 {
                 draw_separator(painter, theme, x, y, width)?;
@@ -915,7 +907,7 @@ impl SettingsView {
                 width,
                 id,
                 &tr(title_key, settings_extras_fallback(title_key)),
-                &tr(hint_key, settings_extras_fallback(hint_key)),
+                "",
                 on,
             )?;
         }
@@ -1028,7 +1020,7 @@ impl SettingsView {
             width,
             TOGGLE_SCREENTIME,
             &i18n::t("settings.screentime.enable"),
-            &i18n::t("settings.screentime.enable.hint"),
+            "",
             self.config.screentime.enabled,
         )?;
 
@@ -1719,24 +1711,11 @@ fn settings_extras_fallback(key: &str) -> &'static str {
         "nav.extras" => "Varios",
         "nav.extras.hint" => "Widgets de la pestaña Varios",
         "settings.group.extras" => "Widgets",
-        "settings.extras.weather" => "Mostrar el clima en Varios",
-        "settings.extras.weather.hint" => {
-            "Si lo desactivas, la pestaña Varios oculta el widget del clima."
-        }
-        "settings.extras.network" => "Mostrar la tarjeta de red",
-        "settings.extras.network.hint" => "IP local, IP pública y estado de la conexión.",
+        "settings.extras.weather" => "Mostrar el clima",
         "settings.extras.stopwatch" => "Mostrar el cronómetro",
-        "settings.extras.stopwatch.hint" => {
-            "Cronómetro con vueltas; se detiene al cerrar la pestaña."
-        }
         "settings.extras.shortcuts" => "Mostrar los accesos directos",
-        "settings.extras.shortcuts.hint" => "Lista de accesos directos guardados en el equipo.",
-        "settings.extras.reminders" => "Mostrar los recordatorios rápidos",
-        "settings.extras.reminders.hint" => {
-            "Avisos con cuenta atrás que también se muestran en la isla."
-        }
+        "settings.extras.reminders" => "Mostrar los recordatorios",
         "settings.extras.shutdown" => "Mostrar el temporizador de apagado",
-        "settings.extras.shutdown.hint" => "Programa o cancela el apagado automático del equipo.",
         "settings.tabs" => "Apartados",
         "settings.tabs.hint" => {
             "Elige qué pestañas aparecen en la isla. Inicio siempre está visible."

@@ -1,4 +1,4 @@
-//! Panel embebido de la pestaña Varios: clima, red, apagado, cronómetro, recordatorios y
+//! Panel embebido de la pestaña Varios: clima, apagado, cronómetro, recordatorios y
 //! accesos directos en una columna con scroll vertical.
 
 use std::path::{Path, PathBuf};
@@ -12,7 +12,6 @@ use dux_ui::theme::Rgba;
 use dux_ui::widgets;
 use dux_ui::{Result, Theme};
 
-use crate::network::{NetworkInfo, probe_network};
 use crate::shutdown::{
     ADJUST_STEP_SECS, ActiveShutdown, PRESETS_MIN, ShutdownError, ShutdownRunner, ShutdownTimer,
     format_countdown, format_deadline_hms, format_duration_short,
@@ -38,8 +37,10 @@ pub const WEATHER_CITY_SAVE: &str = "extras.weather.city_save";
 pub const WEATHER_CITY_CANCEL: &str = "extras.weather.city_cancel";
 /// Vuelve a la detección automática por IP (limpia la ciudad manual).
 pub const WEATHER_CITY_AUTO: &str = "extras.weather.city_auto";
-/// Botón "Actualizar" de la tarjeta de red.
-pub const NETWORK_REFRESH: &str = "extras.network.refresh";
+/// Botón "Abrir ajustes" del estado vacío; abre Ajustes en la sección Varios.
+pub const OPEN_SETTINGS: &str = "extras.open_settings";
+/// Destino que devuelve el botón "Abrir ajustes" para que el host abra Ajustes → Varios.
+pub const OPEN_SETTINGS_TARGET: &str = "settings:extras";
 /// Chip de duración del apagado; `extra` = minutos del preset.
 pub const SHUTDOWN_PRESET: &str = "extras.shutdown.preset";
 /// Botón "−5 min" / "+5 min" del apagado; `extra` = delta de segundos (`i64` como `u64`).
@@ -107,13 +108,11 @@ pub const REMINDER_DEFAULT_SECS: u64 = 15 * 60;
 const REMINDER_STEP_SECS: u64 = 5 * 60;
 const REMINDER_MIN_SECS: u64 = 60;
 const REMINDER_MAX_SECS: u64 = 24 * 60 * 60;
-/// Tiempo que la caché de red se considera fresca para no consultar al abrir.
-const NETWORK_FRESH_SECS: i64 = 60;
 /// Glifo de encendido en la cabecera del apagado.
 const ICON_POWER: &str = "\u{E7E8}";
 
-/// Acciones que el panel delega en la aplicación (Varios no usa ninguna; se conserva el
-/// mismo contrato que los demás paneles para integrarlo igual en `main.rs`).
+/// Acciones que el panel delega en la aplicación. El estado vacío devuelve
+/// `Open("settings:extras")` para abrir Ajustes en la sección Varios.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PanelAction {
     Copy(String),
@@ -121,7 +120,6 @@ pub enum PanelAction {
 }
 
 type WeatherFetcher = Arc<dyn Fn(&str) -> std::result::Result<WeatherData, String> + Send + Sync>;
-type NetworkFetcher = Arc<dyn Fn() -> NetworkInfo + Send + Sync>;
 type Launcher = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -129,7 +127,6 @@ type Waker = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Widget {
     Weather,
-    Network,
     Shutdown,
     Stopwatch,
     Reminders,
@@ -156,14 +153,6 @@ struct WeatherState {
     rx: Option<mpsc::Receiver<std::result::Result<WeatherData, String>>>,
 }
 
-#[derive(Default)]
-struct NetworkState {
-    data: Option<NetworkInfo>,
-    loading: bool,
-    error: Option<String>,
-    rx: Option<mpsc::Receiver<NetworkInfo>>,
-}
-
 /// Formulario abierto de alta/edición de acceso directo.
 struct ShortcutForm {
     name: TextField,
@@ -179,8 +168,6 @@ pub struct ExtrasPanel {
     extras_path: PathBuf,
     weather: WeatherState,
     weather_fetcher: WeatherFetcher,
-    network: NetworkState,
-    network_fetcher: NetworkFetcher,
     waker: Option<Waker>,
     shutdown: ShutdownTimer,
     stopwatch: Stopwatch,
@@ -190,6 +177,7 @@ pub struct ExtrasPanel {
     reminder_selected_secs: u64,
     reminder_text: TextField,
     pending_alerts: Vec<String>,
+    alert_sound: bool,
     alert_banner: Option<String>,
     launcher: Launcher,
     focus: Focus,
@@ -257,7 +245,6 @@ impl ExtrasPanel {
             config: ExtrasConfig {
                 weather_enabled: false,
                 weather_city: config.weather_city.clone(),
-                network_enabled: false,
                 stopwatch_enabled: false,
                 shortcuts_enabled: false,
                 reminders_enabled: false,
@@ -268,11 +255,6 @@ impl ExtrasPanel {
             extras_path,
             weather: WeatherState::default(),
             weather_fetcher: Arc::new(load_weather),
-            network: NetworkState {
-                data: store.network,
-                ..NetworkState::default()
-            },
-            network_fetcher: Arc::new(probe_network),
             waker: None,
             shutdown: ShutdownTimer::new(shutdown_path),
             stopwatch: Stopwatch::new(),
@@ -282,6 +264,7 @@ impl ExtrasPanel {
             reminder_selected_secs: REMINDER_DEFAULT_SECS,
             reminder_text: TextField::new(true),
             pending_alerts: Vec::new(),
+            alert_sound: false,
             alert_banner: None,
             launcher: Arc::new(dux_platform::shell::open),
             focus: Focus::None,
@@ -295,7 +278,6 @@ impl ExtrasPanel {
         };
         panel.set_weather_city(config.weather_city.clone());
         panel.set_weather_enabled(config.weather_enabled);
-        panel.set_network_enabled(config.network_enabled);
         panel.set_stopwatch_enabled(config.stopwatch_enabled);
         panel.set_shortcuts_enabled(config.shortcuts_enabled);
         panel.set_reminders_enabled(config.reminders_enabled);
@@ -313,7 +295,6 @@ impl ExtrasPanel {
         let city = config.weather_city.trim().to_string();
         self.set_weather_city(city);
         self.set_weather_enabled(config.weather_enabled);
-        self.set_network_enabled(config.network_enabled);
         self.set_stopwatch_enabled(config.stopwatch_enabled);
         self.set_shortcuts_enabled(config.shortcuts_enabled);
         self.set_reminders_enabled(config.reminders_enabled);
@@ -356,33 +337,6 @@ impl ExtrasPanel {
 
     pub fn weather_enabled(&self) -> bool {
         self.config.weather_enabled
-    }
-
-    pub fn set_network_enabled(&mut self, enabled: bool) {
-        if enabled == self.config.network_enabled {
-            if enabled
-                && self.network.data.is_none()
-                && !self.network.loading
-                && self.network.error.is_none()
-            {
-                self.ensure_network(false);
-            }
-            return;
-        }
-        self.config.network_enabled = enabled;
-        if !enabled {
-            self.network.rx = None;
-            self.network.loading = false;
-            self.network.error = None;
-            self.clear_hover_id(NETWORK_REFRESH);
-        } else {
-            self.network.error = None;
-            self.ensure_network(false);
-        }
-    }
-
-    pub fn network_enabled(&self) -> bool {
-        self.config.network_enabled
     }
 
     pub fn set_stopwatch_enabled(&mut self, enabled: bool) {
@@ -480,14 +434,6 @@ impl ExtrasPanel {
         self.weather_fetcher = Arc::new(fetcher);
     }
 
-    /// Sustituye el sondeo de red (pruebas).
-    pub fn set_network_fetcher(
-        &mut self,
-        fetcher: impl Fn() -> NetworkInfo + Send + Sync + 'static,
-    ) {
-        self.network_fetcher = Arc::new(fetcher);
-    }
-
     /// Sustituye el lanzador de accesos directos (pruebas); por defecto `shell::open`.
     pub fn set_shortcut_launcher(
         &mut self,
@@ -503,10 +449,6 @@ impl ExtrasPanel {
 
     pub fn weather_data(&self) -> Option<&WeatherData> {
         self.weather.data.as_ref()
-    }
-
-    pub fn network_data(&self) -> Option<&NetworkInfo> {
-        self.network.data.as_ref()
     }
 
     pub fn shutdown(&self) -> &ShutdownTimer {
@@ -538,6 +480,12 @@ impl ExtrasPanel {
         std::mem::take(&mut self.pending_alerts)
     }
 
+    /// Verdadero una sola vez si venció algún recordatorio desde la última consulta;
+    /// el host puede hacer sonar un aviso (por ejemplo `MessageBeep`) al recibirlo.
+    pub fn take_alert_sound(&mut self) -> bool {
+        std::mem::take(&mut self.alert_sound)
+    }
+
     /// Recordatorio visible en la tarjeta de aviso destacada, si hay alguno.
     pub fn alert_banner(&self) -> Option<&str> {
         self.alert_banner.as_deref()
@@ -558,14 +506,6 @@ impl ExtrasPanel {
             return;
         }
         self.ensure_weather(true);
-    }
-
-    /// Fuerza un sondeo de red.
-    pub fn refresh_network(&mut self) {
-        if !self.config.network_enabled {
-            return;
-        }
-        self.start_network_fetch();
     }
 
     fn clear_hover_id(&mut self, target: &str) {
@@ -735,110 +675,33 @@ impl ExtrasPanel {
         }
     }
 
-    fn network_cache_fresh(data: &NetworkInfo, now: i64) -> bool {
-        now.saturating_sub(data.fetched_at) < NETWORK_FRESH_SECS
-    }
-
-    fn ensure_network(&mut self, force: bool) {
-        if !self.config.network_enabled {
-            return;
-        }
-        if !force {
-            if self.network.loading {
-                return;
-            }
-            if let Some(data) = &self.network.data
-                && Self::network_cache_fresh(data, now_unix())
-            {
-                return;
-            }
-        }
-        self.start_network_fetch();
-    }
-
-    fn start_network_fetch(&mut self) {
-        if !self.config.network_enabled || self.network.loading {
-            return;
-        }
-        let fetcher = Arc::clone(&self.network_fetcher);
-        let waker = self.waker.clone();
-        let (tx, rx) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("dux-network".into())
-            .spawn(move || {
-                let info = fetcher();
-                let _ = tx.send(info);
-                if let Some(waker) = waker {
-                    waker();
-                }
-            });
-        match spawned {
-            Ok(_) => {
-                self.network.rx = Some(rx);
-                self.network.loading = true;
-                self.network.error = None;
-            }
-            Err(error) => {
-                self.network.rx = None;
-                self.network.loading = false;
-                self.network.error = Some(format!("no se pudo iniciar el sondeo: {error}"));
-            }
-        }
-    }
-
-    fn poll_network(&mut self) {
-        let received = match &self.network.rx {
-            None => return,
-            Some(rx) => match rx.try_recv() {
-                Ok(info) => Some(Some(info)),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(None),
-            },
-        };
-        let Some(received) = received else {
-            return;
-        };
-        self.network.rx = None;
-        self.network.loading = false;
-        match received {
-            Some(info) => {
-                self.network.data = Some(info.clone());
-                self.network.error = None;
-                self.save_extras_with_network(Some(info));
-            }
-            None => {
-                if self.network.data.is_none() {
-                    self.network.error = Some("el sondeo de red terminó sin respuesta".into());
-                }
-            }
-        }
-    }
-
-    fn save_extras_with_network(&mut self, network: Option<NetworkInfo>) {
+    fn save_extras(&self) {
         let store = ExtrasStore {
             shortcuts: self.shortcuts.clone(),
             reminders: self.reminders.clone(),
-            network: network.or_else(|| self.network.data.clone()),
         };
         let _ = save_store(&self.extras_path, &store);
     }
 
-    fn save_extras(&mut self) {
-        let network = self.network.data.clone();
-        self.save_extras_with_network(network);
+    /// Recoge resultados del clima, avanza cuentas atrás (apagado y cronómetro) y vence
+    /// recordatorios. No depende de que el panel esté dibujado, visible ni con el puntero.
+    pub fn tick(&mut self) {
+        self.tick_at(now_unix());
     }
 
-    /// Recoge resultados de red y de clima, avanza cuentas atrás y vence recordatorios.
-    pub fn tick(&mut self) {
-        let now = now_unix();
+    fn tick_at(&mut self, now: i64) {
         self.poll_weather();
-        self.poll_network();
         self.shutdown.tick(now);
         if self.config.reminders_enabled {
             self.expire_reminders(now);
         }
         if self.weather.loading {
             self.weather.phase = (self.weather.phase + 0.07).rem_euclid(1.0);
+        }
+        // El cronómetro se calcula con `Instant` al consultar `elapsed_ms`; leerlo aquí
+        // mantiene la cuenta atrás al día aunque no se dibuje.
+        if self.config.stopwatch_enabled && self.stopwatch.is_running() {
+            let _ = self.stopwatch.elapsed_ms();
         }
     }
 
@@ -864,31 +727,35 @@ impl ExtrasPanel {
             self.pending_alerts.push(message.clone());
             self.alert_banner = Some(message);
         }
+        self.alert_sound = true;
         self.save_extras();
     }
 
-    /// Pide repintado periódico mientras hay cronómetro, descargas, cuenta atrás o recordatorios.
-    pub fn wants_ticks(&self) -> bool {
-        (self.config.stopwatch_enabled && self.stopwatch.is_running())
-            || (self.config.weather_enabled && self.weather.loading)
-            || (self.config.network_enabled && self.network.loading)
-            || (self.config.shutdown_enabled && self.shutdown.wants_ticks())
-            || (self.config.reminders_enabled && !self.reminders.is_empty())
-    }
-
-    /// Cadencia recomendada del timer del módulo: rápida con el cronómetro en marcha.
-    pub fn tick_interval_ms(&self) -> Option<u32> {
+    /// Cadencia del tick en segundo plano (con la isla cerrada o en otra pestaña):
+    /// 40 ms con el cronómetro en marcha, 250 ms mientras carga el clima, 1000 ms si
+    /// hay recordatorios activos o una cuenta atrás de apagado, y `None` si no hay nada.
+    pub fn background_tick_interval_ms(&self) -> Option<u32> {
         if self.config.stopwatch_enabled && self.stopwatch.is_running() {
             Some(40)
-        } else if (self.config.weather_enabled && self.weather.loading)
-            || (self.config.network_enabled && self.network.loading)
+        } else if self.config.weather_enabled && self.weather.loading {
+            Some(250)
+        } else if (self.config.reminders_enabled && !self.reminders.is_empty())
+            || (self.config.shutdown_enabled && self.shutdown.wants_ticks())
         {
-            Some(80)
-        } else if self.wants_ticks() {
             Some(1000)
         } else {
             None
         }
+    }
+
+    /// Pide repintado periódico mientras hay trabajo pendiente (misma cadencia que el tick).
+    pub fn wants_ticks(&self) -> bool {
+        self.background_tick_interval_ms().is_some()
+    }
+
+    /// Cadencia recomendada del timer del módulo visible (alias de [`Self::background_tick_interval_ms`]).
+    pub fn tick_interval_ms(&self) -> Option<u32> {
+        self.background_tick_interval_ms()
     }
 
     /// Verdadero si algún campo de texto tiene el foco.
@@ -928,7 +795,7 @@ impl ExtrasPanel {
                 | WEATHER_CITY_AUTO
                 | WEATHER_CITY_SAVE
                 | WEATHER_CITY_CANCEL
-                | NETWORK_REFRESH
+                | OPEN_SETTINGS
                 | SHUTDOWN_PRESET
                 | SHUTDOWN_ADJUST
                 | SHUTDOWN_START
@@ -1173,7 +1040,10 @@ impl ExtrasPanel {
                     self.apply_weather_city(String::new(), true);
                 }
             }
-            NETWORK_REFRESH => self.refresh_network(),
+            OPEN_SETTINGS => {
+                self.hover = None;
+                return Some(PanelAction::Open(OPEN_SETTINGS_TARGET.to_string()));
+            }
             SHUTDOWN_PRESET => self.shutdown.set_selected(extra.saturating_mul(60)),
             SHUTDOWN_ADJUST => self.shutdown.adjust(extra as i64),
             SHUTDOWN_START => {
@@ -1458,7 +1328,6 @@ impl ExtrasPanel {
                     Widget::Weather => {
                         self.draw_weather_card(painter, theme, rect, viewport, now)?
                     }
-                    Widget::Network => self.draw_network_card(painter, theme, rect, viewport)?,
                     Widget::Shutdown => {
                         self.draw_shutdown_card(painter, theme, rect, viewport, now)?
                     }
@@ -1491,15 +1360,16 @@ impl ExtrasPanel {
         height: f32,
     ) -> Result<()> {
         let card_w = width.min(440.0);
+        let card_h = 168.0;
         let rect = Rect::new(
             (width - card_w) / 2.0,
-            (height - 140.0).max(0.0) / 2.0,
+            (height - card_h).max(0.0) / 2.0,
             card_w,
-            140.0,
+            card_h,
         );
         widgets::glass_card(painter, theme, rect, CARD_RADIUS, None)?;
         let cx = rect.x + rect.w / 2.0;
-        let cy = rect.y + 44.0;
+        let cy = rect.y + 42.0;
         // Icono sencillo de cuadrícula (cuatro cuadraditos) como emblema de Varios.
         for (dx, dy) in [
             (-15.0_f32, -15.0_f32),
@@ -1509,25 +1379,29 @@ impl ExtrasPanel {
         ] {
             painter.rounded_rect(Rect::new(cx + dx, cy + dy, 12.0, 12.0), 3.5, theme.muted)?;
         }
-        let text = tr(
-            "extras.empty",
-            "No hay widgets activos en Varios. Actívalos en Ajustes.",
-        );
+        let text = tr("extras.empty", "No hay widgets activos.");
         painter.text(
             &text,
-            Rect::new(rect.x + 20.0, rect.y + 80.0, (rect.w - 40.0).max(0.0), 22.0),
+            Rect::new(rect.x + 20.0, rect.y + 74.0, (rect.w - 40.0).max(0.0), 22.0),
             TextStyle::new(12.5, 500, theme.muted, Align::Center),
         )?;
-        painter.text(
-            &tr("extras.empty_hint", "Ajustes → Varios"),
-            Rect::new(
-                rect.x + 20.0,
-                rect.y + 102.0,
-                (rect.w - 40.0).max(0.0),
-                18.0,
-            ),
-            TextStyle::new(11.0, 400, theme.muted_faint, Align::Center),
+        let btn_w = 152.0_f32.min((rect.w - 40.0).max(0.0));
+        let btn = Rect::new(cx - btn_w / 2.0, rect.y + 108.0, btn_w, 34.0);
+        draw_pill(
+            painter,
+            theme,
+            btn,
+            &tr("extras.open_settings", "Abrir ajustes"),
+            ButtonStyle::Primary,
+            self.hover == Some((OPEN_SETTINGS, 0)),
+            12.0,
         )?;
+        painter.region_with(OPEN_SETTINGS, btn, 0);
+        self.hits.push(Region {
+            id: OPEN_SETTINGS,
+            rect: btn,
+            extra: 0,
+        });
         Ok(())
     }
 
@@ -1620,9 +1494,6 @@ impl ExtrasPanel {
         let mut cards = Vec::new();
         if self.config.weather_enabled {
             cards.push((Widget::Weather, self.weather_height()));
-        }
-        if self.config.network_enabled {
-            cards.push((Widget::Network, 106.0));
         }
         if self.config.shutdown_enabled {
             cards.push((Widget::Shutdown, self.shutdown_height()));
@@ -2073,149 +1944,6 @@ impl ExtrasPanel {
                     )?;
                 }
             }
-        }
-        Ok(())
-    }
-
-    fn draw_network_card(
-        &mut self,
-        painter: &mut Painter<'_>,
-        theme: &Theme,
-        rect: Rect,
-        viewport: Rect,
-    ) -> Result<()> {
-        self.card_frame(painter, theme, rect)?;
-        let x = rect.x + PAD_X;
-        let w = (rect.w - PAD_X * 2.0).max(0.0);
-        if w < 120.0 {
-            return Ok(());
-        }
-        let top = rect.y + PAD_TOP;
-        let data = self.network.data.clone();
-        let loading = self.network.loading;
-        let hover = self.hover;
-
-        let refresh_w = 86.0;
-        let refresh_rect = Rect::new(x + w - refresh_w, top, refresh_w, 26.0);
-        let title_w = 52.0;
-        painter.text(
-            &tr("extras.network.title", "Red"),
-            Rect::new(x, top, title_w, 26.0),
-            TextStyle::new(13.5, 600, theme.text, Align::Left),
-        )?;
-
-        // Indicador de estado de conexión junto al título.
-        let (status_text, status_color) = match (&data, loading) {
-            (Some(info), _) if info.online => {
-                (tr("extras.network.online", "Conectado"), theme.success())
-            }
-            (Some(_), _) => (tr("extras.network.offline", "Sin conexión"), theme.danger),
-            (None, true) => (tr("extras.network.checking", "Comprobando…"), theme.muted),
-            (None, false) => (tr("extras.network.offline", "Sin conexión"), theme.danger),
-        };
-        let status_x = x + title_w + 8.0;
-        let status_w = (refresh_rect.x - 8.0 - status_x).max(0.0);
-        let dot = Rect::new(status_x + 2.0, top + 10.0, 6.0, 6.0);
-        painter.rounded_rect(dot, 3.0, status_color)?;
-        let status = ellipsize(painter, &status_text, 11.0, 600, (status_w - 14.0).max(0.0));
-        painter.text(
-            &status,
-            Rect::new(status_x + 13.0, top, (status_w - 13.0).max(0.0), 26.0),
-            TextStyle::new(11.0, 600, status_color, Align::Left),
-        )?;
-
-        let hovered = hover == Some((NETWORK_REFRESH, 0));
-        draw_pill(
-            painter,
-            theme,
-            refresh_rect,
-            &tr("extras.network.refresh", "Actualizar"),
-            ButtonStyle::Secondary,
-            hovered,
-            11.0,
-        )?;
-        self.record(painter, NETWORK_REFRESH, refresh_rect, 0, viewport);
-
-        let body_y = top + 26.0 + 10.0;
-        let body_h = 46.0;
-        if data.is_none() && loading {
-            let cx = x + w / 2.0;
-            let cy = body_y + body_h / 2.0;
-            draw_spinner(painter, (cx - 50.0, cy), 6.0, 0.2, 1.8, theme.load)?;
-            painter.text(
-                &tr("extras.network.updating", "Consultando la red…"),
-                Rect::new(cx - 38.0, cy - 10.0, 200.0, 20.0),
-                TextStyle::new(11.5, 500, theme.muted, Align::Left),
-            )?;
-            return Ok(());
-        }
-        let dash = "—".to_string();
-        let local = data
-            .as_ref()
-            .map(|info| info.local_ip.clone())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| dash.clone());
-        let public = data
-            .as_ref()
-            .map(|info| info.public_ip.clone())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| dash.clone());
-        let (adapter, kind) = match &data {
-            Some(info) => {
-                let adapter = if info.adapter.trim().is_empty() {
-                    dash.clone()
-                } else {
-                    info.adapter.clone()
-                };
-                let kind = info.adapter_kind.label();
-                (adapter, kind)
-            }
-            None => (dash.clone(), String::new()),
-        };
-        let col_gap = 18.0;
-        let col_w = ((w - col_gap * 2.0) / 3.0).max(0.0);
-        let entries = [
-            (
-                tr("extras.network.local_ip", "IP local"),
-                local,
-                String::new(),
-            ),
-            (
-                tr("extras.network.public_ip", "IP pública"),
-                public,
-                String::new(),
-            ),
-            (tr("extras.network.adapter", "Adaptador"), adapter, kind),
-        ];
-        for (index, (label, value, extra)) in entries.iter().enumerate() {
-            let cx = x + (col_w + col_gap) * index as f32;
-            painter.text(
-                &label.to_uppercase(),
-                Rect::new(cx, body_y, col_w, 12.0),
-                TextStyle::new(8.5, 600, theme.muted, Align::Left),
-            )?;
-            let value = ellipsize(painter, value, 13.0, 600, col_w);
-            painter.text(
-                &value,
-                Rect::new(cx, body_y + 13.0, col_w, 18.0),
-                TextStyle::new(13.0, 600, theme.text, Align::Left),
-            )?;
-            if !extra.is_empty() {
-                let extra_text = ellipsize(painter, extra, 10.5, 400, col_w);
-                painter.text(
-                    &extra_text,
-                    Rect::new(cx, body_y + 31.0, col_w, 14.0),
-                    TextStyle::new(10.5, 400, theme.muted, Align::Left),
-                )?;
-            }
-        }
-        if data.is_none() && !loading {
-            let msg = tr("extras.network.unavailable", "No se pudo consultar la red.");
-            painter.text(
-                &msg,
-                Rect::new(x, body_y, w, 20.0),
-                TextStyle::new(11.5, 500, theme.muted, Align::Left),
-            )?;
         }
         Ok(())
     }

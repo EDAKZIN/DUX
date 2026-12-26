@@ -204,7 +204,6 @@ fn extras_por_defecto_y_toml_antiguo() {
     let defaults = AppConfig::default();
     assert!(defaults.extras.weather_enabled);
     assert!(defaults.extras.weather_city.is_empty());
-    assert!(defaults.extras.network_enabled);
     assert!(defaults.extras.stopwatch_enabled);
     assert!(defaults.extras.shortcuts_enabled);
     assert!(defaults.extras.reminders_enabled);
@@ -217,7 +216,6 @@ fn extras_por_defecto_y_toml_antiguo() {
     let old = load(&path).unwrap();
     assert!(old.extras.weather_enabled);
     assert!(old.extras.weather_city.is_empty());
-    assert!(old.extras.network_enabled);
     assert!(old.extras.stopwatch_enabled);
     assert!(old.extras.shortcuts_enabled);
     assert!(old.extras.reminders_enabled);
@@ -227,11 +225,20 @@ fn extras_por_defecto_y_toml_antiguo() {
     fs::write(&path, "[extras]\nweather_enabled = false\n").unwrap();
     let partial = load(&path).unwrap();
     assert!(!partial.extras.weather_enabled);
-    assert!(partial.extras.network_enabled);
     assert!(partial.extras.stopwatch_enabled);
     assert!(partial.extras.shortcuts_enabled);
     assert!(partial.extras.reminders_enabled);
     assert!(partial.extras.shutdown_enabled);
+
+    // Una configuración anterior con `network_enabled` se carga sin romper y se ignora.
+    fs::write(
+        &path,
+        "[extras]\nweather_enabled = true\nnetwork_enabled = false\n",
+    )
+    .unwrap();
+    let legacy = load(&path).unwrap();
+    assert!(legacy.extras.weather_enabled);
+    assert!(legacy.extras.stopwatch_enabled);
 }
 
 #[test]
@@ -246,7 +253,6 @@ fn extras_se_lee_normaliza_y_guarda() {
     let loaded = load(&path).unwrap();
     assert!(!loaded.extras.weather_enabled);
     assert_eq!(loaded.extras.weather_city, "Piura");
-    assert!(!loaded.extras.network_enabled);
     assert!(!loaded.extras.stopwatch_enabled);
     assert!(!loaded.extras.shortcuts_enabled);
     assert!(!loaded.extras.reminders_enabled);
@@ -259,8 +265,9 @@ fn extras_se_lee_normaliza_y_guarda() {
     assert!(text.contains("[extras]"));
     assert!(text.contains("weather_enabled = false"));
     assert!(text.contains("weather_city = \"Piura\""));
-    assert!(text.contains("network_enabled = false"));
     assert!(text.contains("shutdown_enabled = false"));
+    // La tarjeta de red se eliminó: no se vuelve a escribir en config.toml.
+    assert!(!text.contains("network_enabled"));
     assert_eq!(load(&path).unwrap(), loaded);
 
     // Al guardar, la ciudad se recorta.

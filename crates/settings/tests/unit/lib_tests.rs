@@ -13,7 +13,6 @@ fn bool_field(config: &AppConfig, hit: &str) -> bool {
         TOGGLE_EXPAND_FROM_NOTCH => config.island.expand_from_notch,
         TOGGLE_SCREENTIME => config.screentime.enabled,
         TOGGLE_WEATHER => config.extras.weather_enabled,
-        TOGGLE_NETWORK => config.extras.network_enabled,
         TOGGLE_STOPWATCH => config.extras.stopwatch_enabled,
         TOGGLE_SHORTCUTS => config.extras.shortcuts_enabled,
         TOGGLE_REMINDERS => config.extras.reminders_enabled,
@@ -85,7 +84,6 @@ fn cada_toggle_alterna_su_opcion() {
         TOGGLE_EXPAND_FROM_NOTCH,
         TOGGLE_SCREENTIME,
         TOGGLE_WEATHER,
-        TOGGLE_NETWORK,
         TOGGLE_STOPWATCH,
         TOGGLE_SHORTCUTS,
         TOGGLE_REMINDERS,
@@ -129,18 +127,26 @@ fn screentime_se_desactiva_y_vuelve_a_activar() {
 fn seccion_varios_dibuja_sus_interruptores() {
     assert_eq!(TOGGLE_WEATHER, "extras.weather");
     assert_eq!(NAV_EXTRAS, "nav.extras");
+    // Ajustes → Varios queda con 5 interruptores (sin la tarjeta de red).
+    assert_eq!(EXTRAS_TOGGLES.len(), 5);
+    assert_eq!(
+        EXTRAS_TOGGLES,
+        [
+            TOGGLE_WEATHER,
+            TOGGLE_STOPWATCH,
+            TOGGLE_SHORTCUTS,
+            TOGGLE_REMINDERS,
+            TOGGLE_SHUTDOWN,
+        ]
+    );
+    assert!(!EXTRAS_TOGGLES.contains(&"extras.network"));
     let mut view = SettingsView::new(&AppConfig::default());
     assert_eq!(view.click(NAV_EXTRAS), None);
     assert_eq!(view.section(), Section::Extras);
+    // El antiguo interruptor de red ya no existe.
+    assert_eq!(view.click("extras.network"), None);
     // Todos los interruptores de Varios están activos por defecto y se alternan.
-    for hit in [
-        TOGGLE_WEATHER,
-        TOGGLE_NETWORK,
-        TOGGLE_STOPWATCH,
-        TOGGLE_SHORTCUTS,
-        TOGGLE_REMINDERS,
-        TOGGLE_SHUTDOWN,
-    ] {
+    for hit in EXTRAS_TOGGLES {
         let mut view = SettingsView::new(&AppConfig::default());
         view.click(NAV_EXTRAS);
         let off = view.click(hit).expect("debe desactivarse");
@@ -154,6 +160,42 @@ fn seccion_varios_dibuja_sus_interruptores() {
     }
     for size in [(420.0, 360.0), (320.0, 300.0)] {
         render_settings_size(&view, &Theme::dark(), size);
+    }
+}
+
+#[test]
+fn respaldos_de_varios_usan_etiquetas_claras_sin_hints_ni_red() {
+    assert_eq!(
+        settings_extras_fallback("settings.extras.weather"),
+        "Mostrar el clima"
+    );
+    assert_eq!(
+        settings_extras_fallback("settings.extras.stopwatch"),
+        "Mostrar el cronómetro"
+    );
+    assert_eq!(
+        settings_extras_fallback("settings.extras.shortcuts"),
+        "Mostrar los accesos directos"
+    );
+    assert_eq!(
+        settings_extras_fallback("settings.extras.reminders"),
+        "Mostrar los recordatorios"
+    );
+    assert_eq!(
+        settings_extras_fallback("settings.extras.shutdown"),
+        "Mostrar el temporizador de apagado"
+    );
+    // Los avisos redundantes y la tarjeta de red ya no tienen respaldo.
+    for key in [
+        "settings.extras.weather.hint",
+        "settings.extras.stopwatch.hint",
+        "settings.extras.shortcuts.hint",
+        "settings.extras.reminders.hint",
+        "settings.extras.shutdown.hint",
+        "settings.extras.network",
+        "settings.extras.network.hint",
+    ] {
+        assert_eq!(settings_extras_fallback(key), "", "{key}");
     }
 }
 
@@ -603,9 +645,9 @@ fn snapshot_ajustes_varios() {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let mut view = SettingsView::new(&AppConfig::default());
     let _ = view.click(NAV_EXTRAS);
-    view.set_hover(Some(TOGGLE_WEATHER));
+    view.set_hover(Some(TOGGLE_SHORTCUTS));
     let out_dir =
-        std::path::Path::new(r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-extras");
+        std::path::Path::new(r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-extras-r16");
     std::fs::create_dir_all(out_dir).expect("carpeta de capturas");
     for (name, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
         let target = BitmapTarget::new(SIZE.0 as u32, SIZE.1 as u32).expect("bitmap");
@@ -616,7 +658,7 @@ fn snapshot_ajustes_varios() {
             })
             .expect("dibujo");
         target
-            .save_png(&out_dir.join(format!("ajustes-{name}.png")))
+            .save_png(&out_dir.join(format!("ajustes-varios-{name}.png")))
             .expect("guardar png");
     }
 }

@@ -12,9 +12,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
-windows = { workspace = true, features = [
-    "Win32_NetworkManagement_IpHelper",
-] }
 
 [dev-dependencies]
 windows = { workspace = true, features = ["Win32_System_Com"] }
