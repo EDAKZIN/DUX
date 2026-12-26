@@ -1026,6 +1026,60 @@ fn formato_del_tiempo_encendido() {
 }
 
 #[test]
+fn resumen_de_inicio_extrae_los_cinco_indicadores() {
+    let samples = vec![
+        MetricSample::new(MetricKind::CpuUsage, Some(24.5), "%"),
+        MetricSample::new(MetricKind::GpuUsage, Some(18.0), "%"),
+        MetricSample::new(MetricKind::CpuTemperature, Some(55.0), "°C"),
+        MetricSample::new(MetricKind::RamUsage, Some(72.7), "%").with_detail("11.6 GB / 16 GB"),
+        MetricSample::new(MetricKind::DiskUsage, Some(41.2), "%"),
+        MetricSample::new(MetricKind::DiskRead, Some(10.5), "MB/s"),
+        MetricSample::new(MetricKind::DiskWrite, Some(2.25), "MB/s"),
+        MetricSample::new(MetricKind::NetDown, Some(1.2), "MB/s"),
+        MetricSample::new(MetricKind::NetUp, Some(0.5), "MB/s"),
+        MetricSample::new(MetricKind::Ping, Some(14.0), "ms"),
+    ];
+    let summary = MetricsSummary::from_samples(&samples);
+    assert_eq!(summary.cpu, Some(24.5));
+    assert_eq!(summary.ram, Some(72.7));
+    assert_eq!(summary.ram_detail.as_deref(), Some("11.6 GB / 16 GB"));
+    assert_eq!(summary.disk, Some(41.2));
+    assert_eq!(summary.disk_read, Some(10.5));
+    assert_eq!(summary.disk_write, Some(2.25));
+    assert_eq!(summary.net_down, Some(1.2));
+    assert_eq!(summary.net_up, Some(0.5));
+    assert_eq!(summary.gpu, Some(18.0));
+
+    // Si una métrica se repite manda la primera muestra.
+    let repeated = vec![
+        MetricSample::new(MetricKind::CpuUsage, Some(10.0), "%"),
+        MetricSample::new(MetricKind::CpuUsage, Some(90.0), "%"),
+    ];
+    assert_eq!(MetricsSummary::from_samples(&repeated).cpu, Some(10.0));
+
+    // Métricas ausentes, con valor None o no finito quedan en None; el resto se conserva.
+    let sparse = vec![
+        MetricSample::new(MetricKind::CpuUsage, None, "%"),
+        MetricSample::new(MetricKind::RamUsage, Some(f32::NAN), "%"),
+        MetricSample::new(MetricKind::GpuUsage, Some(f32::INFINITY), "%"),
+        MetricSample::new(MetricKind::NetDown, Some(0.0), "MB/s"),
+    ];
+    let summary = MetricsSummary::from_samples(&sparse);
+    assert_eq!(summary.cpu, None);
+    assert_eq!(summary.ram, None);
+    assert_eq!(summary.ram_detail, None);
+    assert_eq!(summary.disk, None);
+    assert_eq!(summary.disk_read, None);
+    assert_eq!(summary.disk_write, None);
+    assert_eq!(summary.net_down, Some(0.0));
+    assert_eq!(summary.net_up, None);
+    assert_eq!(summary.gpu, None);
+
+    // Sin muestras todo queda vacío.
+    assert_eq!(MetricsSummary::from_samples(&[]), MetricsSummary::default());
+}
+
+#[test]
 fn captura_de_fps_solo_con_superposicion_y_fps_visible() {
     // Por defecto la superposición está apagada: no se captura.
     let mut settings = PerformanceSettings::default();

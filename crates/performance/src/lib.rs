@@ -553,6 +553,59 @@ impl Monitor {
     }
 }
 
+/// Resumen compacto de los cinco indicadores de Inicio (estilo Administrador de tareas):
+/// CPU, memoria, disco (uso y E/S), red (bajada y subida) y GPU.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MetricsSummary {
+    /// Uso de CPU en %.
+    pub cpu: Option<f32>,
+    /// Uso de memoria en %.
+    pub ram: Option<f32>,
+    /// Detalle de memoria (`usada / total`) si el proveedor lo entrega.
+    pub ram_detail: Option<String>,
+    /// Uso de disco en %.
+    pub disk: Option<f32>,
+    /// Lectura de disco en MB/s.
+    pub disk_read: Option<f32>,
+    /// Escritura de disco en MB/s.
+    pub disk_write: Option<f32>,
+    /// Bajada de red en MB/s.
+    pub net_down: Option<f32>,
+    /// Subida de red en MB/s.
+    pub net_up: Option<f32>,
+    /// Uso de GPU en %.
+    pub gpu: Option<f32>,
+}
+
+impl MetricsSummary {
+    /// Extrae el resumen de una lista de muestras. Una métrica ausente o con valor no
+    /// finito queda en `None`; si una métrica se repite manda la primera muestra.
+    pub fn from_samples(samples: &[MetricSample]) -> Self {
+        let value = |kind: MetricKind| -> Option<f32> {
+            samples
+                .iter()
+                .find(|sample| sample.kind == kind)
+                .and_then(|sample| sample.value)
+                .filter(|value| value.is_finite())
+        };
+        let ram_detail = samples
+            .iter()
+            .find(|sample| sample.kind == MetricKind::RamUsage)
+            .and_then(|sample| sample.detail.clone());
+        Self {
+            cpu: value(MetricKind::CpuUsage),
+            ram: value(MetricKind::RamUsage),
+            ram_detail,
+            disk: value(MetricKind::DiskUsage),
+            disk_read: value(MetricKind::DiskRead),
+            disk_write: value(MetricKind::DiskWrite),
+            net_down: value(MetricKind::NetDown),
+            net_up: value(MetricKind::NetUp),
+            gpu: value(MetricKind::GpuUsage),
+        }
+    }
+}
+
 /// Valor listo para mostrar: `"42%"`, `"45°C"`, `"35.2 W"`, `"3600 MHz"`, `"12.34 MB/s"`,
 /// `"312"`, `"144 FPS"`, `"12 ms"` (`"<1 ms"` por debajo de 1), `"8.2 GB"`, `"3 h 20 min"` o `"N/D"`.
 pub fn display_value(sample: &MetricSample) -> String {
