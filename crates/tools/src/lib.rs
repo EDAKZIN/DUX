@@ -52,6 +52,5 @@ pub(crate) fn locale_keys() -> std::collections::BTreeSet<String> {
         es, en,
         "los catálogos es y en deben tener las mismas claves"
     );
-    let keys = en;
-    keys
+    en
 }

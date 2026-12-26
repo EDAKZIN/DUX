@@ -1,13 +1,19 @@
 //! Herramientas de PDF y documentos.
 
+mod compare;
 mod convert;
+mod crop;
 mod docxutil;
+mod excel;
 mod layout;
 mod marks;
+mod ooxml;
 mod pages;
 mod pdf_tools;
 mod pdfium;
 pub(crate) mod pdfutil;
+mod powerpoint;
+mod repair;
 mod sign;
 
 #[cfg(test)]
@@ -46,6 +52,18 @@ pub(crate) const FILTER_TXT: &[FileFilter] = &[FileFilter {
 pub(crate) const FILTER_MD: &[FileFilter] = &[FileFilter {
     name_key: "tools.pdf.filter.md",
     extensions: &["md", "markdown"],
+}];
+
+/// Filtro para libros de Excel.
+pub(crate) const FILTER_XLSX: &[FileFilter] = &[FileFilter {
+    name_key: "tools.pdf.filter.xlsx",
+    extensions: &["xlsx"],
+}];
+
+/// Filtro para presentaciones de PowerPoint.
+pub(crate) const FILTER_PPTX: &[FileFilter] = &[FileFilter {
+    name_key: "tools.pdf.filter.pptx",
+    extensions: &["pptx"],
 }];
 
 /// Descriptor común de PDF y documentos. Por defecto `Manual`; las herramientas de solo
@@ -89,6 +107,11 @@ pub fn tools() -> Vec<Box<dyn Tool>> {
     tools.extend(pdf_tools::tools());
     tools.extend(convert::tools());
     tools.extend(sign::tools());
+    tools.extend(crop::tools());
+    tools.extend(repair::tools());
+    tools.extend(compare::tools());
+    tools.extend(excel::tools());
+    tools.extend(powerpoint::tools());
     tools
 }
 

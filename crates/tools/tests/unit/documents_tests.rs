@@ -12,6 +12,9 @@ use dux_contracts::tool::{Category, FieldKind, ToolError, ToolInput, ToolOutput}
 use dux_core::i18n::t;
 use image::GenericImageView;
 use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+use quick_xml::XmlVersion;
+use quick_xml::events::Event as XmlEvent;
+use quick_xml::reader::Reader as XmlReader;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
@@ -2451,7 +2454,7 @@ fn vistas_auxiliares_de_archivos_y_estadisticas() {
 #[test]
 fn catalogo_documentos_respeta_nomenclatura() {
     let tools = super::tools();
-    assert_eq!(tools.len(), 22, "herramientas de PDF y documentos");
+    assert_eq!(tools.len(), 27, "herramientas de PDF y documentos");
     let mut ids = BTreeSet::new();
     for tool in &tools {
         let descriptor = tool.descriptor();
@@ -2528,7 +2531,7 @@ fn catalogo_documentos_respeta_nomenclatura() {
             }
         }
     }
-    assert_eq!(ids.len(), 22);
+    assert_eq!(ids.len(), 27);
     for expected in [
         "pdf.merge",
         "pdf.split",
@@ -2552,6 +2555,11 @@ fn catalogo_documentos_respeta_nomenclatura() {
         "pdf.strip_metadata",
         "pdf.pdf_to_markdown",
         "doc.docx_strip_metadata",
+        "pdf.crop",
+        "pdf.repair",
+        "pdf.compare",
+        "pdf.pdf_to_excel",
+        "pdf.pdf_to_powerpoint",
     ] {
         assert!(ids.contains(expected), "falta {expected}");
     }
@@ -2566,6 +2574,8 @@ fn claves_i18n_de_documentos_existen_en_los_idiomas() {
         "tools.pdf.filter.docx",
         "tools.pdf.filter.txt",
         "tools.pdf.filter.md",
+        "tools.pdf.filter.xlsx",
+        "tools.pdf.filter.pptx",
     ] {
         required.insert(key.to_string());
     }
@@ -2714,6 +2724,52 @@ const RUNTIME_KEYS: &[&str] = &[
     "tools.doc.docx_strip_metadata.out.company",
     "tools.doc.docx_strip_metadata.out.manager",
     "tools.doc.docx_strip_metadata.out.custom",
+    // Ronda 18-B: recortar PDF.
+    "tools.pdf.crop.progress",
+    "tools.pdf.crop.out.pages",
+    "tools.pdf.crop.out.before",
+    "tools.pdf.crop.out.after",
+    "tools.pdf.crop.out.output",
+    // Ronda 18-B: reparar PDF.
+    "tools.pdf.repair.progress",
+    "tools.pdf.repair.out.repaired",
+    "tools.pdf.repair.unit.pages",
+    "tools.pdf.repair.unit.objects",
+    "tools.pdf.repair.out.pages",
+    "tools.pdf.repair.out.objects",
+    "tools.pdf.repair.out.rebuilt",
+    "tools.pdf.repair.out.yes",
+    "tools.pdf.repair.out.no",
+    "tools.pdf.repair.out.output",
+    // Ronda 18-B: comparar PDF.
+    "tools.pdf.compare.progress",
+    "tools.pdf.compare.out.result",
+    "tools.pdf.compare.out.no_diff",
+    "tools.pdf.compare.unit.pages",
+    "tools.pdf.compare.out.summary",
+    "tools.pdf.compare.out.same",
+    "tools.pdf.compare.out.changed",
+    "tools.pdf.compare.out.only_a_pages",
+    "tools.pdf.compare.out.only_b_pages",
+    "tools.pdf.compare.out.added",
+    "tools.pdf.compare.out.removed",
+    "tools.pdf.compare.out.page",
+    "tools.pdf.compare.out.no_changes",
+    "tools.pdf.compare.out.only_a",
+    "tools.pdf.compare.out.only_b",
+    "tools.pdf.compare.out.output",
+    // Ronda 18-B: PDF a Excel.
+    "tools.pdf.pdf_to_excel.progress",
+    "tools.pdf.pdf_to_excel.sheet",
+    "tools.pdf.pdf_to_excel.out.tables",
+    "tools.pdf.pdf_to_excel.out.rows",
+    "tools.pdf.pdf_to_excel.out.output",
+    // Ronda 18-B: PDF a PowerPoint.
+    "tools.pdf.pdf_to_powerpoint.progress",
+    "tools.pdf.pdf_to_powerpoint.slide",
+    "tools.pdf.pdf_to_powerpoint.out.slides",
+    "tools.pdf.pdf_to_powerpoint.out.skipped",
+    "tools.pdf.pdf_to_powerpoint.out.output",
 ];
 
 #[test]
@@ -2814,4 +2870,1235 @@ fn snapshot_ronda_18_documentos() {
         )
         .unwrap();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Ronda 18-B: recortar, reparar, comparar, PDF a Excel y PDF a PowerPoint
+// ---------------------------------------------------------------------------
+
+/// Cifra un PDF con `pdf.protect` para comprobar que las herramientas nuevas lo rechazan.
+fn encrypt_fixture(source: &Path, output: &Path, password: &str) {
+    run(
+        "pdf.protect",
+        ToolInput::new()
+            .with("file", path_text(source))
+            .with("password", password)
+            .with("output", path_text(output)),
+    )
+    .unwrap();
+}
+
+/// PDF con las líneas indicadas por página (12 pt, lejos de las bandas de encabezado/pie).
+fn lines_pdf(path: &Path, pages: &[&[&str]]) {
+    let mut builder = PdfBuilder::new();
+    for lines in pages {
+        let page = builder.add_a4_page();
+        for (index, line) in lines.iter().enumerate() {
+            page.draw_text(
+                FontKind::Regular,
+                12.0,
+                56.0,
+                160.0 + index as f32 * 28.0,
+                (20, 20, 20),
+                line,
+            );
+        }
+    }
+    let (count, _) = builder.save(path).unwrap();
+    assert_eq!(count, pages.len());
+}
+
+fn crop_box(doc: &Document, page_number: u32) -> Option<[f64; 4]> {
+    let page_id = doc.get_pages()[&page_number];
+    let dict = doc.get_dictionary(page_id).ok()?;
+    let array = dict.get(b"CropBox").ok()?.as_array().ok()?;
+    assert!(array.len() >= 4);
+    Some([
+        array[0].as_float_f64().ok()?,
+        array[1].as_float_f64().ok()?,
+        array[2].as_float_f64().ok()?,
+        array[3].as_float_f64().ok()?,
+    ])
+}
+
+fn zip_names(bytes: &[u8]) -> Vec<String> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+    (0..archive.len())
+        .map(|index| archive.by_index(index).unwrap().name().unwrap().to_string())
+        .collect()
+}
+
+fn zip_text(bytes: &[u8], name: &str) -> String {
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut entry = archive
+        .by_name(name)
+        .unwrap_or_else(|error| panic!("falta {name} en el paquete: {error}"));
+    let mut out = String::new();
+    entry.read_to_string(&mut out).unwrap();
+    out
+}
+
+fn assert_xml_well_formed(xml: &str, what: &str) {
+    let mut reader = XmlReader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(XmlEvent::Eof) => break,
+            Ok(_) => {}
+            Err(error) => panic!("XML mal formado en {what}: {error}"),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ParsedCell {
+    reference: String,
+    kind: String,
+    style: String,
+    text: String,
+    value: String,
+}
+
+#[derive(Debug, Default)]
+struct ParsedSheet {
+    rows: Vec<u32>,
+    cells: Vec<ParsedCell>,
+}
+
+impl ParsedSheet {
+    fn cell(&self, reference: &str) -> &ParsedCell {
+        self.cells
+            .iter()
+            .find(|cell| cell.reference == reference)
+            .unwrap_or_else(|| panic!("falta la celda {reference}: {:?}", self.cells))
+    }
+}
+
+/// Lee `sheet1.xml` (filas, celdas inlineStr y valores numéricos) con quick-xml.
+fn parse_sheet(xml: &str) -> ParsedSheet {
+    let mut reader = XmlReader::from_str(xml);
+    let mut sheet = ParsedSheet::default();
+    let mut current: Option<ParsedCell> = None;
+    let mut buffer = String::new();
+    loop {
+        match reader.read_event().expect("sheet XML válido") {
+            XmlEvent::Eof => break,
+            XmlEvent::Start(start) => match start.local_name().as_ref() {
+                "row" => {
+                    let mut row = 0u32;
+                    for attribute in start.attributes().flatten() {
+                        if attribute.key.local_name().as_ref() == "r" {
+                            row = attribute.value.parse().unwrap_or(0);
+                        }
+                    }
+                    sheet.rows.push(row);
+                }
+                "c" => {
+                    let mut cell = ParsedCell::default();
+                    for attribute in start.attributes().flatten() {
+                        let value = attribute.value.to_string();
+                        match attribute.key.local_name().as_ref() {
+                            "r" => cell.reference = value,
+                            "t" => cell.kind = value,
+                            "s" => cell.style = value,
+                            _ => {}
+                        }
+                    }
+                    current = Some(cell);
+                }
+                _ => {}
+            },
+            XmlEvent::Empty(empty) => {
+                if empty.local_name().as_ref() == "row" {
+                    let mut row = 0u32;
+                    for attribute in empty.attributes().flatten() {
+                        if attribute.key.local_name().as_ref() == "r" {
+                            row = attribute.value.parse().unwrap_or(0);
+                        }
+                    }
+                    sheet.rows.push(row);
+                }
+            }
+            XmlEvent::Text(text) => buffer.push_str(&text.xml_content(XmlVersion::Implicit1_0)),
+            XmlEvent::GeneralRef(reference) => match &*reference {
+                "amp" => buffer.push('&'),
+                "lt" => buffer.push('<'),
+                "gt" => buffer.push('>'),
+                "quot" => buffer.push('"'),
+                "apos" => buffer.push('\''),
+                _ => {}
+            },
+            XmlEvent::End(end) => match end.local_name().as_ref() {
+                "t" => {
+                    if let Some(cell) = current.as_mut() {
+                        cell.text = std::mem::take(&mut buffer);
+                    }
+                }
+                "v" => {
+                    if let Some(cell) = current.as_mut() {
+                        cell.value = std::mem::take(&mut buffer);
+                    }
+                }
+                "c" => {
+                    if let Some(cell) = current.take() {
+                        sheet.cells.push(cell);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    sheet
+}
+
+#[test]
+fn recortar_pdf_aplica_cropbox_solo_a_las_paginas_elegidas() {
+    let dir = temp_dir("pdf_crop");
+    let source = dir.path().join("base.pdf");
+    fixture_pdf(&source, &["Página uno", "Página dos", "Página tres"]);
+    let output = dir.path().join("recortado.pdf");
+    let result = run(
+        "pdf.crop",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("top", "10")
+            .with("bottom", "10")
+            .with("left", "10")
+            .with("right", "10")
+            .with("pages", "1,3")
+            .with("output", path_text(&output)),
+    )
+    .unwrap();
+    assert_eq!(result.files, vec![output.clone()]);
+    let items = stats_items(&result);
+    assert!(
+        items
+            .iter()
+            .find(|item| item.hero)
+            .is_some_and(|hero| hero.label == t("tools.pdf.crop.out.pages") && hero.value == "2")
+    );
+    let text = result.text.as_deref().unwrap();
+    assert!(text.contains(&format!("{}: 2", t("tools.pdf.crop.out.pages"))));
+    assert!(text.contains(&format!("{}: 210 × 297 mm", t("tools.pdf.crop.out.before"))));
+    assert!(text.contains(&format!("{}: 190 × 277 mm", t("tools.pdf.crop.out.after"))));
+    assert!(text.contains(&output.display().to_string()));
+
+    // CropBox resultante en las páginas 1 y 3 (10 mm = 28,3465 pt).
+    let mm = 10.0 * 72.0 / 25.4;
+    let expected = [mm, mm, 595.28 - mm, 841.89 - mm];
+    let doc = Document::load(&output).unwrap();
+    assert_eq!(doc.get_pages().len(), 3);
+    for page in [1u32, 3] {
+        let got = crop_box(&doc, page).expect("CropBox en página recortada");
+        for (value, wanted) in got.iter().zip(expected.iter()) {
+            assert!(
+                (value - wanted).abs() < 0.01,
+                "página {page}: {got:?} frente a {expected:?}"
+            );
+        }
+    }
+    // La página 2 no seleccionada conserva su MediaBox y no gana CropBox.
+    let untouched = doc.get_dictionary(doc.get_pages()[&2]).unwrap();
+    assert!(untouched.get(b"CropBox").is_err());
+    assert!(untouched.get(b"MediaBox").is_ok());
+    assert!(doc.extract_text(&[1]).unwrap().contains("Página uno"));
+    assert!(doc.extract_text(&[3]).unwrap().contains("Página tres"));
+
+    // Sin salida explícita: <nombre>-recortado.pdf junto al original.
+    let auto = run(
+        "pdf.crop",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("left", "5"),
+    )
+    .unwrap();
+    assert_eq!(auto.files, vec![dir.path().join("base-recortado.pdf")]);
+
+    // Con PDFium: el PDF recortado carga y su texto se sigue extrayendo.
+    if dux_core::sidecars::resolve("pdfium.dll").is_some() {
+        let bytes = fs::read(&output).unwrap();
+        let pages = super::layout::analyze(&bytes, &[1, 3], |_, _| Ok(())).unwrap();
+        assert_eq!(super::layout::count_stats(&pages).pages, 2);
+        let debug = format!("{:?}", pages[0].blocks);
+        assert!(debug.contains("Página uno"), "{debug}");
+        let rendered = super::pdfium::render_pages(&bytes, &[1], 72, |_, _| Ok(()));
+        assert!(rendered.is_ok());
+    }
+
+    // PDF cifrado: error claro.
+    let protected = dir.path().join("protegido.pdf");
+    encrypt_fixture(&source, &protected, "clave");
+    let error = run(
+        "pdf.crop",
+        ToolInput::new().with("file", path_text(&protected)),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("contraseña"), "{error}");
+}
+
+#[test]
+fn recortar_pdf_respeta_cropbox_previo_y_valida_margenes() {
+    let dir = temp_dir("pdf_crop_previo");
+    let source = dir.path().join("previo.pdf");
+    fixture_pdf(&source, &["Uno", "Dos"]);
+    {
+        let mut doc = Document::load(&source).unwrap();
+        let page_id = doc.get_pages()[&1];
+        doc.get_object_mut(page_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set(
+                "CropBox",
+                vec![
+                    Object::Integer(50),
+                    Object::Integer(60),
+                    Object::Integer(500),
+                    Object::Integer(700),
+                ],
+            );
+        doc.save(&source).unwrap();
+    }
+    let output = dir.path().join("recortado.pdf");
+    run(
+        "pdf.crop",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("top", "5")
+            .with("bottom", "5")
+            .with("left", "10")
+            .with("right", "10")
+            .with("pages", "1")
+            .with("output", path_text(&output)),
+    )
+    .unwrap();
+    let doc = Document::load(&output).unwrap();
+    let got = crop_box(&doc, 1).expect("CropBox recortado");
+    let left = 10.0 * 72.0 / 25.4;
+    let top = 5.0 * 72.0 / 25.4;
+    let expected = [50.0 + left, 60.0 + top, 500.0 - left, 700.0 - top];
+    for (value, wanted) in got.iter().zip(expected) {
+        assert!(
+            (value - wanted).abs() < 0.01,
+            "{got:?} frente a {expected:?}"
+        );
+    }
+    assert!(crop_box(&doc, 2).is_none(), "la página 2 no se toca");
+
+    // Márgenes excesivos: la página quedaría vacía.
+    let error = run(
+        "pdf.crop",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("top", "200")
+            .with("bottom", "200"),
+    )
+    .unwrap_err();
+    assert!(matches!(error, ToolError::Invalid(_)));
+    assert!(error.to_string().contains("vacía"), "{error}");
+    // Negativos, texto no numérico y página fuera de rango.
+    let error = run(
+        "pdf.crop",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("left", "-1"),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("negativos"), "{error}");
+    let error = run(
+        "pdf.crop",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("left", "abc"),
+    )
+    .unwrap_err();
+    assert!(matches!(error, ToolError::Invalid(_)));
+    let error = run(
+        "pdf.crop",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("pages", "7"),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("no existe"), "{error}");
+}
+
+#[test]
+fn reparar_pdf_sano_y_con_xref_danada() {
+    let dir = temp_dir("pdf_repair");
+    let source = dir.path().join("base.pdf");
+    fixture_pdf(&source, &["Contenido uno", "Contenido dos"]);
+
+    // PDF sano: se vuelve a guardar limpio sin reconstruir.
+    let clean = dir.path().join("sano-reparado.pdf");
+    let result = run(
+        "pdf.repair",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("output", path_text(&clean)),
+    )
+    .unwrap();
+    assert_eq!(result.files, vec![clean.clone()]);
+    let items = stats_items(&result);
+    assert_eq!(items.iter().filter(|item| item.hero).count(), 1);
+    assert_eq!(
+        items.iter().find(|item| item.hero).unwrap().value.as_str(),
+        "2"
+    );
+    let text = result.text.as_deref().unwrap();
+    assert!(text.contains(&t("tools.pdf.repair.out.repaired")));
+    assert!(text.contains(&format!(
+        "{}: {}",
+        t("tools.pdf.repair.out.rebuilt"),
+        t("tools.pdf.repair.out.no")
+    )));
+    let doc = Document::load(&clean).unwrap();
+    assert_eq!(doc.get_pages().len(), 2);
+    assert!(!doc.objects.is_empty());
+    assert!(doc.extract_text(&[1]).unwrap().contains("Contenido uno"));
+    assert!(doc.extract_text(&[2]).unwrap().contains("Contenido dos"));
+
+    // Sin salida explícita: <nombre>-reparado.pdf.
+    let auto = run(
+        "pdf.repair",
+        ToolInput::new().with("file", path_text(&source)),
+    )
+    .unwrap();
+    assert_eq!(auto.files, vec![dir.path().join("base-reparado.pdf")]);
+
+    // Xref dañada: truncar todo lo posterior al último endobj (sin xref, trailer ni %%EOF).
+    let bytes = fs::read(&source).unwrap();
+    let end = bytes
+        .windows(6)
+        .rposition(|window| window == b"endobj")
+        .unwrap()
+        + 6;
+    let damaged = dir.path().join("danado.pdf");
+    fs::write(&damaged, &bytes[..end]).unwrap();
+    let repaired = dir.path().join("danado-reparado.pdf");
+    let result = run(
+        "pdf.repair",
+        ToolInput::new()
+            .with("file", path_text(&damaged))
+            .with("output", path_text(&repaired)),
+    )
+    .unwrap();
+    let text = result.text.as_deref().unwrap();
+    assert!(
+        text.contains(&format!(
+            "{}: {}",
+            t("tools.pdf.repair.out.rebuilt"),
+            t("tools.pdf.repair.out.yes")
+        )),
+        "{text}"
+    );
+    let doc = Document::load(&repaired).unwrap();
+    assert_eq!(doc.get_pages().len(), 2);
+    assert!(doc.extract_text(&[1]).unwrap().contains("Contenido uno"));
+    assert!(doc.extract_text(&[2]).unwrap().contains("Contenido dos"));
+    if dux_core::sidecars::resolve("pdfium.dll").is_some() {
+        let pages =
+            super::layout::analyze(&fs::read(&repaired).unwrap(), &[1, 2], |_, _| Ok(())).unwrap();
+        let debug = format!("{:?}", pages[0].blocks);
+        assert!(debug.contains("Contenido uno"), "{debug}");
+    }
+
+    // startxref con desplazamiento inválido pero archivo completo: también se recupera.
+    let mut wrong = bytes.clone();
+    let pos = wrong
+        .windows(9)
+        .rposition(|window| window == b"startxref")
+        .unwrap();
+    let digits_start = wrong[pos + 9..]
+        .iter()
+        .position(|byte| byte.is_ascii_digit())
+        .unwrap()
+        + pos
+        + 9;
+    let digits_len = wrong[digits_start..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    for byte in &mut wrong[digits_start..digits_start + digits_len] {
+        *byte = b'9';
+    }
+    let wrong_path = dir.path().join("startxref-malo.pdf");
+    fs::write(&wrong_path, &wrong).unwrap();
+    let repaired2 = dir.path().join("startxref-reparado.pdf");
+    run(
+        "pdf.repair",
+        ToolInput::new()
+            .with("file", path_text(&wrong_path))
+            .with("output", path_text(&repaired2)),
+    )
+    .unwrap();
+    let doc = Document::load(&repaired2).unwrap();
+    assert_eq!(doc.get_pages().len(), 2);
+    assert!(doc.extract_text(&[2]).unwrap().contains("Contenido dos"));
+
+    // Basura: error humano.
+    let garbage = dir.path().join("basura.pdf");
+    fs::write(
+        &garbage,
+        b"esto no es un PDF, solo texto plano sin estructura",
+    )
+    .unwrap();
+    let error = run(
+        "pdf.repair",
+        ToolInput::new().with("file", path_text(&garbage)),
+    )
+    .unwrap_err();
+    assert!(matches!(error, ToolError::Failed(_)));
+    assert_eq!(error.to_string(), "No se pudo reparar el PDF.");
+
+    // PDF cifrado: no se repara.
+    let protected = dir.path().join("protegido.pdf");
+    encrypt_fixture(&source, &protected, "clave");
+    let error = run(
+        "pdf.repair",
+        ToolInput::new().with("file", path_text(&protected)),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("contraseña"), "{error}");
+}
+
+#[test]
+fn comparar_pdf_iguales_cambios_y_paginas_distintas() {
+    if dux_core::sidecars::resolve("pdfium.dll").is_none() {
+        return;
+    }
+    let dir = temp_dir("pdf_compare");
+    let a = dir.path().join("a.pdf");
+    let b = dir.path().join("b.pdf");
+    // Cada línea acaba en punto y es más corta que la última, así el analizador las separa.
+    lines_pdf(
+        &a,
+        &[&[
+            "Informe.",
+            "Primera línea igual.",
+            "Línea que cambia.",
+            "Última línea de cierre amplia.",
+        ]],
+    );
+
+    // Mismo PDF: sin diferencias, vista Stats.
+    let same = run(
+        "pdf.compare",
+        ToolInput::new()
+            .with("file_a", path_text(&a))
+            .with("file_b", path_text(&a)),
+    )
+    .unwrap();
+    assert!(matches!(same.view, Some(ResultView::Stats(_))));
+    assert_eq!(
+        same.text.as_deref().unwrap(),
+        format!(
+            "{} (1 {}).",
+            t("tools.pdf.compare.out.no_diff"),
+            t("tools.pdf.compare.unit.pages")
+        )
+    );
+    assert_eq!(hero(&same).value, t("tools.pdf.compare.out.no_diff"));
+    assert!(same.files.is_empty());
+
+    // B: una línea cambiada y otra añadida.
+    lines_pdf(
+        &b,
+        &[&[
+            "Informe.",
+            "Primera línea igual.",
+            "Línea cambiada.",
+            "Última línea de cierre amplia.",
+            "Línea añadida que resulta ser la más larga de todas.",
+        ]],
+    );
+    let report_path = dir.path().join("informe.txt");
+    let result = run(
+        "pdf.compare",
+        ToolInput::new()
+            .with("file_a", path_text(&a))
+            .with("file_b", path_text(&b))
+            .with("output", path_text(&report_path)),
+    )
+    .unwrap();
+    let report = result.text.as_deref().unwrap();
+    assert!(report.contains(&format!("{} 1", t("tools.pdf.compare.out.page"))));
+    assert!(report.contains("- Línea que cambia."), "{report}");
+    assert!(report.contains("+ Línea cambiada."), "{report}");
+    assert!(
+        report.contains("+ Línea añadida que resulta ser la más larga"),
+        "{report}"
+    );
+    assert!(report.contains("= Primera línea igual."), "{report}");
+    assert!(report.contains(&format!("{}: 1", t("tools.pdf.compare.out.changed"))));
+    assert!(report.contains(&format!("{}: 0", t("tools.pdf.compare.out.same"))));
+    assert!(report.contains(&format!("{}: 2", t("tools.pdf.compare.out.added"))));
+    assert!(report.contains(&format!("{}: 1", t("tools.pdf.compare.out.removed"))));
+    match result.view.as_ref() {
+        Some(ResultView::Diff(view)) => {
+            assert!(view.unified.contains("- Línea que cambia."));
+            assert!(view.unified.contains("+ Línea añadida"));
+        }
+        other => panic!("se esperaba vista Diff, hay {other:?}"),
+    }
+    assert_eq!(result.files, vec![report_path.clone()]);
+    let saved = fs::read_to_string(&report_path).unwrap();
+    assert!(saved.contains("- Línea que cambia."));
+    assert!(saved.contains(&format!(
+        "{}: {}",
+        t("tools.pdf.compare.out.output"),
+        report_path.display()
+    )));
+
+    // Distinto número de páginas: A 2 páginas, B 3 páginas (solo en el nuevo).
+    let a2 = dir.path().join("a2.pdf");
+    let b3 = dir.path().join("b3.pdf");
+    lines_pdf(&a2, &[&["Uno."], &["Dos."]]);
+    lines_pdf(&b3, &[&["Uno."], &["Dos."], &["Tres."]]);
+    let result = run(
+        "pdf.compare",
+        ToolInput::new()
+            .with("file_a", path_text(&a2))
+            .with("file_b", path_text(&b3)),
+    )
+    .unwrap();
+    let report = result.text.as_deref().unwrap();
+    assert!(report.contains(&format!("{} 3", t("tools.pdf.compare.out.page"))));
+    assert!(report.contains(&t("tools.pdf.compare.out.only_b")));
+    assert!(report.contains("+ Tres."), "{report}");
+    assert!(report.contains(&format!("{}: 2", t("tools.pdf.compare.out.same"))));
+    assert!(report.contains(&format!("{}: 0", t("tools.pdf.compare.out.changed"))));
+    assert!(report.contains(&format!("{}: 1", t("tools.pdf.compare.out.only_b_pages"))));
+    assert!(report.contains(&format!("{}: 0", t("tools.pdf.compare.out.only_a_pages"))));
+    assert!(report.contains(&format!("{}: 1", t("tools.pdf.compare.out.added"))));
+    assert!(report.contains(&format!("{}: 0", t("tools.pdf.compare.out.removed"))));
+    assert!(result.files.is_empty());
+
+    // Al revés: A 3 páginas, B 2 páginas (solo en el original).
+    let result = run(
+        "pdf.compare",
+        ToolInput::new()
+            .with("file_a", path_text(&b3))
+            .with("file_b", path_text(&a2)),
+    )
+    .unwrap();
+    let report = result.text.as_deref().unwrap();
+    assert!(report.contains(&t("tools.pdf.compare.out.only_a")));
+    assert!(report.contains("- Tres."), "{report}");
+    assert!(report.contains(&format!("{}: 1", t("tools.pdf.compare.out.only_a_pages"))));
+    assert!(report.contains(&format!("{}: 1", t("tools.pdf.compare.out.removed"))));
+    assert!(report.contains(&format!("{}: 0", t("tools.pdf.compare.out.added"))));
+
+    // Entrada vacía o PDF cifrado.
+    let error = run(
+        "pdf.compare",
+        ToolInput::new().with("file_a", path_text(&a)),
+    )
+    .unwrap_err();
+    assert!(matches!(error, ToolError::Invalid(_)));
+    let protected = dir.path().join("protegido.pdf");
+    encrypt_fixture(&a, &protected, "clave");
+    let error = run(
+        "pdf.compare",
+        ToolInput::new()
+            .with("file_a", path_text(&a))
+            .with("file_b", path_text(&protected)),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("contraseña"), "{error}");
+}
+
+#[test]
+fn xlsx_celdas_numericas_texto_y_columnas() {
+    assert_eq!(
+        super::excel::numeric_value("1234.5"),
+        Some("1234.5".to_string())
+    );
+    assert_eq!(
+        super::excel::numeric_value("-3,50"),
+        Some("-3.50".to_string())
+    );
+    assert_eq!(super::excel::numeric_value("+7"), Some("7".to_string()));
+    assert_eq!(
+        super::excel::numeric_value("  42  "),
+        Some("42".to_string())
+    );
+    for invalid in [
+        "", "abc", "2,50 €", "1.234,56", "1.2.3", "-", "5.", ".5", "1e3", "12 34",
+    ] {
+        assert_eq!(
+            super::excel::numeric_value(invalid),
+            None,
+            "no debería ser numérico: {invalid:?}"
+        );
+    }
+    assert_eq!(super::excel::column_name(0), "A");
+    assert_eq!(super::excel::column_name(25), "Z");
+    assert_eq!(super::excel::column_name(26), "AA");
+    assert_eq!(super::excel::column_name(27), "AB");
+
+    let rows = vec![
+        super::excel::SheetRow {
+            cells: vec![
+                super::excel::Cell::Text("Nombre & <test>".to_string()),
+                super::excel::Cell::Number("3.14".to_string()),
+            ],
+            header: true,
+        },
+        super::excel::SheetRow {
+            cells: Vec::new(),
+            header: false,
+        },
+        super::excel::SheetRow {
+            cells: vec![
+                super::excel::Cell::Text("Dato".to_string()),
+                super::excel::Cell::Text(String::new()),
+                super::excel::Cell::Number("-2.5".to_string()),
+            ],
+            header: false,
+        },
+    ];
+    let bytes = super::excel::build_xlsx(&rows, "Datos").unwrap();
+    let names = zip_names(&bytes);
+    for required in [
+        "[Content_Types].xml",
+        "_rels/.rels",
+        "xl/workbook.xml",
+        "xl/_rels/workbook.xml.rels",
+        "xl/styles.xml",
+        "xl/worksheets/sheet1.xml",
+    ] {
+        assert!(
+            names.iter().any(|name| name == required),
+            "falta {required}"
+        );
+    }
+    let sheet = zip_text(&bytes, "xl/worksheets/sheet1.xml");
+    assert_xml_well_formed(&sheet, "sheet1.xml");
+    let parsed = parse_sheet(&sheet);
+    assert_eq!(parsed.rows, vec![1, 2, 3]);
+    let a1 = parsed.cell("A1");
+    assert_eq!(a1.kind, "inlineStr");
+    assert_eq!(a1.style, "1", "la cabecera va en negrita");
+    assert_eq!(a1.text, "Nombre & <test>");
+    let b1 = parsed.cell("B1");
+    assert_eq!(
+        (b1.kind.as_str(), b1.value.as_str(), b1.style.as_str()),
+        ("n", "3.14", "1")
+    );
+    assert_eq!(parsed.cell("A3").text, "Dato");
+    assert_eq!(parsed.cell("A3").style, "");
+    assert!(!parsed.cells.iter().any(|cell| cell.reference == "B3"));
+    let c3 = parsed.cell("C3");
+    assert_eq!((c3.kind.as_str(), c3.value.as_str()), ("n", "-2.5"));
+}
+
+#[test]
+fn pdf_a_excel_convierte_tabla_y_numeros() {
+    if dux_core::sidecars::resolve("pdfium.dll").is_none() {
+        return;
+    }
+    let dir = temp_dir("pdf_excel");
+    let source = dir.path().join("rico.pdf");
+    rich_pdf(&source);
+    let result = run(
+        "pdf.pdf_to_excel",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("pages", "1"),
+    )
+    .unwrap();
+    let expected = dir.path().join("rico.xlsx");
+    assert_eq!(result.files, vec![expected.clone()]);
+    let items = files_items(&result);
+    assert_eq!(items.len(), 1);
+    assert_file_item(&items[0], "rico.xlsx", "XLSX");
+    let text = result.text.as_deref().unwrap();
+    assert!(
+        text.contains(&format!("{}: 1", t("tools.pdf.pdf_to_excel.out.tables"))),
+        "{text}"
+    );
+    // Título, tres párrafos, cuatro elementos de lista, fila vacía y tres filas de tabla.
+    assert!(
+        text.contains(&format!("{}: 11", t("tools.pdf.pdf_to_excel.out.rows"))),
+        "{text}"
+    );
+    assert!(text.contains(&expected.display().to_string()));
+
+    let bytes = fs::read(&expected).unwrap();
+    let names = zip_names(&bytes);
+    for required in [
+        "[Content_Types].xml",
+        "_rels/.rels",
+        "xl/workbook.xml",
+        "xl/_rels/workbook.xml.rels",
+        "xl/styles.xml",
+        "xl/worksheets/sheet1.xml",
+    ] {
+        assert!(
+            names.iter().any(|name| name == required),
+            "falta {required}: {names:?}"
+        );
+    }
+    for name in &names {
+        if name.ends_with(".xml") || name.ends_with(".rels") {
+            assert_xml_well_formed(&zip_text(&bytes, name), name);
+        }
+    }
+    let workbook = zip_text(&bytes, "xl/workbook.xml");
+    let sheet_name = t("tools.pdf.pdf_to_excel.sheet");
+    assert!(
+        workbook.contains(&format!("name=\"{sheet_name}\"")),
+        "{workbook}"
+    );
+    let sheet = zip_text(&bytes, "xl/worksheets/sheet1.xml");
+    let parsed = parse_sheet(&sheet);
+    // Título, tres párrafos, cuatro elementos de lista, fila vacía y tres filas de tabla.
+    let expected_rows: Vec<u32> = (1..=12).collect();
+    assert_eq!(parsed.rows, expected_rows, "{sheet}");
+    assert_eq!(parsed.cell("A1").text, "Informe de prueba");
+    assert_eq!(parsed.cell("A4").text, "• Primer elemento");
+    assert_eq!(parsed.cell("A7").text, "- Otro paso");
+    assert_eq!(parsed.cell("A8").text, "Visita DUX ahora");
+    assert!(
+        !parsed
+            .cells
+            .iter()
+            .any(|cell| cell.reference.ends_with('9'))
+    );
+
+    // Cabecera de tabla: texto inline y negrita (estilo 1).
+    for (reference, text) in [("A10", "Producto"), ("B10", "Cantidad"), ("C10", "Precio")] {
+        let cell = parsed.cell(reference);
+        assert_eq!(cell.kind, "inlineStr");
+        assert_eq!(cell.style, "1");
+        assert_eq!(cell.text, text);
+    }
+    // Fila de datos: nombres como texto, cantidades y precios como números normalizados.
+    let manzanas = parsed.cell("A11");
+    assert_eq!(
+        (manzanas.kind.as_str(), manzanas.text.as_str()),
+        ("inlineStr", "Manzanas")
+    );
+    let cantidad = parsed.cell("B11");
+    assert_eq!(
+        (cantidad.kind.as_str(), cantidad.value.as_str()),
+        ("n", "3")
+    );
+    let precio = parsed.cell("C11");
+    assert_eq!((precio.kind.as_str(), precio.value.as_str()), ("n", "2.50"));
+    assert_eq!(parsed.cell("A12").text, "Peras");
+    assert_eq!(parsed.cell("B12").value, "10");
+    assert_eq!(parsed.cell("C12").value, "4.00");
+}
+
+#[test]
+fn pdf_a_excel_sin_tablas_vuelca_texto_y_separa_paginas() {
+    if dux_core::sidecars::resolve("pdfium.dll").is_none() {
+        return;
+    }
+    let dir = temp_dir("pdf_excel_texto");
+    let source = dir.path().join("texto.pdf");
+    lines_pdf(&source, &[&["Primera página."], &["Segunda página."]]);
+    let result = run(
+        "pdf.pdf_to_excel",
+        ToolInput::new().with("file", path_text(&source)),
+    )
+    .unwrap();
+    let output = dir.path().join("texto.xlsx");
+    assert_eq!(result.files, vec![output.clone()]);
+    let text = result.text.as_deref().unwrap();
+    assert!(
+        text.contains(&format!("{}: 0", t("tools.pdf.pdf_to_excel.out.tables"))),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("{}: 2", t("tools.pdf.pdf_to_excel.out.rows"))),
+        "{text}"
+    );
+    let bytes = fs::read(&output).unwrap();
+    let sheet = zip_text(&bytes, "xl/worksheets/sheet1.xml");
+    let parsed = parse_sheet(&sheet);
+    assert_eq!(
+        parsed.rows,
+        vec![1, 2, 3],
+        "fila vacía entre páginas: {sheet}"
+    );
+    assert_eq!(parsed.cell("A1").text, "Primera página.");
+    assert_eq!(parsed.cell("A1").kind, "inlineStr");
+    assert_eq!(parsed.cell("A3").text, "Segunda página.");
+    assert!(!parsed.cells.iter().any(|cell| cell.reference == "A2"));
+
+    // Rango de páginas inválido.
+    let error = run(
+        "pdf.pdf_to_excel",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("pages", "5"),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("no existe"), "{error}");
+}
+
+#[test]
+fn pptx_estructura_valida_con_imagenes_sinteticas() {
+    let rgb = image::RgbImage::from_fn(32, 20, |x, y| {
+        image::Rgb([(x * 7) as u8, (y * 11) as u8, 180])
+    });
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+        .encode_image(&rgb)
+        .unwrap();
+    let slides = vec![
+        super::powerpoint::SlideImage {
+            jpeg: jpeg.clone(),
+            width: 32,
+            height: 20,
+            number: 1,
+        },
+        super::powerpoint::SlideImage {
+            jpeg,
+            width: 32,
+            height: 20,
+            number: 2,
+        },
+    ];
+    let bytes = super::powerpoint::build_pptx(&slides).unwrap();
+    let names = zip_names(&bytes);
+    for required in [
+        "[Content_Types].xml",
+        "_rels/.rels",
+        "ppt/presentation.xml",
+        "ppt/_rels/presentation.xml.rels",
+        "ppt/slideMasters/slideMaster1.xml",
+        "ppt/slideMasters/_rels/slideMaster1.xml.rels",
+        "ppt/slideLayouts/slideLayout1.xml",
+        "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+        "ppt/theme/theme1.xml",
+        "ppt/slides/slide1.xml",
+        "ppt/slides/slide2.xml",
+        "ppt/slides/_rels/slide1.xml.rels",
+        "ppt/slides/_rels/slide2.xml.rels",
+        "ppt/media/image1.jpg",
+        "ppt/media/image2.jpg",
+    ] {
+        assert!(
+            names.iter().any(|name| name == required),
+            "falta {required}: {names:?}"
+        );
+    }
+    for name in &names {
+        if name.ends_with(".xml") || name.ends_with(".rels") {
+            assert_xml_well_formed(&zip_text(&bytes, name), name);
+        }
+    }
+    // 12 192 000 × 20 / 32 = 7 620 000 EMU de alto.
+    let presentation = zip_text(&bytes, "ppt/presentation.xml");
+    assert!(
+        presentation.contains("<p:sldSz cx=\"12192000\" cy=\"7620000\"/>"),
+        "{presentation}"
+    );
+    assert_eq!(presentation.matches("<p:sldId ").count(), 2);
+    let presentation_rels = zip_text(&bytes, "ppt/_rels/presentation.xml.rels");
+    assert!(presentation_rels.contains("Target=\"slides/slide1.xml\""));
+    assert!(presentation_rels.contains("Target=\"slides/slide2.xml\""));
+    assert!(presentation_rels.contains("Target=\"slideMasters/slideMaster1.xml\""));
+
+    let slide1 = zip_text(&bytes, "ppt/slides/slide1.xml");
+    assert!(slide1.contains("r:embed=\"rId2\""), "{slide1}");
+    assert!(slide1.contains("<a:ext cx=\"12192000\" cy=\"7620000\"/>"));
+    let slide1_rels = zip_text(&bytes, "ppt/slides/_rels/slide1.xml.rels");
+    assert!(slide1_rels.contains("Id=\"rId2\""));
+    assert!(slide1_rels.contains("Target=\"../media/image1.jpg\""));
+    assert!(slide1_rels.contains("Target=\"../slideLayouts/slideLayout1.xml\""));
+    let slide2_rels = zip_text(&bytes, "ppt/slides/_rels/slide2.xml.rels");
+    assert!(slide2_rels.contains("Target=\"../media/image2.jpg\""));
+    // La imagen incrustada es un JPEG válido.
+    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+    let mut entry = archive.by_name("ppt/media/image1.jpg").unwrap();
+    let mut media = Vec::new();
+    entry.read_to_end(&mut media).unwrap();
+    let decoded = image::load_from_memory(&media).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (32, 20));
+    // Sin diapositivas no hay presentación.
+    assert!(super::powerpoint::build_pptx(&[]).is_err());
+}
+
+#[test]
+fn pdf_a_powerpoint_renderiza_paginas_con_pdfium() {
+    if dux_core::sidecars::resolve("pdfium.dll").is_none() {
+        return;
+    }
+    let dir = temp_dir("pdf_pptx");
+    let source = dir.path().join("base.pdf");
+    fixture_pdf(
+        &source,
+        &["Diapositiva uno", "Diapositiva dos", "Diapositiva tres"],
+    );
+    let output = dir.path().join("salida.pptx");
+    let result = run(
+        "pdf.pdf_to_powerpoint",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("pages", "1,3")
+            .with("quality", "70")
+            .with("output", path_text(&output)),
+    )
+    .unwrap();
+    assert_eq!(result.files, vec![output.clone()]);
+    let items = files_items(&result);
+    assert_eq!(items.len(), 1);
+    assert_file_item(&items[0], "salida.pptx", "PPTX");
+    let text = result.text.as_deref().unwrap();
+    assert!(
+        text.contains(&format!(
+            "{}: 2",
+            t("tools.pdf.pdf_to_powerpoint.out.slides")
+        )),
+        "{text}"
+    );
+    assert!(!text.contains(&t("tools.pdf.pdf_to_powerpoint.out.skipped")));
+
+    let bytes = fs::read(&output).unwrap();
+    let names = zip_names(&bytes);
+    for required in [
+        "ppt/presentation.xml",
+        "ppt/slides/slide1.xml",
+        "ppt/slides/slide2.xml",
+        "ppt/slides/_rels/slide1.xml.rels",
+        "ppt/slides/_rels/slide2.xml.rels",
+        "ppt/media/image1.jpg",
+        "ppt/media/image2.jpg",
+    ] {
+        assert!(
+            names.iter().any(|name| name == required),
+            "falta {required}: {names:?}"
+        );
+    }
+    assert!(
+        !names.iter().any(|name| name.contains("slide3")),
+        "la página 2 no estaba seleccionada: {names:?}"
+    );
+    for name in &names {
+        if name.ends_with(".xml") || name.ends_with(".rels") {
+            assert_xml_well_formed(&zip_text(&bytes, name), name);
+        }
+    }
+    let presentation = zip_text(&bytes, "ppt/presentation.xml");
+    assert_eq!(presentation.matches("<p:sldId ").count(), 2);
+    // El tamaño de diapositiva cuadra con la proporción renderizada de la página A4.
+    let sld_sz = presentation
+        .split("<p:sldSz ")
+        .nth(1)
+        .unwrap()
+        .split("/>")
+        .next()
+        .unwrap();
+    let cy_attr = sld_sz
+        .split("cy=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    assert!(sld_sz.contains("cx=\"12192000\""), "{sld_sz}");
+    let slide1 = zip_text(&bytes, "ppt/slides/slide1.xml");
+    assert!(
+        slide1.contains(&format!("<a:ext cx=\"12192000\" cy=\"{cy_attr}\"/>")),
+        "{slide1}"
+    );
+    // A4 a 150 ppp = 1240 × 1754 px; el JPEG se decodifica con ese tamaño.
+    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+    let mut entry = archive.by_name("ppt/media/image1.jpg").unwrap();
+    let mut media = Vec::new();
+    entry.read_to_end(&mut media).unwrap();
+    let decoded = image::load_from_memory(&media).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (1240, 1754));
+    let expected_height = (12_192_000f64 * 1754.0 / 1240.0).round() as i64;
+    assert_eq!(cy_attr, expected_height.to_string());
+
+    // Sin salida explícita: <nombre>.pptx junto al original; solo la página 2.
+    let auto = run(
+        "pdf.pdf_to_powerpoint",
+        ToolInput::new()
+            .with("file", path_text(&source))
+            .with("pages", "2"),
+    )
+    .unwrap();
+    assert_eq!(auto.files, vec![dir.path().join("base.pptx")]);
+    let auto_names = zip_names(&fs::read(&auto.files[0]).unwrap());
+    assert!(
+        auto_names
+            .iter()
+            .any(|name| name == "ppt/slides/slide1.xml")
+    );
+    assert!(
+        !auto_names
+            .iter()
+            .any(|name| name == "ppt/slides/slide2.xml")
+    );
+
+    // Calidad fuera de rango, texto no numérico y PDF cifrado.
+    for quality in ["0", "101", "abc"] {
+        let error = run(
+            "pdf.pdf_to_powerpoint",
+            ToolInput::new()
+                .with("file", path_text(&source))
+                .with("quality", quality),
+        )
+        .unwrap_err();
+        assert!(matches!(error, ToolError::Invalid(_)), "{quality}: {error}");
+    }
+    let protected = dir.path().join("protegido.pdf");
+    encrypt_fixture(&source, &protected, "clave");
+    let error = run(
+        "pdf.pdf_to_powerpoint",
+        ToolInput::new().with("file", path_text(&protected)),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("contraseña"), "{error}");
+}
+
+fn extract_zip_to_dir(bytes: &[u8], target: &Path) {
+    fs::create_dir_all(target).unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).unwrap();
+        let name = entry.name().unwrap().replace('/', "__");
+        let mut content = Vec::new();
+        entry.read_to_end(&mut content).unwrap();
+        fs::write(target.join(name), content).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "genera artefactos de muestra si DUX_SNAPSHOT_DIR está definida"]
+fn snapshot_ronda_18b_herramientas_pdf() {
+    let Some(dir) = std::env::var_os("DUX_SNAPSHOT_DIR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    if dux_core::sidecars::resolve("pdfium.dll").is_none() {
+        return;
+    }
+    fs::create_dir_all(&dir).unwrap();
+    let rich = dir.join("ejemplo.pdf");
+    rich_pdf(&rich);
+
+    // 1) Recortar PDF (márgenes en milímetros; comprobar CropBox resultante).
+    let cropped = dir.join("recortado.pdf");
+    let crop = run(
+        "pdf.crop",
+        ToolInput::new()
+            .with("file", path_text(&rich))
+            .with("top", "10")
+            .with("bottom", "10")
+            .with("left", "8")
+            .with("right", "8")
+            .with("pages", "1-2")
+            .with("output", path_text(&cropped)),
+    )
+    .unwrap();
+    fs::write(dir.join("recorte.txt"), crop.text.unwrap_or_default()).unwrap();
+    let doc = Document::load(&cropped).unwrap();
+    let mut boxes = String::new();
+    for page in [1u32, 2] {
+        let page_id = doc.get_pages()[&page];
+        let dict = doc.get_dictionary(page_id).unwrap();
+        let media = dict
+            .get(b"MediaBox")
+            .ok()
+            .and_then(|value| value.as_array().ok().cloned())
+            .unwrap_or_default();
+        boxes.push_str(&format!(
+            "Página {page}: MediaBox {media:?} · CropBox {:?}\n",
+            crop_box(&doc, page)
+        ));
+    }
+    fs::write(dir.join("recorte-cropbox.txt"), boxes).unwrap();
+
+    // 2) Reparar PDF: truncar el archivo justo después del último endobj.
+    let bytes = fs::read(&rich).unwrap();
+    let end = bytes
+        .windows(6)
+        .rposition(|window| window == b"endobj")
+        .unwrap()
+        + 6;
+    let damaged = dir.join("danado.pdf");
+    fs::write(&damaged, &bytes[..end]).unwrap();
+    let repaired = dir.join("reparado.pdf");
+    let repair = run(
+        "pdf.repair",
+        ToolInput::new()
+            .with("file", path_text(&damaged))
+            .with("output", path_text(&repaired)),
+    )
+    .unwrap();
+    fs::write(dir.join("reparacion.txt"), repair.text.unwrap_or_default()).unwrap();
+
+    // 3) Comparar PDF: dos documentos con una línea cambiada, una añadida y una página.
+    let compare_a = dir.join("comparar-a.pdf");
+    let compare_b = dir.join("comparar-b.pdf");
+    lines_pdf(
+        &compare_a,
+        &[
+            &[
+                "Informe.",
+                "Primera línea igual.",
+                "Línea que cambia.",
+                "Última línea de cierre amplia.",
+            ],
+            &["Página dos."],
+        ],
+    );
+    lines_pdf(
+        &compare_b,
+        &[
+            &[
+                "Informe.",
+                "Primera línea igual.",
+                "Línea cambiada.",
+                "Última línea de cierre amplia.",
+                "Línea añadida que resulta ser la más larga de todas.",
+            ],
+            &["Página dos."],
+        ],
+    );
+    let compare = run(
+        "pdf.compare",
+        ToolInput::new()
+            .with("file_a", path_text(&compare_a))
+            .with("file_b", path_text(&compare_b))
+            .with("output", path_text(&dir.join("comparacion.txt"))),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("comparacion-resumen.txt"),
+        compare.text.unwrap_or_default(),
+    )
+    .unwrap();
+
+    // 4) PDF a Excel: paquete XLSX y partes descomprimidas para revisar el XML.
+    let xlsx = dir.join("ejemplo.xlsx");
+    let excel = run(
+        "pdf.pdf_to_excel",
+        ToolInput::new()
+            .with("file", path_text(&rich))
+            .with("output", path_text(&xlsx)),
+    )
+    .unwrap();
+    fs::write(dir.join("excel.txt"), excel.text.unwrap_or_default()).unwrap();
+    extract_zip_to_dir(&fs::read(&xlsx).unwrap(), &dir.join("ejemplo-xlsx-xml"));
+
+    // 5) PDF a PowerPoint: paquete PPTX con las páginas renderizadas por PDFium.
+    let pptx = dir.join("ejemplo.pptx");
+    let slides = run(
+        "pdf.pdf_to_powerpoint",
+        ToolInput::new()
+            .with("file", path_text(&rich))
+            .with("pages", "1-2")
+            .with("output", path_text(&pptx)),
+    )
+    .unwrap();
+    fs::write(dir.join("powerpoint.txt"), slides.text.unwrap_or_default()).unwrap();
+    extract_zip_to_dir(&fs::read(&pptx).unwrap(), &dir.join("ejemplo-pptx-xml"));
 }

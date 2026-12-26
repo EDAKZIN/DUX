@@ -62,7 +62,7 @@ fn catalogo_integrado_tiene_las_herramientas_y_respeta_la_nomenclatura() {
     let system_count = crate::system::tools().len();
     assert_eq!(image_count, 21);
     assert_eq!(media_count, 27);
-    assert_eq!(documents_count, 22);
+    assert_eq!(documents_count, 27);
     assert_eq!(network_count, 1);
     assert_eq!(system_count, 4);
     assert_eq!(
@@ -241,7 +241,7 @@ fn modos_de_ejecucion_por_categoria_y_excepciones() {
     expected_instant.sort_unstable();
     assert_eq!(instant, expected_instant);
     assert_eq!(live.len() + instant.len() + manual, descriptors.len());
-    assert_eq!(manual, 72);
+    assert_eq!(manual, 77);
     let mode = |id: &str| {
         descriptors
             .iter()
@@ -269,6 +269,52 @@ fn modos_de_ejecucion_por_categoria_y_excepciones() {
     assert_eq!(mode("doc.docx_strip_metadata"), RunMode::Manual);
     assert_eq!(mode("pdf.pdf_to_markdown"), RunMode::Manual);
     assert_eq!(mode("pdf.pdf_to_word"), RunMode::Manual);
+    // Ronda 18-B: recortar, reparar, comparar, Excel y PowerPoint son Manual.
+    assert_eq!(mode("pdf.crop"), RunMode::Manual);
+    assert_eq!(mode("pdf.repair"), RunMode::Manual);
+    assert_eq!(mode("pdf.compare"), RunMode::Manual);
+    assert_eq!(mode("pdf.pdf_to_excel"), RunMode::Manual);
+    assert_eq!(mode("pdf.pdf_to_powerpoint"), RunMode::Manual);
+}
+
+/// Claves visibles de los descriptores de la ronda 18-B: deben estar en los catálogos.
+#[test]
+fn claves_de_las_herramientas_de_la_ronda_18b_documentadas() {
+    use std::collections::BTreeSet;
+    let registry = ToolRegistry::with_builtin();
+    let documented: BTreeSet<String> = crate::locale_keys();
+    for id in [
+        "pdf.crop",
+        "pdf.repair",
+        "pdf.compare",
+        "pdf.pdf_to_excel",
+        "pdf.pdf_to_powerpoint",
+    ] {
+        let tool = registry.get(id).unwrap_or_else(|| panic!("falta {id}"));
+        let descriptor = tool.descriptor();
+        let mut used: BTreeSet<String> = BTreeSet::new();
+        used.insert(descriptor.name_key.to_string());
+        used.insert(descriptor.description_key.to_string());
+        for field in descriptor.fields {
+            used.insert(field.label_key.to_string());
+            if let Some(hint) = field.hint_key {
+                used.insert(hint.to_string());
+            }
+            if let Some(placeholder) = field.placeholder_key {
+                used.insert(placeholder.to_string());
+            }
+            if let FieldKind::Choice(choices) = field.kind {
+                for choice in choices {
+                    used.insert(choice.label_key.to_string());
+                }
+            }
+        }
+        let missing: Vec<&String> = used.difference(&documented).collect();
+        assert!(
+            missing.is_empty(),
+            "claves sin documentar en {id}: {missing:?}"
+        );
+    }
 }
 
 #[test]

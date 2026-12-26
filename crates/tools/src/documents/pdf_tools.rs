@@ -176,7 +176,7 @@ impl Tool for Compress {
 // ---------------------------------------------------------------------------
 
 /// Carga y valida un PDF de entrada (lectura, no cifrado y con páginas).
-fn load_pdf_bytes(source: &Path) -> Result<(Vec<u8>, Document, u32), ToolError> {
+pub(crate) fn load_pdf_bytes(source: &Path) -> Result<(Vec<u8>, Document, u32), ToolError> {
     let bytes = read_bytes(source)?;
     let doc = Document::load_mem(&bytes).map_err(|error| {
         ToolError::invalid(format!(
@@ -190,7 +190,7 @@ fn load_pdf_bytes(source: &Path) -> Result<(Vec<u8>, Document, u32), ToolError> 
 }
 
 /// Analiza las páginas seleccionadas notificando el avance con el mensaje dado.
-fn analyze_selected(
+pub(crate) fn analyze_selected(
     bytes: &[u8],
     selected: &[u32],
     message: &str,
