@@ -71,16 +71,52 @@ impl Default for IslandConfig {
     }
 }
 
+/// Normaliza un nombre de aplicación a su clave de registro: sin ruta, en minúsculas
+/// y sin `.exe`. Replica la normalización de `dux-screentime` para no depender de él.
+pub fn normalize_app_key(name: &str) -> String {
+    let trimmed = name.trim();
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
+    let lowered = base.to_lowercase();
+    lowered
+        .strip_suffix(".exe")
+        .unwrap_or(&lowered)
+        .trim()
+        .to_string()
+}
+
+/// Normaliza una lista de apps ocultas: claves sin ruta ni `.exe`, sin vacías,
+/// ordenadas alfabéticamente y sin duplicados.
+pub fn normalize_hidden_apps<I>(apps: I) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut keys: Vec<String> = apps
+        .into_iter()
+        .map(|app| normalize_app_key(&app))
+        .filter(|key| !key.is_empty())
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScreentimeConfig {
     /// Registra el tiempo de uso por aplicación.
     pub enabled: bool,
+    /// Apps excluidas del registro (claves normalizadas: minúsculas, sin ruta ni `.exe`).
+    /// Si está vacía no se escribe en el TOML; se omite igual que las opciones con defecto.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_apps: Vec<String>,
 }
 
 impl Default for ScreentimeConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            hidden_apps: Vec::new(),
+        }
     }
 }
 
@@ -173,8 +209,9 @@ pub fn load(path: &Path) -> Result<AppConfig, ConfigError> {
         }
         Err(error) => return Err(ConfigError::Io(error.to_string())),
     };
-    let config: AppConfig =
+    let mut config: AppConfig =
         toml::from_str(&text).map_err(|error| ConfigError::Parse(error.to_string()))?;
+    config.screentime.hidden_apps = normalize_hidden_apps(config.screentime.hidden_apps);
     validate(&config)?;
     Ok(config)
 }
@@ -187,15 +224,18 @@ fn tmp_path(path: &Path) -> PathBuf {
 
 /// Guarda la configuración de forma atómica. Valida antes de escribir.
 pub fn save(path: &Path, config: &AppConfig) -> Result<(), ConfigError> {
-    validate(config)?;
-    let body = toml::to_string(config).map_err(|error| ConfigError::Parse(error.to_string()))?;
+    let mut config = config.clone();
+    config.screentime.hidden_apps = normalize_hidden_apps(config.screentime.hidden_apps);
+    validate(&config)?;
+    let body = toml::to_string(&config).map_err(|error| ConfigError::Parse(error.to_string()))?;
     let content = format!(
         "# Configuración de DUX.\n\
          # general.clock_format: \"24h\" o \"12h\".\n\
          # island.show_date: mostrar la fecha junto a la hora en la isla.\n\
          # island.hide_in_fullscreen: en pantalla completa, dejar la isla como una muesca en el borde superior.\n\
          # island.expand_from_notch: un clic en la muesca abre la isla.\n\
-         # screentime.enabled: registrar el tiempo de uso por aplicación.\n\n{body}"
+         # screentime.enabled: registrar el tiempo de uso por aplicación.\n\
+         # screentime.hidden_apps: apps excluidas del registro (minúsculas, sin ruta ni .exe).\n\n{body}"
     );
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| ConfigError::Io(error.to_string()))?;
@@ -260,8 +300,9 @@ impl ConfigStore {
         }
     }
 
-    /// Valida, guarda y aplica la configuración.
-    pub fn set(&mut self, config: AppConfig) -> Result<(), ConfigError> {
+    /// Valida, normaliza, guarda y aplica la configuración.
+    pub fn set(&mut self, mut config: AppConfig) -> Result<(), ConfigError> {
+        config.screentime.hidden_apps = normalize_hidden_apps(config.screentime.hidden_apps);
         save(&self.path, &config)?;
         self.current = config;
         self.last_error = None;

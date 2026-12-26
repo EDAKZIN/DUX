@@ -71,6 +71,69 @@ fn screentime_se_lee_y_guarda_en_toml() {
 }
 
 #[test]
+fn screentime_hidden_apps_por_defecto_vacio_y_toml_antiguo() {
+    assert!(AppConfig::default().screentime.hidden_apps.is_empty());
+    let path = temp_file("hidden-default");
+    assert!(load(&path).unwrap().screentime.hidden_apps.is_empty());
+
+    // Un config.toml anterior (sin hidden_apps) carga con la lista vacía.
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "[screentime]\nenabled = false\n").unwrap();
+    let old = load(&path).unwrap();
+    assert!(!old.screentime.enabled);
+    assert!(old.screentime.hidden_apps.is_empty());
+}
+
+#[test]
+fn screentime_hidden_apps_se_normalizan_y_guardan() {
+    assert_eq!(
+        normalize_app_key(" C:\\Program Files\\Spotify.EXE "),
+        "spotify"
+    );
+    assert_eq!(normalize_app_key("Discord.exe"), "discord");
+    assert_eq!(normalize_app_key("  "), "");
+    assert_eq!(
+        normalize_hidden_apps(vec![
+            "Spotify.EXE".to_string(),
+            "C:\\Apps\\Discord.exe".to_string(),
+            "spotify".to_string(),
+            "".to_string(),
+            "  ".to_string(),
+            "Code".to_string(),
+        ]),
+        vec!["code", "discord", "spotify"]
+    );
+
+    let path = temp_file("hidden-toml");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        "[screentime]\nenabled = true\nhidden_apps = [\"Spotify.EXE\", \"C:\\\\Apps\\\\Discord.exe\", \"spotify\", \"\", \"  \", \"Code\"]\n",
+    )
+    .unwrap();
+    let loaded = load(&path).unwrap();
+    assert_eq!(
+        loaded.screentime.hidden_apps,
+        vec!["code", "discord", "spotify"]
+    );
+
+    let mut store = ConfigStore::open(&path);
+    store.set(loaded.clone()).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[screentime]"));
+    assert!(text.contains("hidden_apps = [\"code\", \"discord\", \"spotify\"]"));
+    assert_eq!(load(&path).unwrap(), loaded);
+
+    // Con la lista vacía la clave se omite del TOML y se relee vacía.
+    let mut empty = loaded.clone();
+    empty.screentime.hidden_apps.clear();
+    store.set(empty.clone()).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("hidden_apps ="));
+    assert_eq!(load(&path).unwrap(), empty);
+}
+
+#[test]
 fn carga_toml_parcial_con_defaults() {
     let path = temp_file("parcial");
     fs::create_dir_all(path.parent().unwrap()).unwrap();

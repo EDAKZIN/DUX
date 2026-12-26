@@ -470,3 +470,87 @@ fn estado_de_fps_inicial_y_transiciones_tras_el_resultado() {
         "performance.fps.requires_admin"
     );
 }
+
+#[test]
+fn ajustes_pinta_tiempo_de_pantalla_con_apps_y_acciones() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    i18n::set_language("es");
+
+    let mut view = SettingsView::new(&AppConfig::default());
+    assert_eq!(view.click(dux_settings::NAV_SCREENTIME), None);
+    view.set_app_totals(vec![
+        ("chrome".into(), 8100),
+        ("spotify".into(), 2700),
+        ("code".into(), 1800),
+        ("explorer".into(), 900),
+        ("discord".into(), 300),
+    ]);
+    // Oculta la primera app de actividad para poblar también la lista de ocultas.
+    let next = view
+        .click(dux_settings::SCREENTIME_HIDE)
+        .expect("ocultar la primera app");
+    assert_eq!(next.screentime.hidden_apps, vec!["chrome"]);
+
+    let (width_dip, height_dip) = dux_settings::SIZE;
+    let (width, height) = (width_dip as u32, height_dip as u32);
+    assert_eq!((width, height), (820, 560));
+    let Ok(dwrite) = dwrite_factory() else {
+        return;
+    };
+    for theme in [Theme::dark(), Theme::light()] {
+        let Ok(target) = BitmapTarget::new(width, height) else {
+            return;
+        };
+        let Ok(hits) = target.draw(|render_target| {
+            dux_ui::paint_target(render_target, &dwrite, 1.0, |painter| {
+                view.draw(painter, &theme, (width_dip, height_dip))
+            })
+        }) else {
+            return;
+        };
+        let regions = hits.regions();
+        let hide: Vec<_> = regions
+            .iter()
+            .filter(|region| region.id == dux_settings::SCREENTIME_HIDE)
+            .collect();
+        let show: Vec<_> = regions
+            .iter()
+            .filter(|region| region.id == dux_settings::SCREENTIME_SHOW)
+            .collect();
+        assert_eq!(hide.len(), 4, "apps visibles en actividad");
+        assert_eq!(show.len(), 1, "apps ocultas");
+        assert_eq!(show[0].extra, 0);
+        // Todos los botones caben en el área cliente y son clicables por su centro.
+        for region in hide.iter().chain(show.iter()) {
+            assert!(region.rect.x >= 0.0 && region.rect.y >= 0.0);
+            assert!(region.rect.x + region.rect.w <= width_dip);
+            assert!(region.rect.y + region.rect.h <= height_dip);
+            let center_x = region.rect.x + region.rect.w / 2.0;
+            let center_y = region.rect.y + region.rect.h / 2.0;
+            let hit = hits
+                .hit_region(center_x, center_y)
+                .expect("el centro del botón debe ser clicable");
+            assert_eq!(hit.id, region.id);
+            assert_eq!(hit.extra, region.extra);
+        }
+        // Sin datos, las listas muestran sus estados vacíos y no registran botones.
+        let mut empty = SettingsView::new(&AppConfig::default());
+        empty.click(dux_settings::NAV_SCREENTIME);
+        let Ok(empty_hits) = target.draw(|render_target| {
+            dux_ui::paint_target(render_target, &dwrite, 1.0, |painter| {
+                empty.draw(painter, &theme, (width_dip, height_dip))
+            })
+        }) else {
+            return;
+        };
+        assert!(
+            !empty_hits
+                .regions()
+                .iter()
+                .any(|region| region.id == dux_settings::SCREENTIME_HIDE
+                    || region.id == dux_settings::SCREENTIME_SHOW)
+        );
+    }
+}

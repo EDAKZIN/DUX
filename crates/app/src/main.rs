@@ -1102,6 +1102,7 @@ impl App {
                 overlay.clear_timer(TIMER_CONFIG);
                 self.check_config(overlay)?;
                 self.clear_stray_focus(overlay)?;
+                self.sync_settings_apps()?;
                 overlay.set_timer(TIMER_CONFIG, CONFIG_POLL_MS);
             }
             Event::Timer(TIMER_PULSE) => {
@@ -2311,6 +2312,8 @@ impl App {
         i18n::set_language(&config.general.language);
         self.tray.set_visible(config.general.show_tray_icon);
         self.screentime.set_enabled(config.screentime.enabled);
+        self.screentime
+            .set_hidden_apps(config.screentime.hidden_apps.clone());
         self.clock = current_clock(config.general.clock_format);
         if let Some(win) = &mut self.settings {
             win.view.set_config(&config);
@@ -2420,12 +2423,27 @@ impl App {
         Ok(())
     }
 
+    /// Refresca la lista de apps del historial en Ajustes si cambió mientras está abierta.
+    fn sync_settings_apps(&mut self) -> AnyResult<()> {
+        let Some(win) = &self.settings else {
+            return Ok(());
+        };
+        let totals = self.screentime.app_totals();
+        if win.view.app_totals() == totals.as_slice() {
+            return Ok(());
+        }
+        self.paint_settings()
+    }
+
     fn paint_settings(&mut self) -> AnyResult<()> {
         let device = Arc::clone(&self.device);
         let theme = self.theme;
+        // El historial del servicio se refresca en cada repintado de Ajustes.
+        let app_totals = self.screentime.app_totals();
         let Some(win) = self.settings.as_mut() else {
             return Ok(());
         };
+        win.view.set_app_totals(app_totals);
         win.panel
             .sync_size()
             .map_err(|e| format!("tamaño de ajustes: {e}"))?;
@@ -2468,16 +2486,22 @@ impl App {
                     repaint = true;
                 }
                 PanelEvent::DpiChanged => repaint = true,
+                PanelEvent::Wheel { delta } => {
+                    if let Some(win) = &mut self.settings
+                        && win.view.wheel(delta)
+                    {
+                        repaint = true;
+                    }
+                }
                 PanelEvent::MouseMove { x, y } => {
                     let hit = self
                         .settings
                         .as_ref()
                         .and_then(|win| win.hits.hit_region(x, y))
-                        .map(|region| region.id);
+                        .map(|region| (region.id, region.extra));
                     if let Some(win) = &mut self.settings
-                        && win.view.hover() != hit
+                        && win.view.set_hover_region(hit)
                     {
-                        win.view.set_hover(hit);
                         repaint = true;
                     }
                 }
@@ -2494,10 +2518,11 @@ impl App {
                         continue;
                     };
                     let id = region.id;
+                    let extra = region.extra;
                     let next = match &mut self.settings {
                         Some(win) => {
-                            win.view.set_hover(Some(id));
-                            win.view.click(id)
+                            win.view.set_hover_region(Some((id, extra)));
+                            win.view.click_region(id, extra)
                         }
                         None => None,
                     };
@@ -3494,6 +3519,7 @@ fn run(smoke: bool, demo: bool, initial_tab: Option<TabId>) -> AnyResult<u8> {
         paths.module_file("screentime"),
         screentime_enabled,
     ));
+    screentime.set_hidden_apps(config.current().screentime.hidden_apps.clone());
     screentime.start();
     let mut app = App::new(
         theme_now(),

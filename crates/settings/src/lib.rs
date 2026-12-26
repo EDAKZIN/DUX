@@ -1,7 +1,7 @@
 //! Ventana de ajustes de DUX: secciones General, Isla, Tiempo de pantalla y Acerca de.
 
 use dux_core::clock::ClockFormat;
-use dux_core::config::AppConfig;
+use dux_core::config::{AppConfig, normalize_hidden_apps};
 use dux_core::i18n;
 use dux_ui::painter::{Align, Painter, Rect, TextStyle};
 use dux_ui::widgets;
@@ -35,6 +35,14 @@ pub const TOGGLE_SHOW_DATE: &str = "toggle.show_date";
 pub const TOGGLE_HIDE_FULLSCREEN: &str = "toggle.hide_fullscreen";
 pub const TOGGLE_EXPAND_FROM_NOTCH: &str = "toggle.expand_from_notch";
 pub const TOGGLE_SCREENTIME: &str = "toggle.screentime";
+/// Botón "Ocultar" de una fila de actividad (`extra` = índice en la lista visible).
+pub const SCREENTIME_HIDE: &str = "hidden.hide";
+/// Botón "Mostrar" de una fila de apps ocultas (`extra` = índice en la lista).
+pub const SCREENTIME_SHOW: &str = "hidden.show";
+/// Fila de la lista de apps con actividad (`extra` = índice visible).
+pub const SCREENTIME_ACTIVITY_ROW: &str = "hidden.activity.row";
+/// Fila de la lista de apps ocultas (`extra` = índice en la lista).
+pub const SCREENTIME_HIDDEN_ROW: &str = "hidden.hidden.row";
 
 /// Icono redondo de la aplicación empaquetado en el binario.
 const LOGO_PNG: &[u8] = include_bytes!("../../../resources/dux-64.png");
@@ -59,13 +67,37 @@ const SEGMENTED_W: f32 = 150.0;
 const HERO_H: f32 = 112.0;
 const LOGO_SIDEBAR: f32 = 40.0;
 const LOGO_ABOUT: f32 = 48.0;
+/// Alto visible de cada lista de apps en Tiempo de pantalla (dos listas caben en 560 DIP).
+const LIST_H: f32 = 140.0;
+/// Alto de cada fila de las listas de apps.
+const LIST_ROW_H: f32 = 38.0;
+const LIST_BTN_W: f32 = 78.0;
+const LIST_BTN_H: f32 = 26.0;
+const LIST_PAD_X: f32 = 12.0;
+/// Ancho reservado al tiempo de uso a la izquierda del botón de cada fila.
+const LIST_TIME_W: f32 = 86.0;
+const LIST_SCROLL_W: f32 = 10.0;
+const LIST_SCROLL_THUMB: f32 = 4.0;
+const LIST_SCROLL_MIN: f32 = 24.0;
+/// Separación entre la tarjeta del interruptor (o una lista) y el siguiente rótulo.
+const LIST_SECTION_GAP: f32 = 14.0;
+/// Filas que avanza una muesca de rueda (delta 120).
+const LIST_ROWS_PER_NOTCH: f32 = 3.0;
 
-/// Estado de la vista de ajustes: copia de la configuración, sección activa y hover.
+/// Estado de la vista de ajustes: copia de la configuración, sección activa, hover,
+/// historial de apps y desplazamiento de las listas de Tiempo de pantalla.
 #[derive(Clone, Debug)]
 pub struct SettingsView {
     config: AppConfig,
     section: Section,
     hover: Option<&'static str>,
+    hover_extra: u64,
+    /// Tiempo total por app en el historial: (clave normalizada, segundos).
+    app_totals: Vec<(String, u64)>,
+    /// Desplazamiento vertical de la lista de apps con actividad.
+    scroll_activity: f32,
+    /// Desplazamiento vertical de la lista de apps ocultas.
+    scroll_hidden: f32,
 }
 
 impl SettingsView {
@@ -74,12 +106,17 @@ impl SettingsView {
             config: config.clone(),
             section: Section::General,
             hover: None,
+            hover_extra: 0,
+            app_totals: Vec::new(),
+            scroll_activity: 0.0,
+            scroll_hidden: 0.0,
         }
     }
 
     /// Sincroniza la vista con la configuración vigente (por ejemplo tras recargar el archivo).
     pub fn set_config(&mut self, config: &AppConfig) {
         self.config = config.clone();
+        self.clamp_scrolls();
     }
 
     pub fn section(&self) -> Section {
@@ -91,14 +128,114 @@ impl SettingsView {
         self.hover
     }
 
+    /// `extra` de la región bajo el ratón (0 si no hay hover o la región no lo usa).
+    pub fn hover_extra(&self) -> u64 {
+        self.hover_extra
+    }
+
     /// Fija la región bajo el ratón; `None` limpia el hover.
     pub fn set_hover(&mut self, hit: Option<&'static str>) {
         self.hover = hit;
+        self.hover_extra = 0;
     }
 
-    /// Aplica un clic por id de región. Devuelve la configuración nueva si cambió alguna
-    /// opción; la navegación devuelve `None` y un id desconocido no hace nada.
+    /// Fija a la vez el id y el `extra` de la región bajo el ratón. Devuelve `true` si cambió.
+    pub fn set_hover_region(&mut self, hit: Option<(&'static str, u64)>) -> bool {
+        let id = hit.map(|(id, _)| id);
+        let extra = hit.map(|(_, extra)| extra).unwrap_or(0);
+        let changed = self.hover != id || self.hover_extra != extra;
+        self.hover = id;
+        self.hover_extra = extra;
+        changed
+    }
+
+    /// Historial vigente de tiempo por app: (clave normalizada, segundos totales).
+    pub fn app_totals(&self) -> &[(String, u64)] {
+        &self.app_totals
+    }
+
+    /// Actualiza el historial de tiempo por app: (clave normalizada, segundos totales).
+    pub fn set_app_totals(&mut self, totals: Vec<(String, u64)>) {
+        self.app_totals = totals
+            .into_iter()
+            .filter(|(app, secs)| !app.trim().is_empty() && *secs > 0)
+            .collect();
+        self.clamp_scrolls();
+    }
+
+    /// Apps con actividad visibles: el historial en su orden, sin las que están ocultas.
+    pub fn activity_rows(&self) -> Vec<(String, u64)> {
+        self.app_totals
+            .iter()
+            .filter(|(app, _)| {
+                !self
+                    .config
+                    .screentime
+                    .hidden_apps
+                    .iter()
+                    .any(|hidden| hidden == app)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Desplaza con la rueda la lista de apps bajo el ratón (o la de actividad si el
+    /// cursor no está en la de ocultas). Convención Win32: `delta` positivo (rueda arriba)
+    /// reduce el scroll. Devuelve `true` si el desplazamiento cambió.
+    pub fn wheel(&mut self, delta: i32) -> bool {
+        if self.section != Section::ScreenTime || delta == 0 {
+            return false;
+        }
+        let over_hidden = matches!(
+            self.hover,
+            Some(SCREENTIME_HIDDEN_ROW) | Some(SCREENTIME_SHOW)
+        );
+        let max = if over_hidden {
+            list_max_scroll(self.config.screentime.hidden_apps.len())
+        } else {
+            list_max_scroll(self.activity_rows().len())
+        };
+        let field = if over_hidden {
+            &mut self.scroll_hidden
+        } else {
+            &mut self.scroll_activity
+        };
+        let before = *field;
+        let step = delta as f32 / 120.0 * LIST_ROW_H * LIST_ROWS_PER_NOTCH;
+        let next = if before.is_finite() {
+            before - step
+        } else {
+            0.0
+        };
+        *field = if next.is_finite() {
+            next.clamp(0.0, max)
+        } else {
+            0.0
+        };
+        (*field - before).abs() > f32::EPSILON
+    }
+
+    fn clamp_scrolls(&mut self) {
+        let activity_max = list_max_scroll(self.activity_rows().len());
+        self.scroll_activity = clamp_scroll(self.scroll_activity, activity_max);
+        let hidden_max = list_max_scroll(self.config.screentime.hidden_apps.len());
+        self.scroll_hidden = clamp_scroll(self.scroll_hidden, hidden_max);
+    }
+
+    fn hover_is(&self, id: &str, extra: u64) -> bool {
+        self.hover == Some(id) && self.hover_extra == extra
+    }
+
+    /// Aplica un clic por id de región (sin `extra`; los botones de fila usan el índice 0).
+    /// Devuelve la configuración nueva si cambió alguna opción; la navegación devuelve
+    /// `None` y un id desconocido no hace nada.
     pub fn click(&mut self, hit: &str) -> Option<AppConfig> {
+        self.click_region(hit, 0)
+    }
+
+    /// Igual que [`Self::click`], con el `extra` de la región pulsada: índice de la fila
+    /// en los botones Ocultar (`SCREENTIME_HIDE`) y Mostrar (`SCREENTIME_SHOW`).
+    pub fn click_region(&mut self, hit: &str, extra: u64) -> Option<AppConfig> {
         match hit {
             NAV_GENERAL => {
                 self.section = Section::General;
@@ -146,6 +283,35 @@ impl SettingsView {
             }
             TOGGLE_SCREENTIME => {
                 self.config.screentime.enabled = !self.config.screentime.enabled;
+                Some(self.config.clone())
+            }
+            SCREENTIME_HIDE => {
+                let index = usize::try_from(extra).ok()?;
+                let (key, _) = self.activity_rows().get(index)?.clone();
+                let mut hidden = self.config.screentime.hidden_apps.clone();
+                hidden.push(key);
+                self.config.screentime.hidden_apps = normalize_hidden_apps(hidden);
+                // La lista cambia: se limpia el hover para no resaltar otra fila por error.
+                self.hover = None;
+                self.hover_extra = 0;
+                self.clamp_scrolls();
+                Some(self.config.clone())
+            }
+            SCREENTIME_SHOW => {
+                let index = usize::try_from(extra).ok()?;
+                let key = self.config.screentime.hidden_apps.get(index)?.clone();
+                let hidden = self
+                    .config
+                    .screentime
+                    .hidden_apps
+                    .iter()
+                    .filter(|app| **app != key)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                self.config.screentime.hidden_apps = normalize_hidden_apps(hidden);
+                self.hover = None;
+                self.hover_extra = 0;
+                self.clamp_scrolls();
                 Some(self.config.clone())
             }
             _ => None,
@@ -515,6 +681,203 @@ impl SettingsView {
             &i18n::t("settings.screentime.enable"),
             &i18n::t("settings.screentime.enable.hint"),
             self.config.screentime.enabled,
+        )?;
+
+        let activity_rows = self.activity_rows();
+        let label = tr("screentime.apps_history", "Apps con actividad");
+        let top = self.draw_group_label_text(
+            painter,
+            theme,
+            x,
+            width,
+            card.y + card.h + LIST_SECTION_GAP,
+            &label,
+        )?;
+        let activity_rect = Rect::new(x, top, width, LIST_H);
+        self.draw_activity_list(painter, theme, activity_rect, &activity_rows)?;
+
+        let label = tr("screentime.hidden_apps", "Apps ocultas");
+        let top = self.draw_group_label_text(
+            painter,
+            theme,
+            x,
+            width,
+            activity_rect.y + activity_rect.h + LIST_SECTION_GAP,
+            &label,
+        )?;
+        let hidden_rect = Rect::new(x, top, width, LIST_H);
+        self.draw_hidden_list(
+            painter,
+            theme,
+            hidden_rect,
+            &self.config.screentime.hidden_apps,
+        )
+    }
+
+    /// Lista "Apps con actividad": una fila por app visible con su tiempo y botón Ocultar.
+    fn draw_activity_list(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        rows: &[(String, u64)],
+    ) -> Result<()> {
+        draw_card(painter, theme, rect)?;
+        if rows.is_empty() {
+            let text = tr(
+                "screentime.apps_history.empty",
+                "Aún no hay aplicaciones registradas.",
+            );
+            return draw_empty_list(painter, theme, rect, &text);
+        }
+        let max_scroll = list_max_scroll(rows.len());
+        let scroll = clamp_scroll(self.scroll_activity, max_scroll);
+        let reserve = if max_scroll > 0.0 { LIST_SCROLL_W } else { 0.0 };
+        let row_w = (rect.w - reserve).max(0.0);
+        let clip = list_clip(rect);
+        let (first, last) = visible_rows(scroll, rows.len(), rect.h);
+        let hide_label = tr("screentime.hide_app", "Ocultar");
+        painter.push_clip(clip);
+        for (index, (key, secs)) in rows.iter().enumerate().take(last).skip(first) {
+            let row_y = rect.y + index as f32 * LIST_ROW_H - scroll;
+            let row = Rect::new(
+                rect.x + 6.0,
+                row_y + 2.0,
+                (row_w - 12.0).max(0.0),
+                LIST_ROW_H - 4.0,
+            );
+            if self.hover_is(SCREENTIME_ACTIVITY_ROW, index as u64)
+                || self.hover_is(SCREENTIME_HIDE, index as u64)
+            {
+                painter.rounded_rect(row, 9.0, theme.glass)?;
+            }
+            register_row(
+                painter,
+                SCREENTIME_ACTIVITY_ROW,
+                Rect::new(rect.x, row_y, row_w, LIST_ROW_H),
+                index,
+                clip,
+            );
+            let btn = Rect::new(
+                row.x + row.w - LIST_PAD_X - LIST_BTN_W,
+                row_y + (LIST_ROW_H - LIST_BTN_H) / 2.0,
+                LIST_BTN_W,
+                LIST_BTN_H,
+            );
+            let time_w = LIST_TIME_W.min((btn.x - row.x - LIST_PAD_X - 12.0).max(0.0));
+            let name_w = (btn.x - 10.0 - time_w - (row.x + LIST_PAD_X)).max(0.0);
+            let name = fit_text(painter, &display_app_name(key), name_w, 13.0, 500);
+            painter.text(
+                &name,
+                Rect::new(row.x + LIST_PAD_X, row_y, name_w, LIST_ROW_H),
+                TextStyle::new(13.0, 500, theme.text, Align::Left),
+            )?;
+            let time_text = format_duration(*secs);
+            painter.text(
+                &time_text,
+                Rect::new(btn.x - 10.0 - time_w, row_y, time_w, LIST_ROW_H),
+                TextStyle::new(11.5, 500, theme.muted, Align::Right),
+            )?;
+            let hovered = self.hover_is(SCREENTIME_HIDE, index as u64);
+            draw_list_button(
+                painter,
+                theme,
+                SCREENTIME_HIDE,
+                btn,
+                &hide_label,
+                hovered,
+                index as u64,
+                clip,
+            )?;
+        }
+        painter.pop_clip();
+        draw_scrollbar(
+            painter,
+            theme,
+            rect,
+            scroll,
+            max_scroll,
+            rows.len() as f32 * LIST_ROW_H,
+        )
+    }
+
+    /// Lista "Apps ocultas": una fila por app excluida con botón Mostrar.
+    fn draw_hidden_list(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        keys: &[String],
+    ) -> Result<()> {
+        draw_card(painter, theme, rect)?;
+        if keys.is_empty() {
+            let text = tr(
+                "screentime.hidden.empty",
+                "No has ocultado ninguna aplicación.",
+            );
+            return draw_empty_list(painter, theme, rect, &text);
+        }
+        let max_scroll = list_max_scroll(keys.len());
+        let scroll = clamp_scroll(self.scroll_hidden, max_scroll);
+        let reserve = if max_scroll > 0.0 { LIST_SCROLL_W } else { 0.0 };
+        let row_w = (rect.w - reserve).max(0.0);
+        let clip = list_clip(rect);
+        let (first, last) = visible_rows(scroll, keys.len(), rect.h);
+        let show_label = tr("screentime.show_app", "Mostrar");
+        painter.push_clip(clip);
+        for (index, key) in keys.iter().enumerate().take(last).skip(first) {
+            let row_y = rect.y + index as f32 * LIST_ROW_H - scroll;
+            let row = Rect::new(
+                rect.x + 6.0,
+                row_y + 2.0,
+                (row_w - 12.0).max(0.0),
+                LIST_ROW_H - 4.0,
+            );
+            if self.hover_is(SCREENTIME_HIDDEN_ROW, index as u64)
+                || self.hover_is(SCREENTIME_SHOW, index as u64)
+            {
+                painter.rounded_rect(row, 9.0, theme.glass)?;
+            }
+            register_row(
+                painter,
+                SCREENTIME_HIDDEN_ROW,
+                Rect::new(rect.x, row_y, row_w, LIST_ROW_H),
+                index,
+                clip,
+            );
+            let btn = Rect::new(
+                row.x + row.w - LIST_PAD_X - LIST_BTN_W,
+                row_y + (LIST_ROW_H - LIST_BTN_H) / 2.0,
+                LIST_BTN_W,
+                LIST_BTN_H,
+            );
+            let name_w = (btn.x - 10.0 - (row.x + LIST_PAD_X)).max(0.0);
+            let name = fit_text(painter, &display_app_name(key), name_w, 13.0, 500);
+            painter.text(
+                &name,
+                Rect::new(row.x + LIST_PAD_X, row_y, name_w, LIST_ROW_H),
+                TextStyle::new(13.0, 500, theme.text, Align::Left),
+            )?;
+            let hovered = self.hover_is(SCREENTIME_SHOW, index as u64);
+            draw_list_button(
+                painter,
+                theme,
+                SCREENTIME_SHOW,
+                btn,
+                &show_label,
+                hovered,
+                index as u64,
+                clip,
+            )?;
+        }
+        painter.pop_clip();
+        draw_scrollbar(
+            painter,
+            theme,
+            rect,
+            scroll,
+            max_scroll,
+            keys.len() as f32 * LIST_ROW_H,
         )
     }
 
@@ -635,8 +998,22 @@ impl SettingsView {
         y: f32,
         key: &str,
     ) -> Result<f32> {
+        let text = i18n::t(key);
+        self.draw_group_label_text(painter, theme, x, width, y, &text)
+    }
+
+    /// Igual que [`Self::draw_group_label`] con el texto ya resuelto.
+    fn draw_group_label_text(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        x: f32,
+        width: f32,
+        y: f32,
+        text: &str,
+    ) -> Result<f32> {
         painter.text(
-            &i18n::t(key).to_uppercase(),
+            &text.to_uppercase(),
             Rect::new(x + 4.0, y, (width - 8.0).max(0.0), GROUP_LABEL_H),
             TextStyle::new(10.5, 700, theme.muted, Align::Left),
         )?;
@@ -924,6 +1301,229 @@ fn draw_row(
         }
     }
     Ok(())
+}
+
+/// Texto traducido de una clave nueva con respaldo en español mientras no esté en los locales.
+fn tr(key: &str, fallback: &str) -> String {
+    let value = i18n::t(key);
+    if value == key {
+        fallback.to_string()
+    } else {
+        value
+    }
+}
+
+/// Nombre visible de una app a partir de su clave: sin ruta ni `.exe`, `_` y `-` como
+/// espacios y cada palabra con inicial mayúscula ("media_player" → "Media Player").
+pub fn display_app_name(key: &str) -> String {
+    let trimmed = key.trim();
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
+    let lowered = base.to_lowercase();
+    let stem = lowered.strip_suffix(".exe").unwrap_or(&lowered);
+    let mut name = String::new();
+    for word in stem.split(|c: char| c == '_' || c == '-' || c.is_whitespace()) {
+        if word.is_empty() {
+            continue;
+        }
+        if !name.is_empty() {
+            name.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            name.extend(first.to_uppercase());
+            name.push_str(chars.as_str());
+        }
+    }
+    if name.is_empty() {
+        tr("screentime.unknown_app", "Desconocida")
+    } else {
+        name
+    }
+}
+
+/// Duración compacta en el idioma activo: "2 h 15 min", "45 min", "30 s"; en inglés
+/// "2h 15m", "45m", "30s"; cero se muestra como "0 min" / "0m".
+pub fn format_duration(seconds: u64) -> String {
+    format_duration_in(seconds, i18n::language() == "en")
+}
+
+/// Igual que [`format_duration`] con el idioma indicado (pruebas).
+pub fn format_duration_in(seconds: u64, english: bool) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    if hours > 0 {
+        if minutes > 0 {
+            if english {
+                format!("{hours}h {minutes}m")
+            } else {
+                format!("{hours} h {minutes} min")
+            }
+        } else if english {
+            format!("{hours}h")
+        } else {
+            format!("{hours} h")
+        }
+    } else if minutes > 0 {
+        if english {
+            format!("{minutes}m")
+        } else {
+            format!("{minutes} min")
+        }
+    } else if seconds > 0 {
+        if english {
+            format!("{seconds}s")
+        } else {
+            format!("{seconds} s")
+        }
+    } else if english {
+        "0m".to_string()
+    } else {
+        "0 min".to_string()
+    }
+}
+
+/// Recorta `text` con puntos suspensivos si supera `max_width` según `measure_text`.
+fn fit_text(painter: &Painter<'_>, text: &str, max_width: f32, size: f32, weight: u16) -> String {
+    if max_width <= 0.0 {
+        return String::new();
+    }
+    if painter.measure_text(text, size, weight) <= max_width {
+        return text.to_string();
+    }
+    let ellipsis = '…';
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push(ellipsis);
+        if painter.measure_text(&candidate, size, weight) <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut result: String = chars[..lo].iter().collect();
+    result.push(ellipsis);
+    result
+}
+
+/// Scroll máximo útil para `items` filas de [`LIST_ROW_H`] en el alto visible de la lista.
+fn list_max_scroll(items: usize) -> f32 {
+    (items as f32 * LIST_ROW_H - LIST_H).max(0.0)
+}
+
+fn clamp_scroll(scroll: f32, max: f32) -> f32 {
+    if scroll.is_finite() {
+        scroll.clamp(0.0, max)
+    } else {
+        0.0
+    }
+}
+
+/// Rango `[primera, última)` de filas que tocan el alto visible para un `scroll` dado.
+fn visible_rows(scroll: f32, count: usize, viewport_h: f32) -> (usize, usize) {
+    if count == 0 || viewport_h <= 0.0 || !scroll.is_finite() || !viewport_h.is_finite() {
+        return (0, 0);
+    }
+    let first = ((scroll / LIST_ROW_H).floor() as usize).min(count);
+    let last = (((scroll + viewport_h) / LIST_ROW_H).ceil() as usize).min(count);
+    (first, last.max(first))
+}
+
+/// Área interior de una tarjeta-lista donde se recortan y registran las filas.
+fn list_clip(rect: Rect) -> Rect {
+    Rect::new(
+        rect.x + 1.0,
+        rect.y + 1.0,
+        (rect.w - 2.0).max(0.0),
+        (rect.h - 2.0).max(0.0),
+    )
+}
+
+/// Registra la región de una fila solo en su parte visible dentro de `clip`.
+fn register_row(painter: &mut Painter<'_>, id: &'static str, row: Rect, index: usize, clip: Rect) {
+    let top = row.y.max(clip.y);
+    let bottom = (row.y + row.h).min(clip.y + clip.h);
+    if bottom > top {
+        painter.region_with(id, Rect::new(row.x, top, row.w, bottom - top), index as u64);
+    }
+}
+
+fn draw_empty_list(painter: &mut Painter<'_>, theme: &Theme, rect: Rect, text: &str) -> Result<()> {
+    painter.text(
+        text,
+        Rect::new(
+            rect.x + 16.0,
+            rect.y,
+            (rect.w - 32.0).max(0.0),
+            rect.h.max(0.0),
+        ),
+        TextStyle::new(12.0, 400, theme.muted, Align::Center),
+    )
+}
+
+/// Botón pill secundario de las listas; registra la región con `extra` e `id`.
+#[allow(clippy::too_many_arguments)]
+fn draw_list_button(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    id: &'static str,
+    rect: Rect,
+    label: &str,
+    hovered: bool,
+    extra: u64,
+    clip: Rect,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Ok(());
+    }
+    let radius = rect.h / 2.0;
+    let fill = if hovered {
+        theme.glass_hover
+    } else {
+        theme.glass_strong
+    };
+    painter.rounded_rect(rect, radius, fill)?;
+    painter.round_rect_stroke(rect, radius, 1.0, theme.border)?;
+    painter.text(
+        label,
+        rect,
+        TextStyle::new(11.5, 600, theme.text, Align::Center),
+    )?;
+    let top = rect.y.max(clip.y);
+    let bottom = (rect.y + rect.h).min(clip.y + clip.h);
+    if bottom > top {
+        painter.region_with(id, Rect::new(rect.x, top, rect.w, bottom - top), extra);
+    }
+    Ok(())
+}
+
+/// Barra fina de scroll a la derecha de una lista con desbordamiento.
+fn draw_scrollbar(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    scroll: f32,
+    max_scroll: f32,
+    content_h: f32,
+) -> Result<()> {
+    if max_scroll <= 0.0 || !max_scroll.is_finite() {
+        return Ok(());
+    }
+    let track = (rect.h - 16.0).max(0.0);
+    if track <= 0.0 {
+        return Ok(());
+    }
+    let thumb = (track * track / content_h.max(1.0)).clamp(LIST_SCROLL_MIN.min(track), track);
+    let ratio = (scroll / max_scroll).clamp(0.0, 1.0);
+    let y = rect.y + 8.0 + (track - thumb) * ratio;
+    painter.rounded_rect(
+        Rect::new(rect.x + rect.w - 8.0, y, LIST_SCROLL_THUMB, thumb),
+        LIST_SCROLL_THUMB / 2.0,
+        theme.muted.with_alpha(110),
+    )
 }
 
 #[cfg(test)]
