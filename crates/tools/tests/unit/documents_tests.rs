@@ -5,6 +5,9 @@ use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 
+use dux_contracts::result::{
+    CodeView, FileItemView, FilesView, KeyValuesView, ResultView, StatItem, StatsView,
+};
 use dux_contracts::tool::{Category, FieldKind, ToolError, ToolInput, ToolOutput};
 use dux_core::i18n::t;
 use image::GenericImageView;
@@ -33,6 +36,52 @@ fn run(id: &str, input: ToolInput) -> Result<ToolOutput, ToolError> {
         .unwrap_or_else(|| panic!("herramienta no encontrada: {id}"));
     let ctx = SimpleContext::new(std::env::temp_dir());
     tool.run(&input, &ctx)
+}
+
+fn stats_items(output: &ToolOutput) -> &[StatItem] {
+    match output.view.as_ref() {
+        Some(ResultView::Stats(StatsView { items })) => items,
+        other => panic!("se esperaba vista Stats, hay {other:?}"),
+    }
+}
+
+fn hero(output: &ToolOutput) -> &StatItem {
+    let items = stats_items(output);
+    assert_eq!(
+        items.iter().filter(|item| item.hero).count(),
+        1,
+        "debe haber un único héroe: {items:?}"
+    );
+    items.iter().find(|item| item.hero).unwrap()
+}
+
+fn files_items(output: &ToolOutput) -> &[FileItemView] {
+    match output.view.as_ref() {
+        Some(ResultView::Files(FilesView { items, folder })) => {
+            assert!(folder.is_none(), "la vista Files no repite la carpeta");
+            items
+        }
+        other => panic!("se esperaba vista Files, hay {other:?}"),
+    }
+}
+
+fn assert_file_item(item: &FileItemView, name: &str, kind: &str) {
+    assert_eq!(item.name, name);
+    assert!(
+        item.detail.ends_with(&format!(" · {kind}")),
+        "detalle inesperado: {}",
+        item.detail
+    );
+}
+
+fn code_source(output: &ToolOutput) -> &str {
+    match output.view.as_ref() {
+        Some(ResultView::Code(CodeView { title, source })) => {
+            assert!(title.is_none());
+            source
+        }
+        other => panic!("se esperaba vista Code, hay {other:?}"),
+    }
 }
 
 /// Crea un PDF A4 con una línea de texto por página.
@@ -212,6 +261,9 @@ fn unir_pdf_conserva_orden_y_paginas() {
         .with("output", path_text(&output));
     let result = run("pdf.merge", input).unwrap();
     assert_eq!(result.files, vec![output.clone()]);
+    let items = files_items(&result);
+    assert_eq!(items.len(), 1);
+    assert_file_item(&items[0], "unido.pdf", "PDF");
     let text = result.text.unwrap();
     assert!(text.contains(&format!("{}: 5", t("tools.pdf.merge.out.pages"))));
     let texts = page_texts(&output);
@@ -286,6 +338,10 @@ fn dividir_pdf_por_rangos_y_cada_n() {
     assert_eq!(result.folder, Some(folder.clone()));
     assert_eq!(result.files[0], folder.join("cinco-parte-01.pdf"));
     assert_eq!(result.files[1], folder.join("cinco-parte-02.pdf"));
+    let items = files_items(&result);
+    assert_eq!(items.len(), 2);
+    assert_file_item(&items[0], "cinco-parte-01.pdf", "PDF");
+    assert_file_item(&items[1], "cinco-parte-02.pdf", "PDF");
     assert!(page_texts(&result.files[0])[0].contains("Página uno"));
     assert_eq!(page_texts(&result.files[0]).len(), 2);
     assert_eq!(page_texts(&result.files[1]).len(), 1);
@@ -309,6 +365,9 @@ fn dividir_pdf_por_rangos_y_cada_n() {
         .collect();
     assert_eq!(counts, vec![2, 2, 1]);
     assert_eq!(result.files.len(), 3);
+    let items = files_items(&result);
+    assert_eq!(items.len(), 3);
+    assert_file_item(&items[2], "cinco-parte-03.pdf", "PDF");
 
     // Por defecto crea la carpeta junto al PDF.
     let default = run(
@@ -319,6 +378,7 @@ fn dividir_pdf_por_rangos_y_cada_n() {
     )
     .unwrap();
     assert_eq!(default.folder, Some(dir.path().join("cinco-partes")));
+    assert_eq!(files_items(&default).len(), 1);
 
     for input in [
         ToolInput::new().with("file", path_text(&source)),
@@ -357,6 +417,10 @@ fn extraer_eliminar_y_reordenar_paginas() {
     )
     .unwrap();
     assert_eq!(result.files, vec![extracted.clone()]);
+    let item = hero(&result);
+    assert_eq!(item.label, t("tools.pdf.extract_pages.out.pages"));
+    assert_eq!(item.value, "3");
+    assert_eq!(stats_items(&result).len(), 1);
     let texts = page_texts(&extracted);
     assert_eq!(texts.len(), 3);
     assert!(texts[0].contains("Uno"));
@@ -385,6 +449,16 @@ fn extraer_eliminar_y_reordenar_paginas() {
             .with("output", path_text(&removed)),
     )
     .unwrap();
+    let removed_hero = hero(&result);
+    assert_eq!(removed_hero.label, t("tools.pdf.remove_pages.out.pages"));
+    assert_eq!(removed_hero.value, "2");
+    let removed_items = stats_items(&result);
+    assert_eq!(removed_items.len(), 2);
+    assert_eq!(
+        removed_items[1].label,
+        t("tools.pdf.remove_pages.out.removed")
+    );
+    assert_eq!(removed_items[1].value, "3");
     assert!(
         result
             .text
@@ -418,6 +492,9 @@ fn extraer_eliminar_y_reordenar_paginas() {
     )
     .unwrap();
     assert_eq!(result.files, vec![reordered.clone()]);
+    let reordered_hero = hero(&result);
+    assert_eq!(reordered_hero.label, t("tools.pdf.reorder_pages.out.pages"));
+    assert_eq!(reordered_hero.value, "3");
     let texts = page_texts(&reordered);
     assert!(texts[0].contains("Gamma"));
     assert!(texts[1].contains("Alfa"));
@@ -450,6 +527,14 @@ fn rotar_paginas_y_persistencia() {
     )
     .unwrap();
     assert_eq!(result.files, vec![rotated.clone()]);
+    let rotate_hero = hero(&result);
+    assert_eq!(rotate_hero.label, t("tools.pdf.rotate_pages.out.pages"));
+    assert_eq!(rotate_hero.value, "3");
+    let rotate_items = stats_items(&result);
+    assert_eq!(rotate_items.len(), 2);
+    assert_eq!(rotate_items[1].label, t("tools.pdf.rotate_pages.out.angle"));
+    assert_eq!(rotate_items[1].value, "90");
+    assert_eq!(rotate_items[1].unit.as_deref(), Some("°"));
     let doc = Document::load(&rotated).unwrap();
     for id in doc.get_pages().values() {
         let page = doc.get_dictionary(*id).unwrap();
@@ -540,6 +625,10 @@ fn marca_de_agua_visible_y_recursos() {
     )
     .unwrap();
     assert_eq!(result.files, vec![output.clone()]);
+    let mark_hero = hero(&result);
+    assert_eq!(mark_hero.label, t("tools.pdf.watermark.out.pages"));
+    assert_eq!(mark_hero.value, "1");
+    assert_eq!(mark_hero.detail.as_deref(), Some("CONFIDENCIAL"));
     let doc = Document::load(&output).unwrap();
     assert_eq!(doc.get_pages().len(), 2);
     let content = page_content(&output, 1);
@@ -619,7 +708,7 @@ fn numeracion_de_paginas_formatos_y_rango() {
     fixture_pdf(&source, &["uno", "dos", "tres"]);
 
     let with_total = dir.path().join("total.pdf");
-    run(
+    let result = run(
         "pdf.page_numbers",
         ToolInput::new()
             .with("file", path_text(&source))
@@ -630,13 +719,16 @@ fn numeracion_de_paginas_formatos_y_rango() {
             .with("output", path_text(&with_total)),
     )
     .unwrap();
+    let numbers_hero = hero(&result);
+    assert_eq!(numbers_hero.label, t("tools.pdf.page_numbers.out.pages"));
+    assert_eq!(numbers_hero.value, "2");
     let texts = page_texts(&with_total);
     assert!(!texts[0].contains("1/2"));
     assert!(texts[1].contains("1/2"));
     assert!(texts[2].contains("2/2"));
 
     let page_of = dir.path().join("page_of.pdf");
-    run(
+    let result = run(
         "pdf.page_numbers",
         ToolInput::new()
             .with("file", path_text(&source))
@@ -645,6 +737,7 @@ fn numeracion_de_paginas_formatos_y_rango() {
             .with("output", path_text(&page_of)),
     )
     .unwrap();
+    assert_eq!(hero(&result).value, "3");
     let texts = page_texts(&page_of);
     let label = t("tools.pdf.page_numbers.label.page");
     assert!(texts[0].contains(&format!("{label} 1")));
@@ -739,6 +832,15 @@ fn comprimir_pdf_reduce_o_iguala_y_conserva_texto() {
     let after = fs::metadata(&output).unwrap().len();
     assert!(after <= before, "antes {before}, después {after}");
     assert!(after < before, "debía reducir el PDF de prueba");
+    let compress_items = stats_items(&result);
+    assert_eq!(compress_items.len(), 3);
+    assert!(compress_items[0].hero);
+    assert_eq!(compress_items[0].label, t("tools.pdf.compress.out.saved"));
+    assert_eq!(compress_items[0].unit.as_deref(), Some("%"));
+    let percent: f64 = compress_items[0].value.parse().unwrap();
+    assert!(percent > 0.0 && percent <= 100.0, "ahorro: {percent}");
+    assert_eq!(compress_items[1].label, t("tools.pdf.compress.out.before"));
+    assert_eq!(compress_items[2].label, t("tools.pdf.compress.out.after"));
     let loaded = Document::load(&output).unwrap();
     assert_eq!(loaded.get_pages().len(), 1);
     assert!(loaded.extract_text(&[1]).unwrap().contains("Hola mundo"));
@@ -748,13 +850,16 @@ fn comprimir_pdf_reduce_o_iguala_y_conserva_texto() {
     assert!(text.contains(&format!("{}:", t("tools.pdf.compress.out.saved"))));
     // Un PDF ya optimizado no crece.
     let again = dir.path().join("otra-vez.pdf");
-    run(
+    let result = run(
         "pdf.compress",
         ToolInput::new()
             .with("file", path_text(&output))
             .with("output", path_text(&again)),
     )
     .unwrap();
+    let again_hero = hero(&result);
+    assert_eq!(again_hero.label, t("tools.pdf.compress.out.saved"));
+    assert_eq!(again_hero.value, "0");
     assert!(fs::metadata(&again).unwrap().len() <= after);
 }
 
@@ -768,6 +873,7 @@ fn extraer_texto_con_separador_y_paginas() {
         ToolInput::new().with("file", path_text(&source)),
     )
     .unwrap();
+    assert_eq!(code_source(&result), result.text.as_deref().unwrap());
     let text = result.text.unwrap();
     assert!(text.contains("alfa"));
     assert!(text.contains("beta"));
@@ -787,6 +893,7 @@ fn extraer_texto_con_separador_y_paginas() {
             .with("page_breaks", "false"),
     )
     .unwrap();
+    assert_eq!(code_source(&only), only.text.as_deref().unwrap());
     let text = only.text.unwrap();
     assert!(text.contains("beta"));
     assert!(!text.contains("alfa"));
@@ -815,6 +922,7 @@ fn extraer_texto_con_separador_y_paginas() {
         result.text.as_deref(),
         Some(t("tools.pdf.extract_text.out.empty").as_str())
     );
+    assert!(result.view.is_none(), "sin texto no hay vista Code");
 }
 
 #[test]
@@ -836,6 +944,24 @@ fn metadatos_lee_actualiza_y_guarda() {
     )
     .unwrap();
     assert_eq!(result.files, vec![output.clone()]);
+    let groups = match result.view.as_ref() {
+        Some(ResultView::KeyValues(KeyValuesView { groups })) => groups,
+        other => panic!("se esperaba vista KeyValues, hay {other:?}"),
+    };
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].title, t("tools.pdf.metadata.view.document"));
+    assert_eq!(groups[0].rows.len(), 6);
+    assert_eq!(groups[0].rows[0].key, t("tools.pdf.metadata.out.updated"));
+    assert_eq!(groups[0].rows[0].value, "5");
+    assert!(groups[0].rows[0].mono);
+    assert!(
+        groups[0].rows.iter().any(|row| {
+            row.key == t("tools.pdf.metadata.out.title") && row.value == "Título ñ"
+        })
+    );
+    assert!(groups[0].rows.iter().any(|row| {
+        row.key == t("tools.pdf.metadata.out.author") && row.value == "Autor & <co>"
+    }));
     let text = result.text.unwrap();
     assert!(text.contains("Título ñ"));
     assert!(text.contains("Autor & <co>"));
@@ -867,6 +993,21 @@ fn metadatos_lee_actualiza_y_guarda() {
             .with("output", path_text(&output2)),
     )
     .unwrap();
+    let groups = match result.view.as_ref() {
+        Some(ResultView::KeyValues(KeyValuesView { groups })) => groups,
+        other => panic!("se esperaba vista KeyValues, hay {other:?}"),
+    };
+    assert_eq!(groups[0].rows[0].value, "1");
+    assert!(
+        groups[0].rows.iter().any(|row| {
+            row.key == t("tools.pdf.metadata.out.title") && row.value == "Título ñ"
+        })
+    );
+    assert!(
+        groups[0].rows.iter().any(|row| {
+            row.key == t("tools.pdf.metadata.out.author") && row.value == "Otro autor"
+        })
+    );
     let text = result.text.unwrap();
     assert!(text.contains("Título ñ"));
     assert!(text.contains("Otro autor"));
@@ -895,6 +1036,9 @@ fn proteger_pdf_y_descifrar_con_contrasena() {
     )
     .unwrap();
     assert_eq!(result.files, vec![output.clone()]);
+    let protect_items = files_items(&result);
+    assert_eq!(protect_items.len(), 1);
+    assert_file_item(&protect_items[0], "protegido.pdf", "PDF");
     let bytes = fs::read(&output).unwrap();
     assert!(
         bytes.windows(8).any(|window| window == b"/Encrypt"),
@@ -952,6 +1096,18 @@ fn pdf_a_word_genera_docx_valido() {
     .unwrap();
     let output = dir.path().join("base.docx");
     assert_eq!(result.files, vec![output.clone()]);
+    let pdf_word_items = stats_items(&result);
+    assert_eq!(pdf_word_items.len(), 2);
+    assert!(pdf_word_items[0].hero);
+    assert_eq!(
+        pdf_word_items[0].label,
+        t("tools.pdf.pdf_to_word.out.pages")
+    );
+    assert_eq!(pdf_word_items[0].value, "2");
+    assert_eq!(
+        pdf_word_items[1].label,
+        t("tools.pdf.pdf_to_word.out.paragraphs")
+    );
     let bytes = fs::read(&output).unwrap();
     let mut archive = ZipArchive::new(Cursor::new(bytes.clone())).unwrap();
     for name in [
@@ -999,6 +1155,17 @@ fn word_a_pdf_respeta_parrafos_formato_y_tablas() {
     assert_eq!(result.files, vec![output.clone()]);
     let doc = Document::load(&output).unwrap();
     assert!(!doc.get_pages().is_empty());
+    let generated_pages = doc.get_pages().len();
+    let word_items = stats_items(&result);
+    assert_eq!(word_items.len(), 2);
+    assert_eq!(word_items[0].label, t("tools.doc.word_to_pdf.out.pages"));
+    assert_eq!(word_items[0].value, generated_pages.to_string());
+    assert!(word_items[0].hero);
+    assert_eq!(
+        word_items[1].label,
+        t("tools.doc.word_to_pdf.out.paragraphs")
+    );
+    assert_eq!(word_items[1].value, "5");
     let all = doc
         .extract_text(&(1..=doc.get_pages().len() as u32).collect::<Vec<_>>())
         .unwrap();
@@ -1051,6 +1218,7 @@ fn docx_a_txt_con_tablas_y_parrafos() {
     let output = dir.path().join("doc.txt");
     assert_eq!(result.files, vec![output.clone()]);
     let content = fs::read_to_string(&output).unwrap();
+    assert_eq!(code_source(&result), content.as_str());
     let lines: Vec<&str> = content.lines().collect();
     assert!(lines.contains(&"Negrita y texto normal"));
     assert!(lines.contains(&"Cursiva grande"));
@@ -1086,6 +1254,9 @@ fn txt_a_pdf_detecta_utf8_latin1_y_ajusta_lineas() {
     let doc = Document::load(&output).unwrap();
     let pages = doc.get_pages().len();
     assert!(pages >= 3, "debía ocupar varias páginas, tiene {pages}");
+    let txt_hero = hero(&result);
+    assert_eq!(txt_hero.label, t("tools.doc.txt_to_pdf.out.pages"));
+    assert_eq!(txt_hero.value, pages.to_string());
     let all = doc
         .extract_text(&(1..=pages as u32).collect::<Vec<_>>())
         .unwrap();
@@ -1098,13 +1269,14 @@ fn txt_a_pdf_detecta_utf8_latin1_y_ajusta_lineas() {
     let latin = dir.path().join("latin.txt");
     fs::write(&latin, b"Ma\xf1ana\r\nl\xednea dos\r\n").unwrap();
     let output_latin = dir.path().join("latin.pdf");
-    run(
+    let latin_result = run(
         "doc.txt_to_pdf",
         ToolInput::new()
             .with("file", path_text(&latin))
             .with("output", path_text(&output_latin)),
     )
     .unwrap();
+    assert_eq!(hero(&latin_result).value, "1");
     let doc = Document::load(&output_latin).unwrap();
     let all = doc.extract_text(&[1]).unwrap();
     assert!(all.contains("Mañana"));
@@ -1148,6 +1320,9 @@ fn markdown_a_pdf_soporta_subconjunto() {
     let doc = Document::load(&output).unwrap();
     let pages = doc.get_pages().len();
     assert!(pages >= 2, "debía ocupar varias páginas, tiene {pages}");
+    let md_hero = hero(&result);
+    assert_eq!(md_hero.label, t("tools.doc.markdown_to_pdf.out.pages"));
+    assert_eq!(md_hero.value, pages.to_string());
     let all = doc
         .extract_text(&(1..=pages as u32).collect::<Vec<_>>())
         .unwrap();
@@ -1210,6 +1385,11 @@ fn markdown_a_pdf_enlaces_listas_y_estilos() {
     assert_eq!(result.files, vec![output.clone()]);
     let doc = Document::load(&output).unwrap();
     let pages = doc.get_pages().len() as u32;
+    assert_eq!(
+        hero(&result).label,
+        t("tools.doc.markdown_to_pdf.out.pages")
+    );
+    assert_eq!(hero(&result).value, pages.to_string());
     let all = doc.extract_text(&(1..=pages).collect::<Vec<_>>()).unwrap();
     for fragment in [
         "Título con negrita y código",
@@ -1255,6 +1435,10 @@ fn pdf_a_imagenes_con_pdfium() {
     assert_eq!(result.files.len(), 2);
     assert_eq!(result.files[0], folder.join("pagina-001.png"));
     assert_eq!(result.files[1], folder.join("pagina-002.png"));
+    let image_items = files_items(&result);
+    assert_eq!(image_items.len(), 2);
+    assert_file_item(&image_items[0], "pagina-001.png", "PNG");
+    assert_file_item(&image_items[1], "pagina-002.png", "PNG");
     for path in &result.files {
         let bytes = fs::read(path).unwrap();
         assert!(bytes.len() > 1000);
@@ -1283,6 +1467,9 @@ fn pdf_a_imagenes_con_pdfium() {
     )
     .unwrap();
     assert_eq!(jpg.files, vec![jpg_folder.join("pagina-002.jpg")]);
+    let jpg_items = files_items(&jpg);
+    assert_eq!(jpg_items.len(), 1);
+    assert_file_item(&jpg_items[0], "pagina-002.jpg", "JPG");
     let image = image::open(&jpg.files[0]).unwrap();
     assert_eq!(image.dimensions(), (595, 842));
 
@@ -1298,6 +1485,7 @@ fn pdf_a_imagenes_con_pdfium() {
             .with("output_folder", path_text(&high_folder)),
     )
     .unwrap();
+    assert_file_item(&files_items(&high)[0], "pagina-001.png", "PNG");
     let image = image::open(&high.files[0]).unwrap();
     assert_eq!(image.dimensions(), (1240, 1754));
 
@@ -1319,6 +1507,48 @@ fn pdf_a_imagenes_con_pdfium() {
             run("pdf.pdf_to_images", input),
             Err(ToolError::Invalid(_))
         ));
+    }
+}
+
+#[test]
+fn vistas_auxiliares_de_archivos_y_estadisticas() {
+    let dir = temp_dir("vistas");
+    let pdf = dir.path().join("muestra.PDF");
+    fs::write(&pdf, b"%PDF-1.5\n").unwrap();
+    assert_eq!(super::file_kind(&pdf), "PDF");
+    assert_eq!(super::file_kind(&dir.path().join("a.docx")), "DOCX");
+    assert_eq!(super::file_kind(&dir.path().join("a.txt")), "TXT");
+    assert_eq!(super::file_kind(&dir.path().join("a.png")), "PNG");
+    assert_eq!(super::file_kind(&dir.path().join("a.jpeg")), "JPG");
+    assert_eq!(super::file_kind(&dir.path().join("a.zip")), "ZIP");
+    assert_eq!(super::file_kind(&dir.path().join("sin_extension")), "");
+    let size = fs::metadata(&pdf).unwrap().len();
+    let item = super::file_item(&pdf);
+    assert_eq!(item.name, "muestra.PDF");
+    assert_eq!(
+        item.detail,
+        format!("{} · PDF", dux_core::format::human_bytes(size))
+    );
+    assert!(item.glyph.is_none());
+    let view = super::files_view(std::slice::from_ref(&pdf));
+    match view {
+        ResultView::Files(FilesView { items, folder }) => {
+            assert_eq!(items, vec![item]);
+            assert!(folder.is_none());
+        }
+        other => panic!("se esperaba vista Files, hay {other:?}"),
+    }
+    let view = super::stats_view(
+        StatItem::new("Etiqueta", "3").hero(),
+        vec![StatItem::new("Extra", "2")],
+    );
+    match view {
+        ResultView::Stats(StatsView { items }) => {
+            assert_eq!(items.len(), 2);
+            assert!(items[0].hero);
+            assert!(!items[1].hero);
+        }
+        other => panic!("se esperaba vista Stats, hay {other:?}"),
     }
 }
 

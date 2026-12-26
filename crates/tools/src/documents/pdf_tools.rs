@@ -3,6 +3,9 @@
 
 use std::fs;
 
+use dux_contracts::result::{
+    CodeView, KeyValueGroup, KeyValueRow, KeyValuesView, ResultView, StatItem,
+};
 use dux_contracts::tool::{
     Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
@@ -18,9 +21,9 @@ use super::docxutil;
 use super::pdfium;
 use super::pdfutil::{decode_pdf_string, parse_page_selection, pdf_text_object};
 use super::{
-    FILTER_DOCX, FILTER_PDF, create_output_folder, descriptor, ensure_unencrypted, load_pdf,
-    read_bytes, require_total, required_path, resolve_output, resolve_output_folder, save_document,
-    write_bytes,
+    FILTER_DOCX, FILTER_PDF, create_output_folder, descriptor, ensure_unencrypted, files_view,
+    load_pdf, read_bytes, require_total, required_path, resolve_output, resolve_output_folder,
+    save_document, stats_view, write_bytes,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -135,7 +138,30 @@ impl Tool for Compress {
             t("tools.pdf.compress.out.output"),
             output.display()
         );
-        Ok(ToolOutput::mixed(Some(text), vec![output], None))
+        let view = if before > 0 {
+            let percent = saved as f64 * 100.0 / before as f64;
+            let percent_text = if (percent - percent.round()).abs() < 0.05 {
+                format!("{:.0}", percent.round())
+            } else {
+                format!("{percent:.1}")
+            };
+            stats_view(
+                StatItem::new(t("tools.pdf.compress.out.saved"), percent_text)
+                    .unit("%")
+                    .detail(human_bytes(saved as u64))
+                    .hero(),
+                vec![
+                    StatItem::new(
+                        t("tools.pdf.compress.out.before"),
+                        human_bytes(before as u64),
+                    ),
+                    StatItem::new(t("tools.pdf.compress.out.after"), human_bytes(after as u64)),
+                ],
+            )
+        } else {
+            files_view(std::slice::from_ref(&output))
+        };
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }
 
@@ -207,7 +233,18 @@ impl Tool for PdfToWord {
             t("tools.pdf.pdf_to_word.out.output"),
             output.display()
         );
-        Ok(ToolOutput::mixed(Some(text), vec![output], None))
+        let view = stats_view(
+            StatItem::new(
+                t("tools.pdf.pdf_to_word.out.pages"),
+                selected.len().to_string(),
+            )
+            .hero(),
+            vec![StatItem::new(
+                t("tools.pdf.pdf_to_word.out.paragraphs"),
+                paragraphs.len().to_string(),
+            )],
+        );
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }
 
@@ -394,7 +431,8 @@ impl Tool for PdfToImages {
             t("tools.pdf.pdf_to_images.out.folder"),
             folder.display()
         );
-        Ok(ToolOutput::mixed(Some(text), files, Some(folder)))
+        let view = files_view(&files);
+        Ok(ToolOutput::mixed(Some(text), files, Some(folder)).with_view(view))
     }
 }
 
@@ -481,7 +519,12 @@ impl Tool for ExtractText {
                 out.push_str(&page_text);
             }
         }
-        Ok(ToolOutput::text(out.trim_end()))
+        let out = out.trim_end().to_string();
+        let view = ResultView::Code(CodeView {
+            title: None,
+            source: out.clone(),
+        });
+        Ok(ToolOutput::text(&out).with_view(view))
     }
 }
 
@@ -610,19 +653,20 @@ impl Tool for Metadata {
         save_document(&mut doc, &output)?;
         let empty = t("tools.pdf.metadata.out.empty");
         let mut lines = Vec::new();
-        lines.push(format!(
-            "{}: {}",
-            t("tools.pdf.metadata.out.updated"),
-            updated
-        ));
+        let mut rows = Vec::with_capacity(METADATA_FIELDS.len() + 1);
+        let updated_label = t("tools.pdf.metadata.out.updated");
+        lines.push(format!("{updated_label}: {updated}"));
+        rows.push(KeyValueRow::new(updated_label, updated.to_string()).mono());
         for (_, pdf_key, label_key) in METADATA_FIELDS {
             let value = read_info_field(&doc, pdf_key.as_bytes());
+            let label = t(label_key);
             let shown = if value.trim().is_empty() {
-                &empty
+                empty.clone()
             } else {
-                &value
+                value
             };
-            lines.push(format!("{}: {}", t(label_key), shown));
+            lines.push(format!("{label}: {shown}"));
+            rows.push(KeyValueRow::new(label, shown));
         }
         lines.push(format!(
             "{}: {}",
@@ -630,6 +674,12 @@ impl Tool for Metadata {
             output.display()
         ));
         let text = lines.join("\n");
-        Ok(ToolOutput::mixed(Some(text), vec![output], None))
+        let view = ResultView::KeyValues(KeyValuesView {
+            groups: vec![KeyValueGroup {
+                title: t("tools.pdf.metadata.view.document"),
+                rows,
+            }],
+        });
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }

@@ -1,5 +1,6 @@
 //! Conversores de documentos: Word a PDF, DOCX a TXT, TXT a PDF y Markdown a PDF.
 
+use dux_contracts::result::{CodeView, ResultView, StatItem};
 use dux_contracts::tool::{
     FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput, ToolRunContext,
 };
@@ -12,7 +13,7 @@ use super::pdfutil::{
 };
 use super::{
     FILTER_DOCX, FILTER_MD, FILTER_PDF, FILTER_TXT, descriptor, read_bytes, required_path,
-    resolve_output, write_bytes,
+    resolve_output, stats_view, write_bytes,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -445,7 +446,14 @@ impl Tool for WordToPdf {
             t("tools.doc.word_to_pdf.out.output"),
             output.display()
         );
-        Ok(ToolOutput::mixed(Some(text), vec![output], None))
+        let view = stats_view(
+            StatItem::new(t("tools.doc.word_to_pdf.out.pages"), pages.to_string()).hero(),
+            vec![StatItem::new(
+                t("tools.doc.word_to_pdf.out.paragraphs"),
+                paragraphs.len().to_string(),
+            )],
+        );
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }
 
@@ -499,7 +507,11 @@ impl Tool for DocxToTxt {
             t("tools.doc.docx_to_txt.out.output"),
             output.display()
         );
-        Ok(ToolOutput::mixed(Some(text), vec![output], None))
+        let view = ResultView::Code(CodeView {
+            title: None,
+            source: content,
+        });
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }
 
@@ -567,7 +579,11 @@ impl Tool for TxtToPdf {
             t("tools.doc.txt_to_pdf.out.output"),
             output.display()
         );
-        Ok(ToolOutput::mixed(Some(text), vec![output], None))
+        let view = stats_view(
+            StatItem::new(t("tools.doc.txt_to_pdf.out.pages"), pages.to_string()).hero(),
+            Vec::new(),
+        );
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }
 
@@ -881,6 +897,10 @@ impl Tool for MarkdownToPdf {
             t("tools.doc.markdown_to_pdf.out.output"),
             output.display()
         );
-        Ok(ToolOutput::mixed(Some(text), vec![output], None))
+        let view = stats_view(
+            StatItem::new(t("tools.doc.markdown_to_pdf.out.pages"), pages.to_string()).hero(),
+            Vec::new(),
+        );
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }

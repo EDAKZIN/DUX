@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use dux_contracts::result::StatItem;
 use dux_contracts::tool::{
     Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
@@ -11,9 +12,9 @@ use lopdf::{Document, Object, ObjectId, dictionary};
 
 use super::pdfutil::{parse_page_order, parse_page_ranges, parse_page_selection};
 use super::{
-    FILTER_PDF, create_output_folder, descriptor, ensure_unencrypted, file_list, load_pdf,
-    read_bytes, require_total, required_path, resolve_output, resolve_output_folder,
-    same_existing_file, save_document,
+    FILTER_PDF, create_output_folder, descriptor, ensure_unencrypted, file_list, files_view,
+    load_pdf, read_bytes, require_total, required_path, resolve_output, resolve_output_folder,
+    same_existing_file, save_document, stats_view,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -266,7 +267,8 @@ impl Tool for Merge {
             output.display()
         );
         let _ = bytes;
-        Ok(ToolOutput::mixed(Some(text), vec![output], None))
+        let view = files_view(std::slice::from_ref(&output));
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }
 
@@ -392,7 +394,8 @@ impl Tool for Split {
             folder.display(),
             lines.join("\n")
         );
-        Ok(ToolOutput::mixed(Some(text), files, Some(folder)))
+        let view = files_view(&files);
+        Ok(ToolOutput::mixed(Some(text), files, Some(folder)).with_view(view))
     }
 }
 
@@ -452,7 +455,15 @@ impl Tool for ExtractPages {
             t("tools.pdf.extract_pages.out.output"),
             output.display()
         );
-        Ok(ToolOutput::mixed(Some(text), vec![output], None))
+        let view = stats_view(
+            StatItem::new(
+                t("tools.pdf.extract_pages.out.pages"),
+                pages.len().to_string(),
+            )
+            .hero(),
+            Vec::new(),
+        );
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }
 
@@ -509,17 +520,26 @@ impl Tool for RemovePages {
         let mut result = build_from_pages(&doc, &kept)?;
         save_document(&mut result, &output)?;
         let text = format!(
-            "{}: {}\n{}: {}",
+            "{}: {}\n{}: {}\n{}: {}",
             t("tools.pdf.remove_pages.out.removed"),
             removed.len(),
             t("tools.pdf.remove_pages.out.pages"),
-            kept.len()
-        ) + &format!(
-            "\n{}: {}",
+            kept.len(),
             t("tools.pdf.remove_pages.out.output"),
             output.display()
         );
-        Ok(ToolOutput::mixed(Some(text), vec![output], None))
+        let view = stats_view(
+            StatItem::new(
+                t("tools.pdf.remove_pages.out.pages"),
+                kept.len().to_string(),
+            )
+            .hero(),
+            vec![StatItem::new(
+                t("tools.pdf.remove_pages.out.removed"),
+                removed.len().to_string(),
+            )],
+        );
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }
 
@@ -573,7 +593,15 @@ impl Tool for ReorderPages {
             t("tools.pdf.reorder_pages.out.output"),
             output.display()
         );
-        Ok(ToolOutput::mixed(Some(text), vec![output], None))
+        let view = stats_view(
+            StatItem::new(
+                t("tools.pdf.reorder_pages.out.pages"),
+                result.get_pages().len().to_string(),
+            )
+            .hero(),
+            Vec::new(),
+        );
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }
 
@@ -682,6 +710,14 @@ impl Tool for RotatePages {
             t("tools.pdf.rotate_pages.out.output"),
             output.display()
         );
-        Ok(ToolOutput::mixed(Some(text), vec![output], None))
+        let view = stats_view(
+            StatItem::new(
+                t("tools.pdf.rotate_pages.out.pages"),
+                selected.len().to_string(),
+            )
+            .hero(),
+            vec![StatItem::new(t("tools.pdf.rotate_pages.out.angle"), angle.to_string()).unit("°")],
+        );
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }

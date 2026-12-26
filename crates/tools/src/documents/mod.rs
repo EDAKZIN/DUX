@@ -9,12 +9,15 @@ mod pdfium;
 pub(crate) mod pdfutil;
 
 #[cfg(test)]
+#[path = "../../tests/unit/documents_tests.rs"]
 mod tests;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use dux_contracts::result::{FileItemView, FilesView, ResultView, StatItem, StatsView};
 use dux_contracts::tool::{Category, FileFilter, Tool, ToolError, ToolInput};
+use dux_core::format::human_bytes;
 use lopdf::Document;
 
 const CATEGORIES: &[Category] = &[Category::Pdf];
@@ -245,4 +248,58 @@ pub(crate) fn require_total(doc: &Document, path: &Path) -> Result<u32, ToolErro
         )));
     }
     Ok(total)
+}
+
+/// Tipo legible de un archivo según su extensión.
+pub(crate) fn file_kind(path: &Path) -> String {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("pdf") => "PDF".to_string(),
+        Some("docx") => "DOCX".to_string(),
+        Some("txt") => "TXT".to_string(),
+        Some("png") => "PNG".to_string(),
+        Some("jpg" | "jpeg") => "JPG".to_string(),
+        Some(other) => other.to_ascii_uppercase(),
+        None => String::new(),
+    }
+}
+
+/// Elemento de la lista de archivos: nombre y detalle «tamaño · tipo».
+pub(crate) fn file_item(path: &Path) -> FileItemView {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let size = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    let kind = file_kind(path);
+    let detail = if kind.is_empty() {
+        human_bytes(size)
+    } else {
+        format!("{} · {kind}", human_bytes(size))
+    };
+    FileItemView {
+        name,
+        detail,
+        glyph: None,
+    }
+}
+
+/// Vista de archivos generados; la carpeta se omite porque el panel usa `output.folder`.
+pub(crate) fn files_view(files: &[PathBuf]) -> ResultView {
+    ResultView::Files(FilesView {
+        items: files.iter().map(|path| file_item(path)).collect(),
+        folder: None,
+    })
+}
+
+/// Vista de estadísticas con un héroe y sus items secundarios.
+pub(crate) fn stats_view(hero: StatItem, items: Vec<StatItem>) -> ResultView {
+    let mut all = Vec::with_capacity(items.len() + 1);
+    all.push(hero);
+    all.extend(items);
+    ResultView::Stats(StatsView { items: all })
 }

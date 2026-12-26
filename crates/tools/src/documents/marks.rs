@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use dux_contracts::result::StatItem;
 use dux_contracts::tool::{
     Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
@@ -17,8 +18,8 @@ use super::pdfutil::{
     parse_page_selection, pdf_literal, rgb_operators,
 };
 use super::{
-    FILTER_PDF, descriptor, ensure_unencrypted, load_pdf, require_total, required_path,
-    resolve_output, save_document,
+    FILTER_PDF, descriptor, ensure_unencrypted, files_view, load_pdf, require_total, required_path,
+    resolve_output, save_document, stats_view,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -213,7 +214,13 @@ impl Tool for Watermark {
             t("tools.pdf.watermark.out.output"),
             output.display()
         );
-        Ok(ToolOutput::mixed(Some(text_out), vec![output], None))
+        let view = stats_view(
+            StatItem::new(t("tools.pdf.watermark.out.pages"), count.to_string())
+                .detail(text)
+                .hero(),
+            Vec::new(),
+        );
+        Ok(ToolOutput::mixed(Some(text_out), vec![output], None).with_view(view))
     }
 }
 
@@ -411,7 +418,11 @@ impl Tool for PageNumbers {
             t("tools.pdf.page_numbers.out.output"),
             output.display()
         );
-        Ok(ToolOutput::mixed(Some(text_out), vec![output], None))
+        let view = stats_view(
+            StatItem::new(t("tools.pdf.page_numbers.out.pages"), count.to_string()).hero(),
+            Vec::new(),
+        );
+        Ok(ToolOutput::mixed(Some(text_out), vec![output], None).with_view(view))
     }
 }
 
@@ -554,6 +565,7 @@ impl Tool for Protect {
             t("tools.pdf.protect.out.output"),
             output.display()
         );
-        Ok(ToolOutput::mixed(Some(text), vec![output], None))
+        let view = files_view(std::slice::from_ref(&output));
+        Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }
