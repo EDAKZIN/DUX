@@ -101,7 +101,6 @@ pub enum TabId {
     Running,
     Tools,
     Notes,
-    Todo,
     Calendar,
     Search,
     Music,
@@ -118,7 +117,6 @@ pub const TABS: &[TabId] = &[
     TabId::Running,
     TabId::Tools,
     TabId::Notes,
-    TabId::Todo,
     TabId::Calendar,
     TabId::Search,
     TabId::Music,
@@ -129,7 +127,34 @@ pub const TABS: &[TabId] = &[
     TabId::Extras,
 ];
 
+/// Pestañas visibles con las desactivadas en Ajustes: Inicio siempre está y el resto
+/// conserva el orden de [`TABS`]. `disabled` usa las claves de [`TabId::key`].
+pub fn visible_tabs(disabled: &[String]) -> Vec<TabId> {
+    TABS.iter()
+        .copied()
+        .filter(|tab| *tab == TabId::Home || !disabled.iter().any(|key| key == tab.key()))
+        .collect()
+}
+
 impl TabId {
+    /// Clave estable de la pestaña para la configuración y Ajustes.
+    pub const fn key(self) -> &'static str {
+        match self {
+            TabId::Home => "home",
+            TabId::Running => "running",
+            TabId::Tools => "tools",
+            TabId::Notes => "notes",
+            TabId::Calendar => "calendar",
+            TabId::Search => "search",
+            TabId::Music => "music",
+            TabId::Performance => "performance",
+            TabId::Downloads => "downloads",
+            TabId::ScreenTime => "screentime",
+            TabId::Ports => "ports",
+            TabId::Extras => "extras",
+        }
+    }
+
     /// Glifo Segoe Fluent Icons / MDL2 de la pestaña.
     pub const fn glyph(self) -> &'static str {
         match self {
@@ -137,7 +162,6 @@ impl TabId {
             TabId::Running => "\u{E8FD}",
             TabId::Tools => "\u{E90F}",
             TabId::Notes => "\u{E70B}",
-            TabId::Todo => "\u{E73A}",
             TabId::Calendar => "\u{E787}",
             TabId::Search => "\u{E721}",
             TabId::Music => "\u{E8D6}",
@@ -156,7 +180,6 @@ impl TabId {
             TabId::Running => ModuleAccent::Running,
             TabId::Tools => ModuleAccent::Tools,
             TabId::Notes => ModuleAccent::Notes,
-            TabId::Todo => ModuleAccent::Todo,
             TabId::Calendar => ModuleAccent::Calendar,
             TabId::Search => ModuleAccent::Search,
             TabId::Music => ModuleAccent::Music,
@@ -180,7 +203,6 @@ impl TabId {
             TabId::Running => (480.0, 298.0),
             TabId::Tools => (680.0, 398.0),
             TabId::Notes => (620.0, 338.0),
-            TabId::Todo => (600.0, 358.0),
             TabId::Calendar => (700.0, 398.0),
             TabId::Search => (560.0, 318.0),
             TabId::Music => (600.0, 278.0),
@@ -350,6 +372,8 @@ pub struct ShellView<'a> {
     pub title: &'a str,
     /// Progreso 0..=1 de la animación de entrada del título.
     pub title_anim: f32,
+    /// Pestañas visibles en la fila (las activas en Ajustes); por defecto [`TABS`].
+    pub tabs: &'a [TabId],
 }
 
 impl<'a> ShellView<'a> {
@@ -359,6 +383,7 @@ impl<'a> ShellView<'a> {
             hover: None,
             title: "",
             title_anim: 1.0,
+            tabs: TABS,
         }
     }
 }
@@ -385,10 +410,10 @@ fn title_rect(shape_width: f32, anim: f32) -> Rect {
     Rect::new(x, TITLE_Y + (1.0 - anim) * TITLE_SLIDE, w, TITLE_H)
 }
 
-/// Devuelve `(x_inicial, paso)` de la fila de pestañas. La fila se centra en el
-/// espacio libre entre el margen izquierdo (44) y el reservado a los botones (88).
-fn tab_row(shape_width: f32) -> (f32, f32) {
-    let count = TABS.len() as f32;
+/// Devuelve `(x_inicial, paso)` de la fila de `count` pestañas visibles. La fila se centra
+/// en el espacio libre entre el margen izquierdo (44) y el reservado a los botones (88).
+fn tab_row(shape_width: f32, count: usize) -> (f32, f32) {
+    let count = count.max(1) as f32;
     let free = (shape_width - SIDE_LEFT - SIDE_RIGHT).max(0.0);
     let step = (free / count).min(TAB_STEP_MAX);
     let start = SIDE_LEFT + (free - step * count).max(0.0) / 2.0;
@@ -507,12 +532,12 @@ fn draw_tab_row(
     shape: Shape,
     view: &ShellView<'_>,
 ) -> Result<()> {
-    let (start_x, step) = tab_row(shape.width);
+    let (start_x, step) = tab_row(shape.width, view.tabs.len());
     if step <= 0.0 {
         return Ok(());
     }
-    for (index, tab) in TABS.iter().enumerate() {
-        let x = start_x + step * index as f32;
+    for (slot, tab) in view.tabs.iter().enumerate() {
+        let x = start_x + step * slot as f32;
         let cell = Rect::new(x, ROW_Y, step, ROW_H);
         let active = *tab == view.active;
         let hovered = view.hover == Some(*tab);
@@ -556,6 +581,11 @@ fn draw_tab_row(
                 Align::Center,
             )?;
         }
+        // La región lleva el índice de la pestaña en TABS (estable aunque haya ocultas).
+        let index = TABS
+            .iter()
+            .position(|candidate| candidate == tab)
+            .unwrap_or(slot);
         painter.region_with(TAB, cell, index as u64);
     }
     Ok(())
@@ -634,6 +664,7 @@ fn draw_expanded(
         hover: None,
         title,
         title_anim: 1.0,
+        tabs: TABS,
     };
     let area = draw_shell(painter, theme, shape, &shell)?;
     if area.w <= 0.0 || area.h <= 0.0 {

@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use dux_core::clock::ClockFormat;
-use dux_core::config::{AppConfig, normalize_app_key, normalize_hidden_apps};
+use dux_core::config::{
+    AppConfig, normalize_app_key, normalize_disabled_tabs, normalize_hidden_apps,
+};
 use dux_core::i18n;
 use dux_ui::painter::{Align, Painter, Rect, TextStyle};
 use dux_ui::widgets;
@@ -17,6 +19,7 @@ pub const SIZE: (f32, f32) = (820.0, 560.0);
 pub enum Section {
     General,
     Island,
+    Tabs,
     Extras,
     ScreenTime,
     About,
@@ -25,6 +28,7 @@ pub enum Section {
 /// Ids de región de navegación y opciones.
 pub const NAV_GENERAL: &str = "nav.general";
 pub const NAV_ISLAND: &str = "nav.island";
+pub const NAV_TABS: &str = "nav.tabs";
 pub const NAV_EXTRAS: &str = "nav.extras";
 pub const NAV_SCREENTIME: &str = "nav.screentime";
 pub const NAV_ABOUT: &str = "nav.about";
@@ -46,6 +50,90 @@ pub const TOGGLE_STOPWATCH: &str = "extras.stopwatch";
 pub const TOGGLE_SHORTCUTS: &str = "extras.shortcuts";
 pub const TOGGLE_REMINDERS: &str = "extras.reminders";
 pub const TOGGLE_SHUTDOWN: &str = "extras.shutdown";
+/// Interruptor de una pestaña de la isla (`extra` = índice en [`TAB_ROWS`]).
+pub const TOGGLE_TAB: &str = "tabs.toggle";
+
+/// Pestañas desactivables desde Ajustes: (clave de config, clave del título, clave de la
+/// descripción, respaldo del título, respaldo de la descripción). Inicio no aparece.
+pub const TAB_ROWS: [(&str, &str, &str, &str, &str); 11] = [
+    (
+        "running",
+        "island.tasks.title",
+        "settings.tabs.running.hint",
+        "Tareas en curso",
+        "Trabajos activos y su progreso.",
+    ),
+    (
+        "tools",
+        "tools.panel.title",
+        "settings.tabs.tools.hint",
+        "Herramientas",
+        "Conversión de archivos y utilidades.",
+    ),
+    (
+        "notes",
+        "notes.title",
+        "settings.tabs.notes.hint",
+        "Notas",
+        "Notas rápidas guardadas en el equipo.",
+    ),
+    (
+        "calendar",
+        "calendar.title",
+        "settings.tabs.calendar.hint",
+        "Calendario",
+        "Eventos y recordatorios.",
+    ),
+    (
+        "search",
+        "search.title",
+        "settings.tabs.search.hint",
+        "Buscar",
+        "Búsqueda unificada de apps, archivos y ajustes.",
+    ),
+    (
+        "music",
+        "music.title",
+        "settings.tabs.music.hint",
+        "Música",
+        "Reproductor y carátula de la música actual.",
+    ),
+    (
+        "performance",
+        "performance.title",
+        "settings.tabs.performance.hint",
+        "Rendimiento",
+        "Métricas del sistema y superposición (HUD).",
+    ),
+    (
+        "downloads",
+        "downloads.title",
+        "settings.tabs.downloads.hint",
+        "Descargas",
+        "Gestor de descargas de vídeo y audio.",
+    ),
+    (
+        "screentime",
+        "screentime.title",
+        "settings.tabs.screentime.hint",
+        "Tiempo de pantalla",
+        "Tiempo de uso por aplicación.",
+    ),
+    (
+        "ports",
+        "island.tabs.ports",
+        "settings.tabs.ports.hint",
+        "Puertos",
+        "Puertos en escucha y procesos que los usan.",
+    ),
+    (
+        "extras",
+        "island.tabs.extras",
+        "settings.tabs.extras.hint",
+        "Varios",
+        "Clima, apagado, cronómetro y más.",
+    ),
+];
 /// Botón "Ocultar" de una fila de actividad (`extra` = índice en la lista visible).
 pub const SCREENTIME_HIDE: &str = "hidden.hide";
 /// Botón "Mostrar" de una fila de apps ocultas (`extra` = índice en la lista).
@@ -301,6 +389,10 @@ impl SettingsView {
                 self.section = Section::Island;
                 None
             }
+            NAV_TABS => {
+                self.section = Section::Tabs;
+                None
+            }
             NAV_EXTRAS => {
                 self.section = Section::Extras;
                 None
@@ -367,6 +459,17 @@ impl SettingsView {
             }
             TOGGLE_SHUTDOWN => {
                 self.config.extras.shutdown_enabled = !self.config.extras.shutdown_enabled;
+                Some(self.config.clone())
+            }
+            TOGGLE_TAB => {
+                let (key, ..) = TAB_ROWS.get(usize::try_from(extra).ok()?)?;
+                let mut disabled = self.config.tabs.disabled.clone();
+                if let Some(index) = disabled.iter().position(|item| item == key) {
+                    disabled.remove(index);
+                } else {
+                    disabled.push((*key).to_string());
+                }
+                self.config.tabs.disabled = normalize_disabled_tabs(disabled);
                 Some(self.config.clone())
             }
             SCREENTIME_HIDE => {
@@ -444,6 +547,7 @@ impl SettingsView {
         let (title_key, desc_key) = match self.section {
             Section::General => ("settings.general", "settings.general.hint"),
             Section::Island => ("settings.island", "settings.island.hint"),
+            Section::Tabs => ("settings.tabs", "settings.tabs.hint"),
             Section::Extras => ("settings.extras", "settings.extras.hint"),
             Section::ScreenTime => ("settings.screentime", "settings.screentime.desc"),
             Section::About => ("settings.about", "settings.about.hint"),
@@ -505,6 +609,13 @@ impl SettingsView {
                 Section::Island,
             ),
             (
+                NAV_TABS,
+                "\u{E8FD}",
+                "nav.tabs",
+                "nav.tabs.hint",
+                Section::Tabs,
+            ),
+            (
                 NAV_EXTRAS,
                 "\u{E71D}",
                 "nav.extras",
@@ -558,6 +669,7 @@ impl SettingsView {
         match self.section {
             Section::General => self.draw_general(painter, theme, x, width),
             Section::Island => self.draw_island(painter, theme, x, width),
+            Section::Tabs => self.draw_tabs(painter, theme, x, width),
             Section::Extras => self.draw_extras(painter, theme, x, width),
             Section::ScreenTime => self.draw_screentime(painter, theme, x, width),
             Section::About => self.draw_about(painter, theme, x, width),
@@ -664,6 +776,75 @@ impl SettingsView {
             &i18n::t("settings.tray_icon.hint"),
             self.config.general.show_tray_icon,
         )
+    }
+
+    /// Sección Apartados: interruptores para mostrar u ocultar cada pestaña de la isla.
+    fn draw_tabs(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        x: f32,
+        width: f32,
+    ) -> Result<()> {
+        let top = self.draw_group_label_text(
+            painter,
+            theme,
+            x,
+            width,
+            CONTENT_Y,
+            &settings_text("settings.group.tabs"),
+        )?;
+        let gap = 12.0;
+        let col_w = ((width - gap) / 2.0).max(0.0);
+        let per_col = TAB_ROWS.len().div_ceil(2);
+        for col in 0..2 {
+            let cx = x + col as f32 * (col_w + gap);
+            draw_card(
+                painter,
+                theme,
+                Rect::new(cx, top, col_w, ROW_H * per_col as f32),
+            )?;
+        }
+        for (index, (key, title_key, hint_key, title_fb, hint_fb)) in TAB_ROWS.iter().enumerate() {
+            let col = index / per_col;
+            let row = index % per_col;
+            let cx = x + col as f32 * (col_w + gap);
+            let y = top + row as f32 * ROW_H;
+            if row > 0 {
+                draw_separator(painter, theme, cx, y, col_w)?;
+            }
+            let on = !self.config.tabs.disabled.iter().any(|item| item == key);
+            let hovered = self.hover_is(TOGGLE_TAB, index as u64);
+            if hovered {
+                draw_row_hover(painter, theme, cx, y, col_w)?;
+            }
+            draw_row(
+                painter,
+                theme,
+                cx,
+                y,
+                col_w,
+                &tr(title_key, title_fb),
+                &tr(hint_key, hint_fb),
+                SWITCH_W,
+            )?;
+            if col_w >= 120.0 {
+                widgets::switch_hovered(
+                    painter,
+                    theme,
+                    TOGGLE_TAB,
+                    switch_rect(cx, y, col_w),
+                    on,
+                    hovered,
+                )?;
+                painter.region_with(
+                    TOGGLE_TAB,
+                    Rect::new(cx + 6.0, y + 4.0, (col_w - 12.0).max(0.0), ROW_H - 8.0),
+                    index as u64,
+                );
+            }
+        }
+        Ok(())
     }
 
     fn draw_extras(
@@ -1556,6 +1737,24 @@ fn settings_extras_fallback(key: &str) -> &'static str {
         }
         "settings.extras.shutdown" => "Mostrar el temporizador de apagado",
         "settings.extras.shutdown.hint" => "Programa o cancela el apagado automático del equipo.",
+        "settings.tabs" => "Apartados",
+        "settings.tabs.hint" => {
+            "Elige qué pestañas aparecen en la isla. Inicio siempre está visible."
+        }
+        "nav.tabs" => "Apartados",
+        "nav.tabs.hint" => "Pestañas visibles en la isla",
+        "settings.group.tabs" => "Pestañas de la isla",
+        "settings.tabs.running.hint" => "Trabajos activos y su progreso.",
+        "settings.tabs.tools.hint" => "Conversión de archivos y utilidades.",
+        "settings.tabs.notes.hint" => "Notas rápidas guardadas en el equipo.",
+        "settings.tabs.calendar.hint" => "Eventos y recordatorios.",
+        "settings.tabs.search.hint" => "Búsqueda unificada de apps, archivos y ajustes.",
+        "settings.tabs.music.hint" => "Reproductor y carátula de la música actual.",
+        "settings.tabs.performance.hint" => "Métricas del sistema y superposición (HUD).",
+        "settings.tabs.downloads.hint" => "Gestor de descargas de vídeo y audio.",
+        "settings.tabs.screentime.hint" => "Tiempo de uso por aplicación.",
+        "settings.tabs.ports.hint" => "Puertos en escucha y procesos que los usan.",
+        "settings.tabs.extras.hint" => "Clima, apagado, cronómetro y más.",
         _ => "",
     }
 }

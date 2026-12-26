@@ -41,7 +41,6 @@ fn shape_for_tab_usa_la_tabla_y_minimos() {
         (TabId::Running, 480.0, 298.0),
         (TabId::Tools, 680.0, 398.0),
         (TabId::Notes, 620.0, 338.0),
-        (TabId::Todo, 600.0, 358.0),
         (TabId::Calendar, 700.0, 398.0),
         (TabId::Search, 560.0, 318.0),
         (TabId::Music, 600.0, 278.0),
@@ -64,7 +63,7 @@ fn shape_for_tab_usa_la_tabla_y_minimos() {
 
 #[test]
 fn tabs_completas_con_glifo_y_acento() {
-    assert_eq!(TABS.len(), 13);
+    assert_eq!(TABS.len(), 12);
     let mut unicos = std::collections::HashSet::new();
     let mut glifos = std::collections::HashSet::new();
     let mut acentos = std::collections::HashSet::new();
@@ -97,11 +96,11 @@ fn fila_de_pestanas_cabe_entre_margenes_y_botones() {
     let count = TABS.len() as f32;
     for tab in TABS {
         let shape = Shape::for_tab(*tab);
-        let (start, step) = tab_row(shape.width);
+        let (start, step) = tab_row(shape.width, TABS.len());
         // El paso coincide con la fórmula del informe.
         let esperado = ((shape.width - SIDE_LEFT - SIDE_RIGHT) / count).min(32.0);
         assert!((step - esperado).abs() < 0.001);
-        // Con 13 pestañas la isla mínima de 460 DIP deja ~25,2 DIP por celda: la caja
+        // Con 12 pestañas la isla mínima de 460 DIP deja ~27,3 DIP por celda: la caja
         // de 24 cabe con margen sin tocar la siguiente.
         assert!(step >= TAB_BOX_W + 1.0, "{tab:?}: paso {step}");
         // Las cajas de 24 de cada celda no pisan el botón de ajustes.
@@ -163,7 +162,7 @@ fn titulo_animado_y_sin_region() {
 fn hit_test_de_pestanas_y_botones() {
     // Filas de la cabecera tal como las usa draw_shell.
     let shape = Shape::for_tab(TabId::Tools);
-    let (start, step) = tab_row(shape.width);
+    let (start, step) = tab_row(shape.width, TABS.len());
     for (index, _) in TABS.iter().enumerate() {
         let left = start + step * index as f32;
         let center = left + step / 2.0;
@@ -183,6 +182,35 @@ fn shell_view_nueva() {
     assert_eq!(view.hover, None);
     assert_eq!(view.title, "");
     assert_eq!(view.title_anim, 1.0);
+    assert_eq!(view.tabs, TABS);
+}
+
+#[test]
+fn pestanas_visibles_quitan_las_desactivadas_menos_inicio() {
+    let todas = visible_tabs(&[]);
+    assert_eq!(todas, TABS);
+    let disabled = vec![
+        "performance".to_string(),
+        "music".to_string(),
+        "home".to_string(),
+    ];
+    let visibles = visible_tabs(&disabled);
+    assert_eq!(visibles.len(), TABS.len() - 2);
+    assert!(visibles.contains(&TabId::Home));
+    assert!(!visibles.contains(&TabId::Performance));
+    assert!(!visibles.contains(&TabId::Music));
+    // Se conserva el orden canónico de TABS.
+    let esperado: Vec<TabId> = TABS
+        .iter()
+        .copied()
+        .filter(|tab| !matches!(tab, TabId::Performance | TabId::Music))
+        .collect();
+    assert_eq!(visibles, esperado);
+    // Cada pestaña tiene una clave estable y única.
+    let mut keys = std::collections::HashSet::new();
+    for tab in TABS {
+        assert!(keys.insert(tab.key()), "clave repetida en {tab:?}");
+    }
 }
 
 #[test]

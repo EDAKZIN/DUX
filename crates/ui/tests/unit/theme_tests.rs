@@ -95,7 +95,6 @@ fn acentos_por_modulo() {
         ModuleAccent::Running,
         ModuleAccent::Tools,
         ModuleAccent::Notes,
-        ModuleAccent::Todo,
         ModuleAccent::Calendar,
         ModuleAccent::Search,
         ModuleAccent::Music,

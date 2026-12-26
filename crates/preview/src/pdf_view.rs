@@ -146,6 +146,28 @@ fn load_pdfium() -> Result<Pdfium, String> {
     }
 }
 
+/// Número de páginas de un PDF (solo lee el documento; no renderiza miniaturas).
+pub fn page_count(path: &std::path::Path) -> Result<usize, String> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        tr_args(
+            "preview.error.pdf_read",
+            "No se pudo leer el archivo PDF «{name}»: {detail}",
+            &[
+                ("name", &common::file_name(path)),
+                ("detail", &error.to_string()),
+            ],
+        )
+    })?;
+    let pdfium = load_pdfium()?;
+    let document = pdfium.load_pdf_from_byte_slice(&bytes, None).map_err(|_| {
+        tr(
+            "preview.error.pdf_open",
+            "No se pudo abrir el PDF (puede estar dañado o protegido con contraseña).",
+        )
+    })?;
+    Ok(document.pages().len().max(0) as usize)
+}
+
 fn load_thumbnails(path: &std::path::Path) -> Result<(Vec<PageThumb>, usize), String> {
     let bytes = std::fs::read(path).map_err(|error| {
         tr_args(

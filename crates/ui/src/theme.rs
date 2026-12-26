@@ -219,7 +219,6 @@ pub mod accents {
         Running,
         Tools,
         Notes,
-        Todo,
         Calendar,
         Search,
         Music,

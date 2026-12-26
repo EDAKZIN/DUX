@@ -26,6 +26,7 @@ use dux_contracts::tool::{
 };
 use dux_core::{i18n, logging, storage};
 use dux_platform::dialog;
+use dux_preview::{PreviewKind, PreviewRequest, PreviewValues};
 use dux_tools::ToolRegistry;
 use dux_ui::form::{FormAction, FormState, PickKind, VK_BACK};
 use dux_ui::input::{Key, TextField};
@@ -54,8 +55,10 @@ pub const FILE_ID: &str = "tools.file";
 pub const FOLDER_ID: &str = "tools.folder";
 /// Enlace discreto de la cabecera del resultado para alternar entre vista y texto plano.
 pub const RAW_TOGGLE_ID: &str = "tools.raw_toggle";
-/// Región clicable de cada tecla del teclado en pantalla; `extra` es el índice de la tecla.
+/// Region clicable de cada tecla del teclado en pantalla; `extra` es el índice de la tecla.
 pub const KEYPAD_ID: &str = "tools.keypad";
+/// Boton "Vista previa" del pie: abre la ventana externa de vista previa visual.
+pub const PREVIEW_ID: &str = "tools.preview";
 
 const PAD: f32 = 12.0;
 const HEADER_Y: f32 = 8.0;
@@ -526,6 +529,8 @@ pub struct ToolsPanel {
     stale_running: bool,
     phase: f32,
     run_request: Option<ToolRunRequest>,
+    /// Peticion de vista previa pendiente (la app abre la ventana externa).
+    preview_request: Option<PreviewRequest>,
     cancel_requested: bool,
     cancel_supported: bool,
     regions: Vec<Region>,
@@ -587,6 +592,7 @@ impl ToolsPanel {
             stale_running: false,
             phase: 0.0,
             run_request: None,
+            preview_request: None,
             cancel_requested: false,
             cancel_supported: false,
             regions: Vec::new(),
@@ -702,6 +708,72 @@ impl ToolsPanel {
     /// Devuelve la peticion de ejecucion pendiente y la consume.
     pub fn take_run_request(&mut self) -> Option<ToolRunRequest> {
         self.run_request.take()
+    }
+
+    /// Devuelve la peticion de vista previa pendiente y la consume (la app abre la ventana).
+    pub fn take_preview_request(&mut self) -> Option<PreviewRequest> {
+        self.preview_request.take()
+    }
+
+    /// Vuelca en el formulario los valores devueltos por la ventana de vista previa.
+    /// Devuelve `true` si cambio algun campo.
+    pub fn apply_preview_values(&mut self, values: PreviewValues) -> bool {
+        let Some(descriptor) = self.selected_descriptor() else {
+            return false;
+        };
+        let Some(form) = self.form.as_mut() else {
+            return false;
+        };
+        let mut updates: Vec<(&'static str, String)> = Vec::new();
+        match values {
+            PreviewValues::None => {}
+            PreviewValues::ImageCrop {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if descriptor.id == "image.crop" {
+                    for (key, value) in [("x", x), ("y", y), ("width", width), ("height", height)] {
+                        updates.push((key, value.to_string()));
+                    }
+                }
+            }
+            PreviewValues::TimeRange { start_ms, end_ms } => {
+                if matches!(descriptor.id, "video.trim" | "video.to_gif" | "audio.trim") {
+                    updates.push(("start", format_preview_time(start_ms)));
+                    updates.push(("end", format_preview_time(end_ms)));
+                }
+            }
+            PreviewValues::PdfPages { pages } => match descriptor.id {
+                "pdf.extract_pages" => updates.push(("pages", format_pages(&pages))),
+                "pdf.reorder_pages" => updates.push(("order", format_order(&pages))),
+                "pdf.remove_pages" => {
+                    if let Some(total) = form
+                        .value("file")
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .and_then(|path| dux_preview::pdf_page_count(Path::new(path)).ok())
+                    {
+                        let removed: Vec<usize> =
+                            (0..total).filter(|index| !pages.contains(index)).collect();
+                        updates.push(("pages", format_pages(&removed)));
+                    }
+                }
+                _ => {}
+            },
+        }
+        let mut changed = false;
+        for (key, value) in updates {
+            if form.value(key) != Some(value.as_str()) {
+                form.set_value(key, value);
+                changed = true;
+            }
+        }
+        if changed {
+            self.on_form_changed();
+        }
+        changed
     }
 
     /// Favoritos modificados desde el ultimo aviso (para guardarlos en config.toml).
@@ -2142,6 +2214,20 @@ impl ToolsPanel {
                     self.draw_footer_button(painter, theme, EXECUTE_ID, rect, &label, true)?;
                     right = rect.x - 8.0;
                 }
+                // Boton "Vista previa" a la izquierda si hay archivo previsualizable.
+                let preview_w = if self
+                    .form
+                    .as_ref()
+                    .is_some_and(|form| preview_request_for(&descriptor, form).is_some())
+                {
+                    let label = translate_or("tools.panel.preview", "Vista previa");
+                    let w = (painter.measure_text(&label, 12.5, 600) + 38.0).max(104.0);
+                    let rect = Rect::new(PAD, footer_y, w, FOOTER_H);
+                    self.draw_footer_button(painter, theme, PREVIEW_ID, rect, &label, false)?;
+                    w + 8.0
+                } else {
+                    0.0
+                };
                 // Pista tenue de arrastrar y soltar cuando la herramienta acepta texto y el
                 // campo de contenido esta vacio.
                 let drop_hint = i18n::t("ui.form.drop_hint");
@@ -2151,12 +2237,12 @@ impl ToolsPanel {
                         .and_then(|form| form.value(field.key))
                         .is_none_or(|value| value.is_empty())
                 });
-                let hint_w = (right - PAD).max(0.0);
+                let hint_w = (right - PAD - preview_w).max(0.0);
                 if drop_hint != "ui.form.drop_hint" && empty_content && hint_w > 60.0 {
                     let hint = fit_text(painter, &drop_hint, 11.0, 500, hint_w);
                     painter.text(
                         &hint,
-                        Rect::new(PAD, footer_y, hint_w, FOOTER_H),
+                        Rect::new(PAD + preview_w, footer_y, hint_w, FOOTER_H),
                         TextStyle::new(11.0, 500, theme.muted_faint, Align::Left),
                     )?;
                 }
@@ -3549,6 +3635,13 @@ impl ToolsPanel {
                 }
                 BACK_ID => self.back_to_catalog(),
                 EXECUTE_ID => self.execute_selected(),
+                PREVIEW_ID => {
+                    if let (Some(descriptor), Some(form)) =
+                        (self.selected_descriptor(), self.form.as_ref())
+                    {
+                        self.preview_request = preview_request_for(&descriptor, form);
+                    }
+                }
                 KEYPAD_ID => self.press_keypad(region.extra as usize),
                 CANCEL_ID => {
                     if self.cancel_supported && self.is_running_view() {
@@ -4415,6 +4508,220 @@ fn map_edit_key(vk: u32) -> Option<Key> {
 }
 
 /// Traduce `key`; si no está en los locales devuelve `fallback`.
+/// Tipo de vista previa visual según el primer filtro del campo `file` de la herramienta.
+fn preview_kind_for(descriptor: &ToolDescriptor) -> Option<PreviewKind> {
+    let field = descriptor.fields.iter().find(|field| field.key == "file")?;
+    let FieldKind::File(filters) = field.kind else {
+        return None;
+    };
+    let has = |extension: &str| {
+        filters.iter().any(|filter| {
+            filter
+                .extensions
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(extension))
+        })
+    };
+    if ["mp4", "mkv", "mov", "webm", "avi", "m4v"]
+        .iter()
+        .any(|ext| has(ext))
+    {
+        Some(PreviewKind::Video)
+    } else if ["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus"]
+        .iter()
+        .any(|ext| has(ext))
+    {
+        Some(PreviewKind::Audio)
+    } else if has("pdf") {
+        descriptor
+            .id
+            .starts_with("pdf.")
+            .then_some(PreviewKind::Pdf)
+    } else if ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"]
+        .iter()
+        .any(|ext| has(ext))
+    {
+        Some(PreviewKind::Image)
+    } else {
+        None
+    }
+}
+
+/// Petición de vista previa para la herramienta abierta, si tiene un archivo elegido y
+/// admite vista previa visual. Las herramientas de recorte/organización llevan sus
+/// valores actuales como `initial`; el resto abre solo como visor.
+fn preview_request_for(descriptor: &ToolDescriptor, form: &FormState) -> Option<PreviewRequest> {
+    let file = form
+        .value("file")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())?;
+    let path = PathBuf::from(file);
+    let kind = preview_kind_for(descriptor)?;
+    let initial = match kind {
+        PreviewKind::Image => {
+            if descriptor.id == "image.crop" {
+                let value = |key: &str| {
+                    form.value(key)
+                        .map(str::trim)
+                        .and_then(|text| text.parse::<u32>().ok())
+                };
+                match (value("x"), value("y"), value("width"), value("height")) {
+                    (Some(x), Some(y), Some(width), Some(height)) if width > 0 && height > 0 => {
+                        PreviewValues::ImageCrop {
+                            x,
+                            y,
+                            width,
+                            height,
+                        }
+                    }
+                    _ => PreviewValues::None,
+                }
+            } else {
+                PreviewValues::None
+            }
+        }
+        PreviewKind::Video | PreviewKind::Audio => {
+            let start = form.value("start").and_then(parse_preview_ms);
+            let end = form.value("end").and_then(parse_preview_ms);
+            if start.is_none() && end.is_none() {
+                PreviewValues::None
+            } else {
+                PreviewValues::TimeRange {
+                    start_ms: start.unwrap_or(0),
+                    end_ms: end.unwrap_or(0),
+                }
+            }
+        }
+        PreviewKind::Pdf => match descriptor.id {
+            "pdf.extract_pages" | "pdf.remove_pages" | "pdf.reorder_pages" => {
+                let total = dux_preview::pdf_page_count(&path).ok()?;
+                if total == 0 {
+                    return None;
+                }
+                let pages: Vec<usize> = match descriptor.id {
+                    "pdf.extract_pages" => {
+                        let selected =
+                            parse_preview_pages(form.value("pages").unwrap_or(""), total);
+                        if selected.is_empty() {
+                            (0..total).collect()
+                        } else {
+                            selected
+                        }
+                    }
+                    "pdf.remove_pages" => {
+                        let removed = parse_preview_pages(form.value("pages").unwrap_or(""), total);
+                        (0..total)
+                            .filter(|index| !removed.contains(index))
+                            .collect()
+                    }
+                    _ => {
+                        let order = parse_preview_pages(form.value("order").unwrap_or(""), total);
+                        if order.len() == total {
+                            order
+                        } else {
+                            (0..total).collect()
+                        }
+                    }
+                };
+                PreviewValues::PdfPages { pages }
+            }
+            _ => PreviewValues::None,
+        },
+    };
+    Some(PreviewRequest {
+        kind,
+        path,
+        title: i18n::t(descriptor.name_key),
+        initial,
+    })
+}
+
+/// Convierte el texto de un campo de tiempo (`HH:MM:SS.mmm`, `MM:SS` o segundos) a ms.
+fn parse_preview_ms(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    dux_tools::media::ffmpeg::parse_time(raw)
+        .ok()
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .map(|seconds| (seconds * 1000.0).round() as u64)
+}
+
+/// Formatea milisegundos como `HH:MM:SS.mmm` (mismo formato que usan las herramientas).
+fn format_preview_time(ms: u64) -> String {
+    dux_tools::media::ffmpeg::format_time(ms as f64 / 1000.0)
+}
+
+/// Interpreta una selección de páginas 1-based (`1,3-5`) dentro de `total`; devuelve
+/// índices 0-based en el orden indicado y sin duplicados.
+fn parse_preview_pages(text: &str, total: usize) -> Vec<usize> {
+    let mut pages: Vec<usize> = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (from, to) = match part.split_once('-') {
+            Some((left, right)) => (
+                left.trim().parse::<usize>().ok(),
+                right.trim().parse::<usize>().ok(),
+            ),
+            None => {
+                let number = part.parse::<usize>().ok();
+                (number, number)
+            }
+        };
+        let (Some(from), Some(to)) = (from, to) else {
+            continue;
+        };
+        if from == 0 || to == 0 || from > total || to > total {
+            continue;
+        }
+        let (low, high) = if from <= to { (from, to) } else { (to, from) };
+        for page in low..=high {
+            let index = page - 1;
+            if !pages.contains(&index) {
+                pages.push(index);
+            }
+        }
+    }
+    pages
+}
+
+/// Formatea páginas 0-based como lista 1-based con rangos consecutivos (`1-3, 5`).
+fn format_pages(pages: &[usize]) -> String {
+    let mut sorted: Vec<usize> = pages.iter().map(|index| index + 1).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut parts: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < sorted.len() {
+        let start = sorted[index];
+        let mut end = start;
+        while index + 1 < sorted.len() && sorted[index + 1] == end + 1 {
+            index += 1;
+            end = sorted[index];
+        }
+        if end > start {
+            parts.push(format!("{start}-{end}"));
+        } else {
+            parts.push(start.to_string());
+        }
+        index += 1;
+    }
+    parts.join(", ")
+}
+
+/// Formatea un orden de páginas 0-based como lista 1-based en el mismo orden (`3, 1, 2`).
+fn format_order(pages: &[usize]) -> String {
+    pages
+        .iter()
+        .map(|index| (index + 1).to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn translate_or(key: &str, fallback: &str) -> String {
     let text = i18n::t(key);
     if text == key {

@@ -282,3 +282,38 @@ fn set_guarda_y_se_puede_releer() {
     let reopened = ConfigStore::open(&path);
     assert_eq!(reopened.current(), &config);
 }
+
+#[test]
+fn pestanas_desactivadas_se_normalizan_y_persisten() {
+    // Por defecto todas activas y no se escribe la lista vacia.
+    let default = AppConfig::default();
+    assert!(default.tabs.disabled.is_empty());
+    // Claves desconocidas, Inicio, mayusculas, espacios y duplicados se descartan.
+    assert_eq!(
+        normalize_disabled_tabs(vec![
+            " Performance ".into(),
+            "home".into(),
+            "inventada".into(),
+            "performance".into(),
+            "MUSIC".into(),
+        ]),
+        vec!["music".to_string(), "performance".to_string()]
+    );
+    let path = temp_file("tabs");
+    let mut store = ConfigStore::open(&path);
+    let mut config = store.current().clone();
+    config.tabs.disabled = vec!["extras".into(), "ports".into()];
+    store.set(config).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("disabled = ["));
+    let loaded = load(&path).unwrap();
+    assert_eq!(
+        loaded.tabs.disabled,
+        vec!["ports".to_string(), "extras".to_string()]
+    );
+    // Un TOML antiguo sin [tabs] carga con todas activas.
+    let old = temp_file("tabs-old");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, "[general]\nlanguage = \"es\"\n").unwrap();
+    assert!(load(&old).unwrap().tabs.disabled.is_empty());
+}

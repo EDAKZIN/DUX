@@ -22,6 +22,46 @@ pub struct AppConfig {
     pub downloads: DownloadsConfig,
     pub performance: PerformanceConfig,
     pub extras: ExtrasConfig,
+    pub tabs: TabsConfig,
+}
+
+/// Claves de las pestañas que se pueden desactivar desde Ajustes (Inicio queda fija).
+pub const TOGGLEABLE_TAB_KEYS: [&str; 11] = [
+    "running",
+    "tools",
+    "notes",
+    "calendar",
+    "search",
+    "music",
+    "performance",
+    "downloads",
+    "screentime",
+    "ports",
+    "extras",
+];
+
+/// Pestañas de la isla desactivadas. Inicio no se desactiva nunca.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TabsConfig {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disabled: Vec<String>,
+}
+
+/// Normaliza las pestañas desactivadas: minúsculas, solo claves conocidas, sin Inicio,
+/// en el orden canónico y sin duplicados.
+pub fn normalize_disabled_tabs<I>(tabs: I) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut keys: Vec<String> = tabs
+        .into_iter()
+        .map(|tab| tab.trim().to_lowercase())
+        .filter(|key| TOGGLEABLE_TAB_KEYS.contains(&key.as_str()))
+        .collect();
+    keys.sort_by_key(|key| TOGGLEABLE_TAB_KEYS.iter().position(|valid| valid == key));
+    keys.dedup();
+    keys
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -255,6 +295,8 @@ fn normalize(config: &mut AppConfig) {
     let hidden = std::mem::take(&mut config.screentime.hidden_apps);
     config.screentime.hidden_apps = normalize_hidden_apps(hidden);
     config.extras.weather_city = config.extras.weather_city.trim().to_string();
+    let disabled = std::mem::take(&mut config.tabs.disabled);
+    config.tabs.disabled = normalize_disabled_tabs(disabled);
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
@@ -278,7 +320,8 @@ pub fn save(path: &Path, config: &AppConfig) -> Result<(), ConfigError> {
          # screentime.enabled: registrar el tiempo de uso por aplicación.\n\
          # screentime.hidden_apps: apps excluidas del registro (minúsculas, sin ruta ni .exe).\n\
          # extras.weather_enabled, network_enabled, stopwatch_enabled, shortcuts_enabled, reminders_enabled, shutdown_enabled: widgets visibles en Varios.\n\
-         # extras.weather_city: ciudad manual para el clima (vacío = detectar por IP).\n\n{body}"
+         # extras.weather_city: ciudad manual para el clima (vacío = detectar por IP).\n\
+         # tabs.disabled: pestañas desactivadas de la isla (running, tools, notes, calendar, search, music, performance, downloads, screentime, ports, extras).\n\n{body}"
     );
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| ConfigError::Io(error.to_string()))?;

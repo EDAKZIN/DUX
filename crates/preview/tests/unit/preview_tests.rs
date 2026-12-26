@@ -564,6 +564,21 @@ fn errores_de_carga_claros() {
 }
 
 #[test]
+fn pdf_page_count_cuenta_las_paginas() {
+    if need_sidecar("pdfium.dll").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temporal");
+    let path = dir.path().join("cuenta.pdf");
+    fs::write(&path, make_pdf(&[(420.0, 595.0); 4])).expect("pdf");
+    assert_eq!(crate::pdf_page_count(&path), Ok(4));
+    let bad = dir.path().join("malo.pdf");
+    fs::write(&bad, b"%PDF-1.4 roto").expect("pdf roto");
+    assert!(crate::pdf_page_count(&bad).is_err());
+    assert!(crate::pdf_page_count(&dir.path().join("no-existe.pdf")).is_err());
+}
+
+#[test]
 fn pdf_seleccion_orden_y_rotacion() {
     if need_sidecar("pdfium.dll").is_none() {
         return;

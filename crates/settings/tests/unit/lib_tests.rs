@@ -620,3 +620,67 @@ fn snapshot_ajustes_varios() {
             .expect("guardar png");
     }
 }
+
+#[test]
+fn apartados_lista_pestanas_desactivables_y_alterna() {
+    // Inicio no se puede desactivar: no aparece en la lista de Apartados.
+    assert!(!TAB_ROWS.iter().any(|(key, ..)| *key == "home"));
+    let mut view = SettingsView::new(&AppConfig::default());
+    assert_eq!(view.click(NAV_TABS), None);
+    assert_eq!(view.section(), Section::Tabs);
+    let index = TAB_ROWS
+        .iter()
+        .position(|(key, ..)| *key == "performance")
+        .expect("rendimiento en la lista") as u64;
+    let next = view
+        .click_region(TOGGLE_TAB, index)
+        .expect("configuracion nueva");
+    assert_eq!(next.tabs.disabled, vec!["performance".to_string()]);
+    // Desactivar otra se suma y se normaliza; volver a pulsar la quita.
+    let music = TAB_ROWS
+        .iter()
+        .position(|(key, ..)| *key == "music")
+        .expect("musica en la lista") as u64;
+    let next = view.click_region(TOGGLE_TAB, music).expect("config");
+    assert_eq!(
+        next.tabs.disabled,
+        vec!["music".to_string(), "performance".to_string()]
+    );
+    let next = view.click_region(TOGGLE_TAB, index).expect("config");
+    assert_eq!(next.tabs.disabled, vec!["music".to_string()]);
+    // Un indice fuera de rango no hace nada.
+    assert!(view.click_region(TOGGLE_TAB, 999).is_none());
+}
+
+/// Captura manual de Ajustes → Apartados: `cargo test -p dux-settings snapshot_ajustes_apartados -- --ignored`.
+#[test]
+#[ignore]
+fn snapshot_ajustes_apartados() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let mut config = AppConfig::default();
+    config.tabs.disabled = vec!["music".into(), "performance".into(), "ports".into()];
+    let mut view = SettingsView::new(&config);
+    let _ = view.click(NAV_TABS);
+    let index = TAB_ROWS
+        .iter()
+        .position(|(key, ..)| *key == "performance")
+        .unwrap_or(0) as u64;
+    view.set_hover_region(Some((TOGGLE_TAB, index)));
+    let out_dir =
+        std::path::Path::new(r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-tabs-r15");
+    std::fs::create_dir_all(out_dir).expect("carpeta de capturas");
+    for (name, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        let target = BitmapTarget::new(SIZE.0 as u32, SIZE.1 as u32).expect("bitmap");
+        let dwrite = dwrite_factory().expect("dwrite");
+        target
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, 1.0, |painter| view.draw(painter, &theme, SIZE))
+            })
+            .expect("dibujo");
+        target
+            .save_png(&out_dir.join(format!("ajustes-apartados-{name}.png")))
+            .expect("guardar png");
+    }
+}

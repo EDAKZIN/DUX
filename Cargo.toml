@@ -13,7 +13,6 @@ members = [
     "crates/music",
     "crates/calendar",
     "crates/notes",
-    "crates/todo",
     "crates/taskmanager",
     "crates/screentime",
     "crates/sensors",

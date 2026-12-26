@@ -26,6 +26,8 @@ use crate::image_view::ImageState;
 use crate::media::MediaState;
 use crate::pdf_view::PdfState;
 
+pub use crate::pdf_view::page_count as pdf_page_count;
+
 /// Tamaño cliente inicial de la ventana en DIPs.
 pub const WINDOW_SIZE: (f32, f32) = (1000.0, 640.0);
 

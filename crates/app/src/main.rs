@@ -42,6 +42,7 @@ use dux_platform::{
     Event, Overlay, appearance, clipboard, foreground, input, shell, startup, winver,
 };
 use dux_ports::PortsPanel;
+use dux_preview::{PreviewAction, PreviewRequest, PreviewWindow};
 use dux_screentime::{ScreenTimePanel, ScreenTimeService};
 use dux_search::SearchPanel;
 use dux_search::apps::AppsProvider;
@@ -53,10 +54,12 @@ use dux_search::web::WebProvider;
 use dux_sensors::{FpsBackend, WindowsSensors};
 use dux_settings::{SettingsView, TOGGLE_START_WITH_WINDOWS};
 use dux_taskmanager::TaskManagerPanel;
-use dux_todo::{TodoPanel, TodoStore};
 use dux_tools::ToolRegistry;
-use dux_ui::pill::{self, Content, Shape, ShellView, TABS, Tab, TabId, TaskItem, Texts, View};
+use dux_ui::pill::{
+    self, Content, Shape, ShellView, TABS, Tab, TabId, TaskItem, Texts, View, visible_tabs,
+};
 use dux_ui::{HitMap, Rect, Theme, widgets};
+use dux_utilities::{ExtrasPanel, PanelAction as ExtrasAction};
 use tools_panel::{ToolsAction, ToolsPanel};
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -480,7 +483,6 @@ fn fps_outcome_state(
 enum Module {
     Tools(ToolsPanel),
     Notes(NotesPanel),
-    Todo(TodoPanel),
     Calendar(CalendarPanel),
     Search(SearchPanel),
     Music(MusicPanel),
@@ -488,6 +490,7 @@ enum Module {
     Performance(PerformancePanel),
     Downloads(DownloadsPanel),
     Ports(PortsPanel),
+    Extras(ExtrasPanel),
 }
 
 /// Accion de un panel de modulo que la app debe ejecutar.
@@ -508,7 +511,6 @@ impl Module {
         match self {
             Module::Tools(panel) => panel.draw_embedded(painter, theme, size),
             Module::Notes(panel) => panel.draw_embedded(painter, theme, size),
-            Module::Todo(panel) => panel.draw_embedded(painter, theme, size),
             Module::Calendar(panel) => panel.draw_embedded(painter, theme, size),
             Module::Search(panel) => panel.draw_embedded(painter, theme, size),
             Module::Music(panel) => panel.draw_embedded(painter, theme, size),
@@ -516,6 +518,7 @@ impl Module {
             Module::Performance(panel) => panel.draw_embedded(painter, theme, size),
             Module::Downloads(panel) => panel.draw_embedded(painter, theme, size),
             Module::Ports(panel) => panel.draw_embedded(painter, theme, size),
+            Module::Extras(panel) => panel.draw_embedded(painter, theme, size),
         }
     }
 
@@ -528,10 +531,6 @@ impl Module {
             Module::Notes(panel) => panel.click(x, y).map(|action| match action {
                 dux_notes::PanelAction::Copy(text) => ModuleAction::Copy(text),
                 dux_notes::PanelAction::Open(target) => ModuleAction::Open(target),
-            }),
-            Module::Todo(panel) => panel.click(x, y).map(|action| match action {
-                dux_todo::PanelAction::Copy(text) => ModuleAction::Copy(text),
-                dux_todo::PanelAction::Open(target) => ModuleAction::Open(target),
             }),
             Module::Calendar(panel) => panel.click(x, y).map(|action| match action {
                 dux_calendar::PanelAction::Copy(text) => ModuleAction::Copy(text),
@@ -562,6 +561,10 @@ impl Module {
                 dux_ports::PanelAction::Copy(text) => ModuleAction::Copy(text),
                 dux_ports::PanelAction::Open(target) => ModuleAction::Open(target),
             }),
+            Module::Extras(panel) => panel.click(x, y).map(|action| match action {
+                ExtrasAction::Copy(text) => ModuleAction::Copy(text),
+                ExtrasAction::Open(target) => ModuleAction::Open(target),
+            }),
         }
     }
 
@@ -581,7 +584,6 @@ impl Module {
         match self {
             Module::Tools(panel) => panel.is_typing(),
             Module::Notes(panel) => panel.is_typing(),
-            Module::Todo(panel) => panel.is_typing(),
             Module::Calendar(panel) => panel.is_typing(),
             Module::Search(panel) => panel.is_typing(),
             Module::Music(panel) => panel.is_typing(),
@@ -589,6 +591,7 @@ impl Module {
             Module::Performance(panel) => panel.is_typing(),
             Module::Downloads(panel) => panel.is_typing(),
             Module::Ports(panel) => panel.is_typing(),
+            Module::Extras(panel) => panel.is_typing(),
         }
     }
 
@@ -596,7 +599,6 @@ impl Module {
         match self {
             Module::Tools(panel) => panel.key(vk, ctrl, shift),
             Module::Notes(panel) => panel.key(vk, ctrl, shift),
-            Module::Todo(panel) => panel.key(vk, ctrl, shift),
             Module::Calendar(panel) => panel.key(vk, ctrl, shift),
             Module::Search(panel) => panel.key(vk, ctrl, shift),
             Module::Music(panel) => panel.key(vk, ctrl, shift),
@@ -604,6 +606,7 @@ impl Module {
             Module::Performance(panel) => panel.key(vk, ctrl, shift),
             Module::Downloads(panel) => panel.key(vk, ctrl, shift),
             Module::Ports(panel) => panel.key(vk, ctrl, shift),
+            Module::Extras(panel) => panel.key(vk, ctrl, shift),
         }
     }
 
@@ -611,7 +614,6 @@ impl Module {
         match self {
             Module::Tools(panel) => panel.char_input(ch),
             Module::Notes(panel) => panel.char_input(ch),
-            Module::Todo(panel) => panel.char_input(ch),
             Module::Calendar(panel) => panel.char_input(ch),
             Module::Search(panel) => panel.char_input(ch),
             Module::Music(panel) => panel.char_input(ch),
@@ -619,6 +621,7 @@ impl Module {
             Module::Performance(panel) => panel.char_input(ch),
             Module::Downloads(panel) => panel.char_input(ch),
             Module::Ports(panel) => panel.char_input(ch),
+            Module::Extras(panel) => panel.char_input(ch),
         }
     }
 
@@ -626,7 +629,6 @@ impl Module {
         match self {
             Module::Tools(panel) => panel.wheel(delta),
             Module::Notes(panel) => panel.wheel(delta),
-            Module::Todo(panel) => panel.wheel(delta),
             Module::Calendar(panel) => panel.wheel(delta),
             Module::Search(panel) => panel.wheel(delta),
             Module::Music(panel) => panel.wheel(delta),
@@ -634,6 +636,7 @@ impl Module {
             Module::Performance(panel) => panel.wheel(delta),
             Module::Downloads(panel) => panel.wheel(delta),
             Module::Ports(panel) => panel.wheel(delta),
+            Module::Extras(panel) => panel.wheel(delta),
         }
     }
 
@@ -641,7 +644,6 @@ impl Module {
         match self {
             Module::Tools(panel) => panel.paste(text),
             Module::Notes(panel) => panel.paste(text),
-            Module::Todo(panel) => panel.paste(text),
             Module::Calendar(panel) => panel.paste(text),
             Module::Search(panel) => panel.paste(text),
             Module::Music(panel) => panel.paste(text),
@@ -649,6 +651,7 @@ impl Module {
             Module::Performance(panel) => panel.paste(text),
             Module::Downloads(panel) => panel.paste(text),
             Module::Ports(panel) => panel.paste(text),
+            Module::Extras(panel) => panel.paste(text),
         }
     }
 
@@ -656,7 +659,6 @@ impl Module {
         match self {
             Module::Tools(panel) => panel.copy(),
             Module::Notes(panel) => panel.copy(),
-            Module::Todo(panel) => panel.copy(),
             Module::Calendar(panel) => panel.copy(),
             Module::Search(panel) => panel.copy(),
             Module::Music(panel) => panel.copy(),
@@ -664,6 +666,7 @@ impl Module {
             Module::Performance(panel) => panel.copy(),
             Module::Downloads(panel) => panel.copy(),
             Module::Ports(panel) => panel.copy(),
+            Module::Extras(panel) => panel.copy(),
         }
     }
 
@@ -674,6 +677,7 @@ impl Module {
             Module::Performance(panel) => panel.wants_ticks(),
             Module::Downloads(panel) => panel.wants_ticks(),
             Module::Ports(panel) => panel.wants_ticks(),
+            Module::Extras(panel) => panel.wants_ticks(),
             _ => false,
         }
     }
@@ -685,6 +689,7 @@ impl Module {
             Module::Performance(panel) => panel.tick(),
             Module::Downloads(panel) => panel.tick(),
             Module::Ports(panel) => panel.tick(),
+            Module::Extras(panel) => panel.tick(),
             _ => {}
         }
     }
@@ -697,11 +702,11 @@ impl Module {
         match self {
             Module::Tools(panel) => panel.set_blink(on),
             Module::Notes(panel) => panel.set_blink(on),
-            Module::Todo(panel) => panel.set_blink(on),
             Module::Calendar(panel) => panel.set_blink(on),
             Module::Search(panel) => panel.set_blink(on),
             Module::Downloads(panel) => panel.set_blink(on),
             Module::Ports(panel) => panel.set_blink(on),
+            Module::Extras(panel) => panel.set_blink(on),
             _ => {}
         }
     }
@@ -715,6 +720,7 @@ impl Module {
             Module::ScreenTime(panel) => panel.mouse_move(x, y),
             Module::Performance(panel) => panel.mouse_move(x, y),
             Module::Ports(panel) => panel.mouse_move(x, y),
+            Module::Extras(panel) => panel.mouse_move(x, y),
             _ => false,
         }
     }
@@ -908,6 +914,8 @@ struct App {
     blink_armed: bool,
     module_timer: Option<u32>,
     hud: Option<Hud>,
+    /// Ventana externa de vista previa visual de Herramientas (imagen, PDF, vídeo, audio).
+    preview: Option<PreviewWindow>,
     tabs: Vec<Option<Module>>,
     probe_result: Arc<Mutex<Option<ProbeOutcome>>>,
     /// Resultado del ultimo trabajo de FPS terminado en segundo plano.
@@ -987,6 +995,7 @@ impl App {
             blink_armed: false,
             module_timer: None,
             hud: None,
+            preview: None,
             tabs: (0..TABS.len()).map(|_| None).collect(),
             probe_result: Arc::new(Mutex::new(None)),
             fps_result: Arc::new(Mutex::new(None)),
@@ -1201,6 +1210,7 @@ impl App {
             Event::DropFiles(paths) => self.drop_files(overlay, paths)?,
             Event::Timer(TIMER_MODULE) => {
                 let ticked = self.tick_active_module();
+                self.sync_extras();
                 self.pump_tool_requests(overlay)?;
                 let fps_changed = self.sync_fps_capture(overlay.waker());
                 if ticked || fps_changed {
@@ -1284,9 +1294,6 @@ impl App {
             TabId::Notes => Module::Notes(NotesPanel::new(NoteStore::open(
                 self.paths.module_file("notes"),
             ))),
-            TabId::Todo => Module::Todo(TodoPanel::new(TodoStore::open(
-                self.paths.module_file("todo"),
-            ))),
             TabId::Calendar => Module::Calendar(CalendarPanel::new(CalendarStore::open(
                 self.paths.module_file("calendar"),
             ))),
@@ -1344,7 +1351,15 @@ impl App {
                 Module::Downloads(DownloadsPanel::new(engine, receiver))
             }
             TabId::Ports => Module::Ports(PortsPanel::new()),
-            TabId::Extras => return false,
+            TabId::Extras => {
+                let mut panel = ExtrasPanel::new(
+                    self.paths.module_file("weather"),
+                    self.config.current().extras.clone(),
+                );
+                let waker = overlay.waker();
+                panel.set_waker(move || waker.wake_tasks());
+                Module::Extras(panel)
+            }
         };
         self.tabs[index] = Some(module);
         if tab == TabId::Performance {
@@ -1477,8 +1492,20 @@ impl App {
         self.render(overlay)
     }
 
+    /// Verdadero si la pestaña está activa en Ajustes (Inicio siempre lo está).
+    fn tab_visible(&self, tab: TabId) -> bool {
+        tab == TabId::Home
+            || !self
+                .config
+                .current()
+                .tabs
+                .disabled
+                .iter()
+                .any(|key| key == tab.key())
+    }
+
     fn select_tab(&mut self, overlay: &mut Overlay, tab: TabId) -> AnyResult<()> {
-        if tab == self.active {
+        if tab == self.active || !self.tab_visible(tab) {
             return Ok(());
         }
         self.active = tab;
@@ -1723,16 +1750,21 @@ impl App {
         }
         let over_header = self.pointer.is_some_and(|(_, y)| y < pill::CONTENT_Y);
         if over_header {
-            let Some(index) = tab_index(self.active) else {
-                return Ok(());
-            };
             let step: isize = match delta.cmp(&0) {
                 std::cmp::Ordering::Greater => -1,
                 std::cmp::Ordering::Less => 1,
                 std::cmp::Ordering::Equal => return Ok(()),
             };
-            let count = TABS.len() as isize;
-            let next = TABS[((index as isize + step).rem_euclid(count)) as usize];
+            let visible = visible_tabs(&self.config.current().tabs.disabled);
+            let count = visible.len() as isize;
+            if count == 0 {
+                return Ok(());
+            }
+            let current = visible
+                .iter()
+                .position(|tab| *tab == self.active)
+                .unwrap_or(0) as isize;
+            let next = visible[((current + step).rem_euclid(count)) as usize];
             self.select_tab(overlay, next)?;
             return Ok(());
         }
@@ -2042,6 +2074,7 @@ impl App {
             .map_err(|error| format!("ventana de la isla: {error}"))?;
 
         let config = self.config.current();
+        let visible: Vec<TabId> = visible_tabs(&config.tabs.disabled);
         let show_clock = config.island.show_clock;
         let clock = if show_clock {
             self.clock.clone()
@@ -2143,6 +2176,7 @@ impl App {
                         hover,
                         title: &title_text,
                         title_anim,
+                        tabs: &visible,
                     };
                     let area = pill::draw_shell(painter, &theme, shape, &shell)?;
                     if area.w <= 0.0 || area.h <= 0.0 {
@@ -2374,6 +2408,22 @@ impl App {
         self.screentime
             .set_hidden_apps(config.screentime.hidden_apps.clone());
         self.clock = current_clock(config.general.clock_format);
+        if let Some(Module::Extras(panel)) = self.module_mut(TabId::Extras) {
+            panel.apply_config(&config.extras);
+        }
+        // Si la pestaña activa se desactivó en Ajustes, se vuelve a Inicio.
+        let visible = visible_tabs(&config.tabs.disabled);
+        if !visible.contains(&self.active) {
+            self.active = TabId::Home;
+            self.hover_tab = None;
+            self.perf_section = PerfSection::Overview;
+            if self.expanded {
+                self.shape = Shape::for_tab(TabId::Home);
+                self.margin = TOP_MARGIN_DIP;
+                self.morph = None;
+                overlay.clear_timer(TIMER_ANIM);
+            }
+        }
         if let Some(win) = &mut self.settings {
             win.view.set_config(&config);
             win.panel.set_title(&i18n::t("settings.title"));
@@ -2405,6 +2455,17 @@ impl App {
         if let Some(win) = &self.settings {
             win.panel.set_dark_title(!theme.is_light);
         }
+        let mut preview_failed = false;
+        if let Some(win) = self.preview.as_mut() {
+            win.set_dark_title(!theme.is_light);
+            if let Err(error) = win.paint(&self.device, &theme) {
+                logging::warn(&error);
+                preview_failed = true;
+            }
+        }
+        if preview_failed {
+            self.preview = None;
+        }
         self.paint_settings()?;
         self.sync_hud(false)?;
         self.render(overlay)?;
@@ -2425,6 +2486,7 @@ impl App {
             CMD_SETTINGS => self.open_settings(overlay)?,
             CMD_QUIT => {
                 // Cierra ventanas y cancela las tareas antes de terminar el bucle de mensajes.
+                self.preview = None;
                 self.settings = None;
                 self.taskmanager = None;
                 self.tools_task = None;
@@ -2523,6 +2585,7 @@ impl App {
 
     fn handle_panel_events(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
         self.handle_settings_events(overlay)?;
+        self.handle_preview_events(overlay)?;
         Ok(())
     }
 
@@ -2771,6 +2834,8 @@ impl App {
                     self.open_settings(overlay)?;
                     let nav = match rest {
                         "island" => Some(dux_settings::NAV_ISLAND),
+                        "tabs" => Some(dux_settings::NAV_TABS),
+                        "extras" => Some(dux_settings::NAV_EXTRAS),
                         "general" => Some(dux_settings::NAV_GENERAL),
                         "screentime" => Some(dux_settings::NAV_SCREENTIME),
                         "about" => Some(dux_settings::NAV_ABOUT),
@@ -2798,6 +2863,7 @@ impl App {
     }
 
     fn after_module_interaction(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
+        self.sync_extras();
         self.pump_tool_requests(overlay)?;
         self.launch_pending_probe(overlay.waker());
         self.sync_fps_capture(overlay.waker());
@@ -2836,7 +2902,105 @@ impl App {
         if let Some(request) = request {
             self.start_tool_run(request);
         }
+        let preview = self
+            .module_mut(TabId::Tools)
+            .and_then(|module| match module {
+                Module::Tools(panel) => panel.take_preview_request(),
+                _ => None,
+            });
+        if let Some(request) = preview {
+            self.open_preview(overlay, request);
+        }
         self.arm_module_timer(overlay);
+        Ok(())
+    }
+
+    /// Abre (o reemplaza) la ventana externa de vista previa visual de Herramientas.
+    fn open_preview(&mut self, overlay: &Overlay, request: PreviewRequest) {
+        if let Some(win) = self.preview.as_ref()
+            && win.alive()
+        {
+            win.close();
+        }
+        self.preview = None;
+        match PreviewWindow::open_with_host(
+            request,
+            !self.theme.is_light,
+            Arc::clone(&self.device),
+            overlay.hwnd(),
+        ) {
+            Ok(win) => {
+                self.preview = Some(win);
+                let mut failed = false;
+                if let Some(win) = self.preview.as_mut()
+                    && let Err(error) = win.paint(&self.device, &self.theme)
+                {
+                    logging::warn(&error);
+                    failed = true;
+                }
+                if failed {
+                    self.preview = None;
+                }
+            }
+            Err(message) => {
+                logging::warn(&format!("no se pudo abrir la vista previa: {message}"));
+                self.toast = Some(Toast {
+                    text: message,
+                    until: Instant::now() + Duration::from_millis(TOAST_MS),
+                });
+            }
+        }
+    }
+
+    /// Atiende los eventos de la ventana de vista previa: repinta y aplica los valores
+    /// al formulario de Herramientas cuando el usuario pulsa "Aplicar al formulario".
+    fn handle_preview_events(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
+        let Some(win) = self.preview.as_mut() else {
+            return Ok(());
+        };
+        let actions = win.handle_events(&self.theme);
+        let mut paint_failed = false;
+        if win.take_dirty()
+            && let Err(error) = win.paint(&self.device, &self.theme)
+        {
+            logging::warn(&error);
+            paint_failed = true;
+        }
+        let alive = win.alive();
+        if paint_failed || !alive {
+            self.preview = None;
+        }
+        let mut applied = false;
+        for action in actions {
+            match action {
+                PreviewAction::Apply(values) => {
+                    let changed =
+                        self.module_mut(TabId::Tools)
+                            .is_some_and(|module| match module {
+                                Module::Tools(panel) => panel.apply_preview_values(values),
+                                _ => false,
+                            });
+                    applied |= changed;
+                }
+                PreviewAction::Copy(text) => {
+                    clipboard::set_text(&text);
+                }
+                PreviewAction::Open(path) => {
+                    if !shell::open(&path) {
+                        logging::warn(&format!("no se pudo abrir: {path}"));
+                    }
+                }
+                PreviewAction::Close => {
+                    self.preview = None;
+                }
+            }
+        }
+        if applied {
+            self.pump_tool_requests(overlay)?;
+            if self.expanded && self.active == TabId::Tools {
+                self.render(overlay)?;
+            }
+        }
         Ok(())
     }
 
@@ -3122,9 +3286,36 @@ impl App {
 
         self.poll_fps_job();
         let _ = self.sync_fps_capture(overlay.waker());
+        self.sync_extras();
 
         self.render(overlay)?;
         Ok(())
+    }
+
+    /// Recoge los avisos de recordatorio y el cambio de ciudad de Varios; guarda la
+    /// configuración si el usuario fijó o limpió la ciudad manual.
+    fn sync_extras(&mut self) {
+        let Some(Module::Extras(panel)) = self.module_mut(TabId::Extras) else {
+            return;
+        };
+        let alerts = panel.take_alerts();
+        let change = panel.take_config_change();
+        if let Some(extras) = change
+            && self.config.current().extras != extras
+        {
+            let mut config = self.config.current().clone();
+            config.extras = extras;
+            match self.config.set(config) {
+                Ok(()) => self.config_mtime = mtime(self.config.path()),
+                Err(error) => logging::warn(&format!("no se pudo guardar Varios: {error}")),
+            }
+        }
+        if let Some(text) = alerts.into_iter().last() {
+            self.toast = Some(Toast {
+                text,
+                until: Instant::now() + Duration::from_millis(TOAST_MS),
+            });
+        }
     }
 
     /// Revisa los recordatorios de Calendario y muestra un aviso en la isla por cada nuevo.
@@ -3214,6 +3405,10 @@ impl App {
                     .is_some_and(|panel| panel.wants_ticks())
                     .then_some(MODULE_TICK_MS),
             },
+            TabId::Extras => self.active_module().and_then(|module| match module {
+                Module::Extras(panel) => panel.tick_interval_ms(),
+                _ => None,
+            }),
             _ => {
                 let is_tools = self.active == TabId::Tools;
                 self.active_module().and_then(|module| {
@@ -3323,6 +3518,8 @@ fn build_search_service(registry: &ToolRegistry) -> SearchService {
     service.register(Box::new(SettingsProvider::new(vec![
         SettingEntry::new("general", "settings.general", "settings:general"),
         SettingEntry::new("island", "settings.island", "settings:island"),
+        SettingEntry::new("tabs", "settings.tabs", "settings:tabs"),
+        SettingEntry::new("extras", "settings.extras", "settings:extras"),
         SettingEntry::new("taskmanager", "taskmanager.title", "taskmanager:"),
     ])));
     let tools: Vec<ToolEntry> = registry
@@ -3389,7 +3586,6 @@ fn tab_title_key(tab: TabId) -> &'static str {
         TabId::Running => "island.tasks.title",
         TabId::Tools => "tools.panel.title",
         TabId::Notes => "notes.title",
-        TabId::Todo => "todo.title",
         TabId::Calendar => "calendar.title",
         TabId::Search => "search.title",
         TabId::Music => "music.title",
@@ -3427,7 +3623,6 @@ fn parse_tab(name: &str) -> Option<TabId> {
         "running" | "tasks" | "tareas" => Some(TabId::Running),
         "tools" | "herramientas" => Some(TabId::Tools),
         "notes" | "notas" => Some(TabId::Notes),
-        "todo" | "pendientes" => Some(TabId::Todo),
         "calendar" | "calendario" => Some(TabId::Calendar),
         "search" | "buscar" => Some(TabId::Search),
         "music" | "musica" => Some(TabId::Music),

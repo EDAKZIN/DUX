@@ -561,7 +561,6 @@ dependencies = [
  "dux-sensors",
  "dux-settings",
  "dux-taskmanager",
- "dux-todo",
  "dux-tools",
  "dux-ui",
  "dux-utilities",
@@ -726,17 +725,6 @@ dependencies = [
  "dux-platform",
  "dux-ui",
  "windows 0.101.0",
-]
-
-[[package]]
-name = "dux-todo"
-version = "1.0.0"
-dependencies = [
- "chrono",
- "dux-core",
- "dux-ui",
- "serde",
- "serde_json",
 ]
 
 [[package]]

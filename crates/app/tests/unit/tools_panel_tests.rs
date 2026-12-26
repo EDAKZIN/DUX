@@ -2453,3 +2453,142 @@ fn tools_flow_demo_capturas() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Vista previa visual: peticion desde el boton del pie y aplicacion de valores
+// ---------------------------------------------------------------------------
+
+#[test]
+fn vista_previa_pide_imagen_y_aplica_el_recorte() {
+    let mut imagen = panel("preview-image");
+    let theme = Theme::dark();
+    assert!(imagen.select_tool("image.crop"));
+    assert!(render_panel(&mut imagen, &theme, 648.0, 324.0));
+    assert!(
+        region_for(&imagen, PREVIEW_ID).is_none(),
+        "sin archivo no hay boton de vista previa"
+    );
+    set_field(&mut imagen, "file", r"C:\fotos\paisaje.png");
+    set_field(&mut imagen, "x", "10");
+    set_field(&mut imagen, "y", "20");
+    set_field(&mut imagen, "width", "300");
+    set_field(&mut imagen, "height", "200");
+    assert!(render_panel(&mut imagen, &theme, 648.0, 324.0));
+    assert!(region_for(&imagen, PREVIEW_ID).is_some());
+    let _ = click_region(&mut imagen, PREVIEW_ID);
+    let request = imagen
+        .take_preview_request()
+        .expect("peticion de vista previa");
+    assert_eq!(request.kind, PreviewKind::Image);
+    assert_eq!(request.path, PathBuf::from(r"C:\fotos\paisaje.png"));
+    assert_eq!(
+        request.initial,
+        PreviewValues::ImageCrop {
+            x: 10,
+            y: 20,
+            width: 300,
+            height: 200
+        }
+    );
+    assert!(imagen.take_preview_request().is_none());
+    assert!(imagen.apply_preview_values(PreviewValues::ImageCrop {
+        x: 5,
+        y: 6,
+        width: 120,
+        height: 80
+    }));
+    let form = imagen.form.as_ref().expect("formulario");
+    assert_eq!(form.value("x"), Some("5"));
+    assert_eq!(form.value("y"), Some("6"));
+    assert_eq!(form.value("width"), Some("120"));
+    assert_eq!(form.value("height"), Some("80"));
+    // Con los mismos valores no cambia nada.
+    assert!(!imagen.apply_preview_values(PreviewValues::ImageCrop {
+        x: 5,
+        y: 6,
+        width: 120,
+        height: 80
+    }));
+}
+
+#[test]
+fn vista_previa_de_video_y_audio_aplica_el_rango() {
+    let mut video = panel("preview-video");
+    let theme = Theme::dark();
+    assert!(video.select_tool("video.trim"));
+    set_field(&mut video, "file", r"C:\videos\clip.mp4");
+    set_field(&mut video, "start", "00:00:02");
+    set_field(&mut video, "end", "00:00:05");
+    assert!(render_panel(&mut video, &theme, 648.0, 324.0));
+    let _ = click_region(&mut video, PREVIEW_ID);
+    let request = video.take_preview_request().expect("peticion de video");
+    assert_eq!(request.kind, PreviewKind::Video);
+    assert_eq!(
+        request.initial,
+        PreviewValues::TimeRange {
+            start_ms: 2000,
+            end_ms: 5000
+        }
+    );
+    assert!(video.apply_preview_values(PreviewValues::TimeRange {
+        start_ms: 1500,
+        end_ms: 4250
+    }));
+    let form = video.form.as_ref().expect("formulario");
+    assert_eq!(form.value("start"), Some("00:00:01.500"));
+    assert_eq!(form.value("end"), Some("00:00:04.250"));
+
+    let mut audio = panel("preview-audio");
+    assert!(audio.select_tool("audio.trim"));
+    set_field(&mut audio, "file", r"C:\audio\melodia.wav");
+    assert!(render_panel(&mut audio, &theme, 648.0, 324.0));
+    let _ = click_region(&mut audio, PREVIEW_ID);
+    let request = audio.take_preview_request().expect("peticion de audio");
+    assert_eq!(request.kind, PreviewKind::Audio);
+    assert_eq!(request.initial, PreviewValues::None);
+    assert!(audio.apply_preview_values(PreviewValues::TimeRange {
+        start_ms: 0,
+        end_ms: 3000
+    }));
+    assert_eq!(
+        audio.form.as_ref().expect("formulario").value("end"),
+        Some("00:00:03.000")
+    );
+}
+
+#[test]
+fn vista_previa_de_pdf_organiza_y_aplica_paginas() {
+    let mut pdf = panel("preview-pdf");
+    let theme = Theme::dark();
+    assert!(pdf.select_tool("pdf.reorder_pages"));
+    set_field(&mut pdf, "file", r"C:\ruta\que\no\existe.pdf");
+    assert!(render_panel(&mut pdf, &theme, 648.0, 324.0));
+    assert!(
+        region_for(&pdf, PREVIEW_ID).is_none(),
+        "sin un PDF legible no se ofrece vista previa"
+    );
+    // Formateo y parseo de paginas.
+    assert_eq!(format_pages(&[0, 1, 2, 4]), "1-3, 5");
+    assert_eq!(format_order(&[2, 0, 1]), "3, 1, 2");
+    assert_eq!(parse_preview_pages("1-3, 5", 6), vec![0, 1, 2, 4]);
+    assert_eq!(parse_preview_pages("5, 1, 5, 0, 9, x", 6), vec![4, 0]);
+    // Aplicar paginas a extract_pages y reorder_pages.
+    let mut extract = panel("preview-pdf-extract");
+    assert!(extract.select_tool("pdf.extract_pages"));
+    assert!(extract.apply_preview_values(PreviewValues::PdfPages {
+        pages: vec![0, 2, 3]
+    }));
+    assert_eq!(
+        extract.form.as_ref().expect("formulario").value("pages"),
+        Some("1, 3-4")
+    );
+    let mut reorder = panel("preview-pdf-reorder");
+    assert!(reorder.select_tool("pdf.reorder_pages"));
+    assert!(reorder.apply_preview_values(PreviewValues::PdfPages {
+        pages: vec![2, 0, 1]
+    }));
+    assert_eq!(
+        reorder.form.as_ref().expect("formulario").value("order"),
+        Some("3, 1, 2")
+    );
+}

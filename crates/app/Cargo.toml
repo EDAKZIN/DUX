@@ -17,7 +17,6 @@ dux-settings = { path = "../settings" }
 dux-ui = { path = "../ui" }
 dux-tools = { path = "../tools" }
 dux-notes = { path = "../notes" }
-dux-todo = { path = "../todo" }
 dux-calendar = { path = "../calendar" }
 dux-search = { path = "../search" }
 dux-music = { path = "../music" }
