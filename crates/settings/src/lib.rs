@@ -1,11 +1,13 @@
 //! Ventana de ajustes de DUX: secciones General, Isla, Tiempo de pantalla y Acerca de.
 
+use std::collections::BTreeMap;
+
 use dux_core::clock::ClockFormat;
-use dux_core::config::{AppConfig, normalize_hidden_apps};
+use dux_core::config::{AppConfig, normalize_app_key, normalize_hidden_apps};
 use dux_core::i18n;
 use dux_ui::painter::{Align, Painter, Rect, TextStyle};
 use dux_ui::widgets;
-use dux_ui::{Result, Theme};
+use dux_ui::{Result, Rgba, Theme};
 
 /// Tamaño cliente inicial de la ventana de ajustes en DIPs.
 pub const SIZE: (f32, f32) = (820.0, 560.0);
@@ -79,6 +81,36 @@ const LIST_TIME_W: f32 = 86.0;
 const LIST_SCROLL_W: f32 = 10.0;
 const LIST_SCROLL_THUMB: f32 = 4.0;
 const LIST_SCROLL_MIN: f32 = 24.0;
+/// Lado, radio y separación del icono de app en las filas de las listas.
+const LIST_ICON: f32 = 18.0;
+const LIST_ICON_RADIUS: f32 = 4.5;
+const LIST_ICON_GAP: f32 = 8.0;
+/// Paleta pastel apagada para la ficha con inicial (tema oscuro, 10 tonos).
+const APP_FALLBACK_DARK: [Rgba; 10] = [
+    Rgba(125, 180, 220, 255),
+    Rgba(134, 200, 160, 255),
+    Rgba(220, 195, 130, 255),
+    Rgba(170, 160, 220, 255),
+    Rgba(220, 160, 190, 255),
+    Rgba(210, 170, 120, 255),
+    Rgba(130, 175, 210, 255),
+    Rgba(185, 165, 215, 255),
+    Rgba(130, 200, 200, 255),
+    Rgba(215, 165, 140, 255),
+];
+/// Variantes oscurecidas de la paleta de fichas para el tema claro.
+const APP_FALLBACK_LIGHT: [Rgba; 10] = [
+    Rgba(45, 105, 160, 255),
+    Rgba(35, 125, 85, 255),
+    Rgba(150, 110, 30, 255),
+    Rgba(100, 85, 175, 255),
+    Rgba(165, 65, 120, 255),
+    Rgba(160, 95, 45, 255),
+    Rgba(50, 95, 170, 255),
+    Rgba(110, 75, 160, 255),
+    Rgba(30, 120, 130, 255),
+    Rgba(170, 85, 55, 255),
+];
 /// Separación entre la tarjeta del interruptor (o una lista) y el siguiente rótulo.
 const LIST_SECTION_GAP: f32 = 14.0;
 /// Filas que avanza una muesca de rueda (delta 120).
@@ -94,6 +126,8 @@ pub struct SettingsView {
     hover_extra: u64,
     /// Tiempo total por app en el historial: (clave normalizada, segundos).
     app_totals: Vec<(String, u64)>,
+    /// Iconos PNG de apps por clave normalizada (los llena la aplicación).
+    app_icons: BTreeMap<String, Vec<u8>>,
     /// Desplazamiento vertical de la lista de apps con actividad.
     scroll_activity: f32,
     /// Desplazamiento vertical de la lista de apps ocultas.
@@ -108,6 +142,7 @@ impl SettingsView {
             hover: None,
             hover_extra: 0,
             app_totals: Vec::new(),
+            app_icons: BTreeMap::new(),
             scroll_activity: 0.0,
             scroll_hidden: 0.0,
         }
@@ -161,6 +196,18 @@ impl SettingsView {
             .filter(|(app, secs)| !app.trim().is_empty() && *secs > 0)
             .collect();
         self.clamp_scrolls();
+    }
+
+    /// Actualiza los iconos PNG de las apps: (clave de app, bytes PNG). Las claves se
+    /// normalizan como las del historial y se descartan las entradas sin clave o sin PNG.
+    pub fn set_app_icons(&mut self, icons: Vec<(String, Vec<u8>)>) {
+        self.app_icons = icons
+            .into_iter()
+            .filter_map(|(key, png)| {
+                let key = normalize_app_key(&key);
+                (!key.is_empty() && !png.is_empty()).then_some((key, png))
+            })
+            .collect();
     }
 
     /// Apps con actividad visibles: el historial en su orden, sin las que están ocultas.
@@ -764,12 +811,20 @@ impl SettingsView {
                 LIST_BTN_W,
                 LIST_BTN_H,
             );
-            let time_w = LIST_TIME_W.min((btn.x - row.x - LIST_PAD_X - 12.0).max(0.0));
-            let name_w = (btn.x - 10.0 - time_w - (row.x + LIST_PAD_X)).max(0.0);
+            let icon = Rect::new(
+                row.x + LIST_PAD_X,
+                row_y + (LIST_ROW_H - LIST_ICON) / 2.0,
+                LIST_ICON,
+                LIST_ICON,
+            );
+            let name_x = icon.x + LIST_ICON + LIST_ICON_GAP;
+            let time_w = LIST_TIME_W.min((btn.x - name_x - 12.0).max(0.0));
+            let name_w = (btn.x - 10.0 - time_w - name_x).max(0.0);
+            self.draw_app_icon(painter, theme, icon, key)?;
             let name = fit_text(painter, &display_app_name(key), name_w, 13.0, 500);
             painter.text(
                 &name,
-                Rect::new(row.x + LIST_PAD_X, row_y, name_w, LIST_ROW_H),
+                Rect::new(name_x, row_y, name_w, LIST_ROW_H),
                 TextStyle::new(13.0, 500, theme.text, Align::Left),
             )?;
             let time_text = format_duration(*secs);
@@ -851,11 +906,19 @@ impl SettingsView {
                 LIST_BTN_W,
                 LIST_BTN_H,
             );
-            let name_w = (btn.x - 10.0 - (row.x + LIST_PAD_X)).max(0.0);
+            let icon = Rect::new(
+                row.x + LIST_PAD_X,
+                row_y + (LIST_ROW_H - LIST_ICON) / 2.0,
+                LIST_ICON,
+                LIST_ICON,
+            );
+            let name_x = icon.x + LIST_ICON + LIST_ICON_GAP;
+            let name_w = (btn.x - 10.0 - name_x).max(0.0);
+            self.draw_app_icon(painter, theme, icon, key)?;
             let name = fit_text(painter, &display_app_name(key), name_w, 13.0, 500);
             painter.text(
                 &name,
-                Rect::new(row.x + LIST_PAD_X, row_y, name_w, LIST_ROW_H),
+                Rect::new(name_x, row_y, name_w, LIST_ROW_H),
                 TextStyle::new(13.0, 500, theme.text, Align::Left),
             )?;
             let hovered = self.hover_is(SCREENTIME_SHOW, index as u64);
@@ -878,6 +941,34 @@ impl SettingsView {
             scroll,
             max_scroll,
             keys.len() as f32 * LIST_ROW_H,
+        )
+    }
+
+    /// Icono real de la app o, si no hay PNG o no decodifica, una ficha pastel con su inicial.
+    fn draw_app_icon(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        key: &str,
+    ) -> Result<()> {
+        if let Some(png) = self.app_icons.get(key)
+            && painter.image(rect, LIST_ICON_RADIUS, png).is_ok()
+        {
+            return Ok(());
+        }
+        let color = app_fallback_color(key, theme);
+        let fill_alpha = if theme.is_light { 46 } else { 52 };
+        painter.rounded_rect(rect, LIST_ICON_RADIUS, color.with_alpha(fill_alpha))?;
+        let initial = display_app_name(key)
+            .chars()
+            .next()
+            .map(|ch| ch.to_uppercase().collect::<String>())
+            .unwrap_or_default();
+        painter.text(
+            &initial,
+            rect,
+            TextStyle::new(9.5, 700, color, Align::Center),
         )
     }
 
@@ -1102,6 +1193,21 @@ fn draw_logo(painter: &mut Painter<'_>, theme: &Theme, rect: Rect) -> Result<()>
         )?;
     }
     Ok(())
+}
+
+/// Color pastel estable de la ficha de una app: hash FNV-1a de la clave sobre la paleta.
+fn app_fallback_color(key: &str, theme: &Theme) -> Rgba {
+    let palette = if theme.is_light {
+        &APP_FALLBACK_LIGHT
+    } else {
+        &APP_FALLBACK_DARK
+    };
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in key.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_019d);
+    }
+    palette[(hash as usize) % palette.len()]
 }
 
 /// Tarjeta de grupo: relleno `card`, radio 16 y borde fino.

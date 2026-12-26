@@ -15,7 +15,7 @@ use dux_ui::painter::{Align, Painter, Rect, Region, TextStyle};
 use dux_ui::theme::Rgba;
 use dux_ui::{Result, Theme, glass_card};
 
-use crate::icons::AppIcons;
+use crate::icons::{AppIcons, icons_cache_path};
 use crate::service::ScreenTimeService;
 use crate::tracker::DayUsage;
 
@@ -500,9 +500,7 @@ impl ScreenTimePanel {
 
     /// Ruta del archivo de caché de rutas de iconos (junto a `screentime.json`).
     fn icons_file(&self) -> PathBuf {
-        self.service
-            .data_path()
-            .with_file_name("screentime_icons.json")
+        icons_cache_path(self.service.data_path())
     }
 
     fn clamp_scroll(&mut self) {

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use chrono::{Local, NaiveDate};
 use dux_core::storage;
 
+use crate::icons::{AppIcons, icons_cache_path};
 use crate::sampler::{Sampler, SystemSampler};
 use crate::tracker::{DEFAULT_IDLE_THRESHOLD_SECS, DayUsage, Tracker};
 
@@ -150,6 +151,8 @@ pub struct ScreenTimeService {
     inner: Arc<Inner>,
     sampler: Mutex<Option<Box<dyn Sampler>>>,
     handle: Mutex<Option<JoinHandle<()>>>,
+    /// Caché de rutas e iconos compartida por las consultas de Ajustes.
+    icons: Mutex<AppIcons>,
     sample_interval: Duration,
     save_interval: Duration,
     idle_threshold_secs: u64,
@@ -196,6 +199,7 @@ impl ScreenTimeService {
             }),
             sampler: Mutex::new(Some(sampler)),
             handle: Mutex::new(None),
+            icons: Mutex::new(AppIcons::default()),
             sample_interval,
             save_interval,
             idle_threshold_secs: DEFAULT_IDLE_THRESHOLD_SECS,
@@ -309,6 +313,42 @@ impl ScreenTimeService {
     /// (incluye apps ocultas), ordenado de mayor a menor uso.
     pub fn app_totals(&self) -> Vec<(String, u64)> {
         self.inner.lock_state().tracker.app_totals()
+    }
+
+    /// Iconos PNG (32 px) de las apps del historial y de las ocultas: `(clave normalizada,
+    /// bytes PNG)`. Las apps sin icono conocido se omiten.
+    ///
+    /// Comparte la caché `screentime_icons.json` (junto a `screentime.json`) con el panel:
+    /// bloquea el tracker solo para copiar la lista de apps, escanea procesos como mucho
+    /// una vez cada 5 s y reutiliza en memoria los PNG ya extraídos. Pensada para que
+    /// Ajustes la consulte al repintar o al cambiar el historial.
+    pub fn app_icons(&self) -> Vec<(String, Vec<u8>)> {
+        let apps = {
+            let state = self.inner.lock_state();
+            let mut apps = state.tracker.app_totals();
+            for hidden in state.tracker.hidden_apps() {
+                if !apps.iter().any(|(app, _)| app == hidden) {
+                    apps.push((hidden.clone(), 0));
+                }
+            }
+            apps
+        };
+        if apps.is_empty() {
+            return Vec::new();
+        }
+        let file = icons_cache_path(&self.inner.path);
+        let mut icons = self
+            .icons
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        icons.scan(&file, &apps);
+        let mut out = Vec::new();
+        for (app, _) in &apps {
+            if let Some(png) = icons.icon(app) {
+                out.push((app.clone(), png.to_vec()));
+            }
+        }
+        out
     }
 
     /// Resumen del día actual.

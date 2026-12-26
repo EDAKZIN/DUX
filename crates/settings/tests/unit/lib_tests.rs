@@ -1,5 +1,8 @@
 use super::*;
 
+/// Icono real pequeño del propio DUX para las pruebas de render.
+const TEST_ICON_PNG: &[u8] = include_bytes!("../../../../resources/dux-32.png");
+
 fn bool_field(config: &AppConfig, hit: &str) -> bool {
     match hit {
         TOGGLE_START_WITH_WINDOWS => config.general.start_with_windows,
@@ -352,4 +355,178 @@ fn set_app_totals_filtra_vacios_y_ceros_y_ajusta_scroll() {
     assert_eq!(view.app_totals.len(), 2);
     assert_eq!(view.app_totals().len(), 2);
     assert_eq!(view.scroll_activity, 0.0);
+}
+
+#[test]
+fn set_app_icons_asocia_por_clave_y_sobrevive_a_set_config() {
+    let mut view = view_with_apps();
+    let png = TEST_ICON_PNG.to_vec();
+    view.set_app_icons(vec![
+        ("Chrome.EXE".into(), png.clone()),
+        ("   ".into(), png.clone()),
+        ("spotify".into(), Vec::new()),
+        (r"C:\Apps\Visual Studio Code.exe".into(), png.clone()),
+    ]);
+    // Claves normalizadas (sin ruta ni .exe, minúsculas); vacías o sin PNG se descartan.
+    assert_eq!(view.app_icons.len(), 2);
+    assert_eq!(
+        view.app_icons.get("chrome").map(Vec::as_slice),
+        Some(png.as_slice())
+    );
+    assert_eq!(
+        view.app_icons.get("visual studio code").map(Vec::as_slice),
+        Some(png.as_slice())
+    );
+    assert!(!view.app_icons.contains_key(""));
+    assert!(!view.app_icons.contains_key("spotify"));
+
+    // set_config no pierde los iconos.
+    let mut config = AppConfig::default();
+    config.screentime.hidden_apps = vec!["spotify".into()];
+    view.set_config(&config);
+    assert_eq!(view.app_icons.len(), 2);
+    assert!(view.app_icons.contains_key("chrome"));
+
+    // Una actualización reemplaza el mapa completo.
+    let other = vec![1u8, 2, 3, 4];
+    view.set_app_icons(vec![("CHROME".into(), other.clone())]);
+    assert_eq!(view.app_icons.len(), 1);
+    assert_eq!(
+        view.app_icons.get("chrome").map(Vec::as_slice),
+        Some(other.as_slice())
+    );
+}
+
+fn render_settings(view: &SettingsView, theme: &Theme) -> bool {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let Ok(target) = BitmapTarget::new(SIZE.0 as u32, SIZE.1 as u32) else {
+        return false;
+    };
+    let Ok(dwrite) = dwrite_factory() else {
+        return false;
+    };
+    target
+        .draw(|rt| {
+            dux_ui::paint_target(rt, &dwrite, 1.0, |painter| view.draw(painter, theme, SIZE))
+        })
+        .is_ok()
+}
+
+fn screentime_view_with_icons(with_icons: bool) -> SettingsView {
+    let mut config = AppConfig::default();
+    config.screentime.hidden_apps = vec!["legacy".into(), "spotify".into()];
+    let mut view = SettingsView::new(&config);
+    view.set_app_totals(vec![
+        ("chrome".into(), 8100),
+        ("spotify".into(), 2700),
+        ("code".into(), 1800),
+        ("explorer".into(), 600),
+    ]);
+    let _ = view.click(NAV_SCREENTIME);
+    if with_icons {
+        view.set_app_icons(vec![
+            ("chrome".into(), TEST_ICON_PNG.to_vec()),
+            ("legacy".into(), TEST_ICON_PNG.to_vec()),
+            ("code".into(), b"esto no es un PNG".to_vec()),
+        ]);
+    }
+    view
+}
+
+#[test]
+fn render_tiempo_de_pantalla_con_y_sin_iconos() {
+    // Sin iconos: ficha pastel con inicial; icono corrupto: también cae al respaldo.
+    for with_icons in [false, true] {
+        let mut view = screentime_view_with_icons(with_icons);
+        for theme in [Theme::dark(), Theme::light()] {
+            render_settings(&view, &theme);
+        }
+        // Con desplazamiento y hover en filas no debe fallar.
+        view.set_hover_region(Some((SCREENTIME_HIDE, 0)));
+        view.wheel(-120);
+        render_settings(&view, &Theme::dark());
+        view.set_hover_region(Some((SCREENTIME_SHOW, 1)));
+        render_settings(&view, &Theme::light());
+    }
+    // Dimensiones pequeñas: no debe entrar en pánico recortando nombres.
+    let view = screentime_view_with_icons(true);
+    for size in [(420.0, 360.0), (320.0, 300.0), (200.0, 160.0)] {
+        use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let Ok(target) = BitmapTarget::new(size.0 as u32, size.1 as u32) else {
+            continue;
+        };
+        let Ok(dwrite) = dwrite_factory() else {
+            continue;
+        };
+        let theme = Theme::dark();
+        let _ = target.draw(|rt| {
+            dux_ui::paint_target(rt, &dwrite, 1.0, |painter| view.draw(painter, &theme, size))
+        });
+    }
+}
+
+/// Captura manual de la sección Tiempo de pantalla con iconos:
+/// `cargo test -p dux-settings snapshot_tiempo_de_pantalla -- --ignored`.
+#[test]
+#[ignore]
+fn snapshot_tiempo_de_pantalla_con_iconos() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+
+    let mut config = AppConfig::default();
+    config.screentime.hidden_apps = vec!["legacy".into(), "code".into(), "spotify".into()];
+    let mut view = SettingsView::new(&config);
+    view.set_app_totals(vec![
+        ("chrome".into(), 8100),
+        ("spotify".into(), 2700),
+        ("code".into(), 1800),
+        ("explorer".into(), 600),
+        ("notepad".into(), 300),
+    ]);
+    // Iconos reales donde exista el ejecutable; el resto, PNG de DUX, inválido o pastel.
+    let mut icons = vec![
+        ("legacy".into(), TEST_ICON_PNG.to_vec()),
+        ("code".into(), b"esto no es un PNG".to_vec()),
+    ];
+    for (key, path) in [
+        (
+            "chrome",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        ),
+        ("explorer", r"C:\Windows\explorer.exe"),
+    ] {
+        let png = dux_platform::icons::file_icon_png(std::path::Path::new(path), 32)
+            .unwrap_or_else(|| TEST_ICON_PNG.to_vec());
+        icons.push((key.into(), png));
+    }
+    if let Some(png) = dux_platform::icons::file_icon_png(
+        std::path::Path::new(r"C:\Windows\System32\notepad.exe"),
+        32,
+    ) {
+        icons.push(("notepad".into(), png));
+    }
+    view.set_app_icons(icons);
+    let _ = view.click(NAV_SCREENTIME);
+    view.set_hover_region(Some((SCREENTIME_HIDE, 0)));
+
+    let out_dir =
+        std::path::Path::new(r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-ajustes4");
+    std::fs::create_dir_all(out_dir).expect("carpeta de capturas");
+    for (name, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        let target = BitmapTarget::new(SIZE.0 as u32, SIZE.1 as u32).expect("bitmap");
+        let dwrite = dwrite_factory().expect("dwrite");
+        target
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, 1.0, |painter| view.draw(painter, &theme, SIZE))
+            })
+            .expect("dibujo");
+        target
+            .save_png(&out_dir.join(format!("tiempo-pantalla-iconos-{name}.png")))
+            .expect("guardar png");
+    }
 }

@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use dux_core::storage;
@@ -25,6 +25,11 @@ const ICON_PIXELS: u32 = 32;
 const SCAN_INTERVAL: Duration = Duration::from_secs(5);
 /// Máximo de aplicaciones recordadas en el archivo de rutas.
 const MAX_SAVED: usize = 300;
+
+/// Ruta de la caché de rutas de iconos: junto a `screentime.json`.
+pub(crate) fn icons_cache_path(data_path: &Path) -> PathBuf {
+    data_path.with_file_name("screentime_icons.json")
+}
 
 /// Caché de rutas e iconos de aplicaciones.
 #[derive(Debug, Default)]

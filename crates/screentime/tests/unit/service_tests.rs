@@ -122,6 +122,75 @@ fn muestrea_con_sampler_falso_y_persiste_al_parar() {
 }
 
 #[test]
+fn app_icons_devuelve_png_de_apps_conocidas_y_vacio_sin_datos() {
+    use std::collections::BTreeMap;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+
+    // Sin historial ni caché no hay iconos.
+    let empty_dir = temp_dir("iconos-vacio");
+    let empty_path = empty_dir.join("screentime.json");
+    let (empty_sampler, _, _, _) = FakeSampler::new("Chrome.exe");
+    let empty = ScreenTimeService::with_sampler(
+        &empty_path,
+        false,
+        Box::new(empty_sampler),
+        Duration::from_millis(50),
+        Duration::from_millis(50),
+    );
+    assert!(empty.app_icons().is_empty());
+    drop(empty);
+    let _ = std::fs::remove_dir_all(&empty_dir);
+
+    // Historial con notepad y caché de rutas apuntando al ejecutable real (sin lanzarlo).
+    let dir = temp_dir("iconos");
+    let path = dir.join("screentime.json");
+    let today = chrono::Local::now().date_naive();
+    let mut tracker = Tracker::new(today, true);
+    tracker.record(
+        today.and_hms_opt(12, 0, 0).expect("hora valida"),
+        Some("Notepad.exe"),
+        &[],
+        120,
+        0,
+        DEFAULT_IDLE_THRESHOLD_SECS,
+    );
+    storage::save(&path, &tracker).expect("guardar historial");
+    let notepad = Path::new(r"C:\Windows\System32\notepad.exe");
+    if notepad.is_file() {
+        let mut paths = BTreeMap::new();
+        paths.insert("notepad".to_string(), notepad.display().to_string());
+        storage::save(&icons_cache_path(&path), &paths).expect("guardar cache de rutas");
+        let (sampler, _, _, _) = FakeSampler::new("Notepad.exe");
+        let service = ScreenTimeService::with_sampler(
+            &path,
+            false,
+            Box::new(sampler),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        );
+        let icons = service.app_icons();
+        let png = icons
+            .iter()
+            .find(|(app, _)| app == "notepad")
+            .map(|(_, png)| png.as_slice())
+            .expect("icono de notepad");
+        assert!(
+            png.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "el icono debe ser un PNG valido"
+        );
+        // La segunda consulta sale de la caché en memoria y coincide.
+        assert_eq!(service.app_icons(), icons);
+        // Una app oculta sin historial no inventa icono, pero no rompe la consulta.
+        service.set_hidden_apps(vec!["app_inexistente".to_string()]);
+        let with_hidden = service.app_icons();
+        assert!(with_hidden.iter().any(|(app, _)| app == "notepad"));
+        assert!(!with_hidden.iter().any(|(app, _)| app == "app_inexistente"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn desactivado_no_muestrea_y_set_enabled_lo_activa() {
     let dir = temp_dir("desactivado");
     let path = dir.join("screentime.json");

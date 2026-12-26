@@ -7,3 +7,7 @@ license.workspace = true
 [dependencies]
 dux-core = { path = "../core" }
 dux-ui = { path = "../ui" }
+
+[dev-dependencies]
+dux-platform = { path = "../platform" }
+windows = { workspace = true, features = ["Win32_System_Com"] }
