@@ -80,6 +80,10 @@ const TIMER_REMIND: usize = 12;
 const TIMER_OUTSIDE: usize = 13;
 /// Suaviza la barra de progreso de la isla cerrada mientras hay tareas activas.
 const TIMER_PROGRESS: usize = 15;
+/// Tick global de Varios (cronometro, recordatorios, apagado) con la isla cerrada.
+const TIMER_EXTRAS: usize = 16;
+/// Avance del reproductor de la ventana de vista previa.
+const TIMER_PREVIEW: usize = 17;
 /// Cadencia de la vigilancia de clics fuera de la isla.
 const OUTSIDE_POLL_MS: u32 = 80;
 /// Cadencia de la barra suavizada y constante de tiempo de la interpolacion.
@@ -136,6 +140,18 @@ enum PerfSection {
     Overview,
     Storage,
     Processes,
+}
+
+/// Aviso sonoro breve de la isla (recordatorios de Varios).
+fn alert_beep() {
+    #[cfg(windows)]
+    {
+        let _ = unsafe {
+            windows::Win32::System::Diagnostics::Debug::MessageBeep(
+                windows::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK,
+            )
+        };
+    }
 }
 
 /// Cadencia del temporizador del modulo visible: Musica fluida, Herramientas a ~33 ms
@@ -713,14 +729,12 @@ impl Module {
 
     fn mouse_move(&mut self, x: f32, y: f32) -> bool {
         match self {
-            Module::Tools(panel) => {
-                panel.mouse_move(x, y);
-                false
-            }
+            Module::Tools(panel) => panel.mouse_move(x, y),
             Module::ScreenTime(panel) => panel.mouse_move(x, y),
             Module::Performance(panel) => panel.mouse_move(x, y),
             Module::Ports(panel) => panel.mouse_move(x, y),
             Module::Extras(panel) => panel.mouse_move(x, y),
+            Module::Music(panel) => panel.mouse_move(x, y),
             _ => false,
         }
     }
@@ -728,6 +742,7 @@ impl Module {
     fn mouse_up(&mut self, x: f32, y: f32) -> bool {
         match self {
             Module::Performance(panel) => panel.mouse_up(x, y),
+            Module::Music(panel) => panel.mouse_up(x, y),
             _ => false,
         }
     }
@@ -735,6 +750,7 @@ impl Module {
     fn cancel_drag(&mut self) -> bool {
         match self {
             Module::Performance(panel) => panel.cancel_drag(),
+            Module::Music(panel) => panel.cancel_drag(),
             _ => false,
         }
     }
@@ -742,6 +758,7 @@ impl Module {
     fn is_dragging(&self) -> bool {
         match self {
             Module::Performance(panel) => panel.dragging(),
+            Module::Music(panel) => panel.is_dragging(),
             _ => false,
         }
     }
@@ -913,9 +930,13 @@ struct App {
     blink_on: bool,
     blink_armed: bool,
     module_timer: Option<u32>,
+    /// Cadencia del timer global de Varios (`TIMER_EXTRAS`) mientras esta armado.
+    extras_timer: Option<u32>,
     hud: Option<Hud>,
     /// Ventana externa de vista previa visual de Herramientas (imagen, PDF, vídeo, audio).
     preview: Option<PreviewWindow>,
+    /// Cadencia del timer de reproduccion de la vista previa mientras esta armado.
+    preview_timer: Option<u32>,
     tabs: Vec<Option<Module>>,
     probe_result: Arc<Mutex<Option<ProbeOutcome>>>,
     /// Resultado del ultimo trabajo de FPS terminado en segundo plano.
@@ -994,8 +1015,10 @@ impl App {
             blink_on: true,
             blink_armed: false,
             module_timer: None,
+            extras_timer: None,
             hud: None,
             preview: None,
+            preview_timer: None,
             tabs: (0..TABS.len()).map(|_| None).collect(),
             probe_result: Arc::new(Mutex::new(None)),
             fps_result: Arc::new(Mutex::new(None)),
@@ -1204,13 +1227,46 @@ impl App {
                 self.poll_outside_click(overlay)?;
             }
             Event::Timer(TIMER_PROGRESS) => self.tick_progress(overlay)?,
+            Event::Timer(TIMER_EXTRAS) => {
+                overlay.clear_timer(TIMER_EXTRAS);
+                self.extras_timer = None;
+                if let Some(Module::Extras(panel)) = self.module_mut(TabId::Extras) {
+                    panel.tick();
+                }
+                let alerted = self.sync_extras(overlay);
+                if (alerted && self.presence != Presence::Hidden)
+                    || (self.expanded && self.active == TabId::Extras)
+                {
+                    self.render(overlay)?;
+                }
+            }
+            Event::Timer(TIMER_PREVIEW) => {
+                overlay.clear_timer(TIMER_PREVIEW);
+                self.preview_timer = None;
+                let mut failed = false;
+                let mut alive = false;
+                if let Some(win) = self.preview.as_mut() {
+                    if win.wants_ticks() {
+                        let changed = win.tick();
+                        if changed && let Err(error) = win.paint(&self.device, &self.theme) {
+                            logging::warn(&error);
+                            failed = true;
+                        }
+                    }
+                    alive = win.alive();
+                }
+                if failed || !alive {
+                    self.preview = None;
+                }
+                self.arm_preview_timer(overlay);
+            }
             Event::DragEnter => self.drag_enter(overlay)?,
             Event::DragOver { .. } => {}
             Event::DragLeave => self.drag_leave(overlay)?,
             Event::DropFiles(paths) => self.drop_files(overlay, paths)?,
             Event::Timer(TIMER_MODULE) => {
                 let ticked = self.tick_active_module();
-                self.sync_extras();
+                self.sync_extras(overlay);
                 self.pump_tool_requests(overlay)?;
                 let fps_changed = self.sync_fps_capture(overlay.waker());
                 if ticked || fps_changed {
@@ -1846,19 +1902,25 @@ impl App {
         Ok(())
     }
 
-    /// Suelta del botón izquierdo: los paneles con arrastre (orden del HUD) la consumen.
+    /// Suelta del botón izquierdo: los paneles con arrastre (orden del HUD, barra de
+    /// Musica) la consumen.
     fn mouse_up_island(&mut self, overlay: &mut Overlay, x: f32, y: f32) -> AnyResult<()> {
-        if !self.expanded
-            || self.active != TabId::Performance
-            || self.perf_section != PerfSection::Overview
-        {
+        if !self.expanded {
             return Ok(());
         }
         let (x, y) = self.content_point(x, y);
-        let (rel_x, rel_y) = (x - pill::CONTENT_X, y - pill::CONTENT_Y - PERF_CONTENT_Y);
-        let changed = self
-            .module_mut(TabId::Performance)
-            .is_some_and(|module| module.mouse_up(rel_x, rel_y));
+        let rel_x = x - pill::CONTENT_X;
+        let rel_y = y - pill::CONTENT_Y;
+        let changed =
+            if self.active == TabId::Performance && self.perf_section == PerfSection::Overview {
+                self.module_mut(TabId::Performance)
+                    .is_some_and(|module| module.mouse_up(rel_x, rel_y - PERF_CONTENT_Y))
+            } else if self.active == TabId::Music {
+                self.module_mut(TabId::Music)
+                    .is_some_and(|module| module.mouse_up(rel_x, rel_y))
+            } else {
+                false
+            };
         self.sync_drag_capture(overlay);
         if changed {
             self.render(overlay)?;
@@ -1869,7 +1931,7 @@ impl App {
     /// La ventana perdió la captura del ratón (alt-tab u otra ventana): se cancela el arrastre.
     fn capture_lost_island(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
         let changed = self
-            .module_mut(TabId::Performance)
+            .module_mut(self.active)
             .is_some_and(|module| module.cancel_drag());
         if changed {
             self.render(overlay)?;
@@ -2134,7 +2196,8 @@ impl App {
         let shape = content_shape;
         let content = pill_content(self.presence, content_expanded);
         let hover = if expanded { self.hover_tab } else { None };
-        let title_text = tab_title(active);
+        // Al pasar el raton por una pestana, la cabecera muestra su nombre (descubrible).
+        let title_text = tab_title(hover.unwrap_or(active));
         let title_anim = self.title_anim;
         let perf_section = self.perf_section;
         let overview_label = text_or("performance.section.overview", "Resumen");
@@ -2431,6 +2494,7 @@ impl App {
         if self.settings.is_some() {
             self.paint_settings()?;
         }
+        self.arm_extras_timer(overlay);
         let next = self.screen_presence(overlay.scale());
         if self.expanded {
             self.render(overlay)?;
@@ -2499,6 +2563,8 @@ impl App {
                 overlay.clear_timer(TIMER_REMIND);
                 overlay.clear_timer(TIMER_OUTSIDE);
                 overlay.clear_timer(TIMER_PROGRESS);
+                overlay.clear_timer(TIMER_EXTRAS);
+                overlay.clear_timer(TIMER_PREVIEW);
                 self.drop.reset();
                 self.tasks.cancel_all();
                 overlay.close();
@@ -2509,6 +2575,10 @@ impl App {
     }
 
     fn open_settings(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
+        // Abrir una ventana externa minimiza la isla ( queda como pill arriba).
+        if self.expanded {
+            self.collapse(overlay)?;
+        }
         if let Some(win) = &self.settings {
             if overlay.owns_focus() {
                 overlay.give_back();
@@ -2830,7 +2900,10 @@ impl App {
             ModuleAction::Open(target) => {
                 if target == "taskmanager:" || target == "setting:taskmanager" {
                     self.open_performance(overlay, PerfSection::Processes)?;
-                } else if let Some(rest) = target.strip_prefix("setting:") {
+                } else if let Some(rest) = target
+                    .strip_prefix("setting:")
+                    .or_else(|| target.strip_prefix("settings:"))
+                {
                     self.open_settings(overlay)?;
                     let nav = match rest {
                         "island" => Some(dux_settings::NAV_ISLAND),
@@ -2863,7 +2936,7 @@ impl App {
     }
 
     fn after_module_interaction(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
-        self.sync_extras();
+        self.sync_extras(overlay);
         self.pump_tool_requests(overlay)?;
         self.launch_pending_probe(overlay.waker());
         self.sync_fps_capture(overlay.waker());
@@ -2909,14 +2982,18 @@ impl App {
                 _ => None,
             });
         if let Some(request) = preview {
-            self.open_preview(overlay, request);
+            self.open_preview(overlay, request)?;
         }
         self.arm_module_timer(overlay);
         Ok(())
     }
 
     /// Abre (o reemplaza) la ventana externa de vista previa visual de Herramientas.
-    fn open_preview(&mut self, overlay: &Overlay, request: PreviewRequest) {
+    /// La isla se minimiza en el acto con su animacion de cierre.
+    fn open_preview(&mut self, overlay: &mut Overlay, request: PreviewRequest) -> AnyResult<()> {
+        if self.expanded {
+            self.collapse(overlay)?;
+        }
         if let Some(win) = self.preview.as_ref()
             && win.alive()
         {
@@ -2949,6 +3026,25 @@ impl App {
                     until: Instant::now() + Duration::from_millis(TOAST_MS),
                 });
             }
+        }
+        self.arm_preview_timer(overlay);
+        Ok(())
+    }
+
+    /// Arma el timer de reproduccion de la vista previa solo mientras reproduce.
+    fn arm_preview_timer(&mut self, overlay: &Overlay) {
+        let desired = self
+            .preview
+            .as_ref()
+            .filter(|win| win.wants_ticks())
+            .map(|_| dux_preview::PLAYBACK_TICK_MS);
+        if desired == self.preview_timer {
+            return;
+        }
+        self.preview_timer = desired;
+        match desired {
+            Some(ms) => overlay.set_timer(TIMER_PREVIEW, ms),
+            None => overlay.clear_timer(TIMER_PREVIEW),
         }
     }
 
@@ -3001,6 +3097,7 @@ impl App {
                 self.render(overlay)?;
             }
         }
+        self.arm_preview_timer(overlay);
         Ok(())
     }
 
@@ -3286,19 +3383,56 @@ impl App {
 
         self.poll_fps_job();
         let _ = self.sync_fps_capture(overlay.waker());
-        self.sync_extras();
+        self.sync_extras(overlay);
 
         self.render(overlay)?;
         Ok(())
     }
 
-    /// Recoge los avisos de recordatorio y el cambio de ciudad de Varios; guarda la
-    /// configuración si el usuario fijó o limpió la ciudad manual.
-    fn sync_extras(&mut self) {
-        let Some(Module::Extras(panel)) = self.module_mut(TabId::Extras) else {
+    /// Crea Varios al arrancar (aunque la isla este cerrada) y dispara lo que ya vencio.
+    fn ensure_extras(&mut self, overlay: &mut Overlay) {
+        if !self.ensure_module(overlay, TabId::Extras) {
             return;
+        }
+        if let Some(Module::Extras(panel)) = self.module_mut(TabId::Extras) {
+            panel.tick();
+        }
+        self.sync_extras(overlay);
+    }
+
+    /// Cadencia que pide Varios para su tick en segundo plano (cronometro, recordatorios,
+    /// apagado o clima cargando), independiente de que la isla este abierta.
+    fn extras_tick_ms(&self) -> Option<u32> {
+        let module = tab_index(TabId::Extras)
+            .and_then(|index| self.tabs.get(index))
+            .and_then(|slot| slot.as_ref());
+        match module {
+            Some(Module::Extras(panel)) => panel.background_tick_interval_ms(),
+            _ => None,
+        }
+    }
+
+    fn arm_extras_timer(&mut self, overlay: &Overlay) {
+        let desired = self.extras_tick_ms();
+        if desired == self.extras_timer {
+            return;
+        }
+        self.extras_timer = desired;
+        match desired {
+            Some(ms) => overlay.set_timer(TIMER_EXTRAS, ms),
+            None => overlay.clear_timer(TIMER_EXTRAS),
+        }
+    }
+
+    /// Recoge los avisos de recordatorio y el cambio de ciudad de Varios; guarda la
+    /// configuración si el usuario fijó o limpió la ciudad manual. Devuelve si hubo
+    /// algún aviso (para repintar la isla).
+    fn sync_extras(&mut self, overlay: &Overlay) -> bool {
+        let Some(Module::Extras(panel)) = self.module_mut(TabId::Extras) else {
+            return false;
         };
         let alerts = panel.take_alerts();
+        let sound = panel.take_alert_sound();
         let change = panel.take_config_change();
         if let Some(extras) = change
             && self.config.current().extras != extras
@@ -3310,12 +3444,18 @@ impl App {
                 Err(error) => logging::warn(&format!("no se pudo guardar Varios: {error}")),
             }
         }
+        let alerted = !alerts.is_empty();
         if let Some(text) = alerts.into_iter().last() {
             self.toast = Some(Toast {
                 text,
                 until: Instant::now() + Duration::from_millis(TOAST_MS),
             });
         }
+        if sound || alerted {
+            alert_beep();
+        }
+        self.arm_extras_timer(overlay);
+        alerted
     }
 
     /// Revisa los recordatorios de Calendario y muestra un aviso en la isla por cada nuevo.
@@ -3405,10 +3545,8 @@ impl App {
                     .is_some_and(|panel| panel.wants_ticks())
                     .then_some(MODULE_TICK_MS),
             },
-            TabId::Extras => self.active_module().and_then(|module| match module {
-                Module::Extras(panel) => panel.tick_interval_ms(),
-                _ => None,
-            }),
+            // Varios lleva su propio timer global (TIMER_EXTRAS) aunque la isla este cerrada.
+            TabId::Extras => None,
             _ => {
                 let is_tools = self.active == TabId::Tools;
                 self.active_module().and_then(|module| {
@@ -3827,6 +3965,9 @@ fn run(smoke: bool, demo: bool, initial_tab: Option<TabId>) -> AnyResult<u8> {
     if demo {
         app.spawn_demo();
     }
+    // Varios se crea desde el arranque para que cronometro, recordatorios y apagado
+    // sigan corriendo aunque la isla este cerrada o en otra pestana.
+    app.ensure_extras(&mut overlay);
     if let Some(tab) = initial_tab {
         // Diagnostico (`--tab`): abre la isla directamente en la pestana indicada.
         app.active = tab;

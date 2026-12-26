@@ -28,7 +28,11 @@ dux-sensors = { path = "../sensors" }
 dux-ports = { path = "../ports" }
 dux-utilities = { path = "../utilities" }
 dux-preview = { path = "../preview" }
-windows = { workspace = true, features = ["Win32_Foundation"] }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [build-dependencies]
 embed-resource = "3"
