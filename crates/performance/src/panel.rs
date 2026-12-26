@@ -709,8 +709,8 @@ fn anchor_label(anchor: OverlayAnchor) -> String {
     }
 }
 
-/// Métricas con dato finito en la última muestra, en orden canónico. Los selectores de
-/// métricas solo muestran estas: nada de interruptores para métricas sin sensor.
+/// Métricas con dato finito en la última muestra, en orden canónico. Auxiliar para pruebas:
+/// los selectores de configuración listan todo [`METRIC_ORDER`], con dato o sin él.
 pub fn metrics_with_data(samples: &[MetricSample]) -> Vec<MetricKind> {
     METRIC_ORDER
         .iter()
@@ -723,16 +723,21 @@ pub fn metrics_with_data(samples: &[MetricSample]) -> Vec<MetricKind> {
         .collect()
 }
 
-/// Métricas con dato de la última muestra que aún no están en la superposición, en orden
-/// canónico. Son las que la vista de orden ofrece para añadir al final del HUD.
-fn overlay_addable_metrics(
-    settings: &PerformanceSettings,
-    samples: &[MetricSample],
-) -> Vec<MetricKind> {
-    metrics_with_data(samples)
-        .into_iter()
+/// Métricas del catálogo que aún no están en la superposición, en orden canónico. Son las
+/// que la vista de orden ofrece para añadir al final del HUD, tengan dato o no.
+fn overlay_addable_metrics(settings: &PerformanceSettings) -> Vec<MetricKind> {
+    METRIC_ORDER
+        .iter()
+        .copied()
         .filter(|kind| !settings.is_overlay_visible(*kind))
         .collect()
+}
+
+/// Verdadero si la última muestra trae un valor finito para esa métrica.
+fn sample_has_data(samples: &[MetricSample], kind: MetricKind) -> bool {
+    samples
+        .iter()
+        .any(|sample| sample.kind == kind && sample.value.is_some_and(f32::is_finite))
 }
 
 /// Altura del contenido de una lista de filas con scroll (sin el hueco final).
@@ -1762,7 +1767,7 @@ impl PerformancePanel {
         let next_active = (self.order_scroll + desired).clamp(0.0, active_max);
         let remainder = desired - (next_active - self.order_scroll);
 
-        let available = overlay_addable_metrics(self.monitor.settings(), &self.samples);
+        let available = overlay_addable_metrics(self.monitor.settings());
         let avail_rows = available.len().div_ceil(ORDER_AVAIL_COLS);
         let avail_content = order_content_h(avail_rows, ORDER_AVAIL_CHIP_H, ORDER_AVAIL_GAP);
         let avail_max = (avail_content - self.order_avail_view_h).max(0.0);
@@ -2047,7 +2052,6 @@ impl PerformancePanel {
             )?;
         }
 
-        let available = metrics_with_data(&self.samples);
         let grid_top = if embedded {
             bar_y + bar_h + 8.0
         } else {
@@ -2240,7 +2244,7 @@ impl PerformancePanel {
         }
 
         // Selector flotante de métricas visibles del panel, encima de la rejilla.
-        // Solo lista las métricas con dato de la última muestra.
+        // Lista siempre las 22 métricas del catálogo, con dato o sin él.
         if self.show_metrics {
             let title = tr("performance.metrics_title", "Métricas visibles");
             // 4 columnas × hasta 6 filas (24 celdas: 22 actuales y hasta 24 previstas; celda
@@ -2248,7 +2252,7 @@ impl PerformancePanel {
             // se acota al alto visible.
             let preferred_y = bar_y + bar_h + 6.0;
             let layout =
-                metric_popup_layout(available.len(), embedded, inner_w, preferred_y, height);
+                metric_popup_layout(METRIC_ORDER.len(), embedded, inner_w, preferred_y, height);
             let cols = layout.cols;
             let header_h = layout.header_h;
             let cell_h = layout.cell_h;
@@ -2294,53 +2298,44 @@ impl PerformancePanel {
                     TextStyle::new(11.5, 400, theme.muted, Align::Left),
                 )?;
             }
-            if available.is_empty() {
-                let message = tr(
-                    "performance.no_data",
-                    "Sin datos disponibles en este equipo",
+            let cell_w = (rect.w - 20.0) / cols as f32;
+            for (slot, kind) in METRIC_ORDER.iter().enumerate() {
+                let row = slot / cols;
+                let col = slot % cols;
+                let cell = Rect::new(
+                    rect.x + 10.0 + col as f32 * cell_w,
+                    rect.y + header_h + row as f32 * cell_h,
+                    cell_w,
+                    cell_h,
                 );
-                let text = ellipsize(painter, &message, 11.5, 400, (rect.w - 32.0).max(0.0));
+                let on = self.monitor.settings().is_visible(*kind);
+                let has_data = sample_has_data(&self.samples, *kind);
+                let sw_cell_w = if embedded { 34.0 } else { 40.0 };
+                let label_w = (cell.w - sw_cell_w - 16.0).max(0.0);
+                let label_font = if embedded { 11.0 } else { 12.5 };
+                let label = ellipsize(painter, &metric_label(*kind), label_font, 500, label_w);
+                // Sin dato se atenúa el texto, pero se puede activar o desactivar igual.
+                let label_color = match (on, has_data) {
+                    (true, true) => theme.text,
+                    (true, false) => theme.text.with_alpha(160),
+                    (false, true) => theme.muted,
+                    (false, false) => theme.muted.with_alpha(150),
+                };
                 painter.text(
-                    &text,
-                    Rect::new(rect.x + 16.0, rect.y + header_h, rect.w - 32.0, cell_h),
-                    TextStyle::new(11.5, 400, theme.muted, Align::Left),
+                    &label,
+                    Rect::new(cell.x + 4.0, cell.y, label_w, cell.h),
+                    TextStyle::new(label_font, 500, label_color, Align::Left),
                 )?;
-            } else {
-                let cell_w = (rect.w - 20.0) / cols as f32;
-                for (slot, kind) in available.iter().enumerate() {
-                    let row = slot / cols;
-                    let col = slot % cols;
-                    let cell = Rect::new(
-                        rect.x + 10.0 + col as f32 * cell_w,
-                        rect.y + header_h + row as f32 * cell_h,
-                        cell_w,
-                        cell_h,
-                    );
-                    let on = self.monitor.settings().is_visible(*kind);
-                    let sw_cell_w = if embedded { 34.0 } else { 40.0 };
-                    let label_w = (cell.w - sw_cell_w - 16.0).max(0.0);
-                    let label_font = if embedded { 11.0 } else { 12.5 };
-                    let label = ellipsize(painter, &metric_label(*kind), label_font, 500, label_w);
-                    let label_color = if on { theme.text } else { theme.muted };
-                    painter.text(
-                        &label,
-                        Rect::new(cell.x + 4.0, cell.y, label_w, cell.h),
-                        TextStyle::new(label_font, 500, label_color, Align::Left),
-                    )?;
-                    let sw_h = if embedded { 18.0 } else { 22.0 };
-                    let switch_rect = Rect::new(
-                        cell.x + cell.w - sw_cell_w - 8.0,
-                        cell.y + (cell.h - sw_h) / 2.0,
-                        sw_cell_w,
-                        sw_h,
-                    );
-                    widgets::switch(painter, theme, METRIC_TOGGLE, switch_rect, on)?;
-                    let index = METRIC_ORDER
-                        .iter()
-                        .position(|item| item == kind)
-                        .unwrap_or(0) as u64;
-                    self.hits.add_painted(painter, METRIC_TOGGLE, cell, index);
-                }
+                let sw_h = if embedded { 18.0 } else { 22.0 };
+                let switch_rect = Rect::new(
+                    cell.x + cell.w - sw_cell_w - 8.0,
+                    cell.y + (cell.h - sw_h) / 2.0,
+                    sw_cell_w,
+                    sw_h,
+                );
+                widgets::switch(painter, theme, METRIC_TOGGLE, switch_rect, on)?;
+                self.hits
+                    .add_painted(painter, METRIC_TOGGLE, cell, slot as u64);
             }
         }
         Ok(())
@@ -2709,8 +2704,8 @@ impl PerformancePanel {
             }
         }
 
-        // Lista de métricas disponibles para añadir al final del orden.
-        let available = overlay_addable_metrics(self.monitor.settings(), &self.samples);
+        // Lista de métricas disponibles para añadir al final del orden (todo el catálogo).
+        let available = overlay_addable_metrics(self.monitor.settings());
         let avail_rows = available.len().div_ceil(ORDER_AVAIL_COLS);
         let avail_content = order_content_h(avail_rows, ORDER_AVAIL_CHIP_H, ORDER_AVAIL_GAP);
         let avail_max = (avail_content - list_h).max(0.0);
@@ -2769,20 +2764,32 @@ impl PerformancePanel {
                 } else {
                     theme.border
                 };
+                let has_data = sample_has_data(&self.samples, *kind);
+                let plus_color = if has_data {
+                    theme.accent
+                } else {
+                    theme.accent.with_alpha(150)
+                };
                 painter.rounded_rect(chip, 8.0, chip_fill)?;
                 painter.round_rect_stroke(chip, 8.0, 1.0, chip_border)?;
                 painter.text(
                     "+",
                     Rect::new(chip.x + 6.0, chip.y, 12.0, chip.h),
-                    TextStyle::new(13.0, 600, theme.accent, Align::Center),
+                    TextStyle::new(13.0, 600, plus_color, Align::Center),
                 )?;
                 let label_x = chip.x + 20.0;
                 let label_w = (chip.x + chip.w - 6.0 - label_x).max(0.0);
                 let label = ellipsize(painter, &metric_label(*kind), 10.5, 500, label_w);
+                // Sin dato el nombre se atenúa, pero el chip se puede pulsar igual.
+                let label_color = if has_data {
+                    theme.text
+                } else {
+                    theme.muted.with_alpha(180)
+                };
                 painter.text(
                     &label,
                     Rect::new(label_x, chip.y, label_w, chip.h),
-                    TextStyle::new(10.5, 500, theme.text, Align::Left),
+                    TextStyle::new(10.5, 500, label_color, Align::Left),
                 )?;
                 if let Some(hit_rect) = Self::intersect_rect(chip, right_list) {
                     self.hits

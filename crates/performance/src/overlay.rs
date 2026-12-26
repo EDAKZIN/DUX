@@ -23,8 +23,8 @@ pub const OVERLAY_ROW_GAP: f32 = 4.0;
 pub const OVERLAY_PAD_X: f32 = 14.0;
 /// Separación a cada lado del separador vertical entre métricas.
 const SEP_GAP: f32 = 8.0;
-/// Ancho mínimo cuando no hay datos que mostrar.
-const NODATA_ESTIMATE: f32 = 96.0;
+/// Ancho mínimo estimado cuando no hay campos que mostrar ("Sin datos").
+const NODATA_ESTIMATE: f32 = 76.0;
 
 const LABEL_SIZE: f32 = 10.0;
 const LABEL_WEIGHT: u16 = 700;
@@ -174,13 +174,84 @@ pub fn overlay_fields(
     fields
 }
 
-/// Ancho estimado de un campo con holgura para que no se recorte su último valor.
+/// Ancho aproximado por carácter de las etiquetas (10 DIP, negrita) según la fuente real.
+fn label_char_width(c: char) -> f32 {
+    match c {
+        'C' => 6.9,
+        'P' => 6.4,
+        'U' => 7.0,
+        'G' => 7.4,
+        'F' => 5.6,
+        'S' => 5.7,
+        'R' => 7.1,
+        'A' => 6.8,
+        'M' => 9.6,
+        'V' => 6.6,
+        'W' => 9.8,
+        'D' => 7.1,
+        'I' => 2.9,
+        'K' => 6.6,
+        'N' => 7.4,
+        'E' => 6.0,
+        'T' => 6.1,
+        'B' => 6.6,
+        'O' => 7.4,
+        'H' => 7.3,
+        'L' => 5.2,
+        '↓' | '↑' => 5.0,
+        ' ' => 3.0,
+        _ => 6.6,
+    }
+}
+
+/// Ancho aproximado por carácter de los valores (12,5 DIP, seminegrita): dígitos, signos,
+/// decimales y el formato compacto del uptime (`3h20m`).
+fn value_char_width(c: char) -> f32 {
+    match c {
+        '1' => 5.2,
+        '.' | ',' => 3.5,
+        'm' => 11.8,
+        'h' => 6.5,
+        'd' => 6.7,
+        'M' => 9.6,
+        'B' => 7.0,
+        '/' => 4.4,
+        's' => 5.1,
+        '<' => 5.6,
+        'W' => 9.8,
+        _ => 6.8,
+    }
+}
+
+/// Ancho aproximado por carácter de las unidades (10 DIP, seminegrita): `%`, `°C`, `W`, `MHz`,
+/// `MB/s` y `ms`.
+fn unit_char_width(c: char) -> f32 {
+    match c {
+        '%' => 8.4,
+        '°' => 3.6,
+        'C' => 6.4,
+        'W' => 9.4,
+        'M' => 9.2,
+        'H' => 6.8,
+        'z' => 4.8,
+        'B' => 6.5,
+        '/' => 4.2,
+        's' => 4.8,
+        'm' => 9.2,
+        _ => 6.0,
+    }
+}
+
+/// Ancho estimado ceñido de un campo (etiqueta + separación + valor + unidad) para dimensionar
+/// la ventana del HUD; el dibujo real usa la medida de la fuente.
 fn field_estimated_width(field: &OverlayField) -> f32 {
     let (label, _, value, unit) = field;
-    let mut width = label.chars().count() as f32 * 7.8 + 4.0;
-    width += value.chars().count() as f32 * 7.6;
+    let mut width: f32 = label.chars().map(label_char_width).sum();
+    width += 4.0;
+    width += value.chars().map(value_char_width).sum::<f32>();
     if !unit.is_empty() {
-        width += 2.0 + unit.chars().count() as f32 * 7.0;
+        width += 2.0;
+        width += unit.chars().map(unit_char_width).sum::<f32>();
     }
     width
 }
@@ -291,11 +362,13 @@ fn overlay_text(
     painter.text(text, rect, style)
 }
 
-/// Dibuja la píldora desde (0, 0) y devuelve el ancho real máximo de las filas en DIPs.
+/// Dibuja la píldora desde (0, 0) y devuelve el ancho real medido de las filas en DIPs.
 /// Cada fila es su propia píldora redondeada (fondo, borde y separadores según
 /// `overlay_opacity`; etiquetas en su color o blancas según `overlay_labels_white`);
 /// las filas se apilan con [`OVERLAY_ROW_GAP`] y los separadores solo van dentro de cada
 /// fila. Sin campos dibuja una sola píldora "Sin datos" de alto [`OVERLAY_HEIGHT`].
+/// El ancho se mide con la fuente real (no con la estimación de [`overlay_size`]); la app
+/// puede reajustar la ventana al ancho devuelto si la estimación quedara corta.
 pub fn draw_overlay(
     painter: &mut Painter<'_>,
     _theme: &Theme,
@@ -316,7 +389,7 @@ pub fn draw_overlay(
         let y = row_index as f32 * (OVERLAY_HEIGHT + OVERLAY_ROW_GAP);
         let width = if fields.is_empty() {
             let total = OVERLAY_PAD_X * 2.0 + painter.measure_text(&nodata, 11.0, 600);
-            total.max(estimated_row_width(&fields, row)).max(1.0)
+            total.max(1.0)
         } else {
             // Medir el ancho real de esta fila con la fuente real.
             let mut total = OVERLAY_PAD_X * 2.0;
@@ -333,7 +406,7 @@ pub fn draw_overlay(
                     total += 2.0 + painter.measure_text(unit, UNIT_SIZE, UNIT_WEIGHT);
                 }
             }
-            total.max(estimated_row_width(&fields, row)).max(1.0)
+            total.max(1.0)
         };
         max_width = max_width.max(width);
         let pill = Rect::new(0.0, y, width, OVERLAY_HEIGHT);

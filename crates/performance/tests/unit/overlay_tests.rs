@@ -124,7 +124,7 @@ fn tamano_estimado_por_campos() {
         .map(|sample| MetricSample::new(sample.kind, None, sample.unit))
         .collect();
     let (width, height) = overlay_size(&sin_datos, &settings);
-    assert_eq!(width, 96.0);
+    assert_eq!(width, 76.0);
     assert_eq!(height, 34.0);
 }
 
@@ -429,12 +429,12 @@ fn reparto_en_filas_para_muchas_metricas() {
     let rows = layout_overlay_rows(&campos, 160.0);
     assert_eq!(rows, vec![vec![0], vec![1, 2]]);
 
-    // Sin campos: una fila vacía para "Sin datos" y tamaño 96×34.
+    // Sin campos: una fila vacía para "Sin datos" y tamaño 76×34.
     let rows = layout_overlay_rows(&[], OVERLAY_MAX_WIDTH);
     assert_eq!(rows, vec![Vec::<usize>::new()]);
     let mut vacio = settings;
     vacio.set_overlay_visible(Vec::new());
-    assert_eq!(overlay_size(&samples, &vacio), (96.0, 34.0));
+    assert_eq!(overlay_size(&samples, &vacio), (76.0, 34.0));
 }
 
 #[test]
@@ -519,4 +519,104 @@ fn etiquetas_blancas_cambian_color_y_conservan_el_layout() {
     assert!(normal.overlay_labels_white);
     normal.toggle_overlay_labels_white();
     assert_eq!(overlay_fields(&samples, &normal), base_fields);
+}
+
+#[test]
+fn draw_overlay_mide_el_ancho_real_de_la_pildora() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use dux_ui::paint_target;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let Ok(dwrite) = dwrite_factory() else {
+        return;
+    };
+    let theme = Theme::dark();
+    let samples = todas_las_muestras();
+    let mut settings = PerformanceSettings::default();
+
+    // 9 metricas por defecto en una fila: el ancho devuelto es el medido con la fuente real.
+    let (est_w, est_h) = overlay_size(&samples, &settings);
+    assert_eq!(est_h, 34.0);
+    let target = BitmapTarget::new(est_w.ceil() as u32 + 40, 120).expect("bitmap");
+    let mut drawn = 0.0_f32;
+    let mut expected_measured = 0.0_f32;
+    target
+        .draw(|rt| {
+            paint_target(rt, &dwrite, 1.0, |painter| {
+                drawn = draw_overlay(painter, &theme, &samples, &settings)?;
+                // Mismo calculo medido a mano con la fuente real y los huecos del dibujo.
+                let fields = overlay_fields(&samples, &settings);
+                let mut total = OVERLAY_PAD_X * 2.0;
+                for (i, (label, _, value, unit)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        total += SEP_GAP * 2.0 + 1.0;
+                    }
+                    total += painter.measure_text(label, LABEL_SIZE, LABEL_WEIGHT) + 4.0;
+                    total += painter.measure_text(value, VALUE_SIZE, VALUE_WEIGHT);
+                    if !unit.is_empty() {
+                        total += 2.0 + painter.measure_text(unit, UNIT_SIZE, UNIT_WEIGHT);
+                    }
+                }
+                expected_measured = total;
+                Ok(())
+            })
+        })
+        .expect("dibujo");
+    assert!(
+        (drawn - expected_measured).abs() < 0.01,
+        "pintado {drawn} vs medido {expected_measured}"
+    );
+    assert!(drawn <= est_w + 0.01, "la estimacion no se queda corta");
+    assert!(
+        est_w <= drawn * 1.10,
+        "estimacion {est_w} > 10 % del real {drawn}"
+    );
+
+    // Sin campos, "Sin datos" mide lo justo (antes la ventana medía 96 DIP).
+    let mut vacio = PerformanceSettings::default();
+    vacio.set_overlay_visible(Vec::new());
+    let (est_vacio, _) = overlay_size(&samples, &vacio);
+    assert_eq!(est_vacio, 76.0);
+    let mut sin_datos_w = 0.0_f32;
+    let target = BitmapTarget::new(160, 48).expect("bitmap");
+    target
+        .draw(|rt| {
+            paint_target(rt, &dwrite, 1.0, |painter| {
+                sin_datos_w = draw_overlay(painter, &theme, &samples, &vacio)?;
+                Ok(())
+            })
+        })
+        .expect("dibujo sin datos");
+    assert!(sin_datos_w < 80.0, "sin datos {sin_datos_w}");
+    assert!(
+        est_vacio <= sin_datos_w * 1.10,
+        "estimacion sin datos {est_vacio} vs {sin_datos_w}"
+    );
+
+    // 22 metricas: la estimacion no supera el 15 % del ancho real pintado.
+    settings.set_overlay_visible(METRIC_ORDER.to_vec());
+    let (est_w22, est_h22) = overlay_size(&samples, &settings);
+    assert!(est_h22 > 34.0, "varias filas");
+    let target = BitmapTarget::new(est_w22.ceil() as u32 + 80, est_h22.ceil() as u32 + 8)
+        .expect("bitmap 22");
+    let mut drawn22 = 0.0_f32;
+    target
+        .draw(|rt| {
+            paint_target(rt, &dwrite, 1.0, |painter| {
+                drawn22 = draw_overlay(painter, &theme, &samples, &settings)?;
+                Ok(())
+            })
+        })
+        .expect("dibujo 22");
+    assert!(
+        drawn22 <= est_w22 + 0.01,
+        "22: pintado {drawn22} <= estimado {est_w22}"
+    );
+    assert!(
+        est_w22 <= drawn22 * 1.15,
+        "22: estimado {est_w22} vs real {drawn22}"
+    );
+    // Con el reparto actual las 22 metricas ocupan dos filas.
+    let fields = overlay_fields(&samples, &settings);
+    assert_eq!(layout_overlay_rows(&fields, OVERLAY_MAX_WIDTH).len(), 2);
 }

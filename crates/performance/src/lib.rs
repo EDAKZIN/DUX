@@ -44,6 +44,9 @@ pub const OVERLAY_OPACITY_MIN: u8 = 0;
 pub const OVERLAY_OPACITY_MAX: u8 = 100;
 /// Opacidad por defecto del fondo de la superposición (%): 88 = 12 % de transparencia.
 pub const OVERLAY_OPACITY_DEFAULT: u8 = 88;
+/// Versión actual del catálogo de métricas visibles. Los JSON anteriores a la migración
+/// no guardan `metrics_version` (carga como 0) y al normalizarse reciben las métricas nuevas.
+pub const METRICS_VERSION: u32 = 1;
 
 /// Orden canónico de las métricas, el mismo del catálogo y de la vista.
 pub const METRIC_ORDER: [MetricKind; 22] = [
@@ -263,6 +266,9 @@ impl<'de> Deserialize<'de> for OverlayAnchor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PerformanceSettings {
+    /// Versión del catálogo con la que se guardó `visible`; ausente en JSON antiguos (0).
+    #[serde(default)]
+    pub metrics_version: u32,
     /// Métricas visibles; se guardan como nombres (`"cpu_usage"`, ...) y en orden canónico.
     #[serde(
         serialize_with = "serialize_visible",
@@ -299,6 +305,7 @@ pub struct PerformanceSettings {
 impl Default for PerformanceSettings {
     fn default() -> Self {
         Self {
+            metrics_version: METRICS_VERSION,
             visible: METRIC_ORDER.to_vec(),
             // Por defecto vista extendida: con todas las métricas visibles es la más legible.
             compact: false,
@@ -339,6 +346,12 @@ impl PerformanceSettings {
     /// conservando el orden elegido.
     pub fn normalize(&mut self) {
         self.refresh_ms = self.refresh_ms.clamp(MIN_REFRESH_MS, MAX_REFRESH_MS);
+        if self.metrics_version < METRICS_VERSION {
+            // Migración de JSON antiguos: suma las métricas nuevas del catálogo a `visible`
+            // sin tocar `overlay_visible` (se respeta el orden y la elección del HUD).
+            self.visible.extend(METRIC_ORDER.iter().copied());
+            self.metrics_version = METRICS_VERSION;
+        }
         self.visible = normalize_visible(self.visible.iter().copied());
         self.overlay_visible = normalize_overlay_visible(self.overlay_visible.iter().copied());
         self.overlay_opacity = self

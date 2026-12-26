@@ -42,6 +42,7 @@ fn ajustes_por_defecto() {
     // El orden de la vista sigue siempre al catálogo de contratos (crece con él).
     assert_eq!(METRIC_ORDER.as_slice(), MetricKind::ALL);
     let settings = PerformanceSettings::default();
+    assert_eq!(settings.metrics_version, METRICS_VERSION);
     assert_eq!(settings.visible, METRIC_ORDER.to_vec());
     assert!(METRIC_ORDER.len() >= 22);
     assert!(!settings.compact);
@@ -613,11 +614,132 @@ fn json_parcial_usa_los_defaults_del_campo_ausente() {
     assert_eq!(loaded.position, None);
     assert_eq!(loaded.size, None);
 
+    // Un JSON antiguo (sin `metrics_version`) se migra: visible pasa a todo el catálogo.
     fs::write(&path, r#"{"visible": []}"#).unwrap();
     let loaded = PerformanceSettings::load(&path);
-    assert!(loaded.visible.is_empty());
+    assert_eq!(loaded.visible, METRIC_ORDER.to_vec());
+    assert_eq!(loaded.metrics_version, METRICS_VERSION);
     assert!(!loaded.compact);
     assert_eq!(loaded.refresh_ms, PerformanceSettings::DEFAULT_REFRESH_MS);
+
+    // Con la versión actual, una lista vacía se respeta.
+    fs::write(
+        &path,
+        format!(r#"{{"visible": [], "metrics_version": {METRICS_VERSION}}}"#),
+    )
+    .unwrap();
+    let loaded = PerformanceSettings::load(&path);
+    assert!(loaded.visible.is_empty());
+    assert_eq!(loaded.metrics_version, METRICS_VERSION);
+}
+
+#[test]
+fn migracion_de_metricas_en_json_antiguos_sin_tocar_el_hud() {
+    let path = temp_file("migracion-metricas");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+    // JSON antiguo con 15 visibles (sin las 7 métricas nuevas) y orden de HUD propio.
+    let viejas = [
+        "cpu_usage",
+        "cpu_temperature",
+        "cpu_power",
+        "cpu_frequency",
+        "gpu_usage",
+        "gpu_temperature",
+        "gpu_power",
+        "ram_usage",
+        "vram_usage",
+        "swap_usage",
+        "disk_usage",
+        "net_down",
+        "net_up",
+        "process_count",
+        "uptime",
+    ];
+    assert_eq!(viejas.len(), 15);
+    fs::write(
+        &path,
+        r#"{"visible": ["cpu_usage", "cpu_temperature", "cpu_power", "cpu_frequency", "gpu_usage", "gpu_temperature", "gpu_power", "ram_usage", "vram_usage", "swap_usage", "disk_usage", "net_down", "net_up", "process_count", "uptime"], "overlay_visible": ["vram_usage", "ram_usage", "cpu_usage"]}"#,
+    )
+    .unwrap();
+    let loaded = PerformanceSettings::load(&path);
+    assert_eq!(loaded.metrics_version, METRICS_VERSION);
+    assert_eq!(loaded.visible, METRIC_ORDER.to_vec(), "las 22 en orden");
+    assert_eq!(loaded.visible.len(), 22);
+    // El HUD conserva la elección y el orden del usuario.
+    assert_eq!(
+        loaded.overlay_visible,
+        vec![
+            MetricKind::VramUsage,
+            MetricKind::RamUsage,
+            MetricKind::CpuUsage
+        ]
+    );
+
+    // JSON antiguo con 21 visibles (solo falta Ping): al cargar aparece Ping.
+    let sin_ping: Vec<&str> = METRIC_ORDER
+        .iter()
+        .map(|kind| metric_key(*kind))
+        .filter(|key| *key != "ping")
+        .collect();
+    assert_eq!(sin_ping.len(), 21);
+    fs::write(
+        &path,
+        format!(r#"{{"visible": ["{}"]}}"#, sin_ping.join("\",\"")),
+    )
+    .unwrap();
+    let loaded = PerformanceSettings::load(&path);
+    assert_eq!(loaded.visible, METRIC_ORDER.to_vec());
+    assert!(loaded.is_visible(MetricKind::Ping));
+
+    // Tras migrar y guardar, ocultar una métrica se conserva en siguientes cargas.
+    let mut migrado = loaded;
+    migrado.toggle_metric(MetricKind::Ping);
+    migrado.save(&path).unwrap();
+    let texto = fs::read_to_string(&path).unwrap();
+    assert!(
+        texto.contains(&format!("\"metrics_version\": {METRICS_VERSION}")),
+        "version guardada: {texto}"
+    );
+    let recargado = PerformanceSettings::load(&path);
+    assert_eq!(recargado.metrics_version, METRICS_VERSION);
+    assert!(!recargado.is_visible(MetricKind::Ping));
+    assert_eq!(recargado.visible.len(), 21);
+    assert_eq!(recargado, migrado);
+}
+
+#[test]
+fn json_actual_con_metrica_oculta_no_se_reanade() {
+    let path = temp_file("metrica-oculta-actual");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let visibles: Vec<&str> = METRIC_ORDER
+        .iter()
+        .filter(|kind| **kind != MetricKind::Ping)
+        .map(|kind| metric_key(*kind))
+        .collect();
+    fs::write(
+        &path,
+        format!(
+            r#"{{"metrics_version": {METRICS_VERSION}, "visible": ["{}"]}}"#,
+            visibles.join("\",\"")
+        ),
+    )
+    .unwrap();
+    let loaded = PerformanceSettings::load(&path);
+    assert_eq!(loaded.metrics_version, METRICS_VERSION);
+    assert_eq!(loaded.visible.len(), 21);
+    assert!(!loaded.is_visible(MetricKind::Ping));
+
+    // Round-trip estable: conserva versión y elección del usuario.
+    loaded.save(&path).unwrap();
+    assert_eq!(PerformanceSettings::load(&path), loaded);
+
+    // Un round-trip de ajustes nuevos conserva también la versión.
+    let actuales = PerformanceSettings::default();
+    actuales.save(&path).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains(&format!("\"metrics_version\": {METRICS_VERSION}")));
+    assert_eq!(PerformanceSettings::load(&path), actuales);
 }
 
 #[test]
@@ -650,14 +772,18 @@ fn carga_archivo_ausente_o_con_valores_invalidos() {
 
     let path = temp_file("parcial");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // Con la versión actual del catálogo no se migra: solo se normaliza la lista.
     fs::write(
         &path,
-        r#"{
+        format!(
+            r#"{{
+            "metrics_version": {METRICS_VERSION},
             "visible": ["gpu_usage", "cpu_usage", "cpu_usage", "inexistente"],
             "compact": true,
             "refresh_ms": 5,
             "position": [100, 200]
-        }"#,
+        }}"#
+        ),
     )
     .unwrap();
     let loaded = PerformanceSettings::load(&path);

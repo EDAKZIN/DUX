@@ -614,6 +614,124 @@ fn metricas_con_dato_para_los_selectores() {
 }
 
 #[test]
+fn selector_del_panel_lista_todas_las_metricas_aunque_no_tengan_dato() {
+    let path = temp_file("selector-todas");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
+    let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
+    let theme = Theme::dark();
+    let size = (628.0, 294.0);
+    // El proveedor falso solo da dato a CPU y GPU; el resto de muestras van sin valor.
+    assert_eq!(metrics_with_data(panel.samples()).len(), 2);
+    assert_eq!(panel.samples().len(), METRIC_ORDER.len());
+
+    // El selector del panel lista las 22 métricas (extra = índice en METRIC_ORDER).
+    panel
+        .hits
+        .add(METRICS_BUTTON, Rect::new(10.0, 10.0, 100.0, 32.0), 0);
+    panel.click(20.0, 20.0);
+    assert!(panel.show_metrics());
+    let regions = render_panel(&mut panel, &theme, size, true).expect("bitmap de pruebas");
+    // El interruptor registra su propia region (extra = 0) y la celda lleva el indice real.
+    let mut toggles = extras_of(&regions, METRIC_TOGGLE);
+    toggles.sort_unstable();
+    toggles.dedup();
+    assert_eq!(toggles, (0..METRIC_ORDER.len() as u64).collect::<Vec<_>>());
+
+    // Ping no tiene dato en la muestra, pero su interruptor se ve y se puede ocultar.
+    let ping_index = METRIC_ORDER
+        .iter()
+        .position(|kind| *kind == MetricKind::Ping)
+        .expect("Ping en el catálogo");
+    assert_eq!(ping_index, 18);
+    assert!(panel.settings().is_visible(MetricKind::Ping));
+    let ping = regions
+        .iter()
+        .find(|region| region.id == METRIC_TOGGLE && region.extra == ping_index as u64)
+        .expect("interruptor de Ping");
+    assert!(ping.rect.w > 0.0 && ping.rect.h > 0.0);
+    panel.click(
+        ping.rect.x + ping.rect.w / 2.0,
+        ping.rect.y + ping.rect.h / 2.0,
+    );
+    assert!(!panel.settings().is_visible(MetricKind::Ping));
+    assert!(!PerformanceSettings::load(&path).is_visible(MetricKind::Ping));
+    assert!(panel.show_metrics(), "el selector sigue abierto");
+
+    // Y se vuelve a activar desde el mismo selector, aunque siga sin dato.
+    let regions = render_panel(&mut panel, &theme, size, true).expect("bitmap de pruebas");
+    let ping = regions
+        .iter()
+        .find(|region| region.id == METRIC_TOGGLE && region.extra == ping_index as u64)
+        .expect("interruptor de Ping");
+    panel.click(
+        ping.rect.x + ping.rect.w / 2.0,
+        ping.rect.y + ping.rect.h / 2.0,
+    );
+    assert!(panel.settings().is_visible(MetricKind::Ping));
+    assert!(PerformanceSettings::load(&path).is_visible(MetricKind::Ping));
+}
+
+#[test]
+fn orden_del_hud_ofrece_todas_las_disponibles_sin_exigir_dato() {
+    let path = temp_file("orden-todas-disponibles");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let (_, monitor) = fake_monitor(MAX_REFRESH_MS);
+    let mut panel = PerformancePanel::new(monitor, Some(path.clone()));
+    let theme = Theme::dark();
+    let size = (628.0, 294.0);
+    assert_eq!(metrics_with_data(panel.samples()).len(), 2);
+
+    // Disponibles para el HUD: todas las que no están activas, tengan dato o no.
+    let available = overlay_addable_metrics(panel.settings());
+    let expected: Vec<MetricKind> = METRIC_ORDER
+        .iter()
+        .copied()
+        .filter(|kind| !panel.settings().is_overlay_visible(*kind))
+        .collect();
+    assert_eq!(available, expected);
+    assert_eq!(available.len(), METRIC_ORDER.len() - 9);
+    assert!(available.contains(&MetricKind::Ping));
+    assert!(available.contains(&MetricKind::GpuFan));
+    assert!(!available.contains(&MetricKind::CpuUsage));
+
+    // La vista de orden se dibuja con las 9 activas y las 13 disponibles (con o sin dato).
+    panel.open_overlay_order();
+    let regions = render_panel(&mut panel, &theme, size, true).expect("bitmap de pruebas");
+    assert_order_regions_en_popup(&regions, size);
+    assert!(regions.iter().any(|region| region.id == OVERLAY_ADD));
+    for region in regions.iter().filter(|r| r.id == OVERLAY_ADD) {
+        let kind = METRIC_ORDER[region.extra as usize];
+        assert!(!panel.settings().is_overlay_visible(kind));
+    }
+
+    // Añadir Ping (sin dato) desde la lista de disponibles lo agrega al final y persiste.
+    let ping_index = METRIC_ORDER
+        .iter()
+        .position(|kind| *kind == MetricKind::Ping)
+        .expect("Ping en el catálogo");
+    panel.hits.add(
+        OVERLAY_ADD,
+        Rect::new(10.0, 10.0, 120.0, 24.0),
+        ping_index as u64,
+    );
+    panel.click(20.0, 20.0);
+    assert!(panel.settings().is_overlay_visible(MetricKind::Ping));
+    assert_eq!(
+        panel.overlay_visible().last().copied(),
+        Some(MetricKind::Ping)
+    );
+    assert_eq!(
+        PerformanceSettings::load(&path)
+            .overlay_visible
+            .last()
+            .copied(),
+        Some(MetricKind::Ping)
+    );
+    assert!(panel.show_overlay_metrics());
+}
+
+#[test]
 fn selector_de_metricas_cabe_en_el_area_embebida() {
     // Área total embebida 628×312; con las sub-pestañas de la app el panel recibe 628×294
     // (se prueba con la cota conservadora 282). La barra mide 32 DIP desde y = 4 y el
@@ -1589,7 +1707,7 @@ fn vista_de_orden_se_dibuja_con_9_activas_y_22_totales() {
             .iter()
             .all(|region| region.id != OVERLAY_ORDER_ROW && region.id != OVERLAY_REMOVE)
     );
-    // Sin activas, las 22 con dato quedan como disponibles en chips visibles.
+    // Sin activas, las 22 del catálogo (con o sin dato) quedan como disponibles en chips.
     let add_count = regions
         .iter()
         .filter(|region| region.id == OVERLAY_ADD)
