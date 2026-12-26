@@ -4,7 +4,7 @@
 
 mod tools_panel;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,8 +14,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use chrono::{Datelike, Timelike};
-use dux_calendar::{CalendarPanel, CalendarReminder, CalendarStore, upcoming_reminders};
+use chrono::{Datelike, TimeZone, Timelike};
+use dux_calendar::{
+    CalendarEvent, CalendarPanel, CalendarReminder, CalendarStore, expand_range, upcoming_reminders,
+};
 use dux_contracts::download::DownloadFormat;
 use dux_contracts::task::{CancelToken, TaskEvent, TaskId};
 use dux_contracts::tool::ToolOutput;
@@ -30,8 +32,8 @@ use dux_downloads::{DownloadsPanel, Engine};
 use dux_music::{MusicPanel, SystemMedia};
 use dux_notes::{NoteStore, NotesPanel};
 use dux_performance::{
-    FpsSource, FpsUiState, Monitor, OverlayAnchor, PerformancePanel, PerformanceSettings,
-    StoragePanel,
+    FpsSource, FpsUiState, MetricsSummary, Monitor, OverlayAnchor, PerformancePanel,
+    PerformanceSettings, StoragePanel,
 };
 use dux_platform::gfx::{BitmapTarget, Device, dwrite_factory};
 use dux_platform::hud::{Anchor, Hud};
@@ -56,10 +58,11 @@ use dux_settings::{SettingsView, TOGGLE_START_WITH_WINDOWS};
 use dux_taskmanager::TaskManagerPanel;
 use dux_tools::ToolRegistry;
 use dux_ui::pill::{
-    self, Content, Shape, ShellView, TABS, Tab, TabId, TaskItem, Texts, View, visible_tabs,
+    self, Content, EventItem, RecentItem, RecentStatus, Shape, ShellView, SummaryTile, TABS, Tab,
+    TabId, TaskItem, Texts, TileValue, View, WeatherItem, visible_tabs,
 };
 use dux_ui::{HitMap, Rect, Theme, widgets};
-use dux_utilities::{ExtrasPanel, PanelAction as ExtrasAction};
+use dux_utilities::{ExtrasPanel, PanelAction as ExtrasAction, WeatherCondition, WeatherData};
 use tools_panel::{ToolsAction, ToolsPanel};
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -84,6 +87,18 @@ const TIMER_PROGRESS: usize = 15;
 const TIMER_EXTRAS: usize = 16;
 /// Avance del reproductor de la ventana de vista previa.
 const TIMER_PREVIEW: usize = 17;
+/// Refresco del resumen del sistema de Inicio mientras la isla está abierta en Inicio.
+const TIMER_HOME: usize = 18;
+/// Cadencia del resumen del sistema de Inicio.
+const HOME_REFRESH_MS: u32 = 1000;
+/// Cada cuánto se relee el calendario para los próximos eventos de Inicio.
+const HOME_EVENTS_TTL_MS: u64 = 30_000;
+/// Próximos eventos que se guardan para Inicio (la tarjeta muestra los que caben).
+const HOME_EVENTS_MAX: usize = 3;
+/// Ventana de búsqueda de próximos eventos de Inicio (30 días).
+const HOME_EVENTS_HORIZON_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// Tope de trabajos recientes que conserva la sesión.
+const RECENT_MAX: usize = 8;
 /// Cadencia de la vigilancia de clics fuera de la isla.
 const OUTSIDE_POLL_MS: u32 = 80;
 /// Cadencia de la barra suavizada y constante de tiempo de la interpolacion.
@@ -129,8 +144,14 @@ const PERF_SEG_H: f32 = 26.0;
 const PERF_SEG_W: f32 = 360.0;
 const PERF_CONTENT_Y: f32 = 30.0;
 const VK_ESCAPE: u32 = 0x1B;
+const VK_PRIOR: u32 = 0x21;
+const VK_NEXT: u32 = 0x22;
+const VK_END: u32 = 0x23;
+const VK_HOME: u32 = 0x24;
 const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
 const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
 const VK_C: u32 = 0x43;
 const VK_V: u32 = 0x56;
 const HUD_REFRESH_MS: u32 = 1000;
@@ -201,6 +222,12 @@ fn can_expand(presence: Presence, expanded: bool, expand_from_notch: bool) -> bo
         Presence::Notch => expand_from_notch,
         Presence::Hidden => false,
     }
+}
+
+/// Decide si la isla abierta debe tomar el foco de teclado: siempre que haya un campo de
+/// texto activo o cuando la navegacion opcional con flechas este activada.
+fn island_needs_keyboard_focus(expanded: bool, typing: bool, arrow_tabs: bool) -> bool {
+    expanded && (typing || arrow_tabs)
 }
 
 /// Desplazamiento entre apartados segun la flecha horizontal pulsada (+1 derecha, -1
@@ -473,6 +500,14 @@ const BAND_HALF_DIP: f32 = 90.0;
 struct Toast {
     text: String,
     until: Instant,
+}
+
+/// Próximo evento de Calendario ya resuelto para la tarjeta de Inicio.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UpcomingEvent {
+    title: String,
+    start_ms: i64,
+    all_day: bool,
 }
 
 /// Transicion animada de forma entre modos de la isla. El margen no se interpola: se fija
@@ -781,6 +816,8 @@ impl Module {
             Module::Ports(panel) => panel.mouse_move(x, y),
             Module::Extras(panel) => panel.mouse_move(x, y),
             Module::Music(panel) => panel.mouse_move(x, y),
+            Module::Calendar(panel) => panel.mouse_move(x, y),
+            Module::Downloads(panel) => panel.mouse_move(x, y),
             _ => false,
         }
     }
@@ -992,6 +1029,24 @@ struct App {
     /// Hilo del trabajo de FPS en curso, para esperarlo al cerrar DUX.
     fps_worker: Option<thread::JoinHandle<()>>,
     tools_task: Option<ToolsRun>,
+    /// Monitor ligero y perezoso de Inicio (se crea la primera vez que se abre Inicio).
+    home_monitor: Option<Monitor>,
+    /// Si ya se intentó crear el monitor de Inicio; si falló no se reintenta en bucle.
+    home_monitor_tried: bool,
+    /// Último resumen del sistema muestreado para Inicio.
+    home_summary: Option<MetricsSummary>,
+    /// Hay que muestrear y releer eventos en el próximo dibujo de Inicio.
+    home_due: bool,
+    /// Cadencia armada de `TIMER_HOME` mientras Inicio está visible.
+    home_timer: Option<u32>,
+    /// Próximos eventos de Calendario en caché para Inicio.
+    home_events: Vec<UpcomingEvent>,
+    /// Instante de la última lectura del calendario para Inicio.
+    home_events_at: Option<Instant>,
+    /// Desplazamiento vertical de la lista de Tareas en DIPs.
+    running_scroll: f32,
+    /// Trabajos terminados en esta sesión (el más nuevo primero), con tope `RECENT_MAX`.
+    recent: VecDeque<RecentItem>,
     paths: Paths,
     tools_registry: Arc<ToolRegistry>,
     screentime: Arc<ScreenTimeService>,
@@ -1073,6 +1128,15 @@ impl App {
             fps_job: None,
             fps_worker: None,
             tools_task: None,
+            home_monitor: None,
+            home_monitor_tried: false,
+            home_summary: None,
+            home_due: true,
+            home_timer: None,
+            home_events: Vec::new(),
+            home_events_at: None,
+            running_scroll: 0.0,
+            recent: VecDeque::new(),
             paths,
             tools_registry,
             screentime,
@@ -1309,6 +1373,24 @@ impl App {
                 }
                 self.arm_preview_timer(overlay);
             }
+            Event::Timer(TIMER_HOME) => {
+                overlay.clear_timer(TIMER_HOME);
+                self.home_timer = None;
+                if self.expanded && self.active == TabId::Home && self.presence != Presence::Hidden
+                {
+                    let sampled = self.sample_home();
+                    let events_due = self
+                        .home_events_at
+                        .is_none_or(|at| at.elapsed().as_millis() as u64 >= HOME_EVENTS_TTL_MS);
+                    let events_changed = events_due && self.refresh_home_events();
+                    if sampled || events_changed {
+                        self.render(overlay)?;
+                    } else {
+                        overlay.set_timer(TIMER_HOME, HOME_REFRESH_MS);
+                        self.home_timer = Some(HOME_REFRESH_MS);
+                    }
+                }
+            }
             Event::DragEnter => self.drag_enter(overlay)?,
             Event::DragOver { .. } => {}
             Event::DragLeave => self.drag_leave(overlay)?,
@@ -1499,10 +1581,133 @@ impl App {
         }
     }
 
-    /// Ajusta el foco de teclado del overlay al campo activo de la pestana.
+    /// Crea el monitor ligero de Inicio la primera vez que se necesita (perezoso). Si los
+    /// sensores fallan se anota y no se reintenta: Inicio muestra "—" sin romper nada.
+    fn ensure_home_monitor(&mut self) -> bool {
+        if self.home_monitor.is_some() {
+            return true;
+        }
+        if self.home_monitor_tried {
+            return false;
+        }
+        self.home_monitor_tried = true;
+        match WindowsSensors::new() {
+            Ok(sensors) => {
+                let monitor = Monitor::new(Box::new(sensors), PerformanceSettings::default());
+                // Muestra de referencia descartada: CPU y tasas necesitan un delta previo.
+                let _ = monitor.sample();
+                self.home_monitor = Some(monitor);
+                true
+            }
+            Err(error) => {
+                logging::warn(&format!(
+                    "no se pudieron abrir los sensores de Inicio: {error}"
+                ));
+                false
+            }
+        }
+    }
+
+    /// Muestrea el resumen de Inicio (crea el monitor si hace falta); devuelve si cambió.
+    fn sample_home(&mut self) -> bool {
+        if !self.ensure_home_monitor() {
+            return false;
+        }
+        let Some(monitor) = self.home_monitor.as_ref() else {
+            return false;
+        };
+        let next = MetricsSummary::from_samples(&monitor.sample());
+        if self.home_summary.as_ref() != Some(&next) {
+            self.home_summary = Some(next);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Relee el calendario para los próximos eventos de Inicio; devuelve si cambiaron.
+    fn refresh_home_events(&mut self) -> bool {
+        self.home_events_at = Some(Instant::now());
+        let path = self.paths.module_file("calendar");
+        let store = CalendarStore::open(&path);
+        let events: Vec<CalendarEvent> = store.list().into_iter().cloned().collect();
+        let next = upcoming_events(&events, unix_now_ms());
+        if next != self.home_events {
+            self.home_events = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clima compacto de Inicio: solo lectura de los datos que ya tiene Varios.
+    fn home_weather(&self) -> Option<WeatherItem> {
+        let slot = tab_index(TabId::Extras)
+            .and_then(|index| self.tabs.get(index))
+            .and_then(|slot| slot.as_ref())?;
+        match slot {
+            Module::Extras(panel) => weather_item_from(panel),
+            _ => None,
+        }
+    }
+
+    /// Arma o limpia `TIMER_HOME`: solo activo con la isla abierta en Inicio y visible.
+    fn arm_home_timer(&mut self, overlay: &Overlay) {
+        let wanted =
+            (self.expanded && self.active == TabId::Home && self.presence != Presence::Hidden)
+                .then_some(HOME_REFRESH_MS);
+        if wanted == self.home_timer {
+            return;
+        }
+        self.home_timer = wanted;
+        match wanted {
+            Some(ms) => overlay.set_timer(TIMER_HOME, ms),
+            None => overlay.clear_timer(TIMER_HOME),
+        }
+    }
+
+    /// Aplica una tecla de navegación a la lista de Tareas; devuelve si cambió el scroll.
+    fn scroll_running_with_key(&mut self, vk: u32) -> bool {
+        let active = self.tasks.active().len();
+        let layout =
+            pill::running_layout(content_size_for(TabId::Running), active, self.recent.len());
+        match running_scroll_after(self.running_scroll, vk, &layout) {
+            Some(next) => {
+                self.running_scroll = next;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Desplaza la lista de Tareas con la rueda (una muesca de 120 = un paso); devuelve si cambió.
+    fn scroll_running_with_wheel(&mut self, delta: i32) -> bool {
+        let active = self.tasks.active().len();
+        let layout =
+            pill::running_layout(content_size_for(TabId::Running), active, self.recent.len());
+        let step = delta as f32 / 120.0 * pill::RUNNING_SCROLL_STEP;
+        if !step.is_finite() || step == 0.0 {
+            return false;
+        }
+        let before = if self.running_scroll.is_finite() {
+            self.running_scroll
+        } else {
+            0.0
+        };
+        let next = (before - step).clamp(0.0, layout.max_scroll);
+        self.running_scroll = next;
+        (next - before).abs() > f32::EPSILON
+    }
+
+    /// Ajusta el foco de teclado del overlay: se toma si hay un campo escribiendo o si la
+    /// navegacion por flechas esta activada (para que las flechas lleguen a la isla abierta).
     fn sync_island_focus(&self, overlay: &Overlay) {
-        let typing = self.expanded && self.active_is_typing();
-        if typing {
+        let focus = island_needs_keyboard_focus(
+            self.expanded,
+            self.active_is_typing(),
+            self.config.current().hotkeys.arrow_tabs,
+        );
+        if focus {
             if !overlay.owns_focus() {
                 overlay.take_focus();
             }
@@ -1567,6 +1772,9 @@ impl App {
         self.expanded = true;
         self.hover_tab = None;
         self.left_was_down = input::left_button_down();
+        if self.active == TabId::Home {
+            self.home_due = true;
+        }
         self.animate_to(overlay, Shape::for_tab(self.active), margin, true)?;
         self.sync_island_focus(overlay);
         Ok(())
@@ -1661,6 +1869,9 @@ impl App {
         }
         self.active = tab;
         self.hover_tab = None;
+        if tab == TabId::Home {
+            self.home_due = true;
+        }
         self.animate_title(overlay);
         if self.expanded {
             self.snap_to_tab(overlay, tab)?;
@@ -1709,6 +1920,12 @@ impl App {
             pill::SETTINGS => self.open_settings(overlay)?,
             pill::COLLAPSE => self.collapse(overlay)?,
             pill::VIEW_TASKS => self.select_tab(overlay, TabId::Running)?,
+            pill::HOME_GO_SEARCH => self.select_tab(overlay, TabId::Search)?,
+            pill::HOME_GO_TOOLS => self.select_tab(overlay, TabId::Tools)?,
+            pill::RECENT_CLEAR => {
+                self.recent.clear();
+                self.render(overlay)?;
+            }
             pill::TASK_CANCEL => {
                 self.tasks.cancel(TaskId(region.extra));
                 self.render(overlay)?;
@@ -1828,6 +2045,8 @@ impl App {
                     if self.active == TabId::Tools {
                         self.pump_tool_requests(overlay)?;
                     }
+                    self.launch_pending_probe(overlay.waker());
+                    self.arm_module_timer(overlay);
                     self.render(overlay)?;
                 }
             }
@@ -1868,8 +2087,12 @@ impl App {
                 return Ok(());
             }
         }
-        // En Inicio y Tareas no hay modulo: el resto de teclas no hace nada.
+        // En Inicio y Tareas no hay modulo: en Tareas las flechas verticales, RePág/AvPág
+        // e Inicio/Fin desplazan su lista; en Inicio el resto de teclas no hace nada.
         if !has_module {
+            if self.active == TabId::Running && self.scroll_running_with_key(vk) {
+                self.render(overlay)?;
+            }
             return Ok(());
         }
         if vk == VK_ESCAPE && !consumed {
@@ -1942,6 +2165,12 @@ impl App {
                 .unwrap_or(0) as isize;
             let next = visible[((current + step).rem_euclid(count)) as usize];
             self.select_tab(overlay, next)?;
+            return Ok(());
+        }
+        if self.active == TabId::Running {
+            if self.scroll_running_with_wheel(delta) {
+                self.render(overlay)?;
+            }
             return Ok(());
         }
         let changed = if self.active == TabId::Performance {
@@ -2075,11 +2304,15 @@ impl App {
     fn mouse_leave_island(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
         self.pointer = None;
         let mut repaint = self.hover_tab.take().is_some() && self.expanded;
-        if self.expanded
-            && self.active == TabId::ScreenTime
-            && let Some(Module::ScreenTime(panel)) = self.module_mut(TabId::ScreenTime)
-        {
-            repaint |= panel.clear_hover();
+        if self.expanded {
+            let tab = self.active;
+            if let Some(module) = self.module_mut(tab) {
+                repaint |= match module {
+                    Module::ScreenTime(panel) => panel.clear_hover(),
+                    Module::Calendar(panel) => panel.clear_hover(),
+                    _ => false,
+                };
+            }
         }
         if repaint {
             self.render(overlay)?;
@@ -2218,6 +2451,7 @@ impl App {
             self.drop.reset();
             self.hits = HitMap::default();
             self.arm_module_timer(overlay);
+            self.arm_home_timer(overlay);
             // La superposicion de Rendimiento es una ventana aparte: sigue visible aunque la isla se oculte.
             self.sync_hud(false)?;
             self.arm_hud_timer(overlay);
@@ -2268,32 +2502,54 @@ impl App {
         } else {
             String::new()
         };
-        let home = i18n::t("island.tabs.home");
-        let tasks_tab = i18n::t("island.tasks.title");
-        let no_tasks = i18n::t("island.tasks.empty");
-        let empty_hint = i18n::t("island.home.empty_hint");
-        let view_tasks = i18n::t("island.tasks.view");
-        let cancel_all = i18n::t("island.tasks.cancel_all");
-        let active_tasks = match items.len() {
-            0 => no_tasks.clone(),
-            1 => i18n::t("island.tasks.active_one"),
-            count => i18n::t("island.tasks.active").replace("{n}", &count.to_string()),
-        };
-        let texts = Texts {
-            home: &home,
-            tasks: &tasks_tab,
-            no_tasks: &no_tasks,
-            empty_hint: &empty_hint,
-            view_tasks: &view_tasks,
-            cancel_all: &cancel_all,
-            active_tasks: &active_tasks,
-        };
+        // Inicio: muestreo perezoso al entrar (el timer de 1 s refresca mientras siga abierto).
+        if self.expanded
+            && self.active == TabId::Home
+            && self.presence != Presence::Hidden
+            && self.home_due
+        {
+            self.home_due = false;
+            self.sample_home();
+            self.refresh_home_events();
+        }
+        let recent_items: Vec<RecentItem> = self.recent.iter().cloned().collect();
+        let home_texts = HomeTexts::load(items.len());
+        let texts = home_texts.texts();
         let toast_text = self.toast.as_ref().map(|toast| toast.text.clone());
         // La barra cerrada usa el progreso suavizado solo si la tarea es determinada;
         // si es indeterminada se deja `None` para que la barra deslice con `phase`.
         let bar_progress = items
             .first()
             .and_then(|task| task.fraction.map(|_| self.bar_progress));
+        // Datos de Inicio (se formatean aquí; la isla no guarda estado ni consulta red).
+        let now = chrono::Local::now();
+        let now_ms = unix_now_ms();
+        let greeting = greeting_text(now.hour());
+        let long_date = long_date_now();
+        let summary_tiles = home_summary_tiles(self.home_summary.as_ref());
+        let weather_item = self.home_weather();
+        let event_items: Vec<EventItem> = self
+            .home_events
+            .iter()
+            .map(|event| EventItem {
+                title: event.title.clone(),
+                when: event_when_label(event.start_ms, now_ms, event.all_day),
+            })
+            .collect();
+        // La lista de Tareas se acota al máximo desplazable antes de dibujar.
+        let run_layout = pill::running_layout(
+            content_size_for(TabId::Running),
+            items.len(),
+            recent_items.len(),
+        );
+        if self.expanded && self.active == TabId::Running {
+            self.running_scroll = if self.running_scroll.is_finite() {
+                self.running_scroll.clamp(0.0, run_layout.max_scroll)
+            } else {
+                0.0
+            };
+        }
+        let running_scroll = self.running_scroll;
         let home_view = View {
             clock: &clock,
             date: &date,
@@ -2303,9 +2559,17 @@ impl App {
             phase: phase_now(),
             bar_progress,
             texts,
+            greeting: &greeting,
+            long_date: &long_date,
+            summary: &summary_tiles,
+            weather: weather_item.as_ref(),
+            events: &event_items,
+            recent: &recent_items,
+            running_scroll: 0.0,
         };
         let running_view = View {
             tab: Tab::Tasks,
+            running_scroll,
             ..home_view
         };
         let expanded = self.expanded;
@@ -2434,6 +2698,7 @@ impl App {
             overlay.set_visible(true);
         }
         self.arm_module_timer(overlay);
+        self.arm_home_timer(overlay);
         self.sync_hud(false)?;
         self.arm_hud_timer(overlay);
         self.sync_blink(overlay);
@@ -2616,6 +2881,8 @@ impl App {
             self.paint_settings()?;
         }
         self.arm_extras_timer(overlay);
+        // Cambiar el ajuste de flechas en caliente toma o devuelve el foco de la isla.
+        self.sync_island_focus(overlay);
         let next = self.screen_presence(overlay.scale());
         if self.expanded {
             self.render(overlay)?;
@@ -3503,6 +3770,9 @@ impl App {
             && let Some(module) = self.module_mut(TabId::Downloads)
         {
             module.set_probe_result(result);
+            // Un enlace pegado durante la sonda en vuelo se re-analiza en cuanto llega el resultado.
+            self.launch_pending_probe(overlay.waker());
+            self.arm_module_timer(overlay);
         }
 
         self.poll_fps_job();
@@ -3617,28 +3887,25 @@ impl App {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::take(&mut *queue)
         };
+        let at_ms = unix_now_ms();
         for event in &events {
-            let text = match event {
-                TaskEvent::Finished { id, .. } => Some(format!(
-                    "{}: {}",
-                    i18n::t("island.tasks.finished"),
-                    self.task_title(*id)
-                )),
-                TaskEvent::Failed { id, .. } => Some(format!(
-                    "{}: {}",
-                    i18n::t("island.tasks.failed"),
-                    self.task_title(*id)
-                )),
-                TaskEvent::Cancelled { id } => Some(format!(
-                    "{}: {}",
-                    i18n::t("island.tasks.cancelled"),
-                    self.task_title(*id)
-                )),
-                TaskEvent::Started { .. } | TaskEvent::Progress { .. } => None,
+            let (label, title) = match event {
+                TaskEvent::Finished { id, .. } => {
+                    (Some("island.tasks.finished"), self.task_title(*id))
+                }
+                TaskEvent::Failed { id, .. } => (Some("island.tasks.failed"), self.task_title(*id)),
+                TaskEvent::Cancelled { id } => {
+                    (Some("island.tasks.cancelled"), self.task_title(*id))
+                }
+                TaskEvent::Started { .. } | TaskEvent::Progress { .. } => (None, String::new()),
             };
-            if let Some(text) = text {
+            // Historial de la sesión para la sección Recientes de Tareas.
+            if let Some(item) = recent_from_event(event, &title, at_ms) {
+                push_recent(&mut self.recent, item);
+            }
+            if let Some(key) = label {
                 self.toast = Some(Toast {
-                    text,
+                    text: format!("{}: {}", i18n::t(key), title),
                     until: Instant::now() + Duration::from_millis(TOAST_MS),
                 });
             }
@@ -3912,6 +4179,422 @@ fn task_items(tasks: &TaskManager) -> Vec<TaskItem> {
     items
 }
 
+/// Valor fijo para un indicador sin dato.
+const SUMMARY_DASH: &str = "—";
+/// Nombres largos de los días de la semana (0 = lunes) como respaldo en español.
+const WEEKDAYS_LONG: [&str; 7] = [
+    "lunes",
+    "martes",
+    "miércoles",
+    "jueves",
+    "viernes",
+    "sábado",
+    "domingo",
+];
+/// Nombres largos de los meses (1 = enero) como respaldo en español.
+const MONTHS_LONG: [&str; 12] = [
+    "enero",
+    "febrero",
+    "marzo",
+    "abril",
+    "mayo",
+    "junio",
+    "julio",
+    "agosto",
+    "septiembre",
+    "octubre",
+    "noviembre",
+    "diciembre",
+];
+
+/// Clave i18n del saludo según la hora local (0..=23).
+fn greeting_key(hour: u32) -> &'static str {
+    match hour % 24 {
+        6..=11 => "island.home.morning",
+        12..=19 => "island.home.afternoon",
+        _ => "island.home.evening",
+    }
+}
+
+/// Saludo traducido según la hora local.
+fn greeting_text(hour: u32) -> String {
+    match greeting_key(hour) {
+        "island.home.morning" => text_or("island.home.morning", "Buenos días"),
+        "island.home.afternoon" => text_or("island.home.afternoon", "Buenas tardes"),
+        _ => text_or("island.home.evening", "Buenas noches"),
+    }
+}
+
+/// Fecha larga de Inicio: "viernes, 26 de diciembre" (`weekday_index` 0 = lunes).
+fn long_date_text(weekday_index: usize, day: u32, month: u32) -> String {
+    let weekday_index = weekday_index % 7;
+    let weekday = text_or(
+        &format!("date.weekday.long.{weekday_index}"),
+        WEEKDAYS_LONG[weekday_index],
+    );
+    let month_index = ((month.max(1) - 1) % 12) as usize;
+    let month_name = text_or(
+        &format!("date.month.long.{}", month_index + 1),
+        MONTHS_LONG[month_index],
+    );
+    let pattern = text_or("island.home.date_format", "{weekday}, {day} de {month}");
+    pattern
+        .replace("{weekday}", &weekday)
+        .replace("{month}", &month_name)
+        .replace("{day}", &day.to_string())
+}
+
+/// Fecha larga de hoy en hora local.
+fn long_date_now() -> String {
+    let now = chrono::Local::now();
+    long_date_text(
+        now.weekday().num_days_from_monday() as usize,
+        now.day(),
+        now.month(),
+    )
+}
+
+/// Porcentaje entero de un indicador ("24%") o "—" si no hay dato.
+fn format_summary_percent(value: Option<f32>) -> String {
+    match value.filter(|value| value.is_finite()) {
+        Some(value) => format!("{}%", value.round().clamp(0.0, 100.0) as i32),
+        None => SUMMARY_DASH.to_string(),
+    }
+}
+
+/// Velocidad de red o disco legible: "512 KB/s", "1.2 MB/s", "123 MB/s" o "—" sin dato.
+fn format_summary_speed(mbps: Option<f32>) -> String {
+    let Some(value) = mbps.filter(|value| value.is_finite()) else {
+        return SUMMARY_DASH.to_string();
+    };
+    let value = value.max(0.0);
+    if value < 1.0 {
+        format!("{} KB/s", (value * 1024.0).round() as i64)
+    } else if value < 100.0 {
+        let text = format!("{value:.1}");
+        let text = text.strip_suffix(".0").unwrap_or(&text);
+        format!("{text} MB/s")
+    } else {
+        format!("{} MB/s", value.round() as i64)
+    }
+}
+
+/// Construye los cinco indicadores de Inicio (CPU, memoria, disco, red y GPU) a partir
+/// del resumen; sin datos cada uno muestra "—".
+fn home_summary_tiles(summary: Option<&MetricsSummary>) -> Vec<SummaryTile> {
+    let empty = MetricsSummary::default();
+    let summary = summary.unwrap_or(&empty);
+    let percent_tile =
+        |label_key: &str, fallback: &str, value: Option<f32>, note: Option<String>| {
+            let finite = value.filter(|value| value.is_finite());
+            SummaryTile {
+                label: text_or(label_key, fallback),
+                value: TileValue::Percent {
+                    text: format_summary_percent(finite),
+                    fraction: finite.map(|value| (value / 100.0).clamp(0.0, 1.0)),
+                    note,
+                    missing: finite.is_none(),
+                },
+            }
+        };
+    let cpu = percent_tile("island.home.metric.cpu", "CPU", summary.cpu, None);
+    let memory = percent_tile(
+        "island.home.metric.memory",
+        "Memoria",
+        summary.ram,
+        summary
+            .ram_detail
+            .clone()
+            .filter(|text| !text.trim().is_empty()),
+    );
+    let disk = match summary.disk.filter(|value| value.is_finite()) {
+        Some(value) => percent_tile("island.home.metric.disk", "Disco", Some(value), None),
+        None => {
+            // Sin porcentaje de uso se muestra la E/S total (lectura + escritura).
+            let read = summary.disk_read.filter(|value| value.is_finite());
+            let write = summary.disk_write.filter(|value| value.is_finite());
+            let total = match (read, write) {
+                (None, None) => None,
+                (read, write) => Some(read.unwrap_or(0.0) + write.unwrap_or(0.0)),
+            };
+            SummaryTile {
+                label: text_or("island.home.metric.disk", "Disco"),
+                value: match total {
+                    Some(total) => TileValue::Rate {
+                        text: format_summary_speed(Some(total)),
+                        missing: false,
+                    },
+                    None => TileValue::Rate {
+                        text: SUMMARY_DASH.to_string(),
+                        missing: true,
+                    },
+                },
+            }
+        }
+    };
+    let network = SummaryTile {
+        label: text_or("island.home.metric.network", "Red"),
+        value: TileValue::Net {
+            down: summary
+                .net_down
+                .filter(|value| value.is_finite())
+                .map(|value| format_summary_speed(Some(value))),
+            up: summary
+                .net_up
+                .filter(|value| value.is_finite())
+                .map(|value| format_summary_speed(Some(value))),
+        },
+    };
+    let gpu = percent_tile("island.home.metric.gpu", "GPU", summary.gpu, None);
+    vec![cpu, memory, disk, network, gpu]
+}
+
+/// Selecciona los próximos eventos desde `now_ms`: incluye recurrencias, descarta los que
+/// ya empezaron (o quedan fuera de 30 días), ordena por inicio y guarda hasta 3.
+fn upcoming_events(events: &[CalendarEvent], now_ms: i64) -> Vec<UpcomingEvent> {
+    let occurrences = expand_range(
+        events,
+        now_ms,
+        now_ms.saturating_add(HOME_EVENTS_HORIZON_MS),
+    );
+    let mut upcoming: Vec<UpcomingEvent> = occurrences
+        .into_iter()
+        .filter(|occurrence| occurrence.start >= now_ms)
+        .filter_map(|occurrence| {
+            let event = events
+                .iter()
+                .find(|event| event.id == occurrence.event_id)?;
+            Some(UpcomingEvent {
+                title: event.title.clone(),
+                start_ms: occurrence.start,
+                all_day: occurrence.all_day,
+            })
+        })
+        .collect();
+    upcoming.sort_by(|a, b| {
+        a.start_ms
+            .cmp(&b.start_ms)
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.all_day.cmp(&b.all_day))
+    });
+    upcoming.truncate(HOME_EVENTS_MAX);
+    upcoming
+}
+
+/// Etiqueta relativa de un evento: "Hoy 18:00", "Mañana 09:30", "lun 10:00"; en eventos
+/// de día completo solo "Hoy", "Mañana" o el día de la semana.
+fn event_when_label(start_ms: i64, now_ms: i64, all_day: bool) -> String {
+    let Some(start) = chrono::Local.timestamp_millis_opt(start_ms).single() else {
+        return String::new();
+    };
+    let Some(now) = chrono::Local.timestamp_millis_opt(now_ms).single() else {
+        return String::new();
+    };
+    let days = (start.date_naive() - now.date_naive()).num_days();
+    let day_name = match days {
+        0 => text_or("island.home.today", "Hoy"),
+        1 => text_or("island.home.tomorrow", "Mañana"),
+        _ => i18n::t(&format!(
+            "date.weekday.{}",
+            start.weekday().num_days_from_monday()
+        )),
+    };
+    if all_day {
+        day_name
+    } else {
+        format!("{day_name} {:02}:{:02}", start.hour(), start.minute())
+    }
+}
+
+/// Clima compacto a partir de los datos ya cargados por Varios (sin red).
+fn weather_item_from(panel: &ExtrasPanel) -> Option<WeatherItem> {
+    if !panel.weather_enabled() {
+        return None;
+    }
+    weather_item_from_data(panel.weather_data()?)
+}
+
+/// Convierte los datos del clima en la tarjeta compacta de Inicio; `None` si no son válidos.
+fn weather_item_from_data(data: &WeatherData) -> Option<WeatherItem> {
+    if !data.temp_c.is_finite() {
+        return None;
+    }
+    let rounded = data.temp_c.round();
+    let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+    let city = data.city.trim();
+    let city = if city.is_empty() {
+        text_or("extras.weather.auto_location", "Ubicación automática")
+    } else {
+        city.to_string()
+    };
+    Some(WeatherItem {
+        temp: format!("{rounded:.0}°"),
+        city,
+        condition: WeatherCondition::from_code(data.code).label(),
+    })
+}
+
+/// Hora local corta "HH:MM" de una marca Unix en milisegundos.
+fn clock_hhmm(at_ms: i64) -> String {
+    match chrono::Local.timestamp_millis_opt(at_ms).single() {
+        Some(time) => format!("{:02}:{:02}", time.hour(), time.minute()),
+        None => String::new(),
+    }
+}
+
+/// Ficha de Recientes a partir de un evento de tarea; `None` si no es terminal.
+fn recent_from_event(event: &TaskEvent, title: &str, at_ms: i64) -> Option<RecentItem> {
+    let (status, detail) = match event {
+        TaskEvent::Finished { summary, .. } => {
+            let detail = summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| text_or("island.tasks.state.finished", "Completada"));
+            (RecentStatus::Finished, detail)
+        }
+        TaskEvent::Failed { error, .. } => {
+            let detail = if error.trim().is_empty() {
+                text_or("island.tasks.state.failed", "Fallida")
+            } else {
+                error.trim().to_string()
+            };
+            (RecentStatus::Failed, detail)
+        }
+        TaskEvent::Cancelled { .. } => (
+            RecentStatus::Cancelled,
+            text_or("island.tasks.state.cancelled", "Cancelada"),
+        ),
+        TaskEvent::Started { .. } | TaskEvent::Progress { .. } => return None,
+    };
+    Some(RecentItem {
+        id: event.id().0,
+        title: title.to_string(),
+        status,
+        time: clock_hhmm(at_ms),
+        detail: Some(detail),
+    })
+}
+
+/// Guarda un trabajo reciente al principio y recorta al tope `RECENT_MAX`.
+fn push_recent(queue: &mut VecDeque<RecentItem>, item: RecentItem) {
+    queue.push_front(item);
+    while queue.len() > RECENT_MAX {
+        queue.pop_back();
+    }
+}
+
+/// Tamaño del área de contenido de una pestaña a partir de su forma.
+fn content_size_for(tab: TabId) -> (f32, f32) {
+    let shape = Shape::for_tab(tab);
+    (
+        (shape.width - pill::CONTENT_X * 2.0).max(0.0),
+        (shape.height - pill::CONTENT_Y - 10.0).max(0.0),
+    )
+}
+
+/// Nuevo desplazamiento de la lista de Tareas tras una tecla de navegación; `None` si la
+/// tecla no aplica o el desplazamiento no cambia ( up/down: un paso; RePág/AvPág: una
+/// página; Inicio/Fin: extremos).
+fn running_scroll_after(scroll: f32, vk: u32, layout: &pill::RunningLayout) -> Option<f32> {
+    let current = if scroll.is_finite() {
+        scroll.clamp(0.0, layout.max_scroll)
+    } else {
+        0.0
+    };
+    let page = (layout.viewport_h - pill::RUNNING_SCROLL_STEP).max(pill::RUNNING_SCROLL_STEP);
+    let target = match vk {
+        VK_UP => current - pill::RUNNING_SCROLL_STEP,
+        VK_DOWN => current + pill::RUNNING_SCROLL_STEP,
+        VK_PRIOR => current - page,
+        VK_NEXT => current + page,
+        VK_HOME => 0.0,
+        VK_END => layout.max_scroll,
+        _ => return None,
+    };
+    let next = target.clamp(0.0, layout.max_scroll);
+    ((next - current).abs() > f32::EPSILON).then_some(next)
+}
+
+/// Textos ya traducidos de Inicio y Tareas, agrupados para construir `Texts` una vez.
+struct HomeTexts {
+    home: String,
+    tasks: String,
+    no_tasks: String,
+    all_done_hint: String,
+    view_tasks: String,
+    cancel_all: String,
+    active_tasks: String,
+    running_now: String,
+    recent: String,
+    clear: String,
+    all_done: String,
+    go_search: String,
+    go_tools: String,
+    summary: String,
+    events: String,
+    no_events: String,
+    running_hint: String,
+}
+
+impl HomeTexts {
+    fn load(active_count: usize) -> Self {
+        let no_tasks = i18n::t("island.tasks.empty");
+        let active_tasks = match active_count {
+            0 => no_tasks.clone(),
+            1 => i18n::t("island.tasks.active_one"),
+            count => i18n::t("island.tasks.active").replace("{n}", &count.to_string()),
+        };
+        let running_now = text_or("island.tasks.running", "{n} en curso")
+            .replace("{n}", &active_count.to_string());
+        Self {
+            home: i18n::t("island.tabs.home"),
+            tasks: i18n::t("island.tasks.title"),
+            no_tasks,
+            all_done_hint: text_or("island.home.all_done_hint", "Nada pendiente ahora mismo"),
+            view_tasks: i18n::t("island.tasks.view"),
+            cancel_all: i18n::t("island.tasks.cancel_all"),
+            active_tasks,
+            running_now,
+            recent: text_or("island.tasks.recent", "Recientes"),
+            clear: text_or("island.tasks.clear_recent", "Limpiar"),
+            all_done: text_or("island.home.all_done", "Todo al día"),
+            go_search: text_or("island.home.go_search", "Buscar"),
+            go_tools: text_or("island.home.go_tools", "Herramientas"),
+            summary: text_or("island.home.summary", "Resumen del sistema"),
+            events: text_or("island.home.events", "Próximos eventos"),
+            no_events: text_or("island.home.no_events", "Sin eventos próximos"),
+            running_hint: text_or(
+                "island.tasks.empty_hint",
+                "Las descargas y conversiones aparecen aquí mientras se ejecutan",
+            ),
+        }
+    }
+
+    fn texts(&self) -> Texts<'_> {
+        Texts {
+            home: &self.home,
+            tasks: &self.tasks,
+            no_tasks: &self.no_tasks,
+            all_done_hint: &self.all_done_hint,
+            view_tasks: &self.view_tasks,
+            cancel_all: &self.cancel_all,
+            active_tasks: &self.active_tasks,
+            running_now: &self.running_now,
+            recent: &self.recent,
+            clear: &self.clear,
+            all_done: &self.all_done,
+            go_search: &self.go_search,
+            go_tools: &self.go_tools,
+            summary: &self.summary,
+            events: &self.events,
+            no_events: &self.no_events,
+            running_hint: &self.running_hint,
+        }
+    }
+}
+
 fn menu_entries() -> Vec<MenuEntry> {
     vec![
         MenuEntry::item(CMD_SETTINGS, i18n::t("menu.settings"), false),
@@ -4151,22 +4834,8 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
     let theme = Theme::dark();
     let scale = 2.0;
 
-    let home = i18n::t("island.tabs.home");
-    let tasks_label = i18n::t("island.tasks.title");
-    let no_tasks = i18n::t("island.tasks.empty");
-    let empty_hint = i18n::t("island.home.empty_hint");
-    let view_tasks = i18n::t("island.tasks.view");
-    let cancel_all = i18n::t("island.tasks.cancel_all");
-    let active_tasks = i18n::t("island.tasks.active").replace("{n}", "2");
-    let texts = Texts {
-        home: &home,
-        tasks: &tasks_label,
-        no_tasks: &no_tasks,
-        empty_hint: &empty_hint,
-        view_tasks: &view_tasks,
-        cancel_all: &cancel_all,
-        active_tasks: &active_tasks,
-    };
+    let home_texts = HomeTexts::load(2);
+    let texts = home_texts.texts();
     let sample = [
         TaskItem {
             id: 1,
@@ -4181,6 +4850,59 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
             message: None,
         },
     ];
+    // Datos simulados de Inicio: resumen del sistema, clima, eventos y recientes.
+    let summary = MetricsSummary {
+        cpu: Some(24.0),
+        ram: Some(63.0),
+        ram_detail: Some("10.1 GB / 16 GB".into()),
+        disk: Some(41.0),
+        disk_read: Some(10.5),
+        disk_write: Some(2.2),
+        net_down: Some(1.2),
+        net_up: Some(0.5),
+        gpu: Some(18.0),
+    };
+    let summary_tiles = home_summary_tiles(Some(&summary));
+    let weather = WeatherItem {
+        temp: "23°".into(),
+        city: "Piura".into(),
+        condition: "Despejado".into(),
+    };
+    let events = [
+        EventItem {
+            title: "Reunión de equipo".into(),
+            when: "Hoy 18:00".into(),
+        },
+        EventItem {
+            title: "Cita con el dentista".into(),
+            when: "Mañana 09:30".into(),
+        },
+    ];
+    let recent = [
+        RecentItem {
+            id: 4,
+            title: "Comprimir PDF".into(),
+            status: RecentStatus::Finished,
+            time: "16:32".into(),
+            detail: Some("Listo: contrato.pdf".into()),
+        },
+        RecentItem {
+            id: 3,
+            title: "Descargar música".into(),
+            status: RecentStatus::Failed,
+            time: "16:20".into(),
+            detail: Some("Sin conexión con el servidor".into()),
+        },
+        RecentItem {
+            id: 2,
+            title: "Unir vídeos".into(),
+            status: RecentStatus::Cancelled,
+            time: "16:05".into(),
+            detail: Some("Cancelada".into()),
+        },
+    ];
+    let greeting = greeting_text(15);
+    let long_date = long_date_text(4, 26, 12);
     let save = |shape: Shape, content: Content, view: &View<'_>, file: &Path| -> AnyResult<()> {
         let width = (shape.width * scale).round() as u32;
         let height = (shape.height * scale).round() as u32;
@@ -4200,13 +4922,20 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
 
     let home_view = View {
         clock: "16:37",
-        date: "lun 24 dic",
+        date: "vie 26 dic",
         tab: Tab::Home,
         tasks: &sample,
-        toast: Some("Tarea completada: Convertir vídeo"),
+        toast: None,
         phase: 0.4,
         bar_progress: None,
         texts,
+        greeting: &greeting,
+        long_date: &long_date,
+        summary: &summary_tiles,
+        weather: Some(&weather),
+        events: &events,
+        recent: &recent,
+        running_scroll: 0.0,
     };
     let tasks_view = View {
         tab: Tab::Tasks,

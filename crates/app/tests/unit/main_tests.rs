@@ -731,3 +731,485 @@ fn flechas_entre_apartados_respetan_ajuste_escritura_y_consumo() {
     assert_eq!(dux_platform::overlay::HOTKEY_OPEN_MODIFIERS, 0x4003);
     assert_eq!(dux_platform::overlay::HOTKEY_OPEN_VK, 0x20);
 }
+
+#[test]
+fn flechas_activan_el_foco_de_teclado_de_la_isla() {
+    // Con la isla abierta y flechas activas, la isla toma foco aunque no haya campo de texto.
+    assert!(island_needs_keyboard_focus(true, false, true));
+    // Un campo de texto sigue tomando foco sin flechas.
+    assert!(island_needs_keyboard_focus(true, true, false));
+    // Sin flechas ni escritura, no se roba el foco.
+    assert!(!island_needs_keyboard_focus(true, false, false));
+    // Con la isla cerrada nunca se toma foco.
+    assert!(!island_needs_keyboard_focus(false, true, true));
+    assert!(!island_needs_keyboard_focus(false, false, true));
+}
+
+#[test]
+fn resumen_formatea_porcentajes_velocidades_y_guiones() {
+    i18n::set_language("es");
+    assert_eq!(format_summary_percent(Some(24.4)), "24%");
+    assert_eq!(format_summary_percent(Some(24.6)), "25%");
+    assert_eq!(format_summary_percent(Some(0.0)), "0%");
+    assert_eq!(format_summary_percent(Some(100.0)), "100%");
+    assert_eq!(format_summary_percent(Some(124.0)), "100%");
+    assert_eq!(format_summary_percent(Some(-3.0)), "0%");
+    assert_eq!(format_summary_percent(None), "—");
+    assert_eq!(format_summary_percent(Some(f32::NAN)), "—");
+
+    assert_eq!(format_summary_speed(None), "—");
+    assert_eq!(format_summary_speed(Some(f32::NAN)), "—");
+    assert_eq!(format_summary_speed(Some(0.0)), "0 KB/s");
+    assert_eq!(format_summary_speed(Some(0.5)), "512 KB/s");
+    assert_eq!(format_summary_speed(Some(0.999)), "1023 KB/s");
+    assert_eq!(format_summary_speed(Some(1.0)), "1 MB/s");
+    assert_eq!(format_summary_speed(Some(1.23)), "1.2 MB/s");
+    assert_eq!(format_summary_speed(Some(12.34)), "12.3 MB/s");
+    assert_eq!(format_summary_speed(Some(123.4)), "123 MB/s");
+    assert_eq!(format_summary_speed(Some(-2.0)), "0 KB/s");
+
+    // Sin resumen: cinco indicadores en orden, todos sin dato ("—").
+    let vacios = home_summary_tiles(None);
+    assert_eq!(vacios.len(), 5);
+    let labels: Vec<&str> = vacios.iter().map(|tile| tile.label.as_str()).collect();
+    assert_eq!(labels, ["CPU", "Memoria", "Disco", "Red", "GPU"]);
+    match &vacios[0].value {
+        TileValue::Percent {
+            text,
+            fraction,
+            missing,
+            ..
+        } => {
+            assert_eq!(text, "—");
+            assert_eq!(*fraction, None);
+            assert!(*missing);
+        }
+        other => panic!("CPU inesperado: {other:?}"),
+    }
+    match &vacios[2].value {
+        TileValue::Rate { text, missing } => {
+            assert_eq!(text, "—");
+            assert!(*missing);
+        }
+        other => panic!("Disco inesperado: {other:?}"),
+    }
+    match &vacios[3].value {
+        TileValue::Net { down, up } => {
+            assert!(down.is_none() && up.is_none());
+        }
+        other => panic!("Red inesperada: {other:?}"),
+    }
+
+    // Con datos: porcentajes enteros, nota de memoria, red con velocidades y GPU ausente.
+    let summary = MetricsSummary {
+        cpu: Some(23.6),
+        ram: Some(63.2),
+        ram_detail: Some("10.1 GB / 16 GB".into()),
+        disk: Some(41.0),
+        disk_read: Some(10.5),
+        disk_write: Some(2.2),
+        net_down: Some(1.23),
+        net_up: Some(0.5),
+        gpu: None,
+    };
+    let tiles = home_summary_tiles(Some(&summary));
+    assert_eq!(tiles.len(), 5);
+    match &tiles[0].value {
+        TileValue::Percent {
+            text,
+            fraction,
+            note,
+            missing,
+        } => {
+            assert_eq!(text, "24%");
+            assert!((fraction.unwrap() - 0.236).abs() < 0.001);
+            assert!(note.is_none());
+            assert!(!missing);
+        }
+        other => panic!("CPU inesperado: {other:?}"),
+    }
+    match &tiles[1].value {
+        TileValue::Percent {
+            text,
+            fraction,
+            note,
+            missing,
+        } => {
+            assert_eq!(text, "63%");
+            assert!((fraction.unwrap() - 0.632).abs() < 0.001);
+            assert_eq!(note.as_deref(), Some("10.1 GB / 16 GB"));
+            assert!(!missing);
+        }
+        other => panic!("Memoria inesperada: {other:?}"),
+    }
+    // Con porcentaje de uso, el disco lo prefiere frente a la E/S.
+    match &tiles[2].value {
+        TileValue::Percent { text, .. } => assert_eq!(text, "41%"),
+        other => panic!("Disco inesperado: {other:?}"),
+    }
+    // La red guarda las velocidades ya formateadas; las flechas las pinta la isla.
+    match &tiles[3].value {
+        TileValue::Net { down, up } => {
+            assert_eq!(down.as_deref(), Some("1.2 MB/s"));
+            assert_eq!(up.as_deref(), Some("512 KB/s"));
+        }
+        other => panic!("Red inesperada: {other:?}"),
+    }
+    // GPU sin dato: "—" atenuado y sin barra.
+    match &tiles[4].value {
+        TileValue::Percent {
+            text,
+            fraction,
+            missing,
+            ..
+        } => {
+            assert_eq!(text, "—");
+            assert_eq!(*fraction, None);
+            assert!(*missing);
+        }
+        other => panic!("GPU inesperada: {other:?}"),
+    }
+
+    // Sin porcentaje de disco se muestra la E/S total (lectura + escritura) en MB/s.
+    let mut sin_uso = summary.clone();
+    sin_uso.disk = None;
+    let tiles = home_summary_tiles(Some(&sin_uso));
+    match &tiles[2].value {
+        TileValue::Rate { text, missing } => {
+            assert_eq!(text, "12.7 MB/s");
+            assert!(!missing);
+        }
+        other => panic!("Disco sin uso inesperado: {other:?}"),
+    }
+    // Con una sola dirección de E/S se suma lo disponible; sin ninguna queda "—".
+    sin_uso.disk_read = Some(5.0);
+    sin_uso.disk_write = None;
+    let tiles = home_summary_tiles(Some(&sin_uso));
+    match &tiles[2].value {
+        TileValue::Rate { text, missing } => {
+            assert_eq!(text, "5 MB/s");
+            assert!(!missing);
+        }
+        other => panic!("Disco solo lectura inesperado: {other:?}"),
+    }
+    sin_uso.disk_read = None;
+    let tiles = home_summary_tiles(Some(&sin_uso));
+    match &tiles[2].value {
+        TileValue::Rate { text, missing } => {
+            assert_eq!(text, "—");
+            assert!(*missing);
+        }
+        other => panic!("Disco sin E/S inesperado: {other:?}"),
+    }
+    // Red sin ninguna dirección: ambos huecos vacíos (la isla pinta "—").
+    let mut red = summary;
+    red.net_down = None;
+    red.net_up = None;
+    let tiles = home_summary_tiles(Some(&red));
+    match &tiles[3].value {
+        TileValue::Net { down, up } => {
+            assert!(down.is_none());
+            assert!(up.is_none());
+        }
+        other => panic!("Red vacía inesperada: {other:?}"),
+    }
+}
+
+#[test]
+fn saludo_y_fecha_larga_segun_la_hora() {
+    i18n::set_language("es");
+    assert_eq!(greeting_key(0), "island.home.evening");
+    assert_eq!(greeting_key(5), "island.home.evening");
+    assert_eq!(greeting_key(6), "island.home.morning");
+    assert_eq!(greeting_key(11), "island.home.morning");
+    assert_eq!(greeting_key(12), "island.home.afternoon");
+    assert_eq!(greeting_key(19), "island.home.afternoon");
+    assert_eq!(greeting_key(20), "island.home.evening");
+    assert_eq!(greeting_key(23), "island.home.evening");
+    assert_eq!(greeting_key(24), greeting_key(0));
+    assert_eq!(greeting_text(9), "Buenos días");
+    assert_eq!(greeting_text(15), "Buenas tardes");
+    assert_eq!(greeting_text(22), "Buenas noches");
+    assert_eq!(long_date_text(4, 26, 12), "viernes, 26 de diciembre");
+    assert_eq!(long_date_text(0, 1, 1), "lunes, 1 de enero");
+    assert_eq!(long_date_text(6, 31, 12), "domingo, 31 de diciembre");
+    assert_eq!(long_date_text(2, 15, 9), "miércoles, 15 de septiembre");
+    // Índices fuera de rango no rompen.
+    assert!(!long_date_text(9, 1, 14).is_empty());
+}
+
+fn local_ms(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> i64 {
+    chrono::Local
+        .with_ymd_and_hms(year, month, day, hour, minute, 0)
+        .single()
+        .expect("fecha local válida")
+        .timestamp_millis()
+}
+
+#[test]
+fn proximos_eventos_filtra_ordena_y_topa() {
+    i18n::set_language("es");
+    let now = local_ms(2026, 12, 26, 10, 0);
+    let events = vec![
+        CalendarEvent::new(
+            "Pasado",
+            local_ms(2026, 12, 26, 9, 0),
+            local_ms(2026, 12, 26, 9, 30),
+        ),
+        CalendarEvent::new(
+            "Entrega",
+            local_ms(2026, 12, 30, 10, 0),
+            local_ms(2026, 12, 30, 11, 0),
+        ),
+        CalendarEvent::new(
+            "Cena",
+            local_ms(2026, 12, 26, 18, 0),
+            local_ms(2026, 12, 26, 19, 0),
+        ),
+        CalendarEvent::new(
+            "Médico",
+            local_ms(2026, 12, 27, 9, 30),
+            local_ms(2026, 12, 27, 10, 0),
+        ),
+        CalendarEvent::new(
+            "Reunión",
+            local_ms(2026, 12, 28, 10, 0),
+            local_ms(2026, 12, 28, 11, 0),
+        ),
+        CalendarEvent::new(
+            "Fuera de horizonte",
+            local_ms(2027, 2, 1, 10, 0),
+            local_ms(2027, 2, 1, 11, 0),
+        ),
+    ];
+    let upcoming = upcoming_events(&events, now);
+    // Excluye el pasado y lo que queda a más de 30 días; ordena y corta en 3.
+    let titles: Vec<&str> = upcoming.iter().map(|event| event.title.as_str()).collect();
+    assert_eq!(titles, ["Cena", "Médico", "Reunión"]);
+    assert!(
+        upcoming
+            .windows(2)
+            .all(|pair| pair[0].start_ms <= pair[1].start_ms)
+    );
+
+    // Un evento que empieza justo ahora cuenta; uno empezado antes no.
+    let ahora = CalendarEvent::new("Ahora", now, now + 60_000);
+    let reciente = CalendarEvent::new("Hace un minuto", now - 60_000, now + 60_000);
+    let upcoming = upcoming_events(&[reciente.clone(), ahora], now);
+    assert_eq!(upcoming.len(), 1);
+    assert_eq!(upcoming[0].title, "Ahora");
+
+    // Las recurrencias se expanden: diario desde ayer 18:00 con COUNT=3 da hoy y mañana.
+    let mut diario = CalendarEvent::new(
+        "Diario",
+        local_ms(2026, 12, 25, 18, 0),
+        local_ms(2026, 12, 25, 18, 30),
+    );
+    diario.rrule = Some("FREQ=DAILY;COUNT=3".into());
+    let upcoming = upcoming_events(&[diario], now);
+    let starts: Vec<i64> = upcoming.iter().map(|event| event.start_ms).collect();
+    assert_eq!(
+        starts,
+        vec![local_ms(2026, 12, 26, 18, 0), local_ms(2026, 12, 27, 18, 0)]
+    );
+
+    // Sin eventos o solo con pasados no hay próximos.
+    assert!(upcoming_events(&[], now).is_empty());
+    assert!(upcoming_events(&[reciente], now).is_empty());
+
+    // Un evento de día completo conserva la marca.
+    let mut dia = CalendarEvent::new(
+        "Festivo",
+        local_ms(2026, 12, 27, 0, 0),
+        local_ms(2026, 12, 28, 0, 0),
+    );
+    dia.all_day = true;
+    let upcoming = upcoming_events(&[dia], now);
+    assert_eq!(upcoming.len(), 1);
+    assert!(upcoming[0].all_day);
+}
+
+#[test]
+fn etiqueta_de_evento_es_relativa_a_hoy() {
+    i18n::set_language("es");
+    let now = local_ms(2026, 12, 26, 10, 0);
+    assert_eq!(
+        event_when_label(local_ms(2026, 12, 26, 18, 0), now, false),
+        "Hoy 18:00"
+    );
+    assert_eq!(
+        event_when_label(local_ms(2026, 12, 27, 9, 30), now, false),
+        "Mañana 09:30"
+    );
+    assert_eq!(
+        event_when_label(local_ms(2026, 12, 29, 10, 0), now, false),
+        "mar 10:00"
+    );
+    assert_eq!(
+        event_when_label(local_ms(2026, 12, 26, 0, 0), now, true),
+        "Hoy"
+    );
+    assert_eq!(
+        event_when_label(local_ms(2026, 12, 27, 0, 0), now, true),
+        "Mañana"
+    );
+    assert_eq!(
+        event_when_label(local_ms(2026, 12, 29, 0, 0), now, true),
+        "mar"
+    );
+    // Ayer ya no es "Hoy" (se muestra el día corto) y una marca inválida no rompe.
+    assert_eq!(
+        event_when_label(local_ms(2026, 12, 25, 10, 0), now, false),
+        "vie 10:00"
+    );
+    assert_eq!(event_when_label(i64::MAX, now, false), "");
+}
+
+#[test]
+fn historial_de_recientes_con_tope() {
+    i18n::set_language("es");
+    let at = local_ms(2026, 12, 26, 12, 34);
+    let finished = TaskEvent::Finished {
+        id: TaskId(7),
+        summary: Some("Listo: video.mp4".into()),
+    };
+    let item = recent_from_event(&finished, "Convertir vídeo", at).expect("terminal");
+    assert_eq!(item.id, 7);
+    assert_eq!(item.title, "Convertir vídeo");
+    assert_eq!(item.status, RecentStatus::Finished);
+    assert_eq!(item.time, "12:34");
+    assert_eq!(item.detail.as_deref(), Some("Listo: video.mp4"));
+    // Sin resumen: detalle de estado.
+    let sin_resumen = TaskEvent::Finished {
+        id: TaskId(7),
+        summary: None,
+    };
+    assert_eq!(
+        recent_from_event(&sin_resumen, "T", at)
+            .unwrap()
+            .detail
+            .as_deref(),
+        Some("Completada")
+    );
+    let fallo = TaskEvent::Failed {
+        id: TaskId(8),
+        error: "Sin conexión".into(),
+    };
+    let item = recent_from_event(&fallo, "Descargar", at).unwrap();
+    assert_eq!(item.status, RecentStatus::Failed);
+    assert_eq!(item.detail.as_deref(), Some("Sin conexión"));
+    let cancelada = TaskEvent::Cancelled { id: TaskId(9) };
+    let item = recent_from_event(&cancelada, "Unir", at).unwrap();
+    assert_eq!(item.status, RecentStatus::Cancelled);
+    assert_eq!(item.detail.as_deref(), Some("Cancelada"));
+    // Eventos no terminales no entran al historial.
+    let inicio = TaskEvent::Started {
+        id: TaskId(1),
+        title: "X".into(),
+        module: "tools",
+    };
+    let progreso = TaskEvent::Progress {
+        id: TaskId(1),
+        fraction: Some(0.5),
+        message: None,
+    };
+    assert!(recent_from_event(&inicio, "X", at).is_none());
+    assert!(recent_from_event(&progreso, "X", at).is_none());
+    // Tope: se guardan los últimos RECENT_MAX, el más nuevo al principio.
+    let mut queue = VecDeque::new();
+    for id in 1..=12u64 {
+        let event = TaskEvent::Finished {
+            id: TaskId(id),
+            summary: Some(format!("ok {id}")),
+        };
+        push_recent(
+            &mut queue,
+            recent_from_event(&event, &format!("T{id}"), at).unwrap(),
+        );
+    }
+    assert_eq!(RECENT_MAX, 8);
+    assert_eq!(queue.len(), RECENT_MAX);
+    let ids: Vec<u64> = queue.iter().map(|item| item.id).collect();
+    assert_eq!(ids, vec![12, 11, 10, 9, 8, 7, 6, 5]);
+    assert_eq!(queue.front().unwrap().time, "12:34");
+}
+
+#[test]
+fn clima_compacto_desde_los_datos_de_varios() {
+    i18n::set_language("es");
+    let data = WeatherData {
+        city: "Piura".into(),
+        temp_c: 23.4,
+        code: 0,
+        ..Default::default()
+    };
+    let item = weather_item_from_data(&data).expect("clima");
+    assert_eq!(item.temp, "23°");
+    assert_eq!(item.city, "Piura");
+    assert_eq!(item.condition, "Despejado");
+    // Redondeo, negativos, -0 y ciudad vacía con respaldo.
+    let frio = WeatherData {
+        city: "  ".into(),
+        temp_c: -2.6,
+        code: 71,
+        ..Default::default()
+    };
+    let item = weather_item_from_data(&frio).unwrap();
+    assert_eq!(item.temp, "-3°");
+    assert!(!item.city.trim().is_empty(), "ciudad de respaldo");
+    assert_eq!(item.condition, "Nieve");
+    let cero = WeatherData {
+        city: "X".into(),
+        temp_c: -0.4,
+        code: 3,
+        ..Default::default()
+    };
+    assert_eq!(weather_item_from_data(&cero).unwrap().temp, "0°");
+    // Temperatura no finita: sin tarjeta de clima.
+    let roto = WeatherData {
+        city: "X".into(),
+        temp_c: f64::NAN,
+        ..Default::default()
+    };
+    assert!(weather_item_from_data(&roto).is_none());
+    // Desactivado en Varios: aunque hubiera datos, no se muestra ni consulta nada.
+    let dir = std::env::temp_dir().join(format!("dux-home-weather-{}", std::process::id()));
+    let mut extras = AppConfig::default().extras;
+    extras.weather_enabled = false;
+    let panel = ExtrasPanel::new(dir.join("weather.json"), extras);
+    assert!(weather_item_from(&panel).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn desplazamiento_de_tareas_con_teclado_y_tamano_de_contenido() {
+    assert_eq!(content_size_for(TabId::Home), (428.0, 214.0));
+    assert_eq!(content_size_for(TabId::Running), (448.0, 224.0));
+    let layout = pill::running_layout(content_size_for(TabId::Running), 8, 3);
+    // 8*54 + 7*5 + 6 + 24 + 3*32 + 4 = 597 DIP; viewport 192; máximo 405.
+    assert_eq!(layout.content_h, 597.0);
+    assert_eq!(layout.viewport_h, 192.0);
+    assert_eq!(layout.max_scroll, 405.0);
+    assert_eq!(running_scroll_after(0.0, VK_DOWN, &layout), Some(54.0));
+    assert_eq!(running_scroll_after(54.0, VK_DOWN, &layout), Some(108.0));
+    assert_eq!(running_scroll_after(54.0, VK_UP, &layout), Some(0.0));
+    assert_eq!(running_scroll_after(0.0, VK_UP, &layout), None);
+    // RePág/AvPág: una página (viewport - paso = 138 DIP).
+    assert_eq!(running_scroll_after(300.0, VK_PRIOR, &layout), Some(162.0));
+    assert_eq!(running_scroll_after(30.0, VK_NEXT, &layout), Some(168.0));
+    assert_eq!(running_scroll_after(300.0, VK_HOME, &layout), Some(0.0));
+    assert_eq!(running_scroll_after(0.0, VK_END, &layout), Some(405.0));
+    assert_eq!(running_scroll_after(405.0, VK_END, &layout), None);
+    // Se acota al máximo y no se pasa.
+    assert_eq!(running_scroll_after(400.0, VK_NEXT, &layout), Some(405.0));
+    assert_eq!(running_scroll_after(405.0, VK_DOWN, &layout), None);
+    // Teclas ajenas y valores no finitos.
+    assert_eq!(running_scroll_after(0.0, VK_LEFT, &layout), None);
+    assert_eq!(running_scroll_after(f32::NAN, VK_HOME, &layout), None);
+    assert_eq!(running_scroll_after(f32::NAN, VK_DOWN, &layout), Some(54.0));
+    // Sin desbordamiento no hay desplazamiento.
+    let corto = pill::running_layout(content_size_for(TabId::Running), 1, 0);
+    assert_eq!(corto.max_scroll, 0.0);
+    assert_eq!(running_scroll_after(0.0, VK_DOWN, &corto), None);
+    assert_eq!(running_scroll_after(0.0, VK_END, &corto), None);
+}
