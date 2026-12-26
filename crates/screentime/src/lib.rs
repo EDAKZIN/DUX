@@ -1,5 +1,6 @@
 //! Registro de tiempo de uso por aplicación.
 
+mod icon_sources;
 mod icons;
 pub mod panel;
 pub mod sampler;

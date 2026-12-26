@@ -537,3 +537,136 @@ fn panel_comparte_y_devuelve_el_servicio() {
     drop(service);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Genera capturas del panel con iconos reales y una hoja de contactos en
+/// `capturas-screentime-r19/`:
+/// `cargo test -p dux-screentime snapshot_iconos_tiempo_pantalla -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn snapshot_iconos_tiempo_pantalla() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let keys = [
+        "explorer",
+        "notepad",
+        "chrome",
+        "msedge",
+        "code",
+        "spotify",
+        "calculator",
+        "settings",
+        "photos",
+        "windowsterminal",
+        "store",
+        "taskmgr",
+    ];
+    let apps: Vec<(String, u64)> = keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            (
+                key.to_string(),
+                3600u64.saturating_sub(index as u64 * 240).max(120),
+            )
+        })
+        .collect();
+    let (service, dir) = test_service("snapshot-iconos", true);
+    let mut panel = ScreenTimePanel::new(Arc::clone(&service));
+    set_synthetic_view(&mut panel, apps, 600);
+    let icons_file = panel.icons_file();
+    panel.icons.scan(&icons_file, &panel.view.apps);
+
+    let out_dir = std::path::Path::new(
+        r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-screentime-r19",
+    );
+    std::fs::create_dir_all(out_dir).expect("carpeta de capturas");
+    let dwrite = dwrite_factory().expect("dwrite");
+
+    for (name, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        let embedded = BitmapTarget::new(528, 244).expect("bitmap");
+        embedded
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, 1.0, |painter| {
+                    // En la isla el panel va sobre el vidrio del overlay; se pinta un fondo
+                    // equivalente para que la captura sea legible.
+                    painter.clear(theme.window);
+                    panel.draw_embedded(painter, &theme, (528.0, 244.0))
+                })
+            })
+            .expect("dibujo embebido");
+        embedded
+            .save_png(&out_dir.join(format!("panel-embebido-{name}.png")))
+            .expect("guardar png");
+
+        let window = BitmapTarget::new(820, 620).expect("bitmap");
+        window
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, 1.0, |painter| {
+                    panel.draw(painter, &theme, (820.0, 620.0))
+                })
+            })
+            .expect("dibujo ventana");
+        window
+            .save_png(&out_dir.join(format!("panel-ventana-{name}.png")))
+            .expect("guardar png");
+    }
+
+    let cols = 4usize;
+    let rows = keys.len().div_ceil(cols);
+    let cell_w = 170.0f32;
+    let cell_h = 120.0f32;
+    let (width, height) = (cols as f32 * cell_w, rows as f32 * cell_h + 20.0);
+    for (name, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        let target = BitmapTarget::new(width as u32, height as u32).expect("bitmap");
+        target
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, 1.0, |painter| {
+                    painter.rounded_rect(Rect::new(0.0, 0.0, width, height), 0.0, theme.window)?;
+                    for (index, key) in keys.iter().enumerate() {
+                        let col = index % cols;
+                        let row = index / cols;
+                        let x = col as f32 * cell_w;
+                        let y = 14.0 + row as f32 * cell_h;
+                        let icon_rect = Rect::new(x + (cell_w - 56.0) / 2.0, y, 56.0, 56.0);
+                        let png = panel.icons.icon(key);
+                        let bytes = png.map_or(0, |bytes| bytes.len());
+                        let drawn =
+                            png.is_some_and(|bytes| painter.image(icon_rect, 14.0, bytes).is_ok());
+                        if !drawn {
+                            painter.rounded_rect(icon_rect, 14.0, theme.accent_soft)?;
+                            let initial = key
+                                .chars()
+                                .next()
+                                .map(|ch| ch.to_uppercase().collect::<String>())
+                                .unwrap_or_default();
+                            painter.text(
+                                &initial,
+                                icon_rect,
+                                TextStyle::new(26.0, 700, theme.accent, Align::Center),
+                            )?;
+                        }
+                        painter.text(
+                            key,
+                            Rect::new(x, y + 64.0, cell_w, 18.0),
+                            TextStyle::new(12.0, 600, theme.text, Align::Center),
+                        )?;
+                        painter.text(
+                            &format!("{bytes} B"),
+                            Rect::new(x, y + 82.0, cell_w, 16.0),
+                            TextStyle::new(10.0, 400, theme.muted, Align::Center),
+                        )?;
+                    }
+                    Ok(())
+                })
+            })
+            .expect("dibujo hoja de contactos");
+        target
+            .save_png(&out_dir.join(format!("hoja-contactos-{name}.png")))
+            .expect("guardar png");
+    }
+
+    drop(panel);
+    drop(service);
+    let _ = std::fs::remove_dir_all(&dir);
+}
