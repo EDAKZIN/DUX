@@ -19,6 +19,7 @@ members = [
     "crates/sensors",
     "crates/ports",
     "crates/utilities",
+    "crates/preview",
     "crates/app",
 ]
 

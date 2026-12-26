@@ -28,6 +28,7 @@ dux-downloads = { path = "../downloads" }
 dux-sensors = { path = "../sensors" }
 dux-ports = { path = "../ports" }
 dux-utilities = { path = "../utilities" }
+dux-preview = { path = "../preview" }
 windows = { workspace = true, features = ["Win32_Foundation"] }
 
 [build-dependencies]
