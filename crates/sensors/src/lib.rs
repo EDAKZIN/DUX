@@ -4,8 +4,10 @@
 //! La GPU NVIDIA se lee por NVML cargado dinámicamente (temperatura, potencia, ventilador,
 //! reloj, uso y VRAM); si no hay `nvml.dll` se cae a PDH/DXGI como antes. Frecuencia de CPU,
 //! swap, disco, red, procesos, batería y uptime salen de `sysinfo` y Win32 (ver `extra`).
-//! El ping ICMP a `1.1.1.1` corre en el hilo `dux-ping` (ver `ping`). La temperatura de CPU
-//! se intenta por WMI ACPI y PDH Thermal Zone (hilo aparte, ver `thermal`), y si el firmware
+//! El ping (ver `ping`) vale 0 ms por defecto: no hace ICMP ni lanza hilos; solo muestra el
+//! RTT medio de las conexiones TCP del programa en primer plano cuando Windows lo expone.
+//! La temperatura de CPU se intenta por WMI ACPI y PDH Thermal Zone (hilo aparte, ver
+//! `thermal`), y si el firmware
 //! no expone zonas, por el archivo que escribe el helper elevado opcional
 //! `vendor/bin/lhm/cpu-temp.exe` (LibreHardwareMonitorLib + PawnIO; ver `helper`). Los FPS
 //! salen de NVIDIA FrameView SDK (`vendor/bin/frameview/fv-fps.exe`, sin administrador si
@@ -14,8 +16,8 @@
 //! captura con `start_fps_capture()`; si no, quedan en `None` (N/D). La potencia de CPU
 //! requiere driver de kernel y también queda en `None` (N/D) sin tratar el caso como error.
 
-/// Actividad reciente de los sensores: los hilos de fondo (ping, WMI térmico) solo
-/// consultan el sistema si `sample()` se ha pedido en los últimos segundos.
+/// Actividad reciente de los sensores: el hilo de fondo (WMI térmico) solo
+/// consulta el sistema si `sample()` se ha pedido en los últimos segundos.
 mod activity {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,10 +77,7 @@ pub use helper::{
     CPU_TEMP_HELPER_DIR, CPU_TEMP_HELPER_EXE, cpu_temp_driver_available, cpu_temp_helper_path,
     cpu_temp_helper_running, start_cpu_temp_helper,
 };
-pub use ping::{
-    PING_PAYLOAD_LEN, PING_TARGET, PING_TIMEOUT_MS, cached_rtt_ms, echo_payload, ipv4_to_in_addr,
-    ping_once, rtt_from_reply,
-};
+pub use ping::{foreground_ping_ms, rtt_for_pid};
 
 use std::mem::size_of;
 use std::sync::Mutex;
@@ -159,9 +158,7 @@ impl WindowsSensors {
                 "sensores: no se pudieron abrir los contadores PDH; se usara NVML o DXGI si esta disponible",
             );
         }
-        // El ping ICMP corre en su propio hilo; la primera muestra puede salir N/D si aún
-        // no ha llegado la primera respuesta.
-        ping::start();
+        // El ping no lanza hilo: se consulta el proceso en primer plano en cada `sample()`.
         Ok(WindowsSensors {
             prev_cpu: Mutex::new(None),
             pdh: Mutex::new(pdh),
@@ -349,8 +346,9 @@ impl MetricsProvider for WindowsSensors {
             MetricSample::new(MetricKind::DiskWrite, extra.disk_write_mbps, "MB/s"),
             MetricSample::new(MetricKind::NetDown, Some(extra.net_down_mbps), "MB/s"),
             MetricSample::new(MetricKind::NetUp, Some(extra.net_up_mbps), "MB/s"),
-            // Último RTT ICMP en ms (hilo `dux-ping`); N/D si falló la última petición.
-            MetricSample::new(MetricKind::Ping, ping::cached_rtt_ms(), "ms"),
+            // Siempre presente: 0 ms por defecto y RTT TCP real del programa en primer
+            // plano solo si Windows expone sus estadísticas (ver `ping`).
+            MetricSample::new(MetricKind::Ping, Some(ping::foreground_ping_ms()), "ms"),
             MetricSample::new(MetricKind::ProcessCount, extra.process_count, ""),
             MetricSample::new(MetricKind::Battery, extra.battery_percent, "%"),
             // Segundos desde el arranque; el formato ("3 h 20 min") lo pone la UI.

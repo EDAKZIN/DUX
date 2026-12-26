@@ -46,10 +46,14 @@ fn muestra_real_cubre_todas_las_metricas() {
     assert_eq!(by_kind(MetricKind::CpuPower).value, None);
     // Sin captura de FPS activa esta métrica sigue sin dato.
     assert_eq!(by_kind(MetricKind::Fps).value, None);
-    // Ping: N/D si falló la última petición; si hay dato, RTT plausible en ms.
-    if let Some(rtt) = by_kind(MetricKind::Ping).value {
-        assert!(rtt.is_finite() && (0.0..=PING_TIMEOUT_MS as f32).contains(&rtt));
-    }
+    // Ping: siempre presente; 0 ms por defecto y RTT real en ms solo si el primer plano lo expone.
+    let ping = by_kind(MetricKind::Ping)
+        .value
+        .expect("ping siempre presente");
+    assert!(
+        ping.is_finite() && ping >= 0.0,
+        "ping fuera de rango: {ping}"
+    );
     // Temperatura de CPU: si el firmware expone zonas (WMI/PDH), valor plausible; si no, N/D.
     if let Some(value) = by_kind(MetricKind::CpuTemperature).value {
         assert!(value.is_finite() && (-40.0..=150.0).contains(&value));

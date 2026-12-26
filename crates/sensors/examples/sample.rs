@@ -51,8 +51,8 @@ fn main() {
     );
     print_samples(&first);
 
-    // Espera a que el hilo `dux-ping` haga su primera medición y actualice la caché.
-    std::thread::sleep(Duration::from_millis(1200));
+    // Pausa breve para que la segunda muestra tenga un delta real de CPU y red.
+    std::thread::sleep(Duration::from_millis(300));
 
     let start = Instant::now();
     let samples = sensors.sample();
