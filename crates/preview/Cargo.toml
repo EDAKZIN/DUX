@@ -13,6 +13,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 pdfium-render = "0.9.8"
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Media_Audio",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
 

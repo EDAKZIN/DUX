@@ -1,5 +1,7 @@
-//! Modos de vídeo y audio: sondeo con ffprobe, filmstrip/forma de onda con ffmpeg y timeline.
+//! Modos de vídeo y audio: sondeo con ffprobe, filmstrip/forma de onda con ffmpeg,
+//! timeline y reproductor del rango seleccionado (fotogramas + audio con `waveOut`).
 
+use std::fmt;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,6 +14,10 @@ use dux_ui::{Theme, widgets};
 use serde_json::Value;
 
 use crate::common::{self, draw_button, fit_text, format_time_ms, tr, tr_args};
+use crate::playback::{
+    AUDIO_PLAY_RATE, AudioOutput, FfmpegSource, MAX_AUDIO_PLAY_MS, MAX_VIDEO_PLAY_MS, MediaSource,
+    VIDEO_PLAY_FPS, WaveOut,
+};
 use crate::timeline::{Handle, TIMELINE_ID, TimeRangeState, draw_timeline, track_rect};
 use crate::{PreviewKind, PreviewRequest, PreviewValues};
 
@@ -35,6 +41,9 @@ pub const TIME_ACTIVE_START: &str = "preview.time.active_start";
 pub const TIME_ACTIVE_END: &str = "preview.time.active_end";
 pub const TIME_STEP: &str = "preview.time.step";
 pub const TIME_ALL: &str = "preview.time.all";
+/// Región del botón Reproducir / Detener.
+pub const TIME_PLAY: &str = "preview.play";
+const VK_SPACE: u32 = 0x20;
 
 /// Datos del archivo obtenidos con `ffprobe`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,7 +55,7 @@ pub struct MediaProbe {
     pub has_audio: bool,
 }
 
-/// Fotograma de la tira de vídeo.
+/// Fotograma de la tira de vídeo o de la reproducción.
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub png: Vec<u8>,
@@ -54,10 +63,30 @@ pub struct Frame {
     pub h: u32,
 }
 
-enum RunError {
+/// Error interno de ejecución de un sidecar (detalle solo para el log).
+pub enum RunError {
     Timeout,
     Spawn(String),
     Failed { stderr: String },
+}
+
+impl fmt::Display for RunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RunError::Timeout => f.write_str("tiempo de espera agotado"),
+            RunError::Spawn(detail) => write!(f, "no se pudo lanzar ({detail})"),
+            RunError::Failed { stderr } => write!(f, "código de error ({})", detail_line(stderr)),
+        }
+    }
+}
+
+/// Estado del reproductor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlayPhase {
+    Idle,
+    /// El usuario pulsó Reproducir; la extracción se hace en el siguiente `tick`.
+    Preparing,
+    Playing,
 }
 
 fn value_f64(value: &Value, key: &str) -> Option<f64> {
@@ -193,7 +222,8 @@ fn detail_line(stderr: &str) -> String {
     text
 }
 
-fn sidecar_path(name: &str) -> Result<PathBuf, String> {
+/// Ruta del sidecar del proyecto; el texto de error es un detalle técnico (solo log).
+pub(crate) fn sidecar_path(name: &str) -> Result<PathBuf, String> {
     dux_core::sidecars::resolve(name).ok_or_else(|| match name {
         "ffprobe" => tr(
             "preview.error.ffprobe_missing",
@@ -207,7 +237,11 @@ fn sidecar_path(name: &str) -> Result<PathBuf, String> {
 }
 
 /// Ejecuta un sidecar oculto, captura su salida estándar y aplica un tiempo máximo.
-fn run_capture(program: &Path, args: &[String], timeout: Duration) -> Result<Vec<u8>, RunError> {
+pub(crate) fn run_capture(
+    program: &Path,
+    args: &[String],
+    timeout: Duration,
+) -> Result<Vec<u8>, RunError> {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -410,11 +444,34 @@ enum MediaBackground {
 
 /// Estado de los modos de vídeo y audio.
 pub(crate) struct MediaState {
+    /// Vídeo (true) o audio (false).
+    video: bool,
+    path: PathBuf,
+    has_audio: bool,
     background: MediaBackground,
     pub(crate) range: TimeRangeState,
-    baseline: (u64, u64),
+    /// Rango inicial cuando el visor admite edición (`applicable`); en un visor puro es `None`.
+    baseline: Option<(u64, u64)>,
+    applicable: bool,
     warning: Option<String>,
     track_rect: Option<Rect>,
+    // Reproductor.
+    source: Box<dyn MediaSource>,
+    output: Box<dyn AudioOutput>,
+    phase: PlayPhase,
+    play_started: Option<Instant>,
+    play_origin_ms: u64,
+    play_duration_ms: u64,
+    play_elapsed_ms: u64,
+    playhead_ms: Option<u64>,
+    play_frames: Vec<Frame>,
+    notice: Option<String>,
+}
+
+impl Drop for MediaState {
+    fn drop(&mut self) {
+        self.output.stop();
+    }
 }
 
 impl MediaState {
@@ -426,6 +483,8 @@ impl MediaState {
             PreviewValues::TimeRange { start_ms, end_ms } => Some((*start_ms, *end_ms)),
             _ => None,
         };
+        let applicable = initial.is_some();
+        let video = matches!(request.kind, PreviewKind::Video);
         match request.kind {
             PreviewKind::Video => {
                 if !probe.has_video {
@@ -437,7 +496,7 @@ impl MediaState {
                 let frames = extract_filmstrip(path, probe.duration_ms)?;
                 let duration = probe.duration_ms;
                 let range = TimeRangeState::new(duration, initial);
-                let baseline = (range.start_ms, range.end_ms);
+                let baseline = applicable.then_some((range.start_ms, range.end_ms));
                 let resolution = if probe.width > 0 && probe.height > 0 {
                     format!(" · {} × {}", probe.width, probe.height)
                 } else {
@@ -451,11 +510,25 @@ impl MediaState {
                     resolution,
                 );
                 let state = Self {
+                    video,
+                    path: path.clone(),
+                    has_audio: probe.has_audio,
                     background: MediaBackground::Filmstrip(frames),
                     range,
                     baseline,
+                    applicable,
                     warning: None,
                     track_rect: None,
+                    source: Box::new(FfmpegSource),
+                    output: Box::new(WaveOut::new()),
+                    phase: PlayPhase::Idle,
+                    play_started: None,
+                    play_origin_ms: 0,
+                    play_duration_ms: 0,
+                    play_elapsed_ms: 0,
+                    playhead_ms: None,
+                    play_frames: Vec::new(),
+                    notice: None,
                 };
                 Ok((state, subtitle))
             }
@@ -476,7 +549,7 @@ impl MediaState {
                     )
                 });
                 let range = TimeRangeState::new(effective, initial);
-                let baseline = (range.start_ms, range.end_ms);
+                let baseline = applicable.then_some((range.start_ms, range.end_ms));
                 let subtitle = format!(
                     "{} · {} · {}",
                     common::file_name(path),
@@ -484,11 +557,25 @@ impl MediaState {
                     format_time_ms(effective),
                 );
                 let state = Self {
+                    video,
+                    path: path.clone(),
+                    has_audio: true,
                     background: MediaBackground::Waveform(peaks),
                     range,
                     baseline,
+                    applicable,
                     warning,
                     track_rect: None,
+                    source: Box::new(FfmpegSource),
+                    output: Box::new(WaveOut::new()),
+                    phase: PlayPhase::Idle,
+                    play_started: None,
+                    play_origin_ms: 0,
+                    play_duration_ms: 0,
+                    play_elapsed_ms: 0,
+                    playhead_ms: None,
+                    play_frames: Vec::new(),
+                    notice: None,
                 };
                 Ok((state, subtitle))
             }
@@ -507,8 +594,47 @@ impl MediaState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_video(&self) -> bool {
+        self.video
+    }
+
+    #[cfg(test)]
+    pub(crate) fn phase(&self) -> PlayPhase {
+        self.phase
+    }
+
+    #[cfg(test)]
+    pub(crate) fn playhead_ms(&self) -> Option<u64> {
+        self.playhead_ms
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn play_frame_count(&self) -> usize {
+        self.play_frames.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_playback(
+        &mut self,
+        source: Box<dyn MediaSource>,
+        output: Box<dyn AudioOutput>,
+    ) {
+        self.source = source;
+        self.output = output;
+    }
+
     pub fn apply_state(&self) -> Option<bool> {
-        Some((self.range.start_ms, self.range.end_ms) != self.baseline)
+        if !self.applicable {
+            return None;
+        }
+        let baseline = self.baseline?;
+        Some((self.range.start_ms, self.range.end_ms) != baseline)
     }
 
     pub fn apply(&self) -> Option<PreviewValues> {
@@ -520,22 +646,255 @@ impl MediaState {
     }
 
     pub fn status(&self) -> (String, bool) {
-        (
-            tr_args(
-                "preview.time.summary",
-                "{start} – {end} · {duration}",
-                &[
-                    ("start", &format_time_ms(self.range.start_ms)),
-                    ("end", &format_time_ms(self.range.end_ms)),
-                    ("duration", &format_time_ms(self.range.selected_ms())),
-                ],
-            ),
-            false,
-        )
+        // Los tiempos ya se muestran en la cabecera de la pista: el pie no repite el resumen.
+        (String::new(), false)
+    }
+
+    /// `true` mientras hay una reproducción o preparación en curso (main debe llamar a `tick`).
+    pub fn wants_ticks(&self) -> bool {
+        self.phase != PlayPhase::Idle
+    }
+
+    /// Detiene la salida de audio y reinicia el estado visual del reproductor.
+    fn stop_playback(&mut self) {
+        self.output.stop();
+        self.phase = PlayPhase::Idle;
+        self.play_started = None;
+        self.play_origin_ms = 0;
+        self.play_duration_ms = 0;
+        self.play_elapsed_ms = 0;
+        self.playhead_ms = None;
+        self.play_frames.clear();
+    }
+
+    /// Detiene la reproducción (al cerrar la ventana o cambiar de contenido).
+    pub(crate) fn stop(&mut self) {
+        self.stop_playback();
+    }
+
+    fn toggle_playback(&mut self) -> bool {
+        match self.phase {
+            PlayPhase::Preparing => false,
+            PlayPhase::Playing => {
+                self.stop_playback();
+                true
+            }
+            PlayPhase::Idle => {
+                self.notice = None;
+                self.phase = PlayPhase::Preparing;
+                true
+            }
+        }
+    }
+
+    /// Si el usuario cambia el rango mientras suena, se detiene y libera el dispositivo.
+    fn range_changed(&mut self, before: (u64, u64)) {
+        if before != (self.range.start_ms, self.range.end_ms) {
+            if self.phase != PlayPhase::Idle {
+                self.stop_playback();
+            }
+            self.notice = None;
+        }
+    }
+
+    /// Avanza la reproducción. Devuelve `true` si cambió el estado y hay que repintar.
+    pub fn tick(&mut self) -> bool {
+        match self.phase {
+            PlayPhase::Idle => false,
+            PlayPhase::Preparing => {
+                self.prepare_playback();
+                true
+            }
+            PlayPhase::Playing => {
+                let elapsed = self
+                    .play_started
+                    .map(|started| started.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
+                if elapsed >= self.play_duration_ms {
+                    self.stop_playback();
+                } else {
+                    self.play_elapsed_ms = elapsed;
+                    let head = self.play_origin_ms.saturating_add(elapsed).min(
+                        self.play_origin_ms
+                            .saturating_add(self.play_duration_ms.saturating_sub(1)),
+                    );
+                    self.playhead_ms = Some(head);
+                }
+                true
+            }
+        }
+    }
+
+    /// Extrae el tramo y arranca la reproducción (síncrono y acotado: 10 s de vídeo o 15 s de audio).
+    fn prepare_playback(&mut self) {
+        let (origin, selected) = if self.applicable {
+            (self.range.start_ms, self.range.selected_ms())
+        } else {
+            (0, self.range.duration_ms)
+        };
+        let limit = if self.video {
+            MAX_VIDEO_PLAY_MS
+        } else {
+            MAX_AUDIO_PLAY_MS
+        };
+        let duration = selected.min(limit);
+        let mut notices: Vec<String> = Vec::new();
+        if selected > limit {
+            notices.push(if self.video {
+                tr(
+                    "preview.play.trimmed_video",
+                    "El tramo supera los 10 s: se reproducen los primeros 10 s.",
+                )
+            } else {
+                tr(
+                    "preview.play.trimmed_audio",
+                    "El tramo supera los 15 s: se reproducen los primeros 15 s.",
+                )
+            });
+        }
+        let audio_error = tr(
+            "preview.error.play_audio",
+            "No se pudo reproducir el audio.",
+        );
+        let video_error = tr(
+            "preview.error.play_video",
+            "No se pudo reproducir el vídeo.",
+        );
+        if duration == 0 {
+            self.phase = PlayPhase::Idle;
+            self.notice = (!notices.is_empty()).then(|| notices.join(" · "));
+            return;
+        }
+        if self.video {
+            let frames = match self.source.extract_frames(&self.path, origin, duration) {
+                Ok(frames) if !frames.is_empty() => Ok(frames),
+                Ok(_) => Err("sin fotogramas".to_string()),
+                Err(detail) => Err(detail),
+            };
+            match frames {
+                Ok(frames) => self.play_frames = frames,
+                Err(detail) => {
+                    common::log_detail(
+                        &format!("reproducir vídeo {}", self.path.display()),
+                        &detail,
+                    );
+                    notices.push(video_error);
+                    self.phase = PlayPhase::Idle;
+                    self.notice = Some(notices.join(" · "));
+                    return;
+                }
+            }
+            // El vídeo sigue sin sonido si el audio falla.
+            if self.has_audio {
+                match self
+                    .source
+                    .decode_audio(&self.path, origin, duration, AUDIO_PLAY_RATE)
+                {
+                    Ok(pcm) if !pcm.is_empty() => {
+                        if let Err(detail) = self.output.play(&pcm, AUDIO_PLAY_RATE) {
+                            common::log_detail(
+                                &format!("reproducir audio de vídeo {}", self.path.display()),
+                                &detail,
+                            );
+                            notices.push(audio_error);
+                        }
+                    }
+                    Ok(_) => {
+                        common::log_detail(
+                            &format!("reproducir audio de vídeo {}", self.path.display()),
+                            "ffmpeg no devolvió audio",
+                        );
+                        notices.push(audio_error);
+                    }
+                    Err(detail) => {
+                        common::log_detail(
+                            &format!("reproducir audio de vídeo {}", self.path.display()),
+                            &detail,
+                        );
+                        notices.push(audio_error);
+                    }
+                }
+            }
+        } else {
+            let decoded =
+                match self
+                    .source
+                    .decode_audio(&self.path, origin, duration, AUDIO_PLAY_RATE)
+                {
+                    Ok(pcm) if !pcm.is_empty() => Ok(pcm),
+                    Ok(_) => Err("ffmpeg no devolvió audio".to_string()),
+                    Err(detail) => Err(detail),
+                };
+            match decoded {
+                Ok(pcm) => {
+                    if let Err(detail) = self.output.play(&pcm, AUDIO_PLAY_RATE) {
+                        common::log_detail(
+                            &format!("reproducir audio {}", self.path.display()),
+                            &detail,
+                        );
+                        notices.push(audio_error);
+                        self.phase = PlayPhase::Idle;
+                        self.notice = Some(notices.join(" · "));
+                        return;
+                    }
+                }
+                Err(detail) => {
+                    common::log_detail(
+                        &format!("reproducir audio {}", self.path.display()),
+                        &detail,
+                    );
+                    notices.push(audio_error);
+                    self.phase = PlayPhase::Idle;
+                    self.notice = Some(notices.join(" · "));
+                    return;
+                }
+            }
+        }
+        self.phase = PlayPhase::Playing;
+        self.play_origin_ms = origin;
+        self.play_duration_ms = duration;
+        self.play_elapsed_ms = 0;
+        self.playhead_ms = Some(origin);
+        self.play_started = Some(Instant::now());
+        self.notice = (!notices.is_empty()).then(|| notices.join(" · "));
+    }
+
+    /// Fotograma visible en el recuadro de vídeo: el de reproducción o el póster del tramo.
+    fn monitor_frame(&self) -> Option<&Frame> {
+        if !self.video {
+            return None;
+        }
+        if self.phase == PlayPhase::Playing && !self.play_frames.is_empty() {
+            let index = ((self
+                .play_elapsed_ms
+                .saturating_mul(u64::from(VIDEO_PLAY_FPS)))
+                / 1000) as usize;
+            return self.play_frames.get(index.min(self.play_frames.len() - 1));
+        }
+        let MediaBackground::Filmstrip(frames) = &self.background else {
+            return None;
+        };
+        if frames.is_empty() {
+            return None;
+        }
+        let fraction = if self.range.duration_ms == 0 {
+            0.0
+        } else {
+            self.range.start_ms as f64 / self.range.duration_ms as f64
+        };
+        let index = ((fraction * frames.len() as f64).floor() as usize).min(frames.len() - 1);
+        frames.get(index)
     }
 
     pub fn click(&mut self, id: &'static str, extra: u64, x: f32, _y: f32) -> bool {
-        match id {
+        if id == TIME_PLAY {
+            return self.toggle_playback();
+        }
+        if !self.applicable {
+            return false;
+        }
+        let before = (self.range.start_ms, self.range.end_ms);
+        let changed = match id {
             TIMELINE_ID => match self.track_rect {
                 Some(track) => self.range.press(x, track),
                 None => false,
@@ -558,17 +917,32 @@ impl MediaState {
             }
             TIME_ALL => self.range.set_full(),
             _ => false,
+        };
+        if changed {
+            self.range_changed(before);
         }
+        changed
     }
 
     pub fn pointer_move(&mut self, x: f32, _y: f32, held: bool) -> bool {
-        match self.track_rect {
+        if !self.applicable {
+            return false;
+        }
+        let before = (self.range.start_ms, self.range.end_ms);
+        let changed = match self.track_rect {
             Some(track) => self.range.drag_to(x, held, track),
             None => false,
+        };
+        if changed {
+            self.range_changed(before);
         }
+        changed
     }
 
     pub fn end_drag(&mut self) -> bool {
+        if !self.applicable {
+            return false;
+        }
         self.range.release()
     }
 
@@ -577,7 +951,18 @@ impl MediaState {
     }
 
     pub fn key(&mut self, vk: u32, shift: bool) -> bool {
-        self.range.key(vk, shift)
+        if vk == VK_SPACE {
+            return self.toggle_playback();
+        }
+        if !self.applicable {
+            return false;
+        }
+        let before = (self.range.start_ms, self.range.end_ms);
+        let changed = self.range.key(vk, shift);
+        if changed {
+            self.range_changed(before);
+        }
+        changed
     }
 
     pub fn draw(
@@ -589,14 +974,15 @@ impl MediaState {
     ) -> dux_ui::Result<()> {
         let inner = Rect::new(
             body.x + 24.0,
-            body.y + 18.0,
+            body.y + 16.0,
             (body.w - 48.0).max(0.0),
-            (body.h - 36.0).max(0.0),
+            (body.h - 32.0).max(0.0),
         );
         if inner.w < 80.0 || inner.h < 80.0 {
             self.track_rect = None;
             return Ok(());
         }
+        let editable = self.applicable;
         let mut top = inner.y;
         if let Some(warning) = &self.warning {
             let height = kit::draw_banner(
@@ -606,17 +992,58 @@ impl MediaState {
                 BannerKind::Warning,
                 warning,
             )?;
-            top += height + 12.0;
+            top += height + 10.0;
         }
-        let avail_h = (inner.y + inner.h - top).max(0.0);
-        // Altura de la tarjeta de la pista: se encoge si la ventana es baja.
-        let fixed = 42.0 + 10.0 + 18.0 + 34.0 + 14.0 + 18.0;
-        let card_h = (avail_h - fixed).clamp(96.0, 174.0);
-        let block_h = 42.0 + 10.0 + card_h + 18.0 + 34.0 + 14.0 + 18.0;
-        let block_top = top + ((avail_h - block_h) / 2.0).max(0.0);
+        let avail = (inner.y + inner.h - top).max(0.0);
+        let labels_h = 42.0;
+        let gap_labels = 6.0;
+        let gap_card = 10.0;
+        let controls_h = 36.0;
+        let notice_h = if self.notice.is_some() { 24.0 } else { 0.0 };
+        let keys_h = if editable { 22.0 } else { 0.0 };
+        let fixed = labels_h + gap_labels + gap_card + controls_h + notice_h + keys_h;
+        let (monitor_h, card_h, total_h) = if self.video {
+            let spare = (avail - fixed - 118.0 - 10.0).clamp(0.0, 240.0);
+            let monitor = if spare >= 60.0 { spare } else { 0.0 };
+            let extra_gap = if monitor > 0.0 { 10.0 } else { 0.0 };
+            (monitor, 118.0, monitor + extra_gap + fixed + 118.0)
+        } else {
+            let card = (avail - fixed).clamp(110.0, 320.0);
+            (0.0, card, fixed + card)
+        };
+        let block_top = top + ((avail - total_h) / 2.0).max(0.0);
+        let mut y = block_top;
 
-        // 1) Etiquetas: Inicio · Duración seleccionada · Fin.
+        if self.video && monitor_h > 0.0 {
+            let box_h = monitor_h;
+            let box_w = (box_h * 16.0 / 9.0).min(inner.w);
+            let monitor_rect = Rect::new(inner.x + (inner.w - box_w) / 2.0, y, box_w, box_h);
+            self.draw_monitor(painter, theme, monitor_rect)?;
+            y += box_h + 10.0;
+        }
+
+        // 1) Etiquetas: Inicio · duración/posición actual · Fin.
         let col_w = inner.w / 3.0;
+        let center = match self.playhead_ms {
+            Some(position) => (
+                tr("preview.play.position", "Posición").to_uppercase(),
+                format!(
+                    "{} / {}",
+                    format_time_ms(position),
+                    format_time_ms(self.range.selected_ms())
+                ),
+                Align::Center,
+                14.0,
+                700,
+            ),
+            None => (
+                tr("preview.time.selected", "Duración seleccionada").to_uppercase(),
+                format_time_ms(self.range.selected_ms()),
+                Align::Center,
+                17.0,
+                700,
+            ),
+        };
         let entries = [
             (
                 tr("preview.time.start", "Inicio").to_uppercase(),
@@ -625,13 +1052,7 @@ impl MediaState {
                 15.0,
                 600,
             ),
-            (
-                tr("preview.time.selected", "Duración seleccionada").to_uppercase(),
-                format_time_ms(self.range.selected_ms()),
-                Align::Center,
-                17.0,
-                700,
-            ),
+            center,
             (
                 tr("preview.time.end", "Fin").to_uppercase(),
                 format_time_ms(self.range.end_ms),
@@ -644,97 +1065,198 @@ impl MediaState {
             let cx = inner.x + col_w * index as f32;
             painter.text(
                 &label,
-                Rect::new(cx, block_top, col_w, 16.0),
+                Rect::new(cx, y, col_w, 16.0),
                 TextStyle::new(10.5, 700, theme.muted, align),
             )?;
+            let value = fit_text(painter, &value, (col_w - 8.0).max(0.0), size, weight);
             painter.text(
                 &value,
-                Rect::new(cx, block_top + 18.0, col_w, 24.0),
+                Rect::new(cx, y + 18.0, col_w, 24.0),
                 TextStyle::new(size, weight, theme.text, align).with_mono(),
             )?;
         }
+        y += labels_h + gap_labels;
 
         // 2) Tarjeta de línea de tiempo con la tira de fotogramas o la forma de onda.
-        let card = Rect::new(inner.x, block_top + 52.0, inner.w, card_h);
-        self.track_rect = Some(track_rect(card));
-        let range = &self.range;
-        let background = &self.background;
-        draw_timeline(painter, theme, card, range, false, |painter, rect| {
-            draw_background(painter, theme, rect, background)
-        })?;
+        let card = Rect::new(inner.x, y, inner.w, card_h);
+        self.track_rect = editable.then(|| track_rect(card));
+        {
+            let range = &self.range;
+            let background = &self.background;
+            draw_timeline(
+                painter,
+                theme,
+                card,
+                range,
+                editable,
+                self.playhead_ms,
+                false,
+                |painter, rect| draw_background(painter, theme, rect, background),
+            )?;
+        }
+        y += card_h + gap_card;
 
-        // 3) Controles: tirador activo, pasos y rango completo.
-        let ctrl_y = card.y + card.h + 18.0;
-        let ctrl_h = 34.0;
-        let mut x = inner.x;
-        let seg_w = 176.0_f32.min((inner.w * 0.32).max(96.0));
-        let start_label = tr("preview.time.start", "Inicio");
-        let end_label = tr("preview.time.end", "Fin");
-        widgets::segmented(
+        // 3) Controles: Reproducir/Detener, tirador activo, pasos homogéneos y rango completo.
+        let ctrl_y = y;
+        let (play_label, play_glyph, primary, enabled) = match self.phase {
+            PlayPhase::Preparing => (
+                tr("preview.play.preparing", "Preparando…"),
+                "\u{E768}",
+                true,
+                false,
+            ),
+            PlayPhase::Playing => (tr("preview.play.stop", "Detener"), "\u{E71A}", false, true),
+            PlayPhase::Idle => (
+                tr("preview.play.play", "Reproducir"),
+                "\u{E768}",
+                true,
+                true,
+            ),
+        };
+        let play_w = (painter.measure_text(&play_label, 12.5, 600) + 13.0 + 6.0 + 32.0).max(112.0);
+        let play_rect = Rect::new(inner.x, ctrl_y, play_w, controls_h);
+        common::draw_button_icon(
             painter,
             theme,
-            TIME_ACTIVE_START,
-            &[TIME_ACTIVE_START, TIME_ACTIVE_END],
-            Rect::new(x, ctrl_y, seg_w, ctrl_h),
-            &[start_label.as_str(), end_label.as_str()],
-            usize::from(self.range.active == Handle::End),
+            TIME_PLAY,
+            0,
+            play_rect,
+            play_glyph,
+            &play_label,
+            primary,
+            enabled,
+            hover == Some((TIME_PLAY, 0)),
         )?;
-        x += seg_w + 12.0;
-        let step_labels = [
-            tr("preview.time.minus_1s", "−1 s"),
-            tr("preview.time.minus_01s", "−0,1 s"),
-            tr("preview.time.plus_01s", "+0,1 s"),
-            tr("preview.time.plus_1s", "+1 s"),
-        ];
-        for (index, label) in step_labels.iter().enumerate() {
-            let width = painter.measure_text(label, 12.0, 600) + 20.0;
-            if x + width > inner.x + inner.w + 0.5 {
-                break;
+        let mut x = play_rect.x + play_rect.w + 12.0;
+        if editable {
+            let seg_w = 164.0_f32.min((inner.w * 0.25).max(96.0));
+            let start_label = tr("preview.time.start", "Inicio");
+            let end_label = tr("preview.time.end", "Fin");
+            widgets::segmented(
+                painter,
+                theme,
+                TIME_ACTIVE_START,
+                &[TIME_ACTIVE_START, TIME_ACTIVE_END],
+                Rect::new(x, ctrl_y, seg_w, controls_h),
+                &[start_label.as_str(), end_label.as_str()],
+                usize::from(self.range.active == Handle::End),
+            )?;
+            x += seg_w + 10.0;
+            let step_labels = [
+                tr("preview.time.minus_1s", "−1 s"),
+                tr("preview.time.minus_01s", "−0,1 s"),
+                tr("preview.time.plus_01s", "+0,1 s"),
+                tr("preview.time.plus_1s", "+1 s"),
+            ];
+            let widest = step_labels
+                .iter()
+                .map(|label| painter.measure_text(label, 12.0, 600))
+                .fold(0.0_f32, f32::max);
+            let step_w = widest + 22.0;
+            for (index, label) in step_labels.iter().enumerate() {
+                if x + step_w > inner.x + inner.w + 0.5 {
+                    break;
+                }
+                draw_button(
+                    painter,
+                    theme,
+                    TIME_STEP,
+                    index as u64,
+                    Rect::new(x, ctrl_y + 2.0, step_w, 32.0),
+                    label,
+                    false,
+                    true,
+                    hover == Some((TIME_STEP, index as u64)),
+                )?;
+                x += step_w + 6.0;
             }
-            draw_button(
-                painter,
-                theme,
-                TIME_STEP,
-                index as u64,
-                Rect::new(x, ctrl_y, width, ctrl_h),
-                label,
-                false,
-                true,
-                hover == Some((TIME_STEP, index as u64)),
-            )?;
-            x += width + 6.0;
+            let all_label = tr("preview.time.full", "Todo");
+            let all_w = painter.measure_text(&all_label, 12.5, 600) + 26.0;
+            let all_x = inner.x + inner.w - all_w;
+            if all_x >= x + 6.0 {
+                draw_button(
+                    painter,
+                    theme,
+                    TIME_ALL,
+                    0,
+                    Rect::new(all_x, ctrl_y, all_w, controls_h),
+                    &all_label,
+                    false,
+                    true,
+                    hover == Some((TIME_ALL, 0)),
+                )?;
+            }
         }
-        let all_label = tr("preview.time.full", "Todo");
-        let all_w = painter.measure_text(&all_label, 12.5, 600) + 26.0;
-        let all_x = inner.x + inner.w - all_w;
-        if all_x >= x + 6.0 {
-            draw_button(
-                painter,
-                theme,
-                TIME_ALL,
-                0,
-                Rect::new(all_x, ctrl_y, all_w, ctrl_h),
-                &all_label,
-                false,
-                true,
-                hover == Some((TIME_ALL, 0)),
+        y = ctrl_y + controls_h;
+
+        // 4) Aviso discreto de límite o fallo de reproducción.
+        if let Some(notice) = &self.notice {
+            y += 6.0;
+            let line = fit_text(painter, notice, inner.w, 11.5, 500);
+            painter.text(
+                &line,
+                Rect::new(inner.x, y, inner.w, 18.0),
+                TextStyle::new(11.5, 500, theme.warning(), Align::Left),
             )?;
+            y += 18.0;
         }
 
-        // 4) Pista de ayuda.
-        let hint_y = ctrl_y + ctrl_h + 14.0;
-        if hint_y + 18.0 <= inner.y + inner.h + 0.5 {
-            let hint = tr(
-                "preview.time.hint",
-                "Arrastra los tiradores o haz clic en la línea de tiempo para colocar el tirador activo. Con el teclado: ← → 0,1 s, Mayús 1 s, Inicio/Fin a los extremos.",
+        // 5) Ayuda corta de teclado (solo si el rango es editable).
+        if editable {
+            y += 6.0;
+            let keys = fit_text(
+                painter,
+                &tr(
+                    "preview.time.keys",
+                    "Espacio: reproducir · ←/→: 0,1 s · Mayús: 1 s",
+                ),
+                inner.w,
+                11.0,
+                400,
             );
-            let hint = fit_text(painter, &hint, inner.w, 11.5, 400);
             painter.text(
-                &hint,
-                Rect::new(inner.x, hint_y, inner.w, 18.0),
-                TextStyle::new(11.5, 400, theme.muted, Align::Left),
+                &keys,
+                Rect::new(inner.x, y, inner.w, 16.0),
+                TextStyle::new(11.0, 400, theme.muted, Align::Left),
             )?;
         }
+        Ok(())
+    }
+
+    fn draw_monitor(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+    ) -> dux_ui::Result<()> {
+        painter.rounded_rect(rect, 12.0, theme.track)?;
+        painter.round_rect_stroke(rect, 12.0, 1.0, theme.border)?;
+        let Some(frame) = self.monitor_frame() else {
+            return Ok(());
+        };
+        if frame.w == 0 || frame.h == 0 {
+            return Ok(());
+        }
+        let pad = 6.0;
+        let avail_w = (rect.w - pad * 2.0).max(1.0);
+        let avail_h = (rect.h - pad * 2.0).max(1.0);
+        let scale = (avail_w / frame.w as f32).min(avail_h / frame.h as f32);
+        let iw = (frame.w as f32 * scale).max(1.0);
+        let ih = (frame.h as f32 * scale).max(1.0);
+        let image = Rect::new(
+            rect.x + (rect.w - iw) / 2.0,
+            rect.y + (rect.h - ih) / 2.0,
+            iw,
+            ih,
+        );
+        painter.push_clip(Rect::new(
+            rect.x + 1.0,
+            rect.y + 1.0,
+            (rect.w - 2.0).max(0.0),
+            (rect.h - 2.0).max(0.0),
+        ));
+        painter.image(image, 6.0, &frame.png)?;
+        painter.pop_clip();
         Ok(())
     }
 }

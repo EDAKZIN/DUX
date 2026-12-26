@@ -2,14 +2,22 @@
 //!
 //! La ventana es una alternativa visual al formulario de Herramientas: se abre solo por
 //! una acción explícita de la app y devuelve valores listos para aplicar al formulario
-//! (`PreviewAction::Apply`) o cerrarse. La carga del contenido es síncrona y acotada
-//! (60 páginas de PDF, 12 fotogramas de vídeo, 10 minutos de audio) para que `open`
-//! devuelva un error claro de inmediato si el archivo o un sidecar no están disponibles.
+//! (`PreviewAction::Apply`) o se cierra con la X del marco / Escape. La ventana no tiene
+//! cierre interno; el pie solo muestra «Aplicar al formulario» cuando `initial` es aplicable.
+//! La carga del contenido es síncrona y acotada (60 páginas de PDF, 12 fotogramas de vídeo,
+//! 10 minutos de audio) para que `open` devuelva un aviso corto de inmediato si el archivo
+//! o un sidecar no están disponibles (el detalle técnico va al log).
+//!
+//! Reproducción de vídeo/audio: al pulsar Reproducir (o Espacio) el primer `tick` prepara el
+//! tramo (máx. 10 s de vídeo / 15 s de audio) y lo reproduce; mientras `wants_ticks()` sea
+//! `true`, la app debe llamar a `tick()` cada ~[`PLAYBACK_TICK_MS`] ms y repintar si devuelve
+//! `true`. `PreviewWindow` ya reenvía esos dos métodos a la vista.
 
 mod common;
 mod image_view;
 mod media;
 mod pdf_view;
+mod playback;
 mod timeline;
 
 use std::path::PathBuf;
@@ -21,26 +29,21 @@ use dux_ui::painter::{Align, HitMap, Painter, Rect, TextStyle};
 use dux_ui::{Theme, widgets};
 use windows::Win32::Foundation::HWND;
 
-use crate::common::{FOOTER_H, HEADER_H, PAD_X, fit_text, tr, tr_args};
+use crate::common::{FOOTER_H, HEADER_H, PAD_X, fit_text, tr};
 use crate::image_view::ImageState;
 use crate::media::MediaState;
 use crate::pdf_view::PdfState;
 
 pub use crate::pdf_view::page_count as pdf_page_count;
+pub use crate::playback::{MAX_AUDIO_PLAY_MS, MAX_VIDEO_PLAY_MS, PLAYBACK_TICK_MS, VIDEO_PLAY_FPS};
 
 /// Tamaño cliente inicial de la ventana en DIPs.
 pub const WINDOW_SIZE: (f32, f32) = (1000.0, 640.0);
 
-/// Región del botón cerrar de la cabecera.
-pub const CLOSE_ID: &str = "preview.close";
-/// Región del botón Cerrar del pie.
-pub const CLOSE_FOOTER_ID: &str = "preview.close_footer";
 /// Región del botón Aplicar al formulario.
 pub const APPLY_ID: &str = "preview.apply";
 /// Región del botón Abrir archivo.
 pub const OPEN_ID: &str = "preview.open";
-/// Región del botón Copiar ruta.
-pub const COPY_ID: &str = "preview.copy";
 
 /// Tipo de contenido de la vista previa.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,11 +97,13 @@ impl PreviewRequest {
 pub enum PreviewAction {
     /// Valores listos para volcar en el formulario de Herramientas.
     Apply(PreviewValues),
-    /// Copiar un texto (la ruta del archivo de origen).
+    /// Copiar un texto (variante reservada para compatibilidad; la ventana ya no ofrece
+    /// «Copiar ruta»).
     Copy(String),
     /// Abrir un destino con la app predeterminada (la ruta del archivo de origen).
     Open(String),
-    /// El usuario pidió cerrar (botón Cerrar, X de la ventana o Escape); la ventana ya se cerró.
+    /// El usuario pidió cerrar (X del marco o Escape); la ventana ya se cerró y la
+    /// reproducción se detuvo.
     Close,
 }
 
@@ -189,6 +194,45 @@ impl Content {
             Content::Video(state) | Content::Audio(state) => state.key(vk, shift),
         }
     }
+
+    fn tick(&mut self) -> bool {
+        match self {
+            Content::Video(state) | Content::Audio(state) => state.tick(),
+            Content::Image(_) | Content::Pdf(_) => false,
+        }
+    }
+
+    fn wants_ticks(&self) -> bool {
+        match self {
+            Content::Video(state) | Content::Audio(state) => state.wants_ticks(),
+            Content::Image(_) | Content::Pdf(_) => false,
+        }
+    }
+
+    fn stop_playback(&mut self) {
+        match self {
+            Content::Image(_) | Content::Pdf(_) => {}
+            Content::Video(state) | Content::Audio(state) => state.stop(),
+        }
+    }
+}
+
+/// Aviso corto para el usuario según el tipo de vista previa que no se pudo cargar.
+fn load_error_message(kind: PreviewKind) -> String {
+    match kind {
+        PreviewKind::Image => tr("preview.error.open_image", "No se pudo abrir la imagen."),
+        PreviewKind::Pdf => tr("preview.error.open_pdf", "No se pudo abrir el PDF."),
+        PreviewKind::Video => tr("preview.error.read_video", "No se pudo leer el vídeo."),
+        PreviewKind::Audio => tr("preview.error.read_audio", "No se pudo leer el audio."),
+    }
+}
+
+fn open_window_error(detail: &str) -> String {
+    common::log_detail("abrir ventana", detail);
+    tr(
+        "preview.error.open_preview",
+        "No se pudo abrir la vista previa.",
+    )
 }
 
 /// Vista sin ventana: toda la lógica de dibujo e interacción de la vista previa.
@@ -205,25 +249,36 @@ pub struct PreviewView {
 }
 
 impl PreviewView {
-    /// Carga el contenido de la petición. Devuelve un error legible si el archivo o un
-    /// sidecar (PDFium, ffprobe, ffmpeg) no están disponibles.
+    /// Carga el contenido de la petición. Devuelve un aviso corto y legible si el archivo o
+    /// un sidecar (PDFium, ffprobe, ffmpeg) no están disponibles; el detalle va al log.
     pub fn new(request: PreviewRequest, dark: bool) -> Result<Self, String> {
-        let (content, subtitle) = match request.kind {
+        let kind = request.kind;
+        let loaded: Result<(Content, String), String> = (|| match kind {
             PreviewKind::Image => {
                 let (state, subtitle) = ImageState::load(&request)?;
-                (Content::Image(state), subtitle)
+                Ok((Content::Image(state), subtitle))
             }
             PreviewKind::Pdf => {
                 let (state, subtitle) = PdfState::load(&request)?;
-                (Content::Pdf(state), subtitle)
+                Ok((Content::Pdf(state), subtitle))
             }
             PreviewKind::Video => {
                 let (state, subtitle) = MediaState::load(&request)?;
-                (Content::Video(state), subtitle)
+                Ok((Content::Video(state), subtitle))
             }
             PreviewKind::Audio => {
                 let (state, subtitle) = MediaState::load(&request)?;
-                (Content::Audio(state), subtitle)
+                Ok((Content::Audio(state), subtitle))
+            }
+        })();
+        let (content, subtitle) = match loaded {
+            Ok(loaded) => loaded,
+            Err(detail) => {
+                common::log_detail(
+                    &format!("cargar {kind:?} {}", request.path.display()),
+                    &detail,
+                );
+                return Err(load_error_message(kind));
             }
         };
         Ok(Self {
@@ -236,6 +291,17 @@ impl PreviewView {
             hover: None,
             last_pointer: (0.0, 0.0),
         })
+    }
+
+    /// Avanza la reproducción de vídeo/audio (llamar solo mientras [`Self::wants_ticks`]).
+    /// Devuelve `true` si cambió algo y hay que repintar.
+    pub fn tick(&mut self) -> bool {
+        self.content.tick()
+    }
+
+    /// `true` mientras la vista necesita ticks (~[`PLAYBACK_TICK_MS`] ms) para reproducir.
+    pub fn wants_ticks(&self) -> bool {
+        self.content.wants_ticks()
     }
 
     pub fn request(&self) -> &PreviewRequest {
@@ -282,52 +348,26 @@ impl PreviewView {
         painter.clear(theme.window);
         let pad = PAD_X;
 
-        // Cabecera: emblema, título, subtítulo y acciones.
+        // Cabecera: emblema, título, subtítulo y acción secundaria «Abrir» (con icono y
+        // etiqueta visible; sin X interna ni «Copiar ruta»: se cierra con la X del marco o Esc).
         let badge = Rect::new(pad, 14.0, 36.0, 36.0);
         widgets::icon_badge(painter, badge, self.kind_glyph(), theme.text, 18.0)?;
-        let close_rect = Rect::new(w - pad - 32.0, 16.0, 32.0, 32.0);
-        common::draw_icon_button(
+        let open_label = tr("preview.open_file", "Abrir");
+        let open_w = (painter.measure_text(&open_label, 12.5, 600) + 13.0 + 6.0 + 30.0).max(84.0);
+        let open_rect = Rect::new(w - pad - open_w, 16.0, open_w, 32.0);
+        common::draw_button_icon(
             painter,
             theme,
-            CLOSE_ID,
+            OPEN_ID,
             0,
-            close_rect,
-            "\u{E711}",
-            self.hover == Some((CLOSE_ID, 0)),
+            open_rect,
+            "\u{E8E5}",
+            &open_label,
+            false,
+            true,
+            self.hover == Some((OPEN_ID, 0)),
         )?;
-        let mut right = close_rect.x - 10.0;
-        if w >= 720.0 {
-            let copy_label = tr("preview.copy_path", "Copiar ruta");
-            let copy_w = painter.measure_text(&copy_label, 12.5, 600) + 28.0;
-            let copy_rect = Rect::new(right - copy_w, 17.0, copy_w, 30.0);
-            common::draw_button(
-                painter,
-                theme,
-                COPY_ID,
-                0,
-                copy_rect,
-                &copy_label,
-                false,
-                true,
-                self.hover == Some((COPY_ID, 0)),
-            )?;
-            right = copy_rect.x - 8.0;
-            let open_label = tr("preview.open_file", "Abrir");
-            let open_w = painter.measure_text(&open_label, 12.5, 600) + 28.0;
-            let open_rect = Rect::new(right - open_w, 17.0, open_w, 30.0);
-            common::draw_button(
-                painter,
-                theme,
-                OPEN_ID,
-                0,
-                open_rect,
-                &open_label,
-                false,
-                true,
-                self.hover == Some((OPEN_ID, 0)),
-            )?;
-            right = open_rect.x - 8.0;
-        }
+        let right = open_rect.x - 10.0;
         let text_x = badge.x + badge.w + 12.0;
         let text_w = (right - text_x).max(0.0);
         if text_w > 12.0 {
@@ -350,12 +390,15 @@ impl PreviewView {
             )?;
         }
 
-        // Cuerpo: tarjeta con el modo activo.
+        // El pie solo existe cuando hay valores aplicables; si no, la tarjeta usa ese alto
+        // y el estado (si aporta algo) se pinta como una línea tenue al pie de la tarjeta.
+        let applicable = self.content.apply_state();
+        let bottom_gap = if applicable.is_some() { FOOTER_H } else { 28.0 };
         let body = Rect::new(
             pad,
             HEADER_H,
             (w - pad * 2.0).max(0.0),
-            (h - HEADER_H - FOOTER_H).max(0.0),
+            (h - HEADER_H - bottom_gap).max(0.0),
         );
         if body.w > 8.0 && body.h > 8.0 {
             common::draw_card(painter, theme, body)?;
@@ -370,30 +413,20 @@ impl PreviewView {
             result?;
         }
 
-        // Pie: estado y acciones.
-        let foot_y = h - FOOTER_H;
-        painter.hline(pad, foot_y, (w - pad * 2.0).max(0.0), 1.0, theme.line)?;
-        let close_label = tr("preview.close", "Cerrar");
-        let close_w = (painter.measure_text(&close_label, 12.5, 600) + 36.0).max(88.0);
-        let btn_h = 34.0;
-        let btn_y = foot_y + (FOOTER_H - btn_h) / 2.0;
-        let close_rect = Rect::new(w - pad - close_w, btn_y, close_w, btn_h);
-        common::draw_button(
-            painter,
-            theme,
-            CLOSE_FOOTER_ID,
-            0,
-            close_rect,
-            &close_label,
-            false,
-            true,
-            self.hover == Some((CLOSE_FOOTER_ID, 0)),
-        )?;
-        let mut left_limit = close_rect.x - 12.0;
-        if let Some(enabled) = self.content.apply_state() {
+        let (status, warning) = self.content.status();
+        let status_color = if warning {
+            theme.warning()
+        } else {
+            theme.muted
+        };
+        if let Some(enabled) = applicable {
+            let foot_y = h - FOOTER_H;
+            painter.hline(pad, foot_y, (w - pad * 2.0).max(0.0), 1.0, theme.line)?;
             let apply_label = tr("preview.apply", "Aplicar al formulario");
             let apply_w = (painter.measure_text(&apply_label, 12.5, 600) + 40.0).max(150.0);
-            let apply_rect = Rect::new(left_limit - apply_w, btn_y, apply_w, btn_h);
+            let btn_h = 34.0;
+            let btn_y = foot_y + (FOOTER_H - btn_h) / 2.0;
+            let apply_rect = Rect::new(w - pad - apply_w, btn_y, apply_w, btn_h);
             common::draw_button(
                 painter,
                 theme,
@@ -405,21 +438,21 @@ impl PreviewView {
                 enabled,
                 self.hover == Some((APPLY_ID, 0)),
             )?;
-            left_limit = apply_rect.x - 12.0;
-        }
-        let (status, warning) = self.content.status();
-        let status_w = (left_limit - (pad + 4.0)).max(0.0);
-        if status_w > 12.0 {
-            let status = fit_text(painter, &status, status_w, 12.0, 500);
-            let color = if warning {
-                theme.warning()
-            } else {
-                theme.muted
-            };
+            let status_w = (apply_rect.x - 12.0 - (pad + 4.0)).max(0.0);
+            if status_w > 12.0 && !status.is_empty() {
+                let status = fit_text(painter, &status, status_w, 12.0, 500);
+                painter.text(
+                    &status,
+                    Rect::new(pad + 4.0, foot_y, status_w, FOOTER_H),
+                    TextStyle::new(12.0, 500, status_color, Align::Left),
+                )?;
+            }
+        } else if !status.is_empty() && w > pad * 2.0 + 40.0 {
+            let status = fit_text(painter, &status, w - pad * 2.0 - 8.0, 11.5, 400);
             painter.text(
                 &status,
-                Rect::new(pad + 4.0, foot_y, status_w, FOOTER_H),
-                TextStyle::new(12.0, 500, color, Align::Left),
+                Rect::new(pad + 4.0, h - 24.0, w - pad * 2.0 - 8.0, 18.0),
+                TextStyle::new(11.5, 400, status_color, Align::Left),
             )?;
         }
         Ok(())
@@ -433,10 +466,6 @@ impl PreviewView {
         };
         let (id, extra) = (region.id, region.extra);
         match id {
-            CLOSE_ID | CLOSE_FOOTER_ID => {
-                self.actions.push(PreviewAction::Close);
-                return false;
-            }
             APPLY_ID => {
                 if let Some(values) = self.content.apply() {
                     self.actions.push(PreviewAction::Apply(values));
@@ -445,12 +474,6 @@ impl PreviewView {
             }
             OPEN_ID => {
                 self.actions.push(PreviewAction::Open(
-                    self.request.path.to_string_lossy().into_owned(),
-                ));
-                return false;
-            }
-            COPY_ID => {
-                self.actions.push(PreviewAction::Copy(
                     self.request.path.to_string_lossy().into_owned(),
                 ));
                 return false;
@@ -500,6 +523,7 @@ impl PreviewView {
         match event {
             PanelEvent::Paint | PanelEvent::DpiChanged | PanelEvent::ThemeChanged => true,
             PanelEvent::CloseRequested | PanelEvent::Escape => {
+                self.content.stop_playback();
                 self.actions.push(PreviewAction::Close);
                 false
             }
@@ -549,13 +573,7 @@ impl PreviewWindow {
             WINDOW_SIZE.0,
             WINDOW_SIZE.1,
         )
-        .map_err(|error| {
-            tr_args(
-                "preview.error.window",
-                "No se pudo abrir la ventana de vista previa: {detail}",
-                &[("detail", &error.to_string())],
-            )
-        })?;
+        .map_err(|error| open_window_error(&error.to_string()))?;
         panel.set_dark_title(dark);
         Ok(Self {
             panel,
@@ -569,13 +587,7 @@ impl PreviewWindow {
     /// `DispatcherQueue` del hilo de UI) y no avisa al overlay, así que la app debe
     /// bombear eventos y repintar con su propio temporizador. Prefiere [`Self::open_with_host`].
     pub fn open(request: PreviewRequest, dark: bool) -> Result<Self, String> {
-        let device = Device::new().map_err(|error| {
-            tr_args(
-                "preview.error.device",
-                "No se pudo crear el dispositivo gráfico de la vista previa: {detail}",
-                &[("detail", &error.to_string())],
-            )
-        })?;
+        let device = Device::new().map_err(|error| open_window_error(&error.to_string()))?;
         Self::open_with_host(request, dark, Arc::new(device), HWND(std::ptr::null_mut()))
     }
 
@@ -584,13 +596,16 @@ impl PreviewWindow {
     /// El `device` se acepta por comodidad de la app; el dibujo usa el dispositivo con el
     /// que se creó la ventana (compartido con ella en `open_with_host`).
     pub fn paint(&mut self, _device: &Device, theme: &Theme) -> Result<(), String> {
-        self.panel.sync_size().map_err(|error| {
-            tr_args(
-                "preview.error.paint",
-                "No se pudo dibujar la vista previa: {detail}",
-                &[("detail", &error.to_string())],
+        let show_error = |detail: &str| {
+            common::log_detail("dibujar", detail);
+            tr(
+                "preview.error.show_preview",
+                "No se pudo mostrar la vista previa.",
             )
-        })?;
+        };
+        self.panel
+            .sync_size()
+            .map_err(|error| show_error(&error.to_string()))?;
         let size = self.panel.size_dip();
         let dark = !theme.is_light;
         if self.view.dark() != dark {
@@ -604,21 +619,31 @@ impl PreviewWindow {
             self.panel.scale(),
             |painter| view.draw(painter, theme, size),
         )
-        .map_err(|error| {
-            tr_args(
-                "preview.error.paint",
-                "No se pudo dibujar la vista previa: {detail}",
-                &[("detail", &error.to_string())],
-            )
-        })?;
+        .map_err(|error| show_error(&error.to_string()))?;
         self.view.set_hits(hits);
         self.dirty = false;
         Ok(())
     }
 
+    /// Avanza la reproducción (llamar cada ~[`PLAYBACK_TICK_MS`] ms mientras
+    /// [`Self::wants_ticks`] devuelva `true`). Devuelve `true` si hay que repintar
+    /// (`take_dirty` también queda en `true`).
+    pub fn tick(&mut self) -> bool {
+        let changed = self.view.tick();
+        if changed {
+            self.dirty = true;
+        }
+        changed
+    }
+
+    /// `true` mientras la reproducción de vídeo/audio necesita ticks y repintado.
+    pub fn wants_ticks(&self) -> bool {
+        self.view.wants_ticks()
+    }
+
     /// Drena los eventos de la ventana, actualiza el estado y devuelve las acciones
-    /// nuevas (Aplicar, Copiar, Abrir, Cerrar). Si llega Cerrar/Escape/X, la ventana
-    /// ya queda cerrada (`alive()` pasa a `false`).
+    /// nuevas (Aplicar, Abrir, Cerrar). Con la X del marco o Escape la ventana ya queda
+    /// cerrada (`alive()` pasa a `false`) y la reproducción se detiene.
     pub fn handle_events(&mut self, theme: &Theme) -> Vec<PreviewAction> {
         let events = self.panel.drain_events();
         if events.is_empty() {
@@ -640,6 +665,7 @@ impl PreviewWindow {
             .iter()
             .any(|action| matches!(action, PreviewAction::Close))
         {
+            self.view.content.stop_playback();
             self.panel.close();
         }
         actions
@@ -659,6 +685,8 @@ impl PreviewWindow {
         self.panel.alive()
     }
 
+    /// Cierra la ventana; el reproductor se detiene al procesar el cierre o al soltar la
+    /// ventana (`Drop` de la vista libera `waveOut`).
     pub fn close(&self) {
         self.panel.close();
     }

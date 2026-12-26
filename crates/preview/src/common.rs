@@ -35,6 +35,11 @@ pub fn tr_args(key: &str, fallback: &str, args: &[(&str, &str)]) -> String {
     text
 }
 
+/// Deja el detalle técnico de un error en el log; al usuario solo se le muestra un aviso corto.
+pub fn log_detail(context: &str, detail: &str) {
+    dux_core::logging::warn(&format!("vista previa: {context}: {detail}"));
+}
+
 /// Nombre visible de un archivo (o la ruta completa si no tiene nombre).
 pub fn file_name(path: &Path) -> String {
     path.file_name()
@@ -153,6 +158,67 @@ pub fn draw_button(
         painter.round_rect_stroke(rect, radius, 1.0, theme.border)?;
     }
     painter.text(label, rect, TextStyle::new(12.5, 600, color, Align::Center))?;
+    painter.region_with(id, rect, extra);
+    Ok(())
+}
+
+/// Botón pill con un glifo a la izquierda de la etiqueta (p. ej. Reproducir/Detener).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_button_icon(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    id: &'static str,
+    extra: u64,
+    rect: Rect,
+    glyph: &str,
+    label: &str,
+    primary: bool,
+    enabled: bool,
+    hovered: bool,
+) -> dux_ui::Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Ok(());
+    }
+    let radius = rect.h / 2.0;
+    let icon_size = 13.0;
+    let gap = 6.0;
+    let text_w = painter.measure_text(label, 12.5, 600);
+    let start = rect.x + ((rect.w - icon_size - gap - text_w) / 2.0).max(6.0);
+    let icon_rect = Rect::new(start, rect.y, icon_size, rect.h);
+    let label_rect = Rect::new(start + icon_size + gap, rect.y, text_w + 4.0, rect.h);
+    if !enabled {
+        painter.rounded_rect(rect, radius, theme.glass)?;
+        painter.icon(
+            glyph,
+            icon_rect,
+            icon_size,
+            theme.muted_faint,
+            Align::Center,
+        )?;
+        painter.text(
+            label,
+            label_rect,
+            TextStyle::new(12.5, 600, theme.muted_faint, Align::Left),
+        )?;
+        return Ok(());
+    }
+    let (fill, color) = if primary {
+        (theme.accent, theme.on_accent)
+    } else if hovered {
+        (theme.glass_hover, theme.text)
+    } else {
+        (theme.glass_strong, theme.text)
+    };
+    painter.rounded_rect(rect, radius, fill)?;
+    if !primary {
+        painter.round_rect_stroke(rect, radius, 1.0, theme.border)?;
+    }
+    painter.icon(glyph, icon_rect, icon_size, color, Align::Center)?;
+    painter.text(
+        label,
+        label_rect,
+        TextStyle::new(12.5, 600, color, Align::Left),
+    )?;
     painter.region_with(id, rect, extra);
     Ok(())
 }

@@ -12,8 +12,10 @@ pub const TIMELINE_ID: &str = "preview.timeline";
 pub const MIN_RANGE_MS: u64 = 50;
 /// Ancho de cada tirador en DIPs.
 pub const HANDLE_W: f32 = 8.0;
+/// Diámetro del pomo circular de cada tirador en DIPs.
+pub const KNOB_DIAMETER: f32 = 14.0;
 /// Radio de agarre alrededor de cada tirador en DIPs.
-pub const GRAB_HALF: f32 = 10.0;
+pub const GRAB_HALF: f32 = 16.0;
 /// Margen interior horizontal de la tarjeta hasta la pista.
 pub const TRACK_PAD_H: f32 = 12.0;
 /// Margen interior vertical de la tarjeta hasta la pista.
@@ -214,13 +216,17 @@ pub fn track_rect(card: Rect) -> Rect {
     )
 }
 
-/// Dibuja la tarjeta de la línea de tiempo y registra [`TIMELINE_ID`] sobre ella.
-/// `draw_bg` pinta el fondo de la pista (fotogramas o forma de onda) ya recortado.
+/// Dibuja la tarjeta de la línea de tiempo y registra [`TIMELINE_ID`] sobre ella cuando es
+/// editable. `draw_bg` pinta el fondo de la pista (fotogramas o forma de onda) ya recortado.
+/// `playhead_ms` (en milisegundos del archivo) dibuja la cabeza de reproducción sobre la pista.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_timeline(
     painter: &mut Painter<'_>,
     theme: &Theme,
     card: Rect,
     state: &TimeRangeState,
+    editable: bool,
+    playhead_ms: Option<u64>,
     hovered: bool,
     draw_bg: impl FnOnce(&mut Painter<'_>, Rect) -> dux_ui::Result<()>,
 ) -> dux_ui::Result<()> {
@@ -235,62 +241,127 @@ pub fn draw_timeline(
         return Ok(());
     }
     painter.rounded_rect(track, 10.0, theme.track)?;
-    painter.push_clip(track);
-    draw_bg(painter, track)?;
     let xs = state.x_at_ms(state.start_ms, track);
     let xe = state.x_at_ms(state.end_ms, track);
-    // Oscurece lo que queda fuera del rango seleccionado.
-    let scrim = theme.window.with_alpha(150);
-    if xs > track.x {
-        painter.rounded_rect(
-            Rect::new(track.x, track.y, xs - track.x, track.h),
-            0.0,
-            scrim,
-        )?;
-    }
-    if xe < track.x + track.w {
-        painter.rounded_rect(
-            Rect::new(xe, track.y, track.x + track.w - xe, track.h),
-            0.0,
-            scrim,
-        )?;
-    }
-    if xe > xs {
-        painter.rounded_rect(
-            Rect::new(xs, track.y, xe - xs, track.h),
-            0.0,
-            theme.load.with_alpha(28),
-        )?;
+    painter.push_clip(track);
+    draw_bg(painter, track)?;
+    if editable {
+        // Oscurece lo que queda fuera del rango seleccionado y tiñe el tramo elegido.
+        let scrim = theme.window.with_alpha(150);
+        if xs > track.x {
+            painter.rounded_rect(
+                Rect::new(track.x, track.y, xs - track.x, track.h),
+                0.0,
+                scrim,
+            )?;
+        }
+        if xe < track.x + track.w {
+            painter.rounded_rect(
+                Rect::new(xe, track.y, track.x + track.w - xe, track.h),
+                0.0,
+                scrim,
+            )?;
+        }
+        if xe > xs {
+            painter.rounded_rect(
+                Rect::new(xs, track.y, xe - xs, track.h),
+                0.0,
+                theme.load.with_alpha(28),
+            )?;
+        }
     }
     painter.pop_clip();
 
-    for (handle, x) in [(Handle::Start, xs), (Handle::End, xe)] {
-        let active = state.active == handle;
-        let bar = Rect::new(x - HANDLE_W / 2.0, track.y - 8.0, HANDLE_W, track.h + 16.0);
-        if active {
-            painter.round_rect_stroke(
-                Rect::new(bar.x - 3.0, bar.y - 3.0, bar.w + 6.0, bar.h + 6.0),
-                7.0,
-                2.0,
-                theme.load,
-            )?;
-        }
-        // Halo oscuro para que el tirador se lea sobre fondos claros u oscuros.
-        painter.rounded_rect(
-            Rect::new(bar.x - 1.0, bar.y - 1.0, bar.w + 2.0, bar.h + 2.0),
-            5.0,
-            Rgba(0, 0, 0, 110),
-        )?;
-        painter.rounded_rect(bar, 4.0, theme.accent)?;
-        for dx in [-1.6_f32, 1.6_f32] {
+    if editable {
+        for (handle, x) in [(Handle::Start, xs), (Handle::End, xe)] {
+            let active = state.active == handle;
+            let bar = Rect::new(x - HANDLE_W / 2.0, track.y - 8.0, HANDLE_W, track.h + 16.0);
+            // Halo oscuro para que el tirador se lea sobre fondos claros u oscuros.
             painter.rounded_rect(
-                Rect::new(x + dx - 0.75, bar.y + bar.h / 2.0 - 7.0, 1.5, 14.0),
-                0.75,
-                theme.on_accent.with_alpha(180),
+                Rect::new(bar.x - 1.0, bar.y - 1.0, bar.w + 2.0, bar.h + 2.0),
+                5.0,
+                Rgba(0, 0, 0, 110),
             )?;
+            painter.rounded_rect(bar, 4.0, theme.accent)?;
+            let knob_center = (x, track.y + track.h / 2.0);
+            let radius = KNOB_DIAMETER / 2.0;
+            painter.rounded_rect(
+                Rect::new(
+                    knob_center.0 - radius - 2.5,
+                    knob_center.1 - radius - 2.5,
+                    KNOB_DIAMETER + 5.0,
+                    KNOB_DIAMETER + 5.0,
+                ),
+                radius + 2.5,
+                Rgba(0, 0, 0, 120),
+            )?;
+            painter.rounded_rect(
+                Rect::new(
+                    knob_center.0 - radius,
+                    knob_center.1 - radius,
+                    KNOB_DIAMETER,
+                    KNOB_DIAMETER,
+                ),
+                radius,
+                theme.accent,
+            )?;
+            painter.round_rect_stroke(
+                Rect::new(
+                    knob_center.0 - radius,
+                    knob_center.1 - radius,
+                    KNOB_DIAMETER,
+                    KNOB_DIAMETER,
+                ),
+                radius,
+                1.5,
+                theme.on_accent.with_alpha(200),
+            )?;
+            for dx in [-1.8_f32, 1.8_f32] {
+                painter.rounded_rect(
+                    Rect::new(knob_center.0 + dx - 0.75, knob_center.1 - 4.0, 1.5, 8.0),
+                    0.75,
+                    theme.on_accent.with_alpha(190),
+                )?;
+            }
+            if active {
+                painter.round_rect_stroke(
+                    Rect::new(
+                        knob_center.0 - radius - 4.0,
+                        knob_center.1 - radius - 4.0,
+                        KNOB_DIAMETER + 8.0,
+                        KNOB_DIAMETER + 8.0,
+                    ),
+                    radius + 4.0,
+                    2.0,
+                    theme.load,
+                )?;
+            }
         }
+        painter.region(TIMELINE_ID, card);
     }
-    painter.region(TIMELINE_ID, card);
+
+    // Cabeza de reproducción: línea vertical y remate circular arriba, sobre la pista.
+    if let Some(ms) = playhead_ms {
+        let x = state.x_at_ms(ms.min(state.duration_ms), track);
+        painter.push_clip(card);
+        painter.rounded_rect(
+            Rect::new(x - 2.0, track.y - 5.0, 4.0, track.h + 10.0),
+            2.0,
+            Rgba(0, 0, 0, 130),
+        )?;
+        painter.rounded_rect(
+            Rect::new(x - 1.0, track.y - 4.0, 2.0, track.h + 8.0),
+            1.0,
+            theme.text,
+        )?;
+        painter.rounded_rect(
+            Rect::new(x - 6.0, track.y - 8.5, 12.0, 12.0),
+            5.0,
+            Rgba(0, 0, 0, 130),
+        )?;
+        painter.rounded_rect(Rect::new(x - 4.5, track.y - 7.0, 9.0, 9.0), 4.5, theme.text)?;
+        painter.pop_clip();
+    }
     Ok(())
 }
 

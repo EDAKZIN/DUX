@@ -802,8 +802,8 @@ impl ImageState {
         if !self.crop_applicable {
             return (
                 tr(
-                    "preview.image.view_hint",
-                    "Solo vista previa: rueda para acercar o alejar y arrastra para mover la imagen.",
+                    "preview.image.view_hint_short",
+                    "Rueda: zoom · Arrastrar: mover",
                 ),
                 false,
             );
@@ -811,8 +811,8 @@ impl ImageState {
         if !self.crop_mode {
             return (
                 tr(
-                    "preview.image.crop_hint_short",
-                    "Cambia a «Recortar» para ajustar el área; rueda para acercar y arrastra para mover.",
+                    "preview.image.crop_hint",
+                    "Pasa a «Recortar» para ajustar el área.",
                 ),
                 false,
             );
@@ -1387,8 +1387,10 @@ impl ImageState {
                 self.crop.h,
             ),
         ];
+        // Botones ± de 28×28, a 8 DIP o más del campo numérico.
         let step_btn = 28.0;
-        let gap_b = 4.0;
+        let gap_btn = 6.0;
+        let gap_field = 8.0;
         for (index, (field, label, value)) in fields.iter().enumerate() {
             let ry = side.y + 128.0 + index as f32 * 34.0;
             painter.text(
@@ -1396,13 +1398,13 @@ impl ImageState {
                 Rect::new(sx, ry, 46.0, 32.0),
                 TextStyle::new(11.5, 500, theme.muted, Align::Left),
             )?;
-            let plus = Rect::new(sx + sw - step_btn, ry + 1.0, step_btn, 30.0);
-            let minus = Rect::new(plus.x - gap_b - step_btn, ry + 1.0, step_btn, 30.0);
+            let plus = Rect::new(sx + sw - step_btn, ry + 2.0, step_btn, step_btn);
+            let minus = Rect::new(plus.x - gap_btn - step_btn, ry + 2.0, step_btn, step_btn);
             let value_rect = Rect::new(
                 sx + 44.0,
-                ry + 1.0,
-                (minus.x - gap_b - (sx + 44.0)).max(0.0),
-                30.0,
+                ry + 2.0,
+                (minus.x - gap_field - (sx + 44.0)).max(0.0),
+                step_btn,
             );
             if value_rect.w > 10.0 {
                 painter.rounded_rect(value_rect, 8.0, theme.track)?;
