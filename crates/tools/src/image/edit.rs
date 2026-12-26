@@ -1,6 +1,6 @@
 //! Edición: rotar, voltear, marcas de agua y eliminación de fondo por color.
 
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use ab_glyph::{FontArc, PxScale};
@@ -496,7 +496,7 @@ impl Tool for RemoveBackground {
             parse_hex_color(color_raw)?
         };
         let feather = input.bool("feather");
-        remove_background_color(&mut canvas, background, tolerance, feather);
+        remove_background(&mut canvas, background, tolerance, feather);
 
         let raw_output = input.text("output").trim();
         let output = if raw_output.is_empty() {
@@ -538,72 +538,384 @@ impl Tool for RemoveBackground {
     }
 }
 
-/// Color dominante del borde (esquinas incluidas), agrupado en cubos de 5 bits.
+/// Color de fondo dominante del borde: mediana por canal, robusta a píxeles sueltos del sujeto.
 fn detect_background(image: &RgbaImage) -> [u8; 3] {
-    let width = image.width();
-    let height = image.height();
-    let mut buckets: BTreeMap<u16, (u32, [u64; 3])> = BTreeMap::new();
-    let mut add = |pixel: &Rgba<u8>| {
-        if pixel[3] == 0 {
-            return;
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return [0, 0, 0];
+    }
+    let raw = image.as_raw();
+    let mut samples: Vec<[u8; 3]> = Vec::new();
+    let mut add = |x: u32, y: u32| {
+        let base = ((y * width + x) as usize) * 4;
+        if raw[base + 3] != 0 {
+            samples.push([raw[base], raw[base + 1], raw[base + 2]]);
         }
-        let key = (u16::from(pixel[0] >> 3) << 10)
-            | (u16::from(pixel[1] >> 3) << 5)
-            | u16::from(pixel[2] >> 3);
-        let entry = buckets.entry(key).or_insert((0, [0; 3]));
-        entry.0 += 1;
-        entry.1[0] += u64::from(pixel[0]);
-        entry.1[1] += u64::from(pixel[1]);
-        entry.1[2] += u64::from(pixel[2]);
     };
     for x in 0..width {
-        add(image.get_pixel(x, 0));
-        add(image.get_pixel(x, height - 1));
-    }
-    if height > 2 {
-        for y in 1..height - 1 {
-            add(image.get_pixel(0, y));
-            add(image.get_pixel(width - 1, y));
+        add(x, 0);
+        if height > 1 {
+            add(x, height - 1);
         }
     }
-    let Some((_, (count, sum))) = buckets
-        .iter()
-        .max_by(|left, right| left.1.0.cmp(&right.1.0).then_with(|| right.0.cmp(left.0)))
-    else {
+    for y in 1..height.saturating_sub(1) {
+        add(0, y);
+        if width > 1 {
+            add(width - 1, y);
+        }
+    }
+    if samples.is_empty() {
         return [0, 0, 0];
+    }
+    let median = |channel: usize| -> u8 {
+        let mut values: Vec<u8> = samples.iter().map(|sample| sample[channel]).collect();
+        values.sort_unstable();
+        let middle = values.len() / 2;
+        if values.len().is_multiple_of(2) {
+            ((u16::from(values[middle - 1]) + u16::from(values[middle])) / 2) as u8
+        } else {
+            values[middle]
+        }
     };
-    let count = u64::from(*count).max(1);
-    [
-        ((sum[0] + count / 2) / count) as u8,
-        ((sum[1] + count / 2) / count) as u8,
-        ((sum[2] + count / 2) / count) as u8,
-    ]
+    [median(0), median(1), median(2)]
 }
 
-/// Distancia euclídea máxima entre dos colores RGB (0..255).
-const MAX_COLOR_DISTANCE: f64 = 441.672_955_930_063_7;
+/// Distancia CIELAB aproximada máxima entre dos colores sRGB (tolerancia 100 quita todo).
+const MAX_LAB_DISTANCE: f32 = 235.5;
+/// Margen extra de deriva de color para fondos con degradado suave (veces el umbral).
+const GRADIENT_RANGE_FACTOR: f32 = 2.0;
+/// Cambio máximo entre vecinos al expandir por degradado (fracción del umbral).
+const GRADIENT_STEP_FACTOR: f32 = 0.10;
+/// Radio en píxeles para estimar el color puro del sujeto en el borde.
+const MATTE_RADIUS: i32 = 2;
 
-fn remove_background_color(
-    image: &mut RgbaImage,
-    background: [u8; 3],
-    tolerance: f64,
-    feather: bool,
-) {
-    let threshold = tolerance / 100.0 * MAX_COLOR_DISTANCE;
-    for pixel in image.pixels_mut() {
-        let dr = f64::from(pixel[0]) - f64::from(background[0]);
-        let dg = f64::from(pixel[1]) - f64::from(background[1]);
-        let db = f64::from(pixel[2]) - f64::from(background[2]);
-        let distance = (dr * dr + dg * dg + db * db).sqrt();
-        if distance < 1e-9 {
-            pixel[3] = 0;
-        } else if distance < threshold {
-            if feather {
-                let factor = distance / threshold;
-                pixel[3] = (f64::from(pixel[3]) * factor).round().clamp(0.0, 255.0) as u8;
-            } else {
-                pixel[3] = 0;
+/// Tabla de linealización sRGB (0..255) a intensidad lineal.
+fn srgb_linear_lut() -> [f32; 256] {
+    let mut lut = [0.0f32; 256];
+    for (value, slot) in lut.iter_mut().enumerate() {
+        let channel = value as f32 / 255.0;
+        *slot = if channel <= 0.040_45 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        };
+    }
+    lut
+}
+
+/// Convierte sRGB (0..255) a CIELAB con iluminante D65.
+fn srgb_to_lab(rgb: [u8; 3], linear: &[f32; 256]) -> [f32; 3] {
+    let r = linear[usize::from(rgb[0])];
+    let g = linear[usize::from(rgb[1])];
+    let b = linear[usize::from(rgb[2])];
+    let x = (0.412_456_4 * r + 0.357_576_1 * g + 0.180_437_5 * b) / 0.950_47;
+    let y = 0.212_672_9 * r + 0.715_152_2 * g + 0.072_175_0 * b;
+    let z = (0.019_333_9 * r + 0.119_192 * g + 0.950_304_1 * b) / 1.088_83;
+    let pivot = |t: f32| -> f32 {
+        if t > 0.008_856 {
+            t.cbrt()
+        } else {
+            7.787 * t + 16.0 / 116.0
+        }
+    };
+    let (fx, fy, fz) = (pivot(x), pivot(y), pivot(z));
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+/// Distancia euclídea entre dos colores CIELAB (ΔE76).
+fn lab_distance(left: [f32; 3], right: [f32; 3]) -> f32 {
+    let dl = left[0] - right[0];
+    let da = left[1] - right[1];
+    let db = left[2] - right[2];
+    (dl * dl + da * da + db * db).sqrt()
+}
+
+/// Marca el fondo conectado a los bordes (1 = fondo). Crece desde el borde hacia dentro
+/// aceptando colores cercanos al fondo y, en degradados suaves, pasos pequeños entre vecinos.
+fn flood_background(
+    image: &RgbaImage,
+    labs: &[[f32; 3]],
+    background_lab: [f32; 3],
+    threshold: f32,
+    gradient_cap: f32,
+    step_limit: f32,
+) -> Vec<u8> {
+    let (width, height) = image.dimensions();
+    let total = (width as usize) * (height as usize);
+    let raw = image.as_raw();
+    let mut is_background = vec![0u8; total];
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let seed = |index: usize, is_background: &mut Vec<u8>, queue: &mut VecDeque<usize>| {
+        if is_background[index] != 0 {
+            return;
+        }
+        let transparent = raw[index * 4 + 3] == 0;
+        if transparent || lab_distance(labs[index], background_lab) <= threshold {
+            is_background[index] = 1;
+            queue.push_back(index);
+        }
+    };
+    let (w, h) = (width as usize, height as usize);
+    for x in 0..w {
+        seed(x, &mut is_background, &mut queue);
+        if h > 1 {
+            seed((h - 1) * w + x, &mut is_background, &mut queue);
+        }
+    }
+    for y in 1..h.saturating_sub(1) {
+        seed(y * w, &mut is_background, &mut queue);
+        if w > 1 {
+            seed(y * w + w - 1, &mut is_background, &mut queue);
+        }
+    }
+    while let Some(index) = queue.pop_front() {
+        let x = index % w;
+        let y = index / w;
+        let parent_lab = labs[index];
+        let mut neighbors = [usize::MAX; 4];
+        let mut count = 0;
+        if x > 0 {
+            neighbors[count] = index - 1;
+            count += 1;
+        }
+        if x + 1 < w {
+            neighbors[count] = index + 1;
+            count += 1;
+        }
+        if y > 0 {
+            neighbors[count] = index - w;
+            count += 1;
+        }
+        if y + 1 < h {
+            neighbors[count] = index + w;
+            count += 1;
+        }
+        for &neighbor in &neighbors[..count] {
+            if is_background[neighbor] != 0 {
+                continue;
             }
+            let transparent = raw[neighbor * 4 + 3] == 0;
+            let global = lab_distance(labs[neighbor], background_lab);
+            let accept = transparent
+                || global <= threshold
+                || (global <= gradient_cap
+                    && lab_distance(labs[neighbor], parent_lab) <= step_limit);
+            if accept {
+                is_background[neighbor] = 1;
+                queue.push_back(neighbor);
+            }
+        }
+    }
+    is_background
+}
+
+/// Media RGB de los píxeles puros del sujeto (fuera de la banda de transición) cerca de (x, y).
+fn estimate_core_color(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    band: &[u8],
+    is_background: &[u8],
+) -> Option<[f32; 3]> {
+    let (w, h) = (width as i32, height as i32);
+    for radius in MATTE_RADIUS..=MATTE_RADIUS + 1 {
+        let mut sum = [0.0f32; 3];
+        let mut count = 0u32;
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                let nx = x + dx;
+                let ny = y + dy;
+                if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                    continue;
+                }
+                let neighbor = (ny as u32 * width + nx as u32) as usize;
+                if is_background[neighbor] != 0 || band[neighbor] != 0 {
+                    continue;
+                }
+                let base = neighbor * 4;
+                if raw[base + 3] == 0 {
+                    continue;
+                }
+                sum[0] += f32::from(raw[base]);
+                sum[1] += f32::from(raw[base + 1]);
+                sum[2] += f32::from(raw[base + 2]);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            let count = count as f32;
+            return Some([sum[0] / count, sum[1] / count, sum[2] / count]);
+        }
+    }
+    None
+}
+
+/// Suaviza el borde del sujeto: estima la cobertura alfa de los píxeles de transición
+/// proyectando su color sobre la recta fondo→sujeto y quita el tinte del fondo (despill).
+fn soften_background_edges(image: &mut RgbaImage, background: [u8; 3], is_background: &[u8]) {
+    let (width, height) = image.dimensions();
+    let (w, h) = (width as i32, height as i32);
+    let total = (width as usize) * (height as usize);
+    let raw = image.as_raw();
+
+    // Banda de transición: píxeles del sujeto a 1 px del fondo.
+    let mut band = vec![0u8; total];
+    for y in 0..h {
+        for x in 0..w {
+            let index = (y as u32 * width + x as u32) as usize;
+            if is_background[index] != 0 || raw[index * 4 + 3] == 0 {
+                continue;
+            }
+            let mut touches = false;
+            'scan: for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = x + dx;
+                    let ny = y + dy;
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                        continue;
+                    }
+                    let neighbor = (ny as u32 * width + nx as u32) as usize;
+                    if is_background[neighbor] != 0 {
+                        touches = true;
+                        break 'scan;
+                    }
+                }
+            }
+            if touches {
+                band[index] = 1;
+            }
+        }
+    }
+    // Se dilata una vez para abarcar transiciones de hasta 2 px.
+    let mut dilated = band.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let index = (y as u32 * width + x as u32) as usize;
+            if band[index] == 0 {
+                continue;
+            }
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let nx = x + dx;
+                    let ny = y + dy;
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                        continue;
+                    }
+                    dilated[(ny as u32 * width + nx as u32) as usize] = 1;
+                }
+            }
+        }
+    }
+    let band = dilated;
+
+    let bg = [
+        f32::from(background[0]),
+        f32::from(background[1]),
+        f32::from(background[2]),
+    ];
+    let mut updates: Vec<(usize, [u8; 4])> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let index = (y as u32 * width + x as u32) as usize;
+            if band[index] == 0 || is_background[index] != 0 {
+                continue;
+            }
+            let base = index * 4;
+            let source = [raw[base], raw[base + 1], raw[base + 2], raw[base + 3]];
+            if source[3] == 0 {
+                continue;
+            }
+            let Some(foreground) =
+                estimate_core_color(raw, width, height, x, y, &band, is_background)
+            else {
+                continue;
+            };
+            let delta = [
+                foreground[0] - bg[0],
+                foreground[1] - bg[1],
+                foreground[2] - bg[2],
+            ];
+            let length_sq = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+            if length_sq < 4.0 {
+                continue;
+            }
+            let offset = [
+                f32::from(source[0]) - bg[0],
+                f32::from(source[1]) - bg[1],
+                f32::from(source[2]) - bg[2],
+            ];
+            let coverage =
+                (offset[0] * delta[0] + offset[1] * delta[1] + offset[2] * delta[2]) / length_sq;
+            let residual = [
+                offset[0] - coverage * delta[0],
+                offset[1] - coverage * delta[1],
+                offset[2] - coverage * delta[2],
+            ];
+            let residual_len =
+                (residual[0] * residual[0] + residual[1] * residual[1] + residual[2] * residual[2])
+                    .sqrt();
+            // Solo es mezcla con el fondo si el color cae sobre la recta fondo-sujeto.
+            if residual_len > 0.25 * length_sq.sqrt() + 8.0 {
+                continue;
+            }
+            if coverage <= 0.05 {
+                updates.push((index, [source[0], source[1], source[2], 0]));
+                continue;
+            }
+            if coverage >= 0.985 {
+                continue;
+            }
+            // Despill: se descuenta la parte de fondo y se recupera el color puro del sujeto.
+            let clean = |channel: usize| -> u8 {
+                (bg[channel] + offset[channel] / coverage)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            let alpha = (coverage * f32::from(source[3])).round().clamp(0.0, 255.0) as u8;
+            updates.push((index, [clean(0), clean(1), clean(2), alpha]));
+        }
+    }
+    let raw_mut = image.as_mut();
+    for (index, pixel) in updates {
+        raw_mut[index * 4..index * 4 + 4].copy_from_slice(&pixel);
+    }
+}
+
+/// Quita el fondo conectado a los bordes y, si `feather`, suaviza el contorno.
+fn remove_background(image: &mut RgbaImage, background: [u8; 3], tolerance: f64, feather: bool) {
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return;
+    }
+    let linear = srgb_linear_lut();
+    let background_lab = srgb_to_lab(background, &linear);
+    let threshold = (tolerance / 100.0 * f64::from(MAX_LAB_DISTANCE)) as f32;
+    let gradient_cap = (threshold * GRADIENT_RANGE_FACTOR).min(MAX_LAB_DISTANCE);
+    let step_limit = (threshold * GRADIENT_STEP_FACTOR).max(1.5);
+    let labs: Vec<[f32; 3]> = image
+        .pixels()
+        .map(|pixel| srgb_to_lab([pixel[0], pixel[1], pixel[2]], &linear))
+        .collect();
+    let is_background = flood_background(
+        image,
+        &labs,
+        background_lab,
+        threshold,
+        gradient_cap,
+        step_limit,
+    );
+    if feather {
+        soften_background_edges(image, background, &is_background);
+    }
+    let raw = image.as_mut();
+    for (index, &is_bg) in is_background.iter().enumerate() {
+        if is_bg != 0 {
+            raw[index * 4 + 3] = 0;
         }
     }
 }
