@@ -26,6 +26,7 @@ dux-screentime = { path = "../screentime" }
 dux-performance = { path = "../performance" }
 dux-downloads = { path = "../downloads" }
 dux-sensors = { path = "../sensors" }
+dux-ports = { path = "../ports" }
 windows = { workspace = true, features = ["Win32_Foundation"] }
 
 [build-dependencies]

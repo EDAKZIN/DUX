@@ -48,6 +48,7 @@ fn shape_for_tab_usa_la_tabla_y_minimos() {
         (TabId::Performance, 660.0, 398.0),
         (TabId::Downloads, 660.0, 378.0),
         (TabId::ScreenTime, 560.0, 318.0),
+        (TabId::Ports, 640.0, 358.0),
     ];
     for (tab, width, height) in esperados {
         assert_eq!(tab.size(), (width, height), "{tab:?}");
@@ -62,7 +63,7 @@ fn shape_for_tab_usa_la_tabla_y_minimos() {
 
 #[test]
 fn tabs_completas_con_glifo_y_acento() {
-    assert_eq!(TABS.len(), 11);
+    assert_eq!(TABS.len(), 12);
     let mut unicos = std::collections::HashSet::new();
     let mut glifos = std::collections::HashSet::new();
     let mut acentos = std::collections::HashSet::new();
@@ -97,9 +98,11 @@ fn fila_de_pestanas_cabe_entre_margenes_y_botones() {
         let shape = Shape::for_tab(*tab);
         let (start, step) = tab_row(shape.width);
         // El paso coincide con la fórmula del informe.
-        let esperado = ((shape.width - 44.0 - 84.0) / count).min(32.0);
+        let esperado = ((shape.width - SIDE_LEFT - SIDE_RIGHT) / count).min(32.0);
         assert!((step - esperado).abs() < 0.001);
-        assert!(step > 28.0, "{tab:?}: paso {step}");
+        // Con 12 pestañas la isla mínima de 460 DIP deja ~27,7 DIP por celda: la caja
+        // de 26 cabe con margen sin tocar la siguiente.
+        assert!(step >= TAB_BOX_W + 1.0, "{tab:?}: paso {step}");
         // Las cajas de 26 de cada celda no pisan el botón de ajustes.
         let settings_x = shape.width - 14.0 - 32.0 - 8.0 - 32.0;
         let last = start + step * (count - 1.0);
@@ -163,7 +166,7 @@ fn hit_test_de_pestanas_y_botones() {
     for (index, _) in TABS.iter().enumerate() {
         let left = start + step * index as f32;
         let center = left + step / 2.0;
-        assert!(center >= 44.0 && center <= shape.width - 84.0);
+        assert!(center >= SIDE_LEFT && center <= shape.width - SIDE_RIGHT);
     }
     let close = Rect::new(shape.width - 14.0 - 32.0, 24.0, 32.0, 32.0);
     let settings = Rect::new(close.x - 8.0 - 32.0, 24.0, 32.0, 32.0);

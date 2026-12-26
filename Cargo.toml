@@ -17,6 +17,7 @@ members = [
     "crates/taskmanager",
     "crates/screentime",
     "crates/sensors",
+    "crates/ports",
     "crates/app",
 ]
 

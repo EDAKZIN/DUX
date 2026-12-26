@@ -55,7 +55,8 @@ const TITLE_SLIDE: f32 = 3.0;
 const ROW_Y: f32 = 24.0;
 const ROW_H: f32 = 34.0;
 const SIDE_LEFT: f32 = 44.0;
-const SIDE_RIGHT: f32 = 84.0;
+/// Margen reservado a la derecha: botones de ajustes y cerrar (86) más 2 de holgura.
+const SIDE_RIGHT: f32 = 88.0;
 const TAB_STEP_MAX: f32 = 32.0;
 const TAB_BOX_W: f32 = 26.0;
 const TAB_BOX_H: f32 = 24.0;
@@ -107,6 +108,7 @@ pub enum TabId {
     Performance,
     Downloads,
     ScreenTime,
+    Ports,
 }
 
 /// Orden de las pestañas en la fila de iconos.
@@ -122,6 +124,7 @@ pub const TABS: &[TabId] = &[
     TabId::Performance,
     TabId::Downloads,
     TabId::ScreenTime,
+    TabId::Ports,
 ];
 
 impl TabId {
@@ -139,6 +142,7 @@ impl TabId {
             TabId::Performance => "\u{E9D2}",
             TabId::Downloads => "\u{E896}",
             TabId::ScreenTime => "\u{E916}",
+            TabId::Ports => "\u{E774}",
         }
     }
 
@@ -156,6 +160,7 @@ impl TabId {
             TabId::Performance => ModuleAccent::Performance,
             TabId::Downloads => ModuleAccent::Downloads,
             TabId::ScreenTime => ModuleAccent::ScreenTime,
+            TabId::Ports => ModuleAccent::Ports,
         }
     }
 
@@ -178,6 +183,7 @@ impl TabId {
             TabId::Performance => (660.0, 398.0),
             TabId::Downloads => (660.0, 378.0),
             TabId::ScreenTime => (560.0, 318.0),
+            TabId::Ports => (640.0, 358.0),
         }
     }
 }
@@ -375,7 +381,7 @@ fn title_rect(shape_width: f32, anim: f32) -> Rect {
 }
 
 /// Devuelve `(x_inicial, paso)` de la fila de pestañas. La fila se centra en el
-/// espacio libre entre el margen izquierdo (44) y el reservado a los botones (84).
+/// espacio libre entre el margen izquierdo (44) y el reservado a los botones (88).
 fn tab_row(shape_width: f32) -> (f32, f32) {
     let count = TABS.len() as f32;
     let free = (shape_width - SIDE_LEFT - SIDE_RIGHT).max(0.0);

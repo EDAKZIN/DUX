@@ -102,6 +102,7 @@ fn acentos_por_modulo() {
         ModuleAccent::Performance,
         ModuleAccent::Downloads,
         ModuleAccent::ScreenTime,
+        ModuleAccent::Ports,
         ModuleAccent::Settings,
     ];
     let color = Rgba(0xE5, 0xE7, 0xEB, 0xFF);

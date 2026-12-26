@@ -41,6 +41,7 @@ use dux_platform::window::{Panel, PanelEvent};
 use dux_platform::{
     Event, Overlay, appearance, clipboard, foreground, input, shell, startup, winver,
 };
+use dux_ports::PortsPanel;
 use dux_screentime::{ScreenTimePanel, ScreenTimeService};
 use dux_search::SearchPanel;
 use dux_search::apps::AppsProvider;
@@ -468,6 +469,7 @@ enum Module {
     ScreenTime(ScreenTimePanel),
     Performance(PerformancePanel),
     Downloads(DownloadsPanel),
+    Ports(PortsPanel),
 }
 
 /// Accion de un panel de modulo que la app debe ejecutar.
@@ -495,6 +497,7 @@ impl Module {
             Module::ScreenTime(panel) => panel.draw_embedded(painter, theme, size),
             Module::Performance(panel) => panel.draw_embedded(painter, theme, size),
             Module::Downloads(panel) => panel.draw_embedded(painter, theme, size),
+            Module::Ports(panel) => panel.draw_embedded(painter, theme, size),
         }
     }
 
@@ -537,6 +540,10 @@ impl Module {
                 dux_downloads::PanelAction::Copy(text) => ModuleAction::Copy(text),
                 dux_downloads::PanelAction::Open(target) => ModuleAction::Open(target),
             }),
+            Module::Ports(panel) => panel.click(x, y).map(|action| match action {
+                dux_ports::PanelAction::Copy(text) => ModuleAction::Copy(text),
+                dux_ports::PanelAction::Open(target) => ModuleAction::Open(target),
+            }),
         }
     }
 
@@ -563,6 +570,7 @@ impl Module {
             Module::ScreenTime(panel) => panel.is_typing(),
             Module::Performance(panel) => panel.is_typing(),
             Module::Downloads(panel) => panel.is_typing(),
+            Module::Ports(panel) => panel.is_typing(),
         }
     }
 
@@ -577,6 +585,7 @@ impl Module {
             Module::ScreenTime(panel) => panel.key(vk, ctrl, shift),
             Module::Performance(panel) => panel.key(vk, ctrl, shift),
             Module::Downloads(panel) => panel.key(vk, ctrl, shift),
+            Module::Ports(panel) => panel.key(vk, ctrl, shift),
         }
     }
 
@@ -591,6 +600,7 @@ impl Module {
             Module::ScreenTime(panel) => panel.char_input(ch),
             Module::Performance(panel) => panel.char_input(ch),
             Module::Downloads(panel) => panel.char_input(ch),
+            Module::Ports(panel) => panel.char_input(ch),
         }
     }
 
@@ -605,6 +615,7 @@ impl Module {
             Module::ScreenTime(panel) => panel.wheel(delta),
             Module::Performance(panel) => panel.wheel(delta),
             Module::Downloads(panel) => panel.wheel(delta),
+            Module::Ports(panel) => panel.wheel(delta),
         }
     }
 
@@ -619,6 +630,7 @@ impl Module {
             Module::ScreenTime(panel) => panel.paste(text),
             Module::Performance(panel) => panel.paste(text),
             Module::Downloads(panel) => panel.paste(text),
+            Module::Ports(panel) => panel.paste(text),
         }
     }
 
@@ -633,6 +645,7 @@ impl Module {
             Module::ScreenTime(panel) => panel.copy(),
             Module::Performance(panel) => panel.copy(),
             Module::Downloads(panel) => panel.copy(),
+            Module::Ports(panel) => panel.copy(),
         }
     }
 
@@ -642,6 +655,7 @@ impl Module {
             Module::ScreenTime(panel) => panel.wants_ticks(),
             Module::Performance(panel) => panel.wants_ticks(),
             Module::Downloads(panel) => panel.wants_ticks(),
+            Module::Ports(panel) => panel.wants_ticks(),
             _ => false,
         }
     }
@@ -652,6 +666,7 @@ impl Module {
             Module::ScreenTime(panel) => panel.tick(),
             Module::Performance(panel) => panel.tick(),
             Module::Downloads(panel) => panel.tick(),
+            Module::Ports(panel) => panel.tick(),
             _ => {}
         }
     }
@@ -668,6 +683,7 @@ impl Module {
             Module::Calendar(panel) => panel.set_blink(on),
             Module::Search(panel) => panel.set_blink(on),
             Module::Downloads(panel) => panel.set_blink(on),
+            Module::Ports(panel) => panel.set_blink(on),
             _ => {}
         }
     }
@@ -680,6 +696,7 @@ impl Module {
             }
             Module::ScreenTime(panel) => panel.mouse_move(x, y),
             Module::Performance(panel) => panel.mouse_move(x, y),
+            Module::Ports(panel) => panel.mouse_move(x, y),
             _ => false,
         }
     }
@@ -1305,6 +1322,7 @@ impl App {
                 let (engine, receiver) = Engine::new(store_path, download_dir, 2);
                 Module::Downloads(DownloadsPanel::new(engine, receiver))
             }
+            TabId::Ports => Module::Ports(PortsPanel::new()),
         };
         self.tabs[index] = Some(module);
         if tab == TabId::Performance {
@@ -3332,6 +3350,7 @@ fn tab_title_key(tab: TabId) -> &'static str {
         TabId::Performance => "performance.title",
         TabId::Downloads => "downloads.title",
         TabId::ScreenTime => "screentime.title",
+        TabId::Ports => "island.tabs.ports",
     }
 }
 
@@ -3368,6 +3387,7 @@ fn parse_tab(name: &str) -> Option<TabId> {
         "performance" | "rendimiento" => Some(TabId::Performance),
         "downloads" | "descargas" => Some(TabId::Downloads),
         "screentime" | "tiempo" => Some(TabId::ScreenTime),
+        "ports" | "puertos" => Some(TabId::Ports),
         _ => None,
     }
 }
@@ -3751,6 +3771,37 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
         target
             .save_png(&search_path)
             .map_err(|e| format!("PNG {}: {e}", search_path.display()))?;
+    }
+
+    // Captura compuesta de la pestana embebida de Puertos.
+    let ports_path = variant(path, "-ports");
+    {
+        let mut panel = PortsPanel::new();
+        let shape = Shape::for_tab(TabId::Ports);
+        let width = (shape.width * scale).round() as u32;
+        let height = (shape.height * scale).round() as u32;
+        let accent_theme = theme.with_accent(TabId::Ports.accent(theme.is_light));
+        let target = BitmapTarget::new(width, height).map_err(|e| format!("bitmap: {e}"))?;
+        target
+            .draw(|render_target| {
+                dux_ui::paint_target(render_target, &dwrite, scale, |painter| {
+                    let title = tab_title(TabId::Ports);
+                    let mut shell = ShellView::new(TabId::Ports);
+                    shell.title = &title;
+                    shell.title_anim = 1.0;
+                    let area = pill::draw_shell(painter, &theme, shape, &shell)?;
+                    painter.push_clip(area);
+                    let result = painter.with_translate(area.x, area.y, |painter| {
+                        panel.draw_embedded(painter, &accent_theme, (area.w, area.h))
+                    });
+                    painter.pop_clip();
+                    result
+                })
+            })
+            .map_err(|e| format!("dibujo de puertos: {e}"))?;
+        target
+            .save_png(&ports_path)
+            .map_err(|e| format!("PNG {}: {e}", ports_path.display()))?;
     }
 
     eprintln!(

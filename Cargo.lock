@@ -554,6 +554,7 @@ dependencies = [
  "dux-notes",
  "dux-performance",
  "dux-platform",
+ "dux-ports",
  "dux-screentime",
  "dux-search",
  "dux-sensors",
@@ -645,6 +646,16 @@ dependencies = [
  "chrono",
  "windows 0.101.0",
  "windows-core 0.101.0",
+]
+
+[[package]]
+name = "dux-ports"
+version = "1.0.0"
+dependencies = [
+ "dux-core",
+ "dux-platform",
+ "dux-ui",
+ "windows 0.101.0",
 ]
 
 [[package]]
