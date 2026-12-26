@@ -32,7 +32,7 @@ use dux_tools::ToolRegistry;
 use dux_ui::form::{FormAction, FormState, PickKind, VK_BACK};
 use dux_ui::input::{Key, TextField};
 use dux_ui::kit;
-use dux_ui::painter::{Align, Painter, Rect, Region, TextStyle};
+use dux_ui::painter::{Align, Painter, Rect, Region, TextStyle, arc_point};
 use dux_ui::widgets;
 use dux_ui::{Result, Rgba, Theme};
 use std::fs;
@@ -379,15 +379,25 @@ const STATS_CARD_H: f32 = 68.0;
 const STATS_MIN_COMPACT_W: f32 = 132.0;
 const STATS_WIDE_MIN: f32 = 320.0;
 const STATS_MAX_COLS: usize = 4;
-const SPEED_WIDE_MIN: f32 = 500.0;
-const SPEED_GAP: f32 = 12.0;
-const SPEED_GAUGE_MIN_H: f32 = 172.0;
-const SPEED_GAUGE_STACK_H: f32 = 146.0;
-const SPEED_GAUGE_FRAC: f32 = 0.52;
-const SPEED_CARD_H: f32 = 72.0;
-const SPEED_CARD_GAP: f32 = 8.0;
-const SPEED_CARD_MIN_W: f32 = 108.0;
-const SPEED_SERVER_H: f32 = 28.0;
+/// Ancho minimo para colocar los dos medidores de velocidad lado a lado; por debajo se apilan.
+const SPEED_SIDE_MIN: f32 = 340.0;
+/// Separacion horizontal entre los medidores y entre las tarjetas KPI.
+const SPEED_GAP: f32 = 10.0;
+/// Separacion vertical entre la fila de medidores y las tarjetas KPI.
+const SPEED_ROW_GAP: f32 = 8.0;
+/// Alto de cada tarjeta KPI compacta (latencia y servidor).
+const SPEED_KPI_H: f32 = 40.0;
+/// Separacion vertical entre las tarjetas KPI cuando se apilan.
+const SPEED_KPI_GAP: f32 = 6.0;
+/// Ancho minimo para poner latencia y servidor en la misma fila.
+const SPEED_KPI_SIDE_MIN: f32 = 420.0;
+/// Altos minimo y maximo de la fila de medidores.
+const SPEED_GAUGE_MIN_H: f32 = 96.0;
+const SPEED_GAUGE_MAX_H: f32 = 196.0;
+/// Alto de cada medidor apilado en anchos estrechos: fraccion del ancho con topes.
+const SPEED_STACK_FRAC: f32 = 0.52;
+const SPEED_STACK_MIN_H: f32 = 108.0;
+const SPEED_STACK_MAX_H: f32 = 148.0;
 const BAR_ROW_H: f32 = 46.0;
 const FILES_FOLDER_H: f32 = 30.0;
 const COLOR_SWATCH_MIN: f32 = 80.0;
@@ -462,6 +472,7 @@ const ICON_IMAGE: &str = "\u{EB9F}";
 const ICON_AUDIO: &str = "\u{E8D6}";
 const ICON_VIDEO: &str = "\u{E714}";
 const ICON_GLOBE: &str = "\u{E774}";
+const ICON_CLOCK: &str = "\u{E916}";
 const ICON_MISC: &str = "\u{E7C3}";
 
 /// Paleta local de acento por categoría (tema oscuro). Tonos suaves que solo tiñen la
@@ -2129,13 +2140,29 @@ impl ToolsPanel {
         let stale = has_result && mode == RunMode::Manual && !result_is_current;
         let show_result_pane =
             has_result || running || (mode.is_auto() && self.auto_deadline.is_some());
-        let form_natural = if descriptor.fields.is_empty() {
-            84.0
-        } else {
-            form_content_height(&descriptor)
-        };
+        let form_natural = form_content_height(&descriptor);
 
-        if let Some(spec) = keypad_spec(descriptor.id) {
+        if descriptor.fields.is_empty() {
+            // Sin campos no hay panel lateral: el estado vacio, el progreso o el
+            // resultado ocupan todo el ancho interior de la tarjeta.
+            if show_result_pane {
+                self.draw_result_pane(
+                    painter,
+                    theme,
+                    inner,
+                    &descriptor,
+                    mode,
+                    &result,
+                    has_result,
+                    running,
+                    updating,
+                    stale,
+                    accent,
+                )?;
+            } else {
+                self.draw_empty_state(painter, theme, inner, &descriptor, accent)?;
+            }
+        } else if let Some(spec) = keypad_spec(descriptor.id) {
             let layout = keypad_layout(spec, inner);
             if layout.beside {
                 // Teclado a la derecha; a la izquierda, formulario arriba y resultado debajo.
@@ -2368,33 +2395,43 @@ impl ToolsPanel {
         Ok(())
     }
 
-    /// Dibuja el formulario (o la descripcion de herramientas sin campos) en `rect`.
+    /// Estado vacio de una herramienta sin campos: ficha y descripcion centradas, sin
+    /// panel lateral ni aviso de campos.
+    fn draw_empty_state(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        inner: Rect,
+        descriptor: &ToolDescriptor,
+        accent: Rgba,
+    ) -> Result<()> {
+        let description = i18n::t(descriptor.description_key);
+        draw_empty_tool_state(
+            painter,
+            theme,
+            inner,
+            descriptor_icon(descriptor),
+            accent,
+            &description,
+        )
+    }
+
+    /// Dibuja el formulario de la herramienta en `rect`. Las herramientas sin campos no
+    /// pasan por aqui: su estado vacio y su resultado ocupan todo el ancho.
     fn draw_form_pane(
         &mut self,
         painter: &mut Painter<'_>,
-        theme: &Theme,
+        _theme: &Theme,
         field_theme: &Theme,
         descriptor: &ToolDescriptor,
         rect: Rect,
-        accent: Rgba,
+        _accent: Rgba,
     ) -> Result<()> {
         self.form_area = rect;
-        if rect.w <= 4.0 || rect.h <= 4.0 {
+        if rect.w <= 4.0 || rect.h <= 4.0 || descriptor.fields.is_empty() {
             return Ok(());
         }
-        if descriptor.fields.is_empty() {
-            let description = i18n::t(descriptor.description_key);
-            let hint = i18n::t("tools.panel.no_fields");
-            draw_no_fields(
-                painter,
-                theme,
-                rect,
-                descriptor_icon(descriptor),
-                accent,
-                &description,
-                &hint,
-            )
-        } else if let Some(form) = &mut self.form {
+        if let Some(form) = &mut self.form {
             form.draw(painter, field_theme, descriptor, rect, &|key| i18n::t(key))
         } else {
             Ok(())
@@ -2530,7 +2567,7 @@ impl ToolsPanel {
                 TextStyle::new(12.0, 400, theme.muted, Align::Left),
             )?;
         }
-        let bar = Rect::new(rect.x, top + 46.0, inner_w.min(440.0), 7.0);
+        let bar = Rect::new(rect.x, top + 46.0, inner_w, 7.0);
         if bar.y + bar.h <= rect.y + rect.h + 0.5 {
             widgets::progress(painter, theme, bar, fraction, self.phase)?;
         }
@@ -3129,7 +3166,7 @@ impl ToolsPanel {
         rect: Rect,
         view: &SpeedTestView,
     ) -> Result<()> {
-        let layout = speed_test_layout(view, rect.w);
+        let layout = speed_test_layout(view, rect.w, rect.h);
         let content_h = layout.content_h;
         let scroll = kit::clamp_scroll(self.result_scroll, content_h, rect.h);
         self.result_max_scroll = (content_h - rect.h).max(0.0);
@@ -3139,39 +3176,59 @@ impl ToolsPanel {
             |slot: Rect| Rect::new(rect.x + slot.x, rect.y + slot.y - scroll, slot.w, slot.h);
         painter.push_clip(rect);
         let download_label = i18n::t("tools.network.speed_test.out.download");
-        let gauge = kit::MeterGauge {
-            value: non_negative(view.download_mbps),
-            min: 0.0,
-            max: speed_gauge_max(view.download_mbps),
-            unit: "Mbps",
-            label: &download_label,
-            caption: None,
-            color: theme.load,
-        };
-        kit::meter_gauge(painter, theme, offset(layout.gauge), &gauge)?;
-
         let upload_label = i18n::t("tools.network.speed_test.out.upload");
-        let upload_value = format!("{:.1}", non_negative(view.upload_mbps));
-        let mut upload = kit::StatCard::new(&upload_label, &upload_value);
-        upload.unit = Some("Mbps");
-        upload.compact = true;
-        kit::stat_card(painter, theme, offset(layout.upload), &upload)?;
+        let download = non_negative(view.download_mbps);
+        let upload = non_negative(view.upload_mbps);
+        draw_speed_gauge(
+            painter,
+            theme,
+            offset(layout.download),
+            download,
+            speed_gauge_max(download),
+            &download_label,
+            theme.load,
+        )?;
+        // La subida usa el acento del tema (claro en oscuro, tinta en claro) para
+        // distinguirse del arco de bajada.
+        draw_speed_gauge(
+            painter,
+            theme,
+            offset(layout.upload),
+            upload,
+            speed_gauge_max(upload),
+            &upload_label,
+            theme.accent,
+        )?;
 
         let latency_label = i18n::t("tools.network.speed_test.out.latency");
         let latency_value = format!("{:.1}", non_negative(view.latency_ms));
-        let mut latency = kit::StatCard::new(&latency_label, &latency_value);
-        latency.unit = Some("ms");
-        latency.compact = true;
-        kit::stat_card(painter, theme, offset(layout.latency), &latency)?;
+        draw_speed_kpi(
+            painter,
+            theme,
+            offset(layout.latency),
+            ICON_CLOCK,
+            &latency_label,
+            &latency_value,
+            Some("ms"),
+        )?;
 
         if let (Some(server), Some(server_rect)) = (
             view.server
                 .as_deref()
-                .filter(|value| !value.trim().is_empty()),
+                .map(str::trim)
+                .filter(|value| !value.is_empty()),
             layout.server,
         ) {
             let server_label = i18n::t("tools.network.speed_test.out.server");
-            draw_speed_server(painter, theme, offset(server_rect), &server_label, server)?;
+            draw_speed_kpi(
+                painter,
+                theme,
+                offset(server_rect),
+                ICON_GLOBE,
+                &server_label,
+                server,
+                None,
+            )?;
         }
         painter.pop_clip();
         Ok(())
@@ -4481,26 +4538,26 @@ fn draw_card_accent(painter: &mut Painter<'_>, card: Rect, accent: Rgba) -> Resu
     Ok(())
 }
 
-/// Herramienta sin campos (overlays, acciones directas): ficha de su categoria y su
-/// descripcion completa envuelta en lineas para que se entienda como usarla.
-fn draw_no_fields(
+/// Herramienta sin campos (overlay, accion directa): estado vacio discreto centrado con
+/// su ficha y la descripcion corta; sin panel lateral ni aviso de "sin campos".
+fn draw_empty_tool_state(
     painter: &mut Painter<'_>,
     theme: &Theme,
     inner: Rect,
     glyph: &str,
     accent: Rgba,
     description: &str,
-    hint: &str,
 ) -> Result<()> {
+    if inner.w <= 8.0 || inner.h <= 8.0 {
+        return Ok(());
+    }
     let line_h = 18.0;
-    let badge_side = 40.0_f32.min((inner.h - 30.0).max(0.0));
-    let text_w = (inner.w - 40.0).max(0.0);
-    let max_lines = ((inner.h - badge_side - 26.0 - 28.0) / line_h)
-        .floor()
-        .max(0.0) as usize;
+    let badge_side = 44.0_f32.min((inner.h - 30.0).max(0.0));
+    let text_w = (inner.w - 32.0).max(0.0);
+    let max_lines = (((inner.h - badge_side - 22.0) / line_h).floor().max(0.0) as usize).min(2);
     let (mut lines, truncated) = if text_w > 8.0 && max_lines > 0 {
         wrap_lines(description, text_w, max_lines, &|candidate| {
-            painter.measure_text(candidate, 12.5, 500)
+            painter.measure_text(candidate, 13.0, 500)
         })
     } else {
         (Vec::new(), false)
@@ -4509,42 +4566,27 @@ fn draw_no_fields(
         last.push('…');
     }
     let lines_h = lines.len() as f32 * line_h;
-    let gap = if lines.is_empty() { 0.0 } else { 8.0 };
-    let block_h = badge_side + 10.0 + lines_h + gap + 18.0;
-    let top = inner.y + ((inner.h - block_h) / 2.0).max(4.0);
-    if badge_side >= 8.0 {
+    let gap = if lines.is_empty() { 0.0 } else { 10.0 };
+    let block_h = badge_side + gap + lines_h;
+    let top = inner.y + ((inner.h - block_h) / 2.0).max(0.0);
+    if badge_side >= 16.0 {
         let badge = Rect::new(
             inner.x + (inner.w - badge_side) / 2.0,
             top,
             badge_side,
             badge_side,
         );
-        draw_badge(
-            painter,
-            badge,
-            glyph,
-            accent,
-            (badge_side * 0.45).clamp(10.0, 18.0),
-        )?;
+        draw_badge(painter, badge, glyph, accent, 18.0)?;
     }
-    let mut y = top + badge_side + 10.0;
+    let mut y = top + badge_side + gap;
     for line in &lines {
         painter.text(
             line,
-            Rect::new(inner.x + 20.0, y, text_w, line_h),
-            TextStyle::new(12.5, 500, theme.muted, Align::Center),
+            Rect::new(inner.x + 16.0, y, text_w, line_h),
+            TextStyle::new(13.0, 500, theme.muted, Align::Center),
         )?;
         y += line_h;
     }
-    if !lines.is_empty() {
-        y += gap;
-    }
-    let hint = fit_text(painter, hint, 11.5, 500, (inner.w - 24.0).max(0.0));
-    painter.text(
-        &hint,
-        Rect::new(inner.x + 12.0, y, (inner.w - 24.0).max(0.0), 18.0),
-        TextStyle::new(11.5, 500, theme.muted_faint, Align::Center),
-    )?;
     Ok(())
 }
 
@@ -5168,21 +5210,29 @@ fn non_negative(value: f32) -> f32 {
 }
 
 /// Posiciones (en coordenadas locales del cuerpo, origen 0,0) de la vista de velocidad.
+/// `download` y `upload` son las areas de los medidores de bajada y subida.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct SpeedLayout {
-    gauge: Rect,
+    download: Rect,
     upload: Rect,
     latency: Rect,
     server: Option<Rect>,
     content_h: f32,
-    wide: bool,
+    /// `true` si los dos medidores van lado a lado (ancho suficiente).
+    side_by_side: bool,
 }
 
-/// Layout puro del test de velocidad: dos columnas si hay ≥500 DIP (medidor al 52 %,
-/// tarjetas y servidor a la derecha) o apilado en anchos menores.
-fn speed_test_layout(view: &SpeedTestView, width: f32) -> SpeedLayout {
+/// Layout puro del test de velocidad: dos medidores lado a lado si hay >= 340 DIP y
+/// tarjetas KPI compactas debajo (latencia y servidor); en anchos menores los medidores
+/// se apilan. El alto disponible agranda la fila de medidores hasta `SPEED_GAUGE_MAX_H`.
+fn speed_test_layout(view: &SpeedTestView, width: f32, height: f32) -> SpeedLayout {
     let width = if width.is_finite() {
         width.max(0.0)
+    } else {
+        0.0
+    };
+    let height = if height.is_finite() {
+        height.max(0.0)
     } else {
         0.0
     };
@@ -5193,64 +5243,78 @@ fn speed_test_layout(view: &SpeedTestView, width: f32) -> SpeedLayout {
         .server
         .as_deref()
         .is_some_and(|server| !server.trim().is_empty());
-    if width >= SPEED_WIDE_MIN {
-        let gauge_w = width * SPEED_GAUGE_FRAC;
-        let right_x = gauge_w + SPEED_GAP;
-        let right_w = (width - right_x).max(0.0);
-        let card_w = ((right_w - SPEED_CARD_GAP) / 2.0).max(0.0);
-        let mut right_h = SPEED_CARD_H;
-        let server = if has_server {
-            let y = SPEED_CARD_H + 8.0;
-            right_h = y + SPEED_SERVER_H;
-            Some(Rect::new(right_x, y, right_w, SPEED_SERVER_H))
+    if width >= SPEED_SIDE_MIN {
+        let col_w = ((width - SPEED_GAP) / 2.0).max(0.0);
+        let kpi_side = has_server && width >= SPEED_KPI_SIDE_MIN;
+        let kpi_h = if has_server {
+            if kpi_side {
+                SPEED_KPI_H
+            } else {
+                SPEED_KPI_H * 2.0 + SPEED_KPI_GAP
+            }
         } else {
-            None
+            SPEED_KPI_H
         };
-        let content_h = SPEED_GAUGE_MIN_H.max(right_h);
-        SpeedLayout {
-            gauge: Rect::new(0.0, 0.0, gauge_w, content_h),
-            upload: Rect::new(right_x, 0.0, card_w, SPEED_CARD_H),
-            latency: Rect::new(right_x + card_w + SPEED_CARD_GAP, 0.0, card_w, SPEED_CARD_H),
-            server,
-            content_h,
-            wide: true,
-        }
-    } else {
-        let gauge_w = width.min(280.0);
-        let gauge = Rect::new((width - gauge_w) / 2.0, 0.0, gauge_w, SPEED_GAUGE_STACK_H);
-        let cards_y = SPEED_GAUGE_STACK_H + 10.0;
-        let side_by_side = width >= 2.0 * SPEED_CARD_MIN_W + SPEED_CARD_GAP;
-        let (upload, latency, cards_bottom) = if side_by_side {
-            let card_w = (width - SPEED_CARD_GAP) / 2.0;
-            (
-                Rect::new(0.0, cards_y, card_w, SPEED_CARD_H),
-                Rect::new(card_w + SPEED_CARD_GAP, cards_y, card_w, SPEED_CARD_H),
-                cards_y + SPEED_CARD_H,
-            )
+        let ideal = (width * 0.28).clamp(SPEED_GAUGE_MIN_H, SPEED_GAUGE_MAX_H);
+        let gauge_h = if height > 0.0 {
+            (height - SPEED_ROW_GAP - kpi_h).clamp(SPEED_GAUGE_MIN_H, SPEED_GAUGE_MAX_H)
         } else {
-            let second_y = cards_y + SPEED_CARD_H + SPEED_CARD_GAP;
-            (
-                Rect::new(0.0, cards_y, width, SPEED_CARD_H),
-                Rect::new(0.0, second_y, width, SPEED_CARD_H),
-                second_y + SPEED_CARD_H,
-            )
+            ideal
         };
-        let (server, content_h) = if has_server {
-            let y = cards_bottom + 8.0;
+        let kpi_y = gauge_h + SPEED_ROW_GAP;
+        let (latency, server) = if kpi_side {
+            let card_w = ((width - SPEED_GAP) / 2.0).max(0.0);
             (
-                Some(Rect::new(0.0, y, width, SPEED_SERVER_H)),
-                y + SPEED_SERVER_H,
+                Rect::new(0.0, kpi_y, card_w, SPEED_KPI_H),
+                Some(Rect::new(card_w + SPEED_GAP, kpi_y, card_w, SPEED_KPI_H)),
+            )
+        } else if has_server {
+            (
+                Rect::new(0.0, kpi_y, width, SPEED_KPI_H),
+                Some(Rect::new(
+                    0.0,
+                    kpi_y + SPEED_KPI_H + SPEED_KPI_GAP,
+                    width,
+                    SPEED_KPI_H,
+                )),
             )
         } else {
-            (None, cards_bottom)
+            (Rect::new(0.0, kpi_y, width, SPEED_KPI_H), None)
+        };
+        let content_h = if has_server && !kpi_side {
+            kpi_y + SPEED_KPI_H * 2.0 + SPEED_KPI_GAP
+        } else {
+            kpi_y + SPEED_KPI_H
         };
         SpeedLayout {
-            gauge,
-            upload,
+            download: Rect::new(0.0, 0.0, col_w, gauge_h),
+            upload: Rect::new(col_w + SPEED_GAP, 0.0, col_w, gauge_h),
             latency,
             server,
             content_h,
-            wide: false,
+            side_by_side: true,
+        }
+    } else {
+        let stack_h = (width * SPEED_STACK_FRAC).clamp(SPEED_STACK_MIN_H, SPEED_STACK_MAX_H);
+        let upload_y = stack_h + SPEED_ROW_GAP;
+        let kpi_y = upload_y + stack_h + SPEED_ROW_GAP;
+        let latency = Rect::new(0.0, kpi_y, width, SPEED_KPI_H);
+        let server = has_server
+            .then(|| Rect::new(0.0, kpi_y + SPEED_KPI_H + SPEED_KPI_GAP, width, SPEED_KPI_H));
+        let content_h = kpi_y
+            + SPEED_KPI_H
+            + if has_server {
+                SPEED_KPI_H + SPEED_KPI_GAP
+            } else {
+                0.0
+            };
+        SpeedLayout {
+            download: Rect::new(0.0, 0.0, width, stack_h),
+            upload: Rect::new(0.0, upload_y, width, stack_h),
+            latency,
+            server,
+            content_h,
+            side_by_side: false,
         }
     }
 }
@@ -5383,36 +5447,219 @@ fn draw_section_title(
     )
 }
 
-/// Fila del servidor del test de velocidad: etiqueta atenuada y valor en una línea.
-fn draw_speed_server(
+/// Geometria del medidor semicircular de velocidad (arco de 220°).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpeedGaugeGeometry {
+    center: (f32, f32),
+    radius: f32,
+    thickness: f32,
+}
+
+/// Angulo inicial (160°) y recorrido (220°) del medidor, como el del kit.
+const SPEED_GAUGE_START: f32 = 160.0;
+const SPEED_GAUGE_SWEEP: f32 = 220.0;
+
+/// Calcula centro, radio y grosor del medidor dentro de `rect`; `None` si no cabe.
+fn speed_gauge_geometry(rect: Rect) -> Option<SpeedGaugeGeometry> {
+    if !rect.w.is_finite() || !rect.h.is_finite() || rect.w < 24.0 || rect.h < 24.0 {
+        return None;
+    }
+    const PAD: f32 = 2.0;
+    const MARKS_H: f32 = 14.0;
+    let thickness = (rect.h * 0.085).clamp(7.0, 11.0);
+    let radius_w = (rect.w - PAD * 2.0 - thickness) / 2.0;
+    let radius_h = (rect.h - PAD * 2.0 - thickness - MARKS_H) / 1.342;
+    let radius = radius_w.min(radius_h);
+    if !radius.is_finite() || radius < 12.0 {
+        return None;
+    }
+    let block_h = PAD * 2.0 + thickness + 1.342 * radius + MARKS_H;
+    let top = rect.y + ((rect.h - block_h) * 0.5).max(0.0);
+    let center = (rect.x + rect.w / 2.0, top + PAD + thickness / 2.0 + radius);
+    Some(SpeedGaugeGeometry {
+        center,
+        radius,
+        thickness,
+    })
+}
+
+/// Medidor semicircular con pista, arco de progreso, marcas 0 y maximo, cifra heroe,
+/// unidad "Mbps" debajo y etiqueta (Bajada/Subida) en la abertura inferior.
+fn draw_speed_gauge(
     painter: &mut Painter<'_>,
     theme: &Theme,
     rect: Rect,
+    value: f32,
+    max: f32,
+    label: &str,
+    color: Rgba,
+) -> Result<()> {
+    let Some(SpeedGaugeGeometry {
+        center,
+        radius,
+        thickness,
+    }) = speed_gauge_geometry(rect)
+    else {
+        return Ok(());
+    };
+    let fraction = kit::gauge_sweep(value, 0.0, max);
+    painter.arc(
+        center,
+        radius,
+        SPEED_GAUGE_START,
+        SPEED_GAUGE_SWEEP,
+        thickness,
+        theme.track,
+    )?;
+    if fraction > 0.0 {
+        painter.arc(
+            center,
+            radius,
+            SPEED_GAUGE_START,
+            SPEED_GAUGE_SWEEP * fraction,
+            thickness,
+            color,
+        )?;
+    }
+
+    // Marcas 0 y maximo bajo los extremos del arco.
+    let start = arc_point(center, radius, SPEED_GAUGE_START);
+    let end = arc_point(center, radius, SPEED_GAUGE_START + SPEED_GAUGE_SWEEP);
+    let mark_w = (rect.w * 0.3).clamp(24.0, 42.0);
+    let mark_y = start.1.max(end.1) + thickness / 2.0 + 2.0;
+    let mark_style = TextStyle::new(10.5, 500, theme.muted_faint, Align::Center);
+    let mark_min_x = (start.0 - mark_w / 2.0).clamp(rect.x, (rect.x + rect.w - mark_w).max(rect.x));
+    let mark_max_x = (end.0 - mark_w / 2.0).clamp(rect.x, (rect.x + rect.w - mark_w).max(rect.x));
+    let min_text = fit_text(painter, &kit::gauge_value_text(0.0), 10.5, 500, mark_w);
+    let max_text = fit_text(painter, &kit::gauge_value_text(max), 10.5, 500, mark_w);
+    painter.text(
+        &min_text,
+        Rect::new(mark_min_x, mark_y, mark_w, 12.0),
+        mark_style,
+    )?;
+    painter.text(
+        &max_text,
+        Rect::new(mark_max_x, mark_y, mark_w, 12.0),
+        mark_style,
+    )?;
+
+    // Cifra heroe, unidad y etiqueta apiladas dentro del arco.
+    let value_size = (radius * 0.5).clamp(20.0, 34.0);
+    let unit_size = if radius < 56.0 { 10.5 } else { 11.5 };
+    let label_size = if radius < 56.0 { 11.5 } else { 12.5 };
+    let value_cy = center.1 - radius * 0.30;
+    let value_max = (radius * 1.55).max(0.0);
+    let value_text = fit_text(
+        painter,
+        &kit::gauge_value_text(value),
+        value_size,
+        700,
+        value_max,
+    );
+    let value_h = value_size + 8.0;
+    painter.text(
+        &value_text,
+        Rect::new(
+            center.0 - radius,
+            value_cy - value_h / 2.0,
+            radius * 2.0,
+            value_h,
+        ),
+        TextStyle::new(value_size, 700, theme.text, Align::Center),
+    )?;
+
+    let unit_y = value_cy + value_size * 0.5 + 1.0;
+    let unit_max = (radius * 1.2).max(0.0);
+    let unit_text = fit_text(painter, "Mbps", unit_size, 500, unit_max);
+    painter.text(
+        &unit_text,
+        Rect::new(center.0 - radius, unit_y, radius * 2.0, 14.0),
+        TextStyle::new(unit_size, 500, theme.muted, Align::Center),
+    )?;
+
+    if !label.is_empty() {
+        let label_y = unit_y + 15.0;
+        let label_max = (radius * 1.35).max(0.0);
+        let label_text = fit_text(painter, label, label_size, 600, label_max);
+        painter.text(
+            &label_text,
+            Rect::new(center.0 - radius, label_y, radius * 2.0, 16.0),
+            TextStyle::new(label_size, 600, theme.muted, Align::Center),
+        )?;
+    }
+    Ok(())
+}
+
+/// Tarjeta KPI compacta del test de velocidad: icono, etiqueta atenuada y valor con
+/// unidad opcional en una sola linea (Latencia / Servidor).
+fn draw_speed_kpi(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    glyph: &str,
     label: &str,
     value: &str,
+    unit: Option<&str>,
 ) -> Result<()> {
     if rect.w <= 8.0 || rect.h <= 4.0 {
         return Ok(());
     }
-    painter.rounded_rect(rect, 8.0, theme.glass)?;
-    painter.round_rect_stroke(rect, 8.0, 1.0, theme.border)?;
-    let pad = 10.0_f32.min(rect.w * 0.1);
-    let label_w = (painter.measure_text(label, 11.5, 500) + 2.0).min((rect.w - pad * 2.0).max(0.0));
-    let fitted_label = fit_text(painter, label, 11.5, 500, label_w);
-    painter.text(
-        &fitted_label,
-        Rect::new(rect.x + pad, rect.y, label_w, rect.h),
-        TextStyle::new(11.5, 500, theme.muted, Align::Left),
+    painter.rounded_rect(rect, 10.0, theme.card)?;
+    painter.round_rect_stroke(rect, 10.0, 1.0, theme.border)?;
+    let pad = 10.0_f32.min(rect.w * 0.08);
+    let icon_w = 14.0;
+    painter.icon(
+        glyph,
+        Rect::new(rect.x + pad, rect.y, icon_w, rect.h),
+        12.0,
+        theme.muted,
+        Align::Left,
     )?;
-    let value_x = rect.x + pad + label_w + 10.0;
-    let value_w = (rect.x + rect.w - pad - value_x).max(0.0);
-    if value_w > 4.0 {
-        let fitted_value = fit_text(painter, value, 12.0, 500, value_w);
-        painter.text(
-            &fitted_value,
-            Rect::new(value_x, rect.y, value_w, rect.h),
-            TextStyle::new(12.0, 500, theme.text, Align::Left),
-        )?;
+    let label_x = rect.x + pad + icon_w + 6.0;
+    let inner_w = (rect.x + rect.w - pad - label_x).max(0.0);
+    if inner_w <= 8.0 {
+        return Ok(());
+    }
+    let label_max = (inner_w * 0.42).max(0.0);
+    let label_text = fit_text(painter, label, 11.0, 600, label_max);
+    let label_w = painter.measure_text(&label_text, 11.0, 600).min(label_max);
+    painter.text(
+        &label_text,
+        Rect::new(label_x, rect.y, label_w, rect.h),
+        TextStyle::new(11.0, 600, theme.muted, Align::Left),
+    )?;
+
+    let value_x = label_x + label_w + 8.0;
+    let right = rect.x + rect.w - pad;
+    let unit_text = unit.unwrap_or("");
+    let unit_gap = if unit_text.is_empty() { 0.0 } else { 4.0 };
+    let unit_w = if unit_text.is_empty() {
+        0.0
+    } else {
+        painter.measure_text(unit_text, 11.0, 500) + unit_gap
+    };
+    let value_max = (right - value_x - unit_w).max(0.0);
+    if value_max <= 4.0 {
+        return Ok(());
+    }
+    let value_text = fit_text(painter, value, 13.0, 600, value_max);
+    let value_w = painter.measure_text(&value_text, 13.0, 600).min(value_max);
+    painter.text(
+        &value_text,
+        Rect::new(value_x, rect.y, value_w.max(1.0), rect.h),
+        TextStyle::new(13.0, 600, theme.text, Align::Left),
+    )?;
+    if !unit_text.is_empty() {
+        let unit_x = value_x + value_w + unit_gap;
+        let unit_max = (right - unit_x).max(0.0);
+        if unit_max > 4.0 {
+            let fitted_unit = fit_text(painter, unit_text, 11.0, 500, unit_max);
+            painter.text(
+                &fitted_unit,
+                Rect::new(unit_x, rect.y, unit_max, rect.h),
+                TextStyle::new(11.0, 500, theme.muted, Align::Left),
+            )?;
+        }
     }
     Ok(())
 }

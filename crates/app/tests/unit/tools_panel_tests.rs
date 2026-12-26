@@ -927,55 +927,207 @@ fn medidor_de_velocidad_elige_tope_adaptativo() {
 }
 
 #[test]
-fn layout_de_velocidad_aprovecha_el_ancho_y_se_apila_en_compacto() {
-    let wide_view = SpeedTestView {
-        download_mbps: 93.4,
-        upload_mbps: 41.2,
-        latency_ms: 12.3,
+fn layout_de_velocidad_dos_medidores_y_kpis_compactos() {
+    let view = SpeedTestView {
+        download_mbps: 934.0,
+        upload_mbps: 806.0,
+        latency_ms: 3.8,
         server: Some("Mi Fibra ISP (Piura, Peru)".into()),
     };
-    let wide = speed_test_layout(&wide_view, 600.0);
-    assert!(wide.wide);
-    assert!((wide.gauge.w - 312.0).abs() < 0.01);
-    assert_eq!((wide.gauge.x, wide.gauge.y), (0.0, 0.0));
-    assert!((wide.content_h - 172.0).abs() < 0.01);
-    assert_eq!(wide.upload, Rect::new(324.0, 0.0, 134.0, 72.0));
-    assert_eq!(wide.latency, Rect::new(466.0, 0.0, 134.0, 72.0));
-    assert_eq!(wide.server, Some(Rect::new(324.0, 80.0, 276.0, 28.0)));
-    assert!(wide.latency.x >= wide.upload.x + wide.upload.w + 7.9);
-    assert!(wide.gauge.x + wide.gauge.w <= wide.upload.x);
+    // Cuerpo del resultado a 648x324: 600x164.
+    let main = speed_test_layout(&view, 600.0, 164.0);
+    assert!(main.side_by_side);
+    assert_eq!(main.download, Rect::new(0.0, 0.0, 295.0, 116.0));
+    assert_eq!(main.upload, Rect::new(305.0, 0.0, 295.0, 116.0));
+    assert_eq!(main.latency, Rect::new(0.0, 124.0, 295.0, 40.0));
+    assert_eq!(main.server, Some(Rect::new(305.0, 124.0, 295.0, 40.0)));
+    assert!((main.content_h - 164.0).abs() < 0.01);
+    assert!(!rects_overlap(main.download, main.upload));
+    assert!(!rects_overlap(main.download, main.latency));
+    assert!(!rects_overlap(main.upload, main.latency));
+    assert!(!rects_overlap(main.latency, main.server.unwrap()));
+    assert!(main.download.y + main.download.h <= main.latency.y);
 
-    // Sin servidor no hay fila de servidor ni crece el alto mínimo.
-    let mut without_server = wide_view.clone();
+    // Cuerpo del resultado a 680x398: 632x238 (los medidores crecen en alto).
+    let wide = speed_test_layout(&view, 632.0, 238.0);
+    assert!(wide.side_by_side);
+    assert_eq!(wide.download, Rect::new(0.0, 0.0, 311.0, 190.0));
+    assert_eq!(wide.upload, Rect::new(321.0, 0.0, 311.0, 190.0));
+    assert_eq!(wide.latency, Rect::new(0.0, 198.0, 311.0, 40.0));
+    assert_eq!(wide.server, Some(Rect::new(321.0, 198.0, 311.0, 40.0)));
+    assert!((wide.content_h - 238.0).abs() < 0.01);
+    assert!(!rects_overlap(wide.download, wide.upload));
+    assert!(!rects_overlap(wide.download, wide.latency));
+    assert!(!rects_overlap(wide.upload, wide.latency));
+    assert!(!rects_overlap(wide.latency, wide.server.unwrap()));
+    assert!(wide.download.y + wide.download.h <= wide.latency.y);
+
+    // Ambos medidores caben con la misma geometria y sin salirse de su columna.
+    for layout in [main, wide] {
+        let download = speed_gauge_geometry(layout.download).expect("medidor de bajada");
+        let upload = speed_gauge_geometry(layout.upload).expect("medidor de subida");
+        assert_eq!(download.radius, upload.radius);
+        assert_eq!(download.center.1, upload.center.1);
+        assert!(download.radius >= 60.0);
+        for (geo, slot) in [(download, layout.download), (upload, layout.upload)] {
+            let half = geo.radius + geo.thickness / 2.0;
+            assert!(geo.center.0 - half >= slot.x - 0.01);
+            assert!(geo.center.0 + half <= slot.x + slot.w + 0.01);
+            assert!(geo.center.1 - half >= slot.y - 0.01);
+            assert!(
+                geo.center.1 + geo.radius * 0.342 + geo.thickness / 2.0 + 16.0
+                    <= slot.y + slot.h + 0.01
+            );
+        }
+        assert!(download.radius > 0.0 && upload.radius > 0.0);
+    }
+    let main_radius = speed_gauge_geometry(main.download).unwrap().radius;
+    let wide_radius = speed_gauge_geometry(wide.download).unwrap().radius;
+    assert!(wide_radius > main_radius);
+
+    // Sin servidor: la latencia ocupa la fila completa y no hay tarjeta de servidor.
+    let mut without_server = view.clone();
     without_server.server = None;
-    let no_server = speed_test_layout(&without_server, 600.0);
+    let no_server = speed_test_layout(&without_server, 600.0, 164.0);
+    assert!((no_server.content_h - 164.0).abs() < 0.01);
+    assert_eq!(no_server.latency, Rect::new(0.0, 124.0, 600.0, 40.0));
     assert_eq!(no_server.server, None);
-    assert!((no_server.content_h - 172.0).abs() < 0.01);
-    let empty_server = SpeedTestView {
+    let blank_server = SpeedTestView {
         server: Some("   ".into()),
         ..without_server.clone()
     };
-    assert_eq!(speed_test_layout(&empty_server, 600.0).server, None);
+    assert_eq!(speed_test_layout(&blank_server, 600.0, 164.0).server, None);
 
-    // Compacto (< 500): medidor centrado arriba, tarjetas debajo y servidor al final.
-    let compact = speed_test_layout(&wide_view, 499.0);
-    assert!(!compact.wide);
-    assert_eq!(compact.gauge, Rect::new(109.5, 0.0, 280.0, 146.0));
-    assert_eq!(compact.upload, Rect::new(0.0, 156.0, 245.5, 72.0));
-    assert_eq!(compact.latency, Rect::new(253.5, 156.0, 245.5, 72.0));
-    assert_eq!(compact.server, Some(Rect::new(0.0, 236.0, 499.0, 28.0)));
-    assert!((compact.content_h - 264.0).abs() < 0.01);
-    assert!(compact.content_h > 172.0);
+    // Ancho intermedio con servidor: medidores lado a lado y KPIs apiladas.
+    let middle = speed_test_layout(&view, 380.0, 164.0);
+    assert!(middle.side_by_side);
+    assert_eq!(middle.download, Rect::new(0.0, 0.0, 185.0, 96.0));
+    assert_eq!(middle.upload, Rect::new(195.0, 0.0, 185.0, 96.0));
+    assert_eq!(middle.latency, Rect::new(0.0, 104.0, 380.0, 40.0));
+    assert_eq!(middle.server, Some(Rect::new(0.0, 150.0, 380.0, 40.0)));
+    assert!((middle.content_h - 190.0).abs() < 0.01);
+    assert!(middle.content_h > 164.0);
+    assert!(!rects_overlap(middle.download, middle.upload));
+    assert!(!rects_overlap(middle.latency, middle.server.unwrap()));
 
-    // Muy estrecho: tarjetas apiladas y todo dentro del ancho.
-    let narrow = speed_test_layout(&wide_view, 200.0);
-    assert!(!narrow.wide);
-    assert_eq!(narrow.gauge, Rect::new(0.0, 0.0, 200.0, 146.0));
-    assert_eq!(narrow.upload, Rect::new(0.0, 156.0, 200.0, 72.0));
-    assert_eq!(narrow.latency, Rect::new(0.0, 236.0, 200.0, 72.0));
-    assert_eq!(narrow.server, Some(Rect::new(0.0, 316.0, 200.0, 28.0)));
-    assert!((narrow.content_h - 344.0).abs() < 0.01);
-    assert_eq!(speed_test_layout(&wide_view, 0.0), SpeedLayout::default());
+    // Muy estrecho: los dos medidores se apilan y todo queda dentro del ancho.
+    let narrow = speed_test_layout(&view, 200.0, 300.0);
+    assert!(!narrow.side_by_side);
+    assert_eq!(narrow.download, Rect::new(0.0, 0.0, 200.0, 108.0));
+    assert_eq!(narrow.upload, Rect::new(0.0, 116.0, 200.0, 108.0));
+    assert_eq!(narrow.latency, Rect::new(0.0, 232.0, 200.0, 40.0));
+    assert_eq!(narrow.server, Some(Rect::new(0.0, 278.0, 200.0, 40.0)));
+    assert!((narrow.content_h - 318.0).abs() < 0.01);
+    assert!(!rects_overlap(narrow.download, narrow.upload));
+    assert!(!rects_overlap(narrow.upload, narrow.latency));
+    assert!(speed_gauge_geometry(narrow.download).is_some());
+    assert!(speed_gauge_geometry(narrow.upload).is_some());
+
+    // Anchos invalidos o nulos: layout vacio; el medidor exige un minimo.
+    assert_eq!(speed_test_layout(&view, 0.0, 0.0), SpeedLayout::default());
+    assert_eq!(
+        speed_test_layout(&view, f32::NAN, f32::NAN),
+        SpeedLayout::default()
+    );
+    assert!(speed_gauge_geometry(Rect::new(0.0, 0.0, 10.0, 10.0)).is_none());
+}
+
+#[test]
+fn velocidad_resultado_completo_en_dos_tamanos_y_temas() {
+    let view = || SpeedTestView {
+        download_mbps: 934.0,
+        upload_mbps: 806.0,
+        latency_ms: 3.8,
+        server: Some("Mi Fibra ISP (Piura, Peru)".into()),
+    };
+    for theme in [Theme::dark(), Theme::light()] {
+        for (width, height) in [(648.0, 324.0), (680.0, 398.0)] {
+            let mut panel = panel("speed-render");
+            assert!(panel.select_tool("network.speed_test"));
+            panel.set_result(Ok(ToolOutput::text(
+                "Bajada: 934.0 Mbps · Subida: 806.0 Mbps · Latencia: 3.8 ms\nServidor: Mi Fibra ISP (Piura, Peru)",
+            )
+            .with_view(ResultView::SpeedTest(view()))));
+            assert!(render_panel(&mut panel, &theme, width, height));
+            assert!(panel.is_result_view());
+            assert_eq!(panel.form_area, Rect::default());
+            let inner_w = width - 48.0;
+            assert_eq!(panel.result_area.x, 24.0);
+            assert!((panel.result_area.w - inner_w).abs() < 0.01);
+            assert!((panel.result_area.h - (height - 122.0)).abs() < 0.01);
+            // El cuerpo real del resultado (sin cabecera) llena su alto sin scroll.
+            let body_h = height - 160.0;
+            let layout = speed_test_layout(&view(), inner_w, body_h);
+            assert!((layout.content_h - body_h).abs() < 0.01);
+            assert!(panel.result_max_scroll <= 0.01);
+            assert!(speed_gauge_geometry(layout.download).is_some());
+            assert!(speed_gauge_geometry(layout.upload).is_some());
+
+            let no_server = SpeedTestView {
+                server: None,
+                ..view()
+            };
+            let without = speed_test_layout(&no_server, inner_w, body_h);
+            assert_eq!(without.server, None);
+            assert!((without.content_h - body_h).abs() < 0.01);
+        }
+    }
+}
+
+#[test]
+fn herramientas_sin_campos_no_tienen_panel_lateral() {
+    let cases = [
+        (
+            "network.speed_test",
+            sample_speed(Some("Mi Fibra ISP (Piura, Peru)")),
+        ),
+        ("system.color_picker", sample_color()),
+        ("system.pixel_meter", sample_stats()),
+        ("system.screen_ruler", sample_stats()),
+    ];
+    for (tool_id, view) in cases {
+        for theme in [Theme::dark(), Theme::light()] {
+            let mut panel = panel("sin-campos");
+            assert!(panel.select_tool(tool_id));
+            // Antes de ejecutar: estado vacio a ancho completo y Ejecutar en el pie.
+            assert!(render_panel(&mut panel, &theme, 648.0, 324.0));
+            assert_eq!(panel.form_area, Rect::default(), "{tool_id}");
+            assert_eq!(panel.result_area, Rect::default(), "{tool_id}");
+            let execute = region_for(&panel, EXECUTE_ID).expect("boton Ejecutar");
+            assert!(execute.y >= 324.0 - 12.0 - 34.0 - 0.01);
+            assert!(execute.x + execute.w <= 648.0 - 12.0 + 0.01);
+
+            // Ejecutando: progreso a ancho completo y Cancelar en el pie.
+            panel.set_cancel_supported(true);
+            panel.execute_selected();
+            let request = panel.take_run_request().expect("peticion en curso");
+            panel.set_progress(Some(0.42), Some("Midiendo".into()));
+            assert!(render_panel(&mut panel, &theme, 648.0, 324.0));
+            assert_eq!(panel.form_area, Rect::default(), "{tool_id}");
+            assert_eq!(
+                panel.result_area,
+                Rect::new(24.0, 60.0, 600.0, 202.0),
+                "{tool_id}"
+            );
+            assert!(region_for(&panel, CANCEL_ID).is_some());
+
+            // Con resultado: la vista ocupa el mismo ancho interior completo.
+            assert!(panel.set_result_for(
+                request.run_id,
+                Ok(ToolOutput::text("respaldo de texto").with_view(view.clone()))
+            ));
+            assert!(render_panel(&mut panel, &theme, 648.0, 324.0));
+            assert_eq!(panel.form_area, Rect::default(), "{tool_id}");
+            assert_eq!(
+                panel.result_area,
+                Rect::new(24.0, 60.0, 600.0, 202.0),
+                "{tool_id}"
+            );
+            assert!(region_for(&panel, RAW_TOGGLE_ID).is_some());
+            assert!(region_for(&panel, COPY_ID).is_some());
+            assert!(region_for(&panel, EXECUTE_ID).is_some());
+        }
+    }
 }
 
 #[test]
@@ -3249,6 +3401,110 @@ fn tools_r16_demo_capturas() {
             &format!("08-manual-abrir-carpeta-{suffix}.png"),
             &theme,
             &mut folder,
+            648,
+            324,
+        );
+    }
+}
+
+#[test]
+#[ignore = "genera capturas de la ronda 19 en capturas-tools-r19/"]
+fn tools_r19_demo_capturas() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capturas-tools-r19");
+    fs::create_dir_all(&dir).expect("crear carpeta de capturas");
+
+    let save = |name: &str, theme: &Theme, panel: &mut ToolsPanel, width: u32, height: u32| {
+        let target = BitmapTarget::new(width, height).expect("bitmap panel");
+        let dwrite = dwrite_factory().expect("dwrite");
+        target
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, 1.0, |painter| {
+                    painter.rounded_rect(
+                        Rect::new(0.0, 0.0, width as f32, height as f32),
+                        0.0,
+                        theme.window,
+                    )?;
+                    painter.rounded_rect(
+                        Rect::new(0.0, 0.0, width as f32, height as f32),
+                        22.0,
+                        theme.surface_top,
+                    )?;
+                    panel.draw_embedded(painter, theme, (width as f32, height as f32))
+                })
+            })
+            .expect("pintar panel");
+        target
+            .save_png(&dir.join(name))
+            .expect("guardar captura r19");
+    };
+
+    let speed_result = ToolOutput::text(
+        "Bajada: 934.0 Mbps · Subida: 806.0 Mbps · Latencia: 3.8 ms\nServidor: Mi Fibra ISP (Piura, Peru)",
+    )
+    .with_view(ResultView::SpeedTest(SpeedTestView {
+        download_mbps: 934.0,
+        upload_mbps: 806.0,
+        latency_ms: 3.8,
+        server: Some("Mi Fibra ISP (Piura, Peru)".into()),
+    }));
+
+    for (suffix, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        // Test de velocidad antes de ejecutar: estado vacio discreto sin panel lateral.
+        let mut before = panel("cap-r19-speed-before");
+        assert!(before.select_tool("network.speed_test"));
+        save(
+            &format!("velocidad-antes-{suffix}.png"),
+            &theme,
+            &mut before,
+            648,
+            324,
+        );
+
+        // Ejecutando: progreso a ancho completo con la fase en curso y Cancelar.
+        let mut running = panel("cap-r19-speed-running");
+        running.set_cancel_supported(true);
+        assert!(running.select_tool("network.speed_test"));
+        running.execute_selected();
+        let _request = running.take_run_request().expect("peticion en curso");
+        running.set_progress(Some(0.62), Some("Descargando · 734.2 Mbps".into()));
+        save(
+            &format!("velocidad-ejecutando-{suffix}.png"),
+            &theme,
+            &mut running,
+            648,
+            324,
+        );
+
+        // Resultado: dos medidores lado a lado (Bajada y Subida) y KPIs compactos.
+        let mut result = panel("cap-r19-speed-result");
+        assert!(result.select_tool("network.speed_test"));
+        result.set_result(Ok(speed_result.clone()));
+        save(
+            &format!("velocidad-resultado-{suffix}.png"),
+            &theme,
+            &mut result,
+            648,
+            324,
+        );
+        save(
+            &format!("velocidad-resultado-680x398-{suffix}.png"),
+            &theme,
+            &mut result,
+            680,
+            398,
+        );
+
+        // Otra herramienta sin campos (selector de color) con resultado a ancho completo.
+        let mut color = panel("cap-r19-color-result");
+        assert!(color.select_tool("system.color_picker"));
+        color.set_result(Ok(ToolOutput::text("#3B82F6").with_view(sample_color())));
+        save(
+            &format!("sin-campos-color-{suffix}.png"),
+            &theme,
+            &mut color,
             648,
             324,
         );
