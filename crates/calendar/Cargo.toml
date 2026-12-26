@@ -9,3 +9,7 @@ dux-core = { path = "../core" }
 dux-ui = { path = "../ui" }
 serde = { workspace = true }
 chrono = { workspace = true }
+
+[dev-dependencies]
+dux-platform = { path = "../platform" }
+windows = { workspace = true, features = ["Win32_System_Com"] }
