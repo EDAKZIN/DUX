@@ -1,9 +1,9 @@
 //! Panel de Tiempo de pantalla: resumen diario, selector de días y lista desplazable
 //! de aplicaciones con tiempo, barra proporcional y porcentaje.
 //!
-//! Semántica visible: el total grande es tiempo activo real; el tiempo de cada app
-//! suma el intervalo completo si la app estuvo activa (primer plano o audio en segundo
-//! plano). Si dos apps coinciden, ambas suman y la suma por app puede superar al total.
+//! Semántica visible: el total grande es tiempo activo real. Cada app muestra su tiempo en
+//! primer plano (cifra, barra y porcentaje) y, si lo tuvo, una línea con lo sumado en
+//! segundo plano (audio o medios). El segundo plano no se suma al total grande.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use dux_ui::{Result, Theme, glass_card};
 
 use crate::icons::{AppIcons, icons_cache_path};
 use crate::service::ScreenTimeService;
-use crate::tracker::DayUsage;
+use crate::tracker::{AppUsage, DayUsage};
 
 /// Días que ofrece el selector: hoy y los seis anteriores.
 pub const DAYS: u32 = 7;
@@ -199,8 +199,9 @@ pub struct DayView {
     pub total_secs: u64,
     /// Segundos con el usuario inactivo.
     pub idle_secs: u64,
-    /// Todas las aplicaciones del día ordenadas de mayor a menor uso.
-    pub apps: Vec<(String, u64)>,
+    /// Todas las aplicaciones del día con su tiempo en primer plano y en segundo plano,
+    /// ordenadas de mayor a menor uso en primer plano (luego segundo plano y nombre).
+    pub apps: Vec<AppUsage>,
 }
 
 impl DayView {
@@ -210,7 +211,7 @@ impl DayView {
             Some(summary) => Self {
                 total_secs: summary.total_secs(),
                 idle_secs: summary.idle_secs,
-                apps: summary.top(usize::MAX),
+                apps: summary.apps_breakdown(),
             },
             None => Self::default(),
         }
@@ -221,16 +222,29 @@ impl DayView {
         self.total_secs == 0 && self.idle_secs == 0 && self.apps.is_empty()
     }
 
-    /// Segundos de la aplicación con más uso (0 si no hay aplicaciones).
+    /// Segundos de la aplicación con más uso en primer plano (0 si no hay aplicaciones).
     pub fn max_secs(&self) -> u64 {
-        self.apps.iter().map(|(_, secs)| *secs).max().unwrap_or(0)
-    }
-
-    /// Suma de los segundos de todas las apps (puede superar a `total_secs` por solapes).
-    pub fn usage_total_secs(&self) -> u64 {
         self.apps
             .iter()
-            .map(|(_, secs)| *secs)
+            .map(|app| app.front_secs)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Suma de los segundos en primer plano de todas las apps (denominador del porcentaje
+    /// y de la barra apilada del resumen).
+    pub fn front_total_secs(&self) -> u64 {
+        self.apps
+            .iter()
+            .map(|app| app.front_secs)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// Suma de los segundos en segundo plano de todas las apps.
+    pub fn background_total_secs(&self) -> u64 {
+        self.apps
+            .iter()
+            .map(|app| app.background_secs)
             .fold(0u64, u64::saturating_add)
     }
 }
@@ -392,6 +406,16 @@ pub fn format_duration_in(seconds: u64, english: bool) -> String {
     }
 }
 
+/// Texto de la línea de segundo plano de una app: «+15 min en segundo plano».
+/// Vacío si `seconds` es 0.
+pub fn background_extra(seconds: u64) -> String {
+    if seconds == 0 {
+        return String::new();
+    }
+    tr("screentime.background_extra", "+{time} en segundo plano")
+        .replace("{time}", &format_duration(seconds))
+}
+
 /// Duración compacta en el idioma activo de la interfaz.
 pub fn format_duration(seconds: u64) -> String {
     format_duration_in(seconds, dux_core::i18n::language() == "en")
@@ -518,7 +542,8 @@ impl ScreenTimePanel {
         let day = day_date(self.today, self.offset);
         self.view = DayView::from_summary(self.service.summary(day).as_ref());
         let file = self.icons_file();
-        self.icons.scan(&file, &self.view.apps);
+        self.icons
+            .scan(&file, self.view.apps.iter().map(|item| item.app.as_str()));
         self.clamp_scroll();
         self.last_refresh = Some(Instant::now());
     }
@@ -986,7 +1011,7 @@ impl ScreenTimePanel {
             theme.track
         };
         painter.rounded_rect(bar_rect, bar_rect.h / 2.0, track_color)?;
-        let apps_total = self.view.usage_total_secs();
+        let apps_total = self.view.front_total_secs();
         if apps_total > 0 && bar_rect.w > 2.0 {
             let mut segments: Vec<(Rgba, u64)> = self
                 .view
@@ -994,14 +1019,14 @@ impl ScreenTimePanel {
                 .iter()
                 .take(STACKED_TOP)
                 .enumerate()
-                .map(|(index, (_, secs))| (app_color(index, theme), *secs))
+                .map(|(index, item)| (app_color(index, theme), item.front_secs))
                 .collect();
             let rest: u64 = self
                 .view
                 .apps
                 .iter()
                 .skip(STACKED_TOP)
-                .map(|(_, secs)| *secs)
+                .map(|item| item.front_secs)
                 .fold(0u64, u64::saturating_add);
             if rest > 0 {
                 segments.push((theme.muted_faint, rest));
@@ -1101,7 +1126,7 @@ impl ScreenTimePanel {
         };
         let footer_text = tr(
             "screentime.parallel_note",
-            "Tiempo por app: si dos apps coinciden, ambas suman.",
+            "Cifra y barra: primer plano. Debajo: segundo plano.",
         );
         let footer_label = ellipsize(painter, &footer_text, footer_size, 400, footer_rect.w);
         painter.text(
@@ -1195,25 +1220,22 @@ impl ScreenTimePanel {
         let row_w = (rows_rect.w - if has_bar { SCROLLBAR_SPACE } else { 0.0 }).max(0.0);
         let (first, last) =
             visible_range(self.list.scroll, row_h, rows_rect.h, self.view.apps.len());
-        let visible: Vec<(usize, String, u64)> = (first..last)
-            .filter_map(|index| {
-                self.view
-                    .apps
-                    .get(index)
-                    .map(|(app, secs)| (index, app.clone(), *secs))
-            })
+        let visible: Vec<(usize, AppUsage)> = (first..last)
+            .filter_map(|index| self.view.apps.get(index).cloned().map(|item| (index, item)))
             .collect();
 
         let icons_file = self.icons_file();
         self.icons.load(&icons_file);
 
-        let apps_total = self.view.usage_total_secs();
+        let apps_total = self.view.front_total_secs();
         let max_secs = self.view.max_secs();
         let show_pct = rows_rect.w >= if embedded { 360.0 } else { 420.0 };
         let icon_side = if embedded { 24.0 } else { 28.0 };
         let icon_radius = if embedded { 6.5 } else { 8.0 };
         let icon_left_pad = if embedded { 2.0 } else { 4.0 };
-        let time_w = if embedded { 66.0 } else { 90.0 };
+        // La columna de tiempo aloja la cifra principal (primer plano); debajo de ella,
+        // alineada al borde derecho de la fila, va la línea de segundo plano si la hay.
+        let time_w = if embedded { 104.0 } else { 150.0 };
         let pct_w = if show_pct {
             if embedded { 34.0 } else { 46.0 }
         } else {
@@ -1221,6 +1243,11 @@ impl ScreenTimePanel {
         };
         let right_gap = if embedded { 4.0 } else { 8.0 };
         let time_size = if embedded { 10.5 } else { 12.5 };
+        let time_y_off = if embedded { 1.0 } else { 4.0 };
+        let time_h = if embedded { 14.0 } else { 18.0 };
+        let bg_y_off = if embedded { 14.0 } else { 21.0 };
+        let bg_h = if embedded { 11.0 } else { 12.0 };
+        let bg_size = if embedded { 8.5 } else { 10.0 };
         let pct_size = if embedded { 10.0 } else { 11.5 };
         let name_size = if embedded { 12.0 } else { 13.5 };
         let bar_h = if embedded { 4.0 } else { 6.0 };
@@ -1240,7 +1267,8 @@ impl ScreenTimePanel {
 
         // Lista virtualizada: se recorta la zona visible y solo se pintan las filas que tocan.
         painter.push_clip(rows_rect);
-        for (index, app, secs) in visible {
+        for (index, item) in visible {
+            let app = &item.app;
             let top = rows_rect.y - self.list.scroll + index as f32 * row_h;
             let row = Rect::new(rows_rect.x, top, row_w, row_h);
             if self.hover_row == Some(index) {
@@ -1259,7 +1287,7 @@ impl ScreenTimePanel {
             );
             let icon_drawn = self
                 .icons
-                .icon(&app)
+                .icon(app)
                 .is_some_and(|png| painter.image(icon_rect, icon_radius, png).is_ok());
             if !icon_drawn {
                 // Ficha pastel con la inicial cuando no hay icono real.
@@ -1286,13 +1314,14 @@ impl ScreenTimePanel {
             let bar_right = time_x - if embedded { 6.0 } else { 10.0 };
             let text_w = (bar_right - text_x).max(0.0);
             if text_w > 8.0 {
-                let name_text = ellipsize(painter, &display_app_name(&app), name_size, 600, text_w);
+                let name_text = ellipsize(painter, &display_app_name(app), name_size, 600, text_w);
                 painter.text(
                     &name_text,
                     Rect::new(text_x, row.y + name_y_off, text_w, name_h),
                     TextStyle::new(name_size, 600, theme.text, Align::Left),
                 )?;
-                let fraction = bar_fraction(secs, max_secs);
+                // La barra representa el tiempo en primer plano; el segundo plano va aparte.
+                let fraction = bar_fraction(item.front_secs, max_secs);
                 let bar_rect = Rect::new(text_x, row.y + bar_y_off, text_w, bar_h);
                 painter.rounded_rect(bar_rect, bar_h / 2.0, track_color)?;
                 let fill_w = text_w * fraction;
@@ -1305,24 +1334,51 @@ impl ScreenTimePanel {
                     )?;
                 }
             }
-            let time_text = ellipsize(painter, &format_duration(secs), time_size, 600, time_w);
+            let front_color = if item.front_secs > 0 {
+                theme.text
+            } else {
+                theme.muted
+            };
+            let time_text = ellipsize(
+                painter,
+                &format_duration(item.front_secs),
+                time_size,
+                600,
+                time_w,
+            );
             painter.text(
                 &time_text,
-                Rect::new(time_x, row.y, time_w, row_h),
-                TextStyle::new(time_size, 600, theme.text, Align::Right),
+                Rect::new(time_x, row.y + time_y_off, time_w, time_h),
+                TextStyle::new(time_size, 600, front_color, Align::Right),
             )?;
             if show_pct {
                 let pct_text = ellipsize(
                     painter,
-                    &format_percent(secs, apps_total),
+                    &format_percent(item.front_secs, apps_total),
                     pct_size,
                     500,
                     pct_w,
                 );
                 painter.text(
                     &pct_text,
-                    Rect::new(pct_x, row.y, pct_w, row_h),
+                    Rect::new(pct_x, row.y + time_y_off, pct_w, time_h),
                     TextStyle::new(pct_size, 500, theme.muted, Align::Right),
+                )?;
+            }
+            if item.background_secs > 0 {
+                // Debajo de la cifra y el porcentaje, alineado al borde derecho de la fila.
+                let bg_w = (row.x + row.w - time_x).max(0.0);
+                let bg_text = ellipsize(
+                    painter,
+                    &background_extra(item.background_secs),
+                    bg_size,
+                    400,
+                    bg_w,
+                );
+                painter.text(
+                    &bg_text,
+                    Rect::new(time_x, row.y + bg_y_off, bg_w, bg_h),
+                    TextStyle::new(bg_size, 400, theme.muted, Align::Right),
                 )?;
             }
         }

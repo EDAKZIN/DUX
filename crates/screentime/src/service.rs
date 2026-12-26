@@ -341,7 +341,7 @@ impl ScreenTimeService {
             .icons
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        icons.scan(&file, &apps);
+        icons.scan(&file, apps.iter().map(|(app, _)| app.as_str()));
         let mut out = Vec::new();
         for (app, _) in &apps {
             if let Some(png) = icons.icon(app) {

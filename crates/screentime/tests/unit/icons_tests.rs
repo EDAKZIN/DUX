@@ -295,7 +295,7 @@ fn fallo_no_se_persiste_y_se_reintenta() {
     // Un escaneo sin resultados no guarda fallos en el archivo de rutas.
     let missing_file = dir.join("screentime_icons.json");
     let mut empty = AppIcons::default();
-    empty.scan(&missing_file, &[("app_fantasma_dux_r19".to_string(), 10)]);
+    empty.scan(&missing_file, ["app_fantasma_dux_r19"]);
     assert!(!missing_file.exists());
     assert!(empty.icon("app_fantasma_dux_r19").is_none());
     assert!(!missing_file.exists());
@@ -388,7 +388,7 @@ fn diagnostico_tiempos_de_indices() {
         .map(|(index, key)| (key.to_string(), (sample.len() - index) as u64))
         .collect();
     let mut icons = AppIcons::default();
-    icons.scan(&file, &apps);
+    icons.scan(&file, apps.iter().map(|(name, _)| name.as_str()));
     let new_keys: Vec<&str> = sample
         .iter()
         .copied()
@@ -445,7 +445,7 @@ fn escaneo_real_resuelve_iconos_instalados() {
         .collect();
     let mut icons = AppIcons::default();
     let scan_start = Instant::now();
-    icons.scan(&file, &apps);
+    icons.scan(&file, apps.iter().map(|(name, _)| name.as_str()));
     println!("escaneo inicial en {:?}", scan_start.elapsed());
     let mut resolved = Vec::new();
     for key in keys {

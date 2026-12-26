@@ -112,6 +112,147 @@ fn app_de_fondo_suma_sin_duplicar_el_primer_plano() {
     // La suma por app incluye el solapamiento: (10+10) + (5+5+5) = 35.
     assert_eq!(today.usage_total_secs(), 35);
     assert_eq!(today.idle_secs, 0);
+    // Solo la parte que sonó en segundo plano va a `background`.
+    assert_eq!(today.background.get("spotify"), Some(&15));
+    assert_eq!(today.background.get("discord"), Some(&5));
+    assert!(!today.background.contains_key("chrome"));
+    assert!(!today.background.contains_key("code"));
+    assert_eq!(today.front_secs("spotify"), 0);
+    assert_eq!(today.background_secs("spotify"), 15);
+    assert_eq!(today.front_secs("chrome"), 10);
+    assert_eq!(today.front_secs("code"), 5);
+    assert_eq!(today.background_total_secs(), 20);
+}
+
+#[test]
+fn separa_primer_plano_y_segundo_plano_y_ordena() {
+    let mut tracker = Tracker::new(date(10), true);
+    tracker.record(
+        at(10, 9),
+        Some("chrome"),
+        &["Spotify".to_string(), "Discord".to_string()],
+        10,
+        0,
+        DEFAULT_IDLE_THRESHOLD_SECS,
+    );
+    // Spotify pasa a primer plano y el sampler lo repite como fondo: el primer plano manda
+    // y no se duplica; Spotify mantiene sus 10 s de fondo y suma 5 s de primer plano.
+    tracker.record(
+        at(10, 9),
+        Some("Spotify"),
+        &["spotify.exe".to_string()],
+        5,
+        0,
+        DEFAULT_IDLE_THRESHOLD_SECS,
+    );
+    // Sin ventana en primer plano: el audio de Discord sigue sumando en segundo plano.
+    tracker.record(
+        at(10, 9),
+        None,
+        &["Discord".to_string(), "DISCORD.exe".to_string()],
+        7,
+        0,
+        DEFAULT_IDLE_THRESHOLD_SECS,
+    );
+    let today = tracker.today(at(10, 10));
+    assert_eq!(today.usage.get("chrome"), Some(&10));
+    assert_eq!(today.usage.get("spotify"), Some(&15));
+    assert_eq!(today.usage.get("discord"), Some(&17));
+    assert_eq!(today.background.get("spotify"), Some(&10));
+    assert_eq!(today.background.get("discord"), Some(&17));
+    assert!(!today.background.contains_key("chrome"));
+    assert_eq!(
+        today.active_secs,
+        Some(22),
+        "el reloj suma una vez por intervalo"
+    );
+    assert_eq!(today.total_secs(), 22);
+    assert_eq!(
+        today.apps_breakdown(),
+        vec![
+            AppUsage {
+                app: "chrome".to_string(),
+                front_secs: 10,
+                background_secs: 0,
+            },
+            AppUsage {
+                app: "spotify".to_string(),
+                front_secs: 5,
+                background_secs: 10,
+            },
+            AppUsage {
+                app: "discord".to_string(),
+                front_secs: 0,
+                background_secs: 17,
+            },
+        ]
+    );
+    let front: u64 = today
+        .apps_breakdown()
+        .iter()
+        .map(|item| item.front_secs)
+        .sum();
+    let background: u64 = today
+        .apps_breakdown()
+        .iter()
+        .map(|item| item.background_secs)
+        .sum();
+    assert_eq!(front, 15);
+    assert_eq!(background, 27);
+    assert_eq!(today.background_total_secs(), 27);
+}
+
+#[test]
+fn segundo_plano_persiste_y_sobrevive_a_la_rotacion() {
+    let mut tracker = Tracker::new(date(10), true);
+    let bg = vec!["Spotify.exe".to_string()];
+    tracker.record(at(10, 9), Some("chrome"), &bg, 10, 0, 60);
+    tracker.record(at(11, 9), Some("code"), &[], 5, 0, 60);
+    let archived = tracker.summary(date(10)).expect("dia archivado");
+    assert_eq!(archived.background.get("spotify"), Some(&10));
+    assert_eq!(archived.front_secs("chrome"), 10);
+    assert_eq!(archived.front_secs("spotify"), 0);
+    let next = tracker.today(at(11, 10));
+    assert!(next.background.is_empty(), "el dia nuevo arranca sin fondo");
+    assert_eq!(next.front_secs("code"), 5);
+
+    let json = serde_json::to_string(&tracker).expect("serializar");
+    assert!(
+        json.contains("\"background\""),
+        "se guarda el mapa de fondo"
+    );
+    let reloaded: Tracker = serde_json::from_str(&json).expect("recargar");
+    let restored = reloaded.summary(date(10)).expect("archivado tras recargar");
+    assert_eq!(restored.background.get("spotify"), Some(&10));
+    assert_eq!(restored.front_secs("spotify"), 0);
+}
+
+#[test]
+fn segundo_plano_nunca_supera_al_total() {
+    let mut usage = BTreeMap::new();
+    usage.insert("spotify".to_string(), 5u64);
+    let mut background = BTreeMap::new();
+    background.insert("spotify".to_string(), 10u64);
+    background.insert("fantasma".to_string(), 3u64);
+    let day = DayUsage {
+        usage,
+        background,
+        idle_secs: 0,
+        active_secs: Some(5),
+    };
+    assert_eq!(day.background_secs("spotify"), 5);
+    assert_eq!(day.front_secs("spotify"), 0);
+    assert_eq!(day.background_secs("fantasma"), 0);
+    assert_eq!(day.background_secs("inexistente"), 0);
+    assert_eq!(day.background_total_secs(), 5);
+    assert_eq!(
+        day.apps_breakdown(),
+        vec![AppUsage {
+            app: "spotify".to_string(),
+            front_secs: 0,
+            background_secs: 5,
+        }]
+    );
 }
 
 #[test]
@@ -136,6 +277,7 @@ fn inactivo_no_suma_apps_de_fondo() {
     let today = tracker.today(at(10, 10));
     assert_eq!(today.usage.get("chrome"), Some(&20));
     assert!(!today.usage.contains_key("spotify"));
+    assert!(today.background.is_empty());
     assert_eq!(today.idle_secs, 30);
     assert_eq!(today.total_secs(), 20);
     assert_eq!(today.usage_total_secs(), 20);
@@ -266,9 +408,14 @@ fn json_antiguo_carga_y_se_migra_al_registrar() {
     assert_eq!(today.total_secs(), 150);
     assert_eq!(today.idle_secs, 15);
     assert_eq!(today.usage.get("chrome"), Some(&120));
+    // Un archivo antiguo no trae `background`: todo su uso cuenta como primer plano.
+    assert!(today.background.is_empty());
+    assert_eq!(today.front_secs("chrome"), 120);
+    assert_eq!(today.front_secs("code"), 30);
     let archived = tracker.summary(date(9)).expect("historial antiguo");
     assert_eq!(archived.active_secs, None);
     assert_eq!(archived.total_secs(), 60);
+    assert_eq!(archived.front_secs("spotify"), 60);
 
     // Al primer intervalo activo se toma la suma existente como base del reloj.
     tracker.record(
@@ -285,12 +432,19 @@ fn json_antiguo_carga_y_se_migra_al_registrar() {
     assert_eq!(migrated.usage.get("chrome"), Some(&130));
     assert_eq!(migrated.usage.get("spotify"), Some(&10));
     assert_eq!(migrated.usage_total_secs(), 170);
+    assert_eq!(migrated.background.get("spotify"), Some(&10));
+    assert_eq!(migrated.front_secs("spotify"), 0);
+    assert_eq!(migrated.front_secs("chrome"), 130);
 
     // El JSON nuevo conserva `active_secs` y el antiguo sigue cargando tras serializar.
     let json = serde_json::to_string(&tracker).expect("serializar tracker");
     let reloaded: Tracker = serde_json::from_str(&json).expect("recargar tracker");
     assert_eq!(reloaded.today(at(10, 12)).active_secs, Some(160));
     assert_eq!(reloaded.summary(date(9)).unwrap().total_secs(), 60);
+    assert_eq!(
+        reloaded.today(at(10, 12)).background.get("spotify"),
+        Some(&10)
+    );
 }
 
 #[test]
@@ -335,13 +489,18 @@ fn ocultar_apps_deja_de_sumar_y_filtrar_resumenes() {
     let initial = tracker.today(at(10, 10));
     assert_eq!(initial.usage.get("chrome"), Some(&10));
     assert_eq!(initial.usage.get("spotify"), Some(&10));
+    assert_eq!(initial.background.get("spotify"), Some(&10));
+    assert_eq!(initial.front_secs("spotify"), 0);
+    assert_eq!(initial.front_secs("chrome"), 10);
     assert_eq!(initial.total_secs(), 10);
 
-    // Ocultar Spotify: desaparece del resumen y su tiempo deja de contar en el total.
+    // Ocultar Spotify: desaparece del resumen y su tiempo (también el de fondo) deja de
+    // contar en el total; el mapa de segundo plano visible queda vacío.
     tracker.set_hidden_apps(&["Spotify.exe".to_string()]);
     let filtered = tracker.today(at(10, 10));
     assert_eq!(filtered.usage.get("chrome"), Some(&10));
     assert!(!filtered.usage.contains_key("spotify"));
+    assert!(filtered.background.is_empty());
     assert_eq!(filtered.top(10), vec![("chrome".to_string(), 10)]);
     assert_eq!(filtered.total_secs(), 10);
     assert_eq!(tracker.top(date(10), 10), vec![("chrome".to_string(), 10)]);
@@ -351,6 +510,7 @@ fn ocultar_apps_deja_de_sumar_y_filtrar_resumenes() {
     let after = tracker.today(at(10, 10));
     assert_eq!(after.usage.get("chrome"), Some(&15));
     assert!(!after.usage.contains_key("spotify"));
+    assert!(after.background.is_empty());
     assert_eq!(after.total_secs(), 15);
 
     // Ocultar también Chrome: todas las apps del intervalo están ocultas y no suma
@@ -371,7 +531,10 @@ fn ocultar_apps_deja_de_sumar_y_filtrar_resumenes() {
     tracker.record(at(10, 9), Some("chrome"), &bg, 6, 0, 60);
     let mixed = tracker.today(at(10, 10));
     assert!(!mixed.usage.contains_key("chrome"));
+    assert!(!mixed.background.contains_key("chrome"));
     assert_eq!(mixed.usage.get("spotify"), Some(&16));
+    assert_eq!(mixed.background.get("spotify"), Some(&16));
+    assert_eq!(mixed.front_secs("spotify"), 0);
     assert_eq!(mixed.total_secs(), 16);
 
     // Volver a mostrar todo: reaparecen los datos guardados y se vuelve a sumar.
@@ -380,6 +543,9 @@ fn ocultar_apps_deja_de_sumar_y_filtrar_resumenes() {
     let restored = tracker.today(at(10, 10));
     assert_eq!(restored.usage.get("chrome"), Some(&19));
     assert_eq!(restored.usage.get("spotify"), Some(&20));
+    assert_eq!(restored.background.get("spotify"), Some(&20));
+    assert_eq!(restored.front_secs("spotify"), 0);
+    assert_eq!(restored.front_secs("chrome"), 19);
     assert_eq!(restored.total_secs(), 25);
     assert_eq!(restored.usage_total_secs(), 39);
 }

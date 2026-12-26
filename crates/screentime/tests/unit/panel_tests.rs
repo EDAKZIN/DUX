@@ -66,7 +66,7 @@ fn render_hits(
     Some(hits.regions().to_vec())
 }
 
-fn apps_fixture(count: usize) -> Vec<(String, u64)> {
+fn apps_fixture(count: usize) -> Vec<AppUsage> {
     (0..count)
         .map(|index| {
             let key = match index {
@@ -76,18 +76,22 @@ fn apps_fixture(count: usize) -> Vec<(String, u64)> {
                 3 => "explorer".to_string(),
                 _ => format!("app{index:02}"),
             };
-            (key, 4000u64.saturating_sub(index as u64 * 55).max(5))
+            AppUsage {
+                app: key,
+                front_secs: 4000u64.saturating_sub(index as u64 * 55).max(5),
+                background_secs: 0,
+            }
         })
         .collect()
 }
 
-fn set_synthetic_view(panel: &mut ScreenTimePanel, apps: Vec<(String, u64)>, idle: u64) {
-    let usage_total: u64 = apps
+fn set_synthetic_view(panel: &mut ScreenTimePanel, apps: Vec<AppUsage>, idle: u64) {
+    let front_total: u64 = apps
         .iter()
-        .map(|(_, secs)| *secs)
+        .map(|app| app.front_secs)
         .fold(0, u64::saturating_add);
     panel.view = DayView {
-        total_secs: usage_total.saturating_sub(usage_total / 4),
+        total_secs: front_total.saturating_sub(front_total / 4),
         idle_secs: idle,
         apps,
     };
@@ -170,18 +174,55 @@ fn vista_ordenada_con_todas_las_apps() {
         15,
         "se conservan todas las apps del dia (12 appXX + chrome + code + spotify)"
     );
-    assert_eq!(today_view.apps[0], ("chrome".to_string(), 500));
-    assert_eq!(today_view.apps[1], ("app11".to_string(), 21));
-    assert_eq!(today_view.apps[2], ("app10".to_string(), 20));
-    assert_eq!(today_view.apps[3], ("code".to_string(), 20));
-    assert_eq!(today_view.apps[4], ("spotify".to_string(), 20));
-    assert_eq!(today_view.apps[5], ("app09".to_string(), 19));
-    assert_eq!(today_view.apps[14], ("app00".to_string(), 10));
+    let by_name = |app: &str| {
+        today_view
+            .apps
+            .iter()
+            .find(|item| item.app == app)
+            .expect("app en la vista")
+    };
+    // El primer plano va primero y las apps solo de fondo quedan al final.
+    assert_eq!(
+        today_view.apps[0],
+        AppUsage {
+            app: "chrome".to_string(),
+            front_secs: 500,
+            background_secs: 0,
+        }
+    );
+    assert_eq!(today_view.apps[1].app, "app11");
+    assert_eq!(today_view.apps[1].front_secs, 21);
+    assert_eq!(today_view.apps[2].app, "app10");
+    assert_eq!(today_view.apps[3].app, "code");
+    assert_eq!(today_view.apps[4].app, "app09");
+    assert_eq!(today_view.apps[13].app, "app00");
+    assert_eq!(today_view.apps[14].app, "spotify");
+    assert_eq!(
+        by_name("code"),
+        &AppUsage {
+            app: "code".to_string(),
+            front_secs: 20,
+            background_secs: 0,
+        }
+    );
+    assert_eq!(
+        by_name("spotify"),
+        &AppUsage {
+            app: "spotify".to_string(),
+            front_secs: 0,
+            background_secs: 20,
+        }
+    );
     assert_eq!(today_view.total_secs, 706, "reloj activo: 500 + 186 + 20");
     assert_eq!(
-        today_view.usage_total_secs(),
-        726,
-        "suma por app: el intervalo de 20 s suma en code y en spotify"
+        today_view.front_total_secs(),
+        706,
+        "el primer plano suma el reloj activo"
+    );
+    assert_eq!(
+        today_view.background_total_secs(),
+        20,
+        "solo Spotify tuvo tiempo en segundo plano"
     );
     assert_eq!(today_view.idle_secs, 0);
     assert!(!today_view.is_empty());
@@ -190,17 +231,90 @@ fn vista_ordenada_con_todas_las_apps() {
     let yesterday_view = DayView::from_summary(tracker.summary(yesterday).as_ref());
     assert_eq!(
         yesterday_view.apps,
-        vec![("code".to_string(), 300), ("chrome".to_string(), 150)]
+        vec![
+            AppUsage {
+                app: "code".to_string(),
+                front_secs: 300,
+                background_secs: 0,
+            },
+            AppUsage {
+                app: "chrome".to_string(),
+                front_secs: 150,
+                background_secs: 0,
+            },
+        ]
     );
     assert_eq!(yesterday_view.total_secs, 450);
     assert_eq!(yesterday_view.idle_secs, 45);
+    assert_eq!(yesterday_view.background_total_secs(), 0);
 
     // Un día sin datos deja la vista vacía.
     let empty_view = DayView::from_summary(tracker.summary(day(2026, 12, 20)).as_ref());
     assert!(empty_view.is_empty());
     assert!(empty_view.apps.is_empty());
     assert_eq!(empty_view.max_secs(), 0);
-    assert_eq!(empty_view.usage_total_secs(), 0);
+    assert_eq!(empty_view.front_total_secs(), 0);
+    assert_eq!(empty_view.background_total_secs(), 0);
+}
+
+#[test]
+fn texto_de_segundo_plano() {
+    assert!(background_extra(0).is_empty());
+    let text = background_extra(900);
+    assert!(text.starts_with('+'), "empieza por +: {text}");
+    assert!(text.contains("15"), "incluye la duracion: {text}");
+    assert!(
+        text.contains("segundo plano") || text.contains("background"),
+        "explica que es segundo plano: {text}"
+    );
+}
+
+#[test]
+fn dibuja_primer_y_segundo_plano_sin_solapes() {
+    let (service, dir) = test_service("fondo-fila", true);
+    let mut panel = ScreenTimePanel::new(Arc::clone(&service));
+    let apps = vec![
+        AppUsage {
+            app: "chrome".to_string(),
+            front_secs: 3600,
+            background_secs: 0,
+        },
+        AppUsage {
+            app: "spotify".to_string(),
+            front_secs: 900,
+            background_secs: 2700,
+        },
+        AppUsage {
+            app: "discord".to_string(),
+            front_secs: 300,
+            background_secs: 600,
+        },
+        // App que solo estuvo en segundo plano: cifra atenuada y linea de fondo.
+        AppUsage {
+            app: "telegram".to_string(),
+            front_secs: 0,
+            background_secs: 1800,
+        },
+    ];
+    set_synthetic_view(&mut panel, apps, 420);
+    for theme in [Theme::dark(), Theme::light()] {
+        for (size, embedded) in [((528.0, 244.0), true), ((820.0, 620.0), false)] {
+            let regions = render_hits(&mut panel, &theme, size, embedded);
+            assert!(
+                regions.is_some(),
+                "el dibujo con apps de fondo no debe fallar ({embedded})"
+            );
+        }
+    }
+    // Las apps solo de fondo van al final y la de mayor primer plano abre la lista.
+    assert_eq!(panel.view().apps[0].app, "chrome");
+    assert_eq!(panel.view().apps[3].app, "telegram");
+    assert_eq!(panel.view().front_total_secs(), 4800);
+    assert_eq!(panel.view().background_total_secs(), 5100);
+
+    drop(panel);
+    drop(service);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -547,13 +661,15 @@ fn snapshot_iconos_tiempo_pantalla() {
     use dux_platform::gfx::{BitmapTarget, dwrite_factory};
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    // Spotify y Edge encabezan la lista para que la captura embebida muestre la línea de
+    // segundo plano junto a la cifra y la barra de primer plano.
     let keys = [
+        "spotify",
+        "msedge",
         "explorer",
         "notepad",
         "chrome",
-        "msedge",
         "code",
-        "spotify",
         "calculator",
         "settings",
         "photos",
@@ -561,21 +677,31 @@ fn snapshot_iconos_tiempo_pantalla() {
         "store",
         "taskmgr",
     ];
-    let apps: Vec<(String, u64)> = keys
+    // Spotify y Edge reproducen audio en segundo plano: la fila enseña la línea de fondo.
+    let apps: Vec<AppUsage> = keys
         .iter()
         .enumerate()
         .map(|(index, key)| {
-            (
-                key.to_string(),
-                3600u64.saturating_sub(index as u64 * 240).max(120),
-            )
+            let background_secs = match *key {
+                "spotify" => 900,
+                "msedge" => 600,
+                _ => 0,
+            };
+            AppUsage {
+                app: (*key).to_string(),
+                front_secs: 3600u64.saturating_sub(index as u64 * 240).max(120),
+                background_secs,
+            }
         })
         .collect();
     let (service, dir) = test_service("snapshot-iconos", true);
     let mut panel = ScreenTimePanel::new(Arc::clone(&service));
     set_synthetic_view(&mut panel, apps, 600);
     let icons_file = panel.icons_file();
-    panel.icons.scan(&icons_file, &panel.view.apps);
+    panel.icons.scan(
+        &icons_file,
+        panel.view.apps.iter().map(|item| item.app.as_str()),
+    );
 
     let out_dir = std::path::Path::new(
         r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-screentime-r19",

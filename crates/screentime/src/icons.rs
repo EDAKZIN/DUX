@@ -110,10 +110,10 @@ impl AppIcons {
     /// en ejecución, `App Paths`, menú Inicio, `shell:AppsFolder` y carpetas comunes.
     /// Como mucho escanea una vez cada [`SCAN_INTERVAL`]; los índices pesados se
     /// construyen una sola vez por proceso.
-    pub(crate) fn scan(&mut self, file: &Path, apps: &[(String, u64)]) {
+    pub(crate) fn scan<'a>(&mut self, file: &Path, apps: impl IntoIterator<Item = &'a str>) {
         self.load(file);
         let mut keys: Vec<String> = Vec::new();
-        for (app, _) in apps {
+        for app in apps {
             let key = app_key(app);
             if !key.is_empty() && !keys.contains(&key) {
                 keys.push(key);

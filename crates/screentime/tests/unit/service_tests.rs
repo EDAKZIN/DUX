@@ -282,6 +282,22 @@ fn app_de_fondo_suma_sin_duplicar_y_respeta_inactividad() {
         concurrent.total_secs() * 2,
         "con dos apps activas la suma por app duplica al reloj activo"
     );
+    // Spotify (fondo) queda separado de Chrome (primer plano).
+    assert!(
+        concurrent.background.get("spotify").copied().unwrap_or(0) >= 1,
+        "spotify debe registrar su tiempo en segundo plano"
+    );
+    assert_eq!(
+        concurrent.front_secs("spotify"),
+        0,
+        "spotify no esta en primer plano"
+    );
+    assert!(!concurrent.background.contains_key("chrome"));
+    assert_eq!(
+        concurrent.front_secs("chrome"),
+        concurrent.usage.get("chrome").copied().unwrap_or(0),
+        "todo el tiempo de chrome es primer plano"
+    );
 
     // Si el fondo coincide con el primer plano, no se duplica.
     background.lock().unwrap().clear();
@@ -322,6 +338,11 @@ fn app_de_fondo_suma_sin_duplicar_y_respeta_inactividad() {
         after_idle.usage.get("spotify").copied().unwrap_or(0),
         before_idle.usage.get("spotify").copied().unwrap_or(0)
     );
+    assert_eq!(
+        after_idle.background.get("spotify").copied().unwrap_or(0),
+        before_idle.background.get("spotify").copied().unwrap_or(0),
+        "inactivo tampoco suma al segundo plano"
+    );
 
     service.stop();
     let saved: Tracker = storage::load(&path).unwrap().expect("json guardado");
@@ -329,6 +350,9 @@ fn app_de_fondo_suma_sin_duplicar_y_respeta_inactividad() {
     let summary = saved.summary(today).expect("resumen de hoy");
     assert!(summary.active_secs.is_some());
     assert!(summary.usage.contains_key("spotify"));
+    assert!(summary.background.get("spotify").copied().unwrap_or(0) >= 1);
+    assert_eq!(summary.front_secs("spotify"), 0);
+    assert!(summary.front_secs("chrome") >= 1);
     assert!(summary.idle_secs >= 1);
     drop(service);
     std::fs::remove_dir_all(&dir).unwrap();
