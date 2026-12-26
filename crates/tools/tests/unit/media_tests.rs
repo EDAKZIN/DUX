@@ -2,12 +2,14 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use dux_contracts::result::{FileItemView, FilesView, KeyValuesView, ResultView};
 use dux_contracts::task::CancelToken;
 use dux_contracts::tool::{Category, FieldKind, Tool, ToolError, ToolInput, ToolOutput};
+use dux_core::i18n::t;
 use dux_core::process::{self, CommandSpec};
 use dux_core::sidecars;
 
-use super::ffmpeg::probe;
+use super::ffmpeg::{AudioStream, MediaInfo, VideoStream, probe};
 use super::*;
 use crate::SimpleContext;
 
@@ -452,6 +454,58 @@ fn assert_duration(path: &Path, expected: f64, tolerance: f64) {
     );
 }
 
+/// Filas de la vista `Files` del resultado; la carpeta, si existe, va en `output.folder`.
+fn files_items(output: &ToolOutput) -> &[FileItemView] {
+    match output.view.as_ref() {
+        Some(ResultView::Files(view)) => {
+            assert!(view.folder.is_none(), "la vista Files no repite la carpeta");
+            &view.items
+        }
+        other => panic!("se esperaba vista Files, hay {other:?}"),
+    }
+}
+
+/// Comprueba que la vista lista todos los archivos generados con nombre, tamaño y formato.
+fn assert_files_view(output: &ToolOutput, expected_extra: Option<&str>, format: &str) {
+    let items = files_items(output);
+    assert_eq!(items.len(), output.files.len(), "filas de la vista Files");
+    for (item, path) in items.iter().zip(&output.files) {
+        assert_eq!(item.name, file_name(path));
+        assert_eq!(item.glyph, None);
+        let size = dux_core::format::human_bytes(
+            fs::metadata(path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+                .len(),
+        );
+        assert!(
+            item.detail.contains(&size),
+            "{} sin tamaño legible '{size}': {}",
+            item.name,
+            item.detail
+        );
+        assert!(
+            item.detail.ends_with(format),
+            "{} sin formato {format}: {}",
+            item.name,
+            item.detail
+        );
+        if let Some(extra) = expected_extra {
+            assert!(
+                item.detail.starts_with(extra),
+                "{}: detalle '{}' no empieza por '{extra}'",
+                item.name,
+                item.detail
+            );
+        }
+        assert!(
+            item.detail.contains(" · "),
+            "{}: {}",
+            item.name,
+            item.detail
+        );
+    }
+}
+
 // -----------------------------------------------------------------------
 // Vídeo
 // -----------------------------------------------------------------------
@@ -478,6 +532,7 @@ fn video_convert_genera_contenedores_y_codecs() {
     .unwrap();
     let mkv = dir.path().join("clip.mkv");
     assert_eq!(out.files, vec![mkv.clone()]);
+    assert_files_view(&out, None, "MKV");
     let info = probe(&mkv).unwrap();
     assert_eq!(info.video.unwrap().codec, "h264");
     assert_eq!(info.audio.unwrap().codec, "aac");
@@ -494,13 +549,14 @@ fn video_convert_genera_contenedores_y_codecs() {
     )
     .unwrap();
     assert_eq!(out.files, vec![webm.clone()]);
+    assert_files_view(&out, None, "WEBM");
     let info = probe(&webm).unwrap();
     assert_eq!(info.video.unwrap().codec, "vp9");
     assert_eq!(info.audio.unwrap().codec, "opus");
 
     // AVI con códecs automáticos: MPEG-4 + MP3.
     let avi = dir.path().join("salida.avi");
-    run(
+    let avi_out = run(
         "video.convert",
         ToolInput::new()
             .with("file", path_arg(&fx.clip))
@@ -508,6 +564,7 @@ fn video_convert_genera_contenedores_y_codecs() {
             .with("output", path_arg(&avi)),
     )
     .unwrap();
+    assert_files_view(&avi_out, None, "AVI");
     let info = probe(&avi).unwrap();
     assert_eq!(info.video.unwrap().codec, "mpeg4");
     assert_eq!(info.audio.unwrap().codec, "mp3");
@@ -576,6 +633,15 @@ fn video_trim_recorta_y_valida_rango() {
     )
     .unwrap();
     assert_eq!(result.files, vec![out.clone()]);
+    assert_files_view(&result, None, "MP4");
+    assert!(
+        result
+            .view
+            .as_ref()
+            .is_some_and(|view| matches!(view, ResultView::Files(_)))
+    );
+    let detail = files_items(&result)[0].detail.clone();
+    assert!(detail.contains("1 s"), "detalle sin duración: {detail}");
     assert_duration(&out, 1.0, 0.15);
     let info = probe(&out).unwrap();
     assert_eq!(info.video.unwrap().codec, "h264");
@@ -607,6 +673,7 @@ fn video_trim_recorta_y_valida_rango() {
     )
     .unwrap();
     assert_eq!(out.files, vec![dir.path().join("clip-recortado.mp4")]);
+    assert_files_view(&out, None, "MP4");
     assert_duration(&dir.path().join("clip-recortado.mp4"), 0.6, 0.15);
 
     // Rangos inválidos.
@@ -655,6 +722,10 @@ fn video_split_por_duracion_y_cortes() {
     assert_eq!(result.files.len(), 3);
     assert_eq!(result.folder, Some(folder.clone()));
     assert!(result.text.as_deref().unwrap_or("").contains("3"));
+    assert_files_view(&result, None, "MP4");
+    assert!(files_items(&result)[0].detail.starts_with(&part_label(1)));
+    assert!(files_items(&result)[1].detail.starts_with(&part_label(2)));
+    assert!(files_items(&result)[0].detail.contains("0.8 s"));
     for part in &result.files {
         assert!(part.exists(), "{}", part.display());
         assert_eq!(probe(part).unwrap().video.unwrap().codec, "h264");
@@ -674,6 +745,8 @@ fn video_split_por_duracion_y_cortes() {
     )
     .unwrap();
     assert_eq!(result.files.len(), 3);
+    assert_files_view(&result, None, "MP4");
+    assert!(files_items(&result)[2].detail.starts_with(&part_label(3)));
     let sum: f64 = result.files.iter().map(|p| duration_of(p)).sum();
     assert!((sum - 2.0).abs() <= 0.3, "suma {sum}");
 
@@ -713,13 +786,14 @@ fn video_concat_une_por_copia_y_recodificando() {
     // Copia: dos clips iguales.
     let union = dir.path().join("union.mp4");
     let files = format!("{}\n{}", path_arg(&fx.clip_short), path_arg(&fx.clip_short));
-    run(
+    let out = run(
         "video.concat",
         ToolInput::new()
             .with("files", files)
             .with("output", path_arg(&union)),
     )
     .unwrap();
+    assert_files_view(&out, None, "MP4");
     assert_duration(&union, 2.0, 0.25);
     let info = probe(&union).unwrap();
     assert_eq!(info.video.unwrap().codec, "h264");
@@ -728,7 +802,7 @@ fn video_concat_une_por_copia_y_recodificando() {
     // Resolución distinta: recodifica con escala y relleno.
     let mix = dir.path().join("mix.mp4");
     let files = format!("{}\n{}", path_arg(&fx.clip_short), path_arg(&fx.clip_big));
-    run(
+    let out = run(
         "video.concat",
         ToolInput::new()
             .with("files", files)
@@ -736,6 +810,7 @@ fn video_concat_une_por_copia_y_recodificando() {
             .with("output", path_arg(&mix)),
     )
     .unwrap();
+    assert_files_view(&out, None, "MP4");
     let info = probe(&mix).unwrap();
     let video = info.video.clone().unwrap();
     assert_eq!((video.width, video.height), (160, 120));
@@ -795,13 +870,15 @@ fn video_extrae_audio_en_varios_formatos() {
     .unwrap();
     let mp3 = dir.path().join("clip.mp3");
     assert_eq!(out.files, vec![mp3.clone()]);
+    assert_files_view(&out, None, "MP3");
+    assert!(files_items(&out)[0].detail.starts_with("2 s"));
     let info = probe(&mp3).unwrap();
     assert!(!info.has_video());
     assert_eq!(info.audio.unwrap().codec, "mp3");
     assert_duration(&mp3, 2.0, 0.2);
 
     let wav = dir.path().join("audio.wav");
-    run(
+    let out = run(
         "video.extract_audio",
         ToolInput::new()
             .with("file", path_arg(&fx.clip))
@@ -810,6 +887,7 @@ fn video_extrae_audio_en_varios_formatos() {
             .with("output", path_arg(&wav)),
     )
     .unwrap();
+    assert_files_view(&out, None, "WAV");
     let info = probe(&wav).unwrap();
     assert_eq!(info.audio.unwrap().codec, "pcm_s16le");
     assert_duration(&wav, 2.0, 0.2);
@@ -859,7 +937,7 @@ fn video_redimensiona_escala_rota_y_voltea() {
 
     // Mantener proporción dentro de 80x80 -> 80x60.
     let fit = dir.path().join("fit.mp4");
-    run(
+    let out = run(
         "video.resize",
         ToolInput::new()
             .with("file", path_arg(&fx.clip))
@@ -868,12 +946,14 @@ fn video_redimensiona_escala_rota_y_voltea() {
             .with("output", path_arg(&fit)),
     )
     .unwrap();
+    assert_files_view(&out, None, "MP4");
+    assert!(files_items(&out)[0].detail.starts_with("2 s"));
     let video = probe(&fit).unwrap().video.unwrap();
     assert_eq!((video.width, video.height), (80, 60));
 
     // Forzar 80x80.
     let stretch = dir.path().join("stretch.mp4");
-    run(
+    let out = run(
         "video.resize",
         ToolInput::new()
             .with("file", path_arg(&fx.clip))
@@ -883,6 +963,7 @@ fn video_redimensiona_escala_rota_y_voltea() {
             .with("output", path_arg(&stretch)),
     )
     .unwrap();
+    assert_files_view(&out, None, "MP4");
     let video = probe(&stretch).unwrap().video.unwrap();
     assert_eq!((video.width, video.height), (80, 80));
 
@@ -913,7 +994,7 @@ fn video_redimensiona_escala_rota_y_voltea() {
 
     // Escala por porcentaje: 50% de 160x120 -> 80x60.
     let half = dir.path().join("half.mp4");
-    run(
+    let out = run(
         "video.scale",
         ToolInput::new()
             .with("file", path_arg(&fx.clip))
@@ -921,6 +1002,7 @@ fn video_redimensiona_escala_rota_y_voltea() {
             .with("output", path_arg(&half)),
     )
     .unwrap();
+    assert_files_view(&out, Some("80x60"), "MP4");
     let video = probe(&half).unwrap().video.unwrap();
     assert_eq!((video.width, video.height), (80, 60));
     assert!(matches!(
@@ -936,7 +1018,7 @@ fn video_redimensiona_escala_rota_y_voltea() {
 
     // Rotar 90: intercambia dimensiones.
     let rotated = dir.path().join("rotado.mp4");
-    run(
+    let out = run(
         "video.rotate",
         ToolInput::new()
             .with("file", path_arg(&fx.clip_short))
@@ -944,6 +1026,7 @@ fn video_redimensiona_escala_rota_y_voltea() {
             .with("output", path_arg(&rotated)),
     )
     .unwrap();
+    assert_files_view(&out, None, "MP4");
     let video = probe(&rotated).unwrap().video.unwrap();
     assert_eq!((video.width, video.height), (120, 160));
     assert!(matches!(
@@ -959,7 +1042,7 @@ fn video_redimensiona_escala_rota_y_voltea() {
 
     // Voltear vertical mantiene dimensiones.
     let flipped = dir.path().join("volteado.mp4");
-    run(
+    let out = run(
         "video.flip",
         ToolInput::new()
             .with("file", path_arg(&fx.clip_short))
@@ -967,6 +1050,7 @@ fn video_redimensiona_escala_rota_y_voltea() {
             .with("output", path_arg(&flipped)),
     )
     .unwrap();
+    assert_files_view(&out, None, "MP4");
     let video = probe(&flipped).unwrap().video.unwrap();
     assert_eq!((video.width, video.height), (160, 120));
 }
@@ -981,7 +1065,7 @@ fn video_gif_ida_y_vuelta_y_generador() {
 
     // Vídeo a GIF (1 s, 5 fps, 80 px).
     let gif = dir.path().join("clip.gif");
-    run(
+    let out = run(
         "video.to_gif",
         ToolInput::new()
             .with("file", path_arg(&fx.clip))
@@ -992,6 +1076,8 @@ fn video_gif_ida_y_vuelta_y_generador() {
             .with("output", path_arg(&gif)),
     )
     .unwrap();
+    assert_files_view(&out, None, "GIF");
+    assert!(files_items(&out)[0].detail.contains("1 s"));
     let info = probe(&gif).unwrap();
     let video = info.video.clone().unwrap();
     assert_eq!(video.codec, "gif");
@@ -1001,7 +1087,7 @@ fn video_gif_ida_y_vuelta_y_generador() {
 
     // GIF a MP4 y a WebM.
     let mp4 = dir.path().join("vuelta.mp4");
-    run(
+    let out = run(
         "video.gif_to_video",
         ToolInput::new()
             .with("file", path_arg(&gif))
@@ -1009,13 +1095,14 @@ fn video_gif_ida_y_vuelta_y_generador() {
             .with("output", path_arg(&mp4)),
     )
     .unwrap();
+    assert_files_view(&out, None, "MP4");
     let video = probe(&mp4).unwrap().video.unwrap();
     assert_eq!(video.codec, "h264");
     assert_eq!(video.width, 80);
     assert_duration(&mp4, 1.0, 0.4);
 
     let webm = dir.path().join("vuelta.webm");
-    run(
+    let out = run(
         "video.gif_to_video",
         ToolInput::new()
             .with("file", path_arg(&gif))
@@ -1023,12 +1110,13 @@ fn video_gif_ida_y_vuelta_y_generador() {
             .with("output", path_arg(&webm)),
     )
     .unwrap();
+    assert_files_view(&out, None, "WEBM");
     assert_eq!(probe(&webm).unwrap().video.unwrap().codec, "vp9");
 
     // GIF desde dos imágenes a 200 ms cada una -> 0.4 s.
     let images_gif = dir.path().join("imagenes.gif");
     let files = format!("{}\n{}", path_arg(&fx.img_a), path_arg(&fx.img_b));
-    run(
+    let out = run(
         "video.make_gif",
         ToolInput::new()
             .with("files", files)
@@ -1037,13 +1125,15 @@ fn video_gif_ida_y_vuelta_y_generador() {
             .with("output", path_arg(&images_gif)),
     )
     .unwrap();
+    assert_files_view(&out, None, "GIF");
+    assert!(files_items(&out)[0].detail.contains("0.4 s"));
     let info = probe(&images_gif).unwrap();
     assert_eq!(info.video.unwrap().codec, "gif");
     assert_duration(&images_gif, 0.4, 0.25);
 
     // GIF desde un vídeo de 1 s a 10 fps (100 ms por fotograma).
     let video_gif = dir.path().join("video.gif");
-    run(
+    let out = run(
         "video.make_gif",
         ToolInput::new()
             .with("files", path_arg(&fx.clip_short))
@@ -1052,6 +1142,7 @@ fn video_gif_ida_y_vuelta_y_generador() {
             .with("output", path_arg(&video_gif)),
     )
     .unwrap();
+    assert_files_view(&out, None, "GIF");
     let info = probe(&video_gif).unwrap();
     assert_eq!(info.video.unwrap().codec, "gif");
     assert_duration(&video_gif, 1.0, 0.35);
@@ -1082,20 +1173,21 @@ fn video_quita_anade_audio_y_cambia_velocidad() {
 
     // Quitar audio.
     let removed = dir.path().join("sin_audio.mp4");
-    run(
+    let out = run(
         "video.remove_audio",
         ToolInput::new()
             .with("file", path_arg(&fx.clip))
             .with("output", path_arg(&removed)),
     )
     .unwrap();
+    assert_files_view(&out, None, "MP4");
     let info = probe(&removed).unwrap();
     assert!(!info.has_audio());
     assert_duration(&removed, 2.0, 0.2);
 
     // Añadir audio reemplazando (recodificado).
     let added = dir.path().join("con_audio.mp4");
-    run(
+    let out = run(
         "video.add_audio",
         ToolInput::new()
             .with("video", path_arg(&fx.clip_silent))
@@ -1104,6 +1196,7 @@ fn video_quita_anade_audio_y_cambia_velocidad() {
             .with("output", path_arg(&added)),
     )
     .unwrap();
+    assert_files_view(&out, None, "MP4");
     let info = probe(&added).unwrap();
     assert_eq!(info.video.unwrap().codec, "h264");
     assert_eq!(info.audio.unwrap().codec, "aac");
@@ -1151,7 +1244,7 @@ fn video_quita_anade_audio_y_cambia_velocidad() {
 
     // Velocidad x2: 2 s -> 1 s.
     let fast = dir.path().join("rapido.mp4");
-    run(
+    let out = run(
         "video.speed",
         ToolInput::new()
             .with("file", path_arg(&fx.clip))
@@ -1159,6 +1252,8 @@ fn video_quita_anade_audio_y_cambia_velocidad() {
             .with("output", path_arg(&fast)),
     )
     .unwrap();
+    assert_files_view(&out, Some("2x"), "MP4");
+    assert!(files_items(&out)[0].detail.contains("1 s"));
     assert_duration(&fast, 1.0, 0.2);
     let info = probe(&fast).unwrap();
     assert_eq!(info.video.unwrap().codec, "h264");
@@ -1192,6 +1287,35 @@ fn video_probe_presenta_ficha_legible() {
     for expected in ["h264", "aac", "160x120", "00:00:02", "10", "mp4"] {
         assert!(text.contains(expected), "falta '{expected}' en:\n{text}");
     }
+    let Some(ResultView::KeyValues(view)) = out.view.as_ref() else {
+        panic!("video.probe debe devolver KeyValues");
+    };
+    assert_eq!(view.groups.len(), 3);
+    assert_eq!(view.groups[0].title, t("tools.media.view.general"));
+    assert_eq!(view.groups[1].title, t("tools.category.video"));
+    assert_eq!(view.groups[2].title, t("tools.category.audio"));
+    let video_rows = &view.groups[1].rows;
+    assert!(
+        video_rows
+            .iter()
+            .any(|row| row.value == "160x120" && row.mono),
+        "{video_rows:?}"
+    );
+    let audio_rows = &view.groups[2].rows;
+    assert!(
+        audio_rows.iter().any(|row| {
+            row.key == t("tools.video.probe.out.channels")
+                && row.mono
+                && row.value.parse::<u32>().is_ok()
+        }),
+        "{audio_rows:?}"
+    );
+    assert!(
+        audio_rows
+            .iter()
+            .any(|row| row.value.ends_with("Hz") && row.mono),
+        "{audio_rows:?}"
+    );
     let audio = run(
         "video.probe",
         ToolInput::new().with("file", path_arg(&fx.tone_mp3)),
@@ -1200,6 +1324,23 @@ fn video_probe_presenta_ficha_legible() {
     let text = audio.text.unwrap();
     assert!(text.contains("mp3"));
     assert!(text.contains("00:00:02"));
+    let Some(ResultView::KeyValues(view)) = audio.view.as_ref() else {
+        panic!("video.probe debe devolver KeyValues");
+    };
+    let audio_rows = &view.groups[2].rows;
+    assert!(
+        audio_rows
+            .iter()
+            .any(|row| row.value.starts_with("mp3") && row.mono),
+        "{audio_rows:?}"
+    );
+    assert!(
+        view.groups[1]
+            .rows
+            .iter()
+            .any(|row| row.value == t("tools.video.probe.out.no_video")),
+        "sin pista de vídeo"
+    );
     assert!(matches!(
         run(
             "video.probe",
@@ -1242,6 +1383,15 @@ fn audio_convierte_formatos_y_bitrate() {
         )
         .unwrap_or_else(|error| panic!("{format}: {error}"));
         assert_eq!(result.files, vec![out.clone()]);
+        assert_files_view(&result, None, &format.to_uppercase());
+        if format != "wav" && format != "flac" {
+            assert!(
+                files_items(&result)[0].detail.contains("128 kb/s"),
+                "{}: {}",
+                format,
+                files_items(&result)[0].detail
+            );
+        }
         let info = probe(&out).unwrap();
         assert!(!info.has_video());
         assert_eq!(info.audio.as_ref().unwrap().codec, codec, "{format}");
@@ -1259,6 +1409,8 @@ fn audio_convierte_formatos_y_bitrate() {
     )
     .unwrap();
     assert_eq!(result.files, vec![dir.path().join("tono.mp3")]);
+    assert_files_view(&result, None, "MP3");
+    assert!(files_items(&result)[0].detail.contains("192 kb/s"));
     assert_eq!(
         probe(&dir.path().join("tono.mp3"))
             .unwrap()
@@ -1297,7 +1449,7 @@ fn audio_convierte_formatos_y_bitrate() {
     ));
     // Vídeo con audio: extrae solo el audio.
     let from_video = dir.path().join("desde_video.mp3");
-    run(
+    let result = run(
         "audio.convert",
         ToolInput::new()
             .with("file", path_arg(&fx.clip_short))
@@ -1305,6 +1457,7 @@ fn audio_convierte_formatos_y_bitrate() {
             .with("output", path_arg(&from_video)),
     )
     .unwrap();
+    assert_files_view(&result, None, "MP3");
     let info = probe(&from_video).unwrap();
     assert!(!info.has_video());
     assert_eq!(info.audio.unwrap().codec, "mp3");
@@ -1319,7 +1472,7 @@ fn audio_recorta_y_divide() {
     let dir = temp_dir("atrim");
 
     let trimmed = dir.path().join("recorte.mp3");
-    run(
+    let out = run(
         "audio.trim",
         ToolInput::new()
             .with("file", path_arg(&fx.tone_mp3))
@@ -1328,12 +1481,14 @@ fn audio_recorta_y_divide() {
             .with("output", path_arg(&trimmed)),
     )
     .unwrap();
+    assert_files_view(&out, None, "MP3");
+    assert!(files_items(&out)[0].detail.contains("1 s"));
     let info = probe(&trimmed).unwrap();
     assert_eq!(info.audio.unwrap().codec, "mp3");
     assert_duration(&trimmed, 1.0, 0.2);
 
     let trimmed_wav = dir.path().join("recorte.wav");
-    run(
+    let out = run(
         "audio.trim",
         ToolInput::new()
             .with("file", path_arg(&fx.tone_wav))
@@ -1341,6 +1496,8 @@ fn audio_recorta_y_divide() {
             .with("output", path_arg(&trimmed_wav)),
     )
     .unwrap();
+    assert_files_view(&out, None, "WAV");
+    assert!(files_items(&out)[0].detail.contains("1.5 s"));
     assert_eq!(
         probe(&trimmed_wav).unwrap().audio.unwrap().codec,
         "pcm_s16le"
@@ -1381,6 +1538,9 @@ fn audio_recorta_y_divide() {
     assert_eq!(result.files.len(), 3);
     assert_eq!(result.files[0], folder.join("tono-parte01.mp3"));
     assert_eq!(result.folder, Some(folder.clone()));
+    assert_files_view(&result, None, "MP3");
+    assert!(files_items(&result)[0].detail.starts_with(&part_label(1)));
+    assert!(files_items(&result)[0].detail.contains("0.8 s"));
     for part in &result.files {
         assert_eq!(probe(part).unwrap().audio.unwrap().codec, "mp3");
     }
@@ -1398,6 +1558,8 @@ fn audio_recorta_y_divide() {
     )
     .unwrap();
     assert_eq!(result.files.len(), 3);
+    assert_files_view(&result, None, "WAV");
+    assert!(files_items(&result)[2].detail.starts_with(&part_label(3)));
     assert!(result.files.iter().all(|part| part.exists()));
     let sum: f64 = result.files.iter().map(|p| duration_of(p)).sum();
     assert!((sum - 2.0).abs() <= 0.25, "suma {sum}");
@@ -1426,39 +1588,43 @@ fn audio_une_por_copia_y_filtro() {
     // Copia: mismo formato y códec.
     let union = dir.path().join("union.mp3");
     let files = format!("{}\n{}", path_arg(&fx.tone_mp3), path_arg(&fx.tone_mp3));
-    run(
+    let result = run(
         "audio.concat",
         ToolInput::new()
             .with("files", files)
             .with("output", path_arg(&union)),
     )
     .unwrap();
+    assert_files_view(&result, None, "MP3");
+    assert!(files_items(&result)[0].detail.contains("4 s"));
     assert_eq!(probe(&union).unwrap().audio.unwrap().codec, "mp3");
     assert_duration(&union, 4.0, 0.4);
 
     // Filtro: formatos distintos (MP3 + WAV) hacia MP3.
     let mixed = dir.path().join("mezcla.mp3");
     let files = format!("{}\n{}", path_arg(&fx.tone_mp3), path_arg(&fx.tone_wav));
-    run(
+    let result = run(
         "audio.concat",
         ToolInput::new()
             .with("files", files)
             .with("output", path_arg(&mixed)),
     )
     .unwrap();
+    assert_files_view(&result, None, "MP3");
     assert_eq!(probe(&mixed).unwrap().audio.unwrap().codec, "mp3");
     assert_duration(&mixed, 4.0, 0.4);
 
     // Filtro: WAV + WAV hacia WAV.
     let wav_union = dir.path().join("wavs.wav");
     let files = format!("{}\n{}", path_arg(&fx.tone_wav), path_arg(&fx.tone_wav));
-    run(
+    let result = run(
         "audio.concat",
         ToolInput::new()
             .with("files", files)
             .with("output", path_arg(&wav_union)),
     )
     .unwrap();
+    assert_files_view(&result, None, "WAV");
     assert_eq!(probe(&wav_union).unwrap().audio.unwrap().codec, "pcm_s16le");
     assert_duration(&wav_union, 4.0, 0.3);
 
@@ -1468,6 +1634,7 @@ fn audio_une_por_copia_y_filtro() {
     let files = format!("{}\n{}", path_arg(&local), path_arg(&fx.tone_mp3));
     let result = run("audio.concat", ToolInput::new().with("files", files)).unwrap();
     assert_eq!(result.files, vec![dir.path().join("tono-unido.mp3")]);
+    assert_files_view(&result, None, "MP3");
 
     assert!(matches!(
         run(
@@ -1491,7 +1658,7 @@ fn audio_canales_y_enrutado() {
     let dir = temp_dir("achannels");
 
     let mono = dir.path().join("mono.wav");
-    run(
+    let out = run(
         "audio.channels",
         ToolInput::new()
             .with("file", path_arg(&fx.tone_stereo_wav))
@@ -1499,12 +1666,13 @@ fn audio_canales_y_enrutado() {
             .with("output", path_arg(&mono)),
     )
     .unwrap();
+    assert_files_view(&out, Some(&channels_label(1)), "WAV");
     let info = probe(&mono).unwrap();
     assert_eq!(info.audio.unwrap().channels, 1);
     assert_duration(&mono, 2.0, 0.2);
 
     let stereo = dir.path().join("estereo.wav");
-    run(
+    let out = run(
         "audio.channels",
         ToolInput::new()
             .with("file", path_arg(&fx.tone_wav))
@@ -1512,6 +1680,7 @@ fn audio_canales_y_enrutado() {
             .with("output", path_arg(&stereo)),
     )
     .unwrap();
+    assert_files_view(&out, Some(&channels_label(2)), "WAV");
     assert_eq!(probe(&stereo).unwrap().audio.unwrap().channels, 2);
     assert!(matches!(
         run(
@@ -1527,7 +1696,7 @@ fn audio_canales_y_enrutado() {
     // Enrutado: izquierdo, derecho e intercambio sobre estéreo.
     for (mode, channels) in [("left", 1), ("right", 1), ("swap", 2)] {
         let out = dir.path().join(format!("{mode}.wav"));
-        run(
+        let result = run(
             "audio.convert_channels",
             ToolInput::new()
                 .with("file", path_arg(&fx.tone_stereo_wav))
@@ -1535,12 +1704,13 @@ fn audio_canales_y_enrutado() {
                 .with("output", path_arg(&out)),
         )
         .unwrap_or_else(|error| panic!("{mode}: {error}"));
+        assert_files_view(&result, Some(&channels_label(channels)), "WAV");
         let info = probe(&out).unwrap();
         assert_eq!(info.audio.unwrap().channels, channels, "{mode}");
     }
     // Sobre mono: izquierdo funciona; derecho e intercambio fallan.
     let left_mono = dir.path().join("izq_mono.wav");
-    run(
+    let result = run(
         "audio.convert_channels",
         ToolInput::new()
             .with("file", path_arg(&fx.tone_wav))
@@ -1548,6 +1718,7 @@ fn audio_canales_y_enrutado() {
             .with("output", path_arg(&left_mono)),
     )
     .unwrap();
+    assert_files_view(&result, Some(&channels_label(1)), "WAV");
     assert_eq!(probe(&left_mono).unwrap().audio.unwrap().channels, 1);
     for mode in ["right", "swap"] {
         assert!(
@@ -1586,7 +1757,7 @@ fn audio_volumen_normaliza_y_velocidad() {
 
     // Volumen en porcentaje y en dB.
     let half = dir.path().join("mitad.wav");
-    run(
+    let out = run(
         "audio.volume",
         ToolInput::new()
             .with("file", path_arg(&fx.tone_wav))
@@ -1595,11 +1766,12 @@ fn audio_volumen_normaliza_y_velocidad() {
             .with("output", path_arg(&half)),
     )
     .unwrap();
+    assert_files_view(&out, Some("50 %"), "WAV");
     assert_eq!(probe(&half).unwrap().audio.unwrap().codec, "pcm_s16le");
     assert_duration(&half, 2.0, 0.2);
 
     let db = dir.path().join("menos6.mp3");
-    run(
+    let out = run(
         "audio.volume",
         ToolInput::new()
             .with("file", path_arg(&fx.tone_mp3))
@@ -1608,6 +1780,7 @@ fn audio_volumen_normaliza_y_velocidad() {
             .with("output", path_arg(&db)),
     )
     .unwrap();
+    assert_files_view(&out, Some("-6 dB"), "MP3");
     assert_eq!(probe(&db).unwrap().audio.unwrap().codec, "mp3");
 
     assert!(matches!(
@@ -1634,7 +1807,7 @@ fn audio_volumen_normaliza_y_velocidad() {
 
     // Normalizar EBU R128 (loudnorm) y pico.
     let loud = dir.path().join("loud.mp3");
-    run(
+    let out = run(
         "audio.normalize",
         ToolInput::new()
             .with("file", path_arg(&fx.tone_mp3))
@@ -1642,11 +1815,28 @@ fn audio_volumen_normaliza_y_velocidad() {
             .with("output", path_arg(&loud)),
     )
     .unwrap();
+    assert_eq!(out.files, vec![loud.clone()]);
+    let Some(ResultView::Stats(stats)) = out.view.as_ref() else {
+        panic!(
+            "audio.normalize loudnorm debe devolver Stats: {:?}",
+            out.view
+        );
+    };
+    assert_eq!(stats.items.len(), 2);
+    assert!(stats.items[0].hero);
+    assert_eq!(stats.items[0].value, "-16");
+    assert_eq!(stats.items[0].unit.as_deref(), Some("LUFS"));
+    assert_eq!(stats.items[1].unit.as_deref(), Some("LUFS"));
+    assert!(
+        stats.items[1].value.parse::<f64>().is_ok(),
+        "sonoridad medida: {}",
+        stats.items[1].value
+    );
     assert_eq!(probe(&loud).unwrap().audio.unwrap().codec, "mp3");
     assert_duration(&loud, 2.0, 0.3);
 
     let peak = dir.path().join("pico.wav");
-    run(
+    let out = run(
         "audio.normalize",
         ToolInput::new()
             .with("file", path_arg(&fx.tone_wav))
@@ -1654,6 +1844,21 @@ fn audio_volumen_normaliza_y_velocidad() {
             .with("output", path_arg(&peak)),
     )
     .unwrap();
+    assert_eq!(out.files, vec![peak.clone()]);
+    let Some(ResultView::Stats(stats)) = out.view.as_ref() else {
+        panic!("audio.normalize peak debe devolver Stats: {:?}", out.view);
+    };
+    assert_eq!(stats.items.len(), 3);
+    assert!(stats.items[0].hero);
+    assert_eq!(stats.items[0].value, "-1");
+    assert_eq!(stats.items[0].unit.as_deref(), Some("dB"));
+    assert_eq!(stats.items[1].unit.as_deref(), Some("dB"));
+    assert_eq!(stats.items[2].unit.as_deref(), Some("dB"));
+    assert!(
+        stats.items[2].value.starts_with('+') || stats.items[2].value.starts_with('-'),
+        "ganancia con signo: {}",
+        stats.items[2].value
+    );
     assert_eq!(probe(&peak).unwrap().audio.unwrap().codec, "pcm_s16le");
     assert_duration(&peak, 2.0, 0.2);
 
@@ -1670,7 +1875,7 @@ fn audio_volumen_normaliza_y_velocidad() {
 
     // Velocidad x2 y x0.5.
     let fast = dir.path().join("rapido.mp3");
-    run(
+    let out = run(
         "audio.speed",
         ToolInput::new()
             .with("file", path_arg(&fx.tone_mp3))
@@ -1678,10 +1883,12 @@ fn audio_volumen_normaliza_y_velocidad() {
             .with("output", path_arg(&fast)),
     )
     .unwrap();
+    assert_files_view(&out, Some("2x"), "MP3");
+    assert!(files_items(&out)[0].detail.contains("1 s"));
     assert_duration(&fast, 1.0, 0.25);
 
     let slow = dir.path().join("lento.wav");
-    run(
+    let out = run(
         "audio.speed",
         ToolInput::new()
             .with("file", path_arg(&fx.tone_wav))
@@ -1689,6 +1896,8 @@ fn audio_volumen_normaliza_y_velocidad() {
             .with("output", path_arg(&slow)),
     )
     .unwrap();
+    assert_files_view(&out, Some("0.5x"), "WAV");
+    assert!(files_items(&out)[0].detail.contains("4 s"));
     assert_duration(&slow, 4.0, 0.35);
 
     assert!(matches!(
@@ -1754,4 +1963,245 @@ fn errores_de_entrada_y_sidecars() {
         super::ffmpeg::sidecar("sidecar-inexistente-dux"),
         Err(ToolError::Failed(_))
     ));
+}
+
+// -----------------------------------------------------------------------
+// Vistas propias (pruebas puras, sin ffmpeg)
+// -----------------------------------------------------------------------
+
+#[test]
+fn helpers_de_vista_construyen_lista_de_archivos() {
+    let dir = temp_dir("views");
+    let path = dir.path().join("clip.MP4");
+    fs::write(&path, vec![0u8; 2048]).unwrap();
+    assert_eq!(file_name(&path), "clip.MP4");
+    assert_eq!(format_label(&path), "MP4");
+    assert_eq!(format_label(&dir.path().join("sin_extension")), "");
+    assert_eq!(short_duration(0.84), "0.8 s");
+    assert_eq!(short_duration(12.34), "12.3 s");
+    assert_eq!(short_duration(80.3), "00:01:20.300");
+    assert_eq!(short_duration(f64::NAN), "00:00:00.000");
+    assert_eq!(short_duration(-1.0), "00:00:00.000");
+    assert_eq!(file_detail(&path, Some(1.0), None), "1 s · 2 KB · MP4");
+    let part = part_label(2);
+    assert!(!part.contains("{n}"));
+    assert!(part.contains('2'));
+    assert_eq!(
+        file_detail(&path, Some(0.84), Some(&part)),
+        format!("{part} · 0.8 s · 2 KB · MP4")
+    );
+    assert_eq!(
+        file_detail(&dir.path().join("no-existe.mp4"), None, None),
+        "MP4"
+    );
+    assert_eq!(resolution_label(80, 60), "80x60");
+    assert_eq!(volume_label(50.0, "percent"), "50 %");
+    assert_eq!(volume_label(-6.0, "db"), "-6 dB");
+    assert_eq!(speed_label(1.5), "1.5x");
+    assert!(channels_label(2).contains('2'));
+
+    let single = single_file_view(&path, "detalle".to_string());
+    assert_eq!(
+        single,
+        ResultView::Files(FilesView {
+            items: vec![FileItemView {
+                name: "clip.MP4".to_string(),
+                detail: "detalle".to_string(),
+                glyph: None,
+            }],
+            folder: None,
+        })
+    );
+    let multi = files_view(
+        &[path.clone(), dir.path().join("otro.mp3")],
+        vec!["uno".to_string(), "dos".to_string()],
+    );
+    assert_eq!(
+        multi,
+        ResultView::Files(FilesView {
+            items: vec![
+                FileItemView {
+                    name: "clip.MP4".to_string(),
+                    detail: "uno".to_string(),
+                    glyph: None,
+                },
+                FileItemView {
+                    name: "otro.mp3".to_string(),
+                    detail: "dos".to_string(),
+                    glyph: None,
+                },
+            ],
+            folder: None,
+        })
+    );
+}
+
+fn sample_info() -> MediaInfo {
+    MediaInfo {
+        container: "mov,mp4,m4a,3gp,3g2,mj2".to_string(),
+        container_long: Some("QuickTime / MOV".to_string()),
+        duration: Some(2.0),
+        bit_rate: Some(100_000),
+        video: Some(VideoStream {
+            codec: "h264".to_string(),
+            width: 160,
+            height: 120,
+            fps: Some(10.0),
+            bit_rate: Some(80_000),
+            pix_fmt: Some("yuv420p".to_string()),
+        }),
+        audio: Some(AudioStream {
+            codec: "aac".to_string(),
+            channels: 2,
+            sample_rate: Some(44_100),
+            bit_rate: Some(96_000),
+        }),
+    }
+}
+
+#[test]
+fn texto_y_vista_de_probe_comparten_los_mismos_valores() {
+    let info = sample_info();
+    let path = Path::new("C:/media/clip.mp4");
+    let text = super::video::format_probe(&info, path);
+    let expected = [
+        format!("{}: C:/media/clip.mp4", t("tools.video.probe.out.file")),
+        format!(
+            "{}: mov,mp4,m4a,3gp,3g2,mj2 (QuickTime / MOV)",
+            t("tools.video.probe.out.container")
+        ),
+        format!(
+            "{}: 00:00:02.000 (2 s)",
+            t("tools.video.probe.out.duration")
+        ),
+        format!("{}: 160x120", t("tools.video.probe.out.resolution")),
+        format!("{}: 10", t("tools.video.probe.out.fps")),
+        format!("{}: h264 (80 kb/s)", t("tools.video.probe.out.video_codec")),
+        format!(
+            "{}: aac ({}: 2, {}: 44100 Hz, 96 kb/s)",
+            t("tools.video.probe.out.audio_codec"),
+            t("tools.video.probe.out.channels"),
+            t("tools.video.probe.out.sample_rate")
+        ),
+        format!("{}: 100 kb/s", t("tools.video.probe.out.bitrate")),
+    ]
+    .join("\n");
+    assert_eq!(text, expected);
+
+    let ResultView::KeyValues(KeyValuesView { groups }) = super::video::probe_view(&info, path)
+    else {
+        panic!("video.probe debe devolver KeyValues");
+    };
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].title, t("tools.media.view.general"));
+    assert_eq!(groups[1].title, t("tools.category.video"));
+    assert_eq!(groups[2].title, t("tools.category.audio"));
+    // Las etiquetas son las del catálogo (se comparan por clave para no depender del idioma).
+    let keys: Vec<&str> = groups[0].rows.iter().map(|row| row.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            t("tools.video.probe.out.file"),
+            t("tools.video.probe.out.container"),
+            t("tools.video.probe.out.duration"),
+            t("tools.video.probe.out.bitrate"),
+        ]
+    );
+    let general: Vec<(&str, bool)> = groups[0]
+        .rows
+        .iter()
+        .map(|row| (row.value.as_str(), row.mono))
+        .collect();
+    assert_eq!(
+        general,
+        vec![
+            ("C:/media/clip.mp4", true),
+            ("mov,mp4,m4a,3gp,3g2,mj2 (QuickTime / MOV)", false),
+            ("00:00:02.000 (2 s)", true),
+            ("100 kb/s", true),
+        ]
+    );
+    let video: Vec<(&str, bool)> = groups[1]
+        .rows
+        .iter()
+        .map(|row| (row.value.as_str(), row.mono))
+        .collect();
+    assert_eq!(
+        video,
+        vec![("160x120", true), ("10", true), ("h264 (80 kb/s)", true)]
+    );
+    let audio: Vec<(&str, bool)> = groups[2]
+        .rows
+        .iter()
+        .map(|row| (row.value.as_str(), row.mono))
+        .collect();
+    assert_eq!(
+        audio,
+        vec![("aac (96 kb/s)", true), ("2", true), ("44100 Hz", true)]
+    );
+    assert_eq!(groups[1].rows[0].key, t("tools.video.probe.out.resolution"));
+    assert_eq!(
+        groups[1].rows[2].key,
+        t("tools.video.probe.out.video_codec")
+    );
+    assert_eq!(groups[2].rows[1].key, t("tools.video.probe.out.channels"));
+    assert_eq!(
+        groups[2].rows[2].key,
+        t("tools.video.probe.out.sample_rate")
+    );
+}
+
+#[test]
+fn vista_de_probe_sin_pistas_muestra_avisos() {
+    let info = MediaInfo::default();
+    let ResultView::KeyValues(KeyValuesView { groups }) =
+        super::video::probe_view(&info, Path::new("vacio.bin"))
+    else {
+        panic!("se esperaba KeyValues");
+    };
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].rows.len(), 2);
+    assert_eq!(groups[0].rows[1].value, t("tools.video.probe.out.unknown"));
+    assert_eq!(groups[1].rows.len(), 1);
+    assert_eq!(groups[1].rows[0].value, t("tools.video.probe.out.no_video"));
+    assert!(!groups[1].rows[0].mono);
+    assert_eq!(groups[2].rows.len(), 1);
+    assert_eq!(groups[2].rows[0].value, t("tools.video.probe.out.no_audio"));
+    assert!(!groups[2].rows[0].mono);
+}
+
+#[test]
+fn vistas_de_normalizacion_muestran_niveles_y_ganancia() {
+    let Some(ResultView::Stats(stats)) = super::audio::loudnorm_result_view(" -21.50 ") else {
+        panic!("loudnorm debe devolver Stats");
+    };
+    assert_eq!(stats.items.len(), 2);
+    assert_eq!(stats.items[0].label, t("tools.media.view.after"));
+    assert_eq!(stats.items[0].value, "-16");
+    assert_eq!(stats.items[0].unit.as_deref(), Some("LUFS"));
+    assert!(stats.items[0].hero);
+    assert_eq!(stats.items[1].label, t("tools.media.view.before"));
+    assert_eq!(stats.items[1].value, "-21.5");
+    assert_eq!(stats.items[1].unit.as_deref(), Some("LUFS"));
+    assert!(!stats.items[1].hero);
+    assert!(super::audio::loudnorm_result_view("nan").is_none());
+    assert!(super::audio::loudnorm_result_view("").is_none());
+
+    let Some(ResultView::Stats(stats)) = super::audio::peak_result_view(-6.0) else {
+        panic!("pico debe devolver Stats");
+    };
+    assert_eq!(stats.items.len(), 3);
+    assert_eq!(stats.items[0].label, t("tools.media.view.after"));
+    assert_eq!(stats.items[0].value, "-1");
+    assert_eq!(stats.items[0].unit.as_deref(), Some("dB"));
+    assert!(stats.items[0].hero);
+    assert_eq!(stats.items[1].label, t("tools.media.view.before"));
+    assert_eq!(stats.items[1].value, "-6");
+    assert_eq!(stats.items[1].unit.as_deref(), Some("dB"));
+    assert_eq!(stats.items[2].label, t("tools.media.view.gain"));
+    assert_eq!(stats.items[2].value, "+5");
+    assert_eq!(stats.items[2].unit.as_deref(), Some("dB"));
+    assert!(!stats.items[1].hero);
+    assert!(!stats.items[2].hero);
+    assert!(super::audio::peak_result_view(f64::NAN).is_none());
 }

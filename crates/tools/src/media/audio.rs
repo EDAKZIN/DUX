@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use dux_contracts::result::{ResultView, StatItem, StatsView};
 use dux_contracts::tool::{
     Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
@@ -16,8 +17,10 @@ use super::ffmpeg::{
     split_ranges, write_temp_file,
 };
 use super::{
-    AUDIO_CATEGORIES, FILTER_AUDIO, bool_default, collect_input_files, descriptor, parse_range,
-    path_text, required_path, resolve_output, resolve_output_folder, stem_of, validate_input_file,
+    AUDIO_CATEGORIES, FILTER_AUDIO, bool_default, channels_label, collect_input_files, descriptor,
+    file_detail, files_view, parse_range, part_label, path_text, required_path, resolve_output,
+    resolve_output_folder, single_file_view, speed_label, stem_of, validate_input_file,
+    volume_label,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -277,7 +280,12 @@ impl Tool for Convert {
             &t("tools.audio.convert.progress"),
             ctx,
         )?;
-        Ok(ToolOutput::files(vec![output]))
+        let extra = format.codec().is_lossy().then(|| format!("{bitrate} kb/s"));
+        let view = single_file_view(
+            &output,
+            file_detail(&output, info.duration, extra.as_deref()),
+        );
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -341,7 +349,8 @@ impl Tool for Trim {
             &t("tools.audio.trim.progress"),
             ctx,
         )?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = single_file_view(&output, file_detail(&output, Some(end - start), None));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -435,7 +444,8 @@ impl Tool for Concat {
             let result = run_ffmpeg(&args, Some(total), &t("tools.audio.concat.progress"), ctx);
             let _ = fs::remove_file(&list);
             result?;
-            return Ok(ToolOutput::files(vec![output]));
+            let view = single_file_view(&output, file_detail(&output, Some(total), None));
+            return Ok(ToolOutput::files(vec![output]).with_view(view));
         }
         let mut args: Vec<String> = Vec::new();
         for file in &files {
@@ -460,7 +470,8 @@ impl Tool for Concat {
         push_audio_format(&mut args, format, DEFAULT_AUDIO_KBPS);
         args.push(path_text(&output));
         run_ffmpeg(&args, Some(total), &t("tools.audio.concat.progress"), ctx)?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = single_file_view(&output, file_detail(&output, Some(total), None));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -568,8 +579,17 @@ impl Tool for Split {
             run_ffmpeg(&args, Some(end - start), &message, ctx)?;
             files.push(part);
         }
+        let details = files
+            .iter()
+            .enumerate()
+            .map(|(index, part)| {
+                let (start, end) = ranges[index];
+                file_detail(part, Some(end - start), Some(&part_label(index + 1)))
+            })
+            .collect();
+        let view = files_view(&files, details);
         let summary = format!("{}: {}", t("tools.audio.split.out.parts"), files.len());
-        Ok(ToolOutput::mixed(Some(summary), files, Some(folder)))
+        Ok(ToolOutput::mixed(Some(summary), files, Some(folder)).with_view(view))
     }
 }
 
@@ -629,7 +649,9 @@ impl Tool for Channels {
             &t("tools.audio.channels.progress"),
             ctx,
         )?;
-        Ok(ToolOutput::files(vec![output]))
+        let extra = channels_label(channels);
+        let view = single_file_view(&output, file_detail(&output, info.duration, Some(&extra)));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -686,7 +708,9 @@ impl Tool for Volume {
         push_audio_format(&mut args, format, DEFAULT_AUDIO_KBPS);
         args.push(path_text(&output));
         run_ffmpeg(&args, info.duration, &t("tools.audio.volume.progress"), ctx)?;
-        Ok(ToolOutput::files(vec![output]))
+        let extra = volume_label(amount, unit);
+        let view = single_file_view(&output, file_detail(&output, info.duration, Some(&extra)));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -735,7 +759,7 @@ impl Tool for Normalize {
         let (output, format) =
             resolve_audio_target(&source, input.text("output"), "-normalizado", None)?;
         let analyze = t("tools.audio.normalize.progress.analyze");
-        let filter = if mode == "loudnorm" {
+        let (filter, analysis_view) = if mode == "loudnorm" {
             let pass = vec![
                 "-i".to_string(),
                 path_text(&source),
@@ -748,7 +772,10 @@ impl Tool for Normalize {
             ];
             let stderr = run_ffmpeg_capture(&pass, None, &analyze, ctx)?;
             let stats = parse_loudnorm_json(&stderr);
-            loudnorm_filter(stats.as_ref())
+            let view = stats
+                .as_ref()
+                .and_then(|stats| loudnorm_result_view(&stats.input_i));
+            (loudnorm_filter(stats.as_ref()), view)
         } else {
             let pass = vec![
                 "-i".to_string(),
@@ -761,8 +788,10 @@ impl Tool for Normalize {
                 "-".to_string(),
             ];
             let stderr = run_ffmpeg_capture(&pass, None, &analyze, ctx)?;
-            let gain = parse_max_volume(&stderr).map(peak_gain_db).unwrap_or(0.0);
-            format!("volume={}dB", compact_number(gain))
+            let measured = parse_max_volume(&stderr);
+            let gain = measured.map(peak_gain_db).unwrap_or(0.0);
+            let view = measured.and_then(peak_result_view);
+            (format!("volume={}dB", compact_number(gain)), view)
         };
         let mut args = audio_input_args(&source);
         args.extend(["-af".to_string(), filter]);
@@ -774,8 +803,54 @@ impl Tool for Normalize {
             &t("tools.audio.normalize.progress"),
             ctx,
         )?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = analysis_view.unwrap_or_else(|| {
+            single_file_view(&output, file_detail(&output, info.duration, None))
+        });
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
+}
+
+/// Vista EBU R128 con la sonoridad medida y el objetivo de -16 LUFS.
+pub(crate) fn loudnorm_result_view(input_i: &str) -> Option<ResultView> {
+    let before = input_i
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())?;
+    let round1 = |value: f64| (value * 10.0).round() / 10.0;
+    let items = vec![
+        StatItem::new(t("tools.media.view.after"), compact_number(round1(-16.0)))
+            .unit("LUFS")
+            .hero(),
+        StatItem::new(t("tools.media.view.before"), compact_number(round1(before))).unit("LUFS"),
+    ];
+    Some(ResultView::Stats(StatsView { items }))
+}
+
+/// Vista de normalización por pico: pico medido, objetivo -1 dB y ganancia aplicada.
+pub(crate) fn peak_result_view(max_volume_db: f64) -> Option<ResultView> {
+    if !max_volume_db.is_finite() {
+        return None;
+    }
+    let round1 = |value: f64| (value * 10.0).round() / 10.0;
+    let gain = peak_gain_db(max_volume_db);
+    let gain_text = if gain >= 0.0 {
+        format!("+{}", compact_number(round1(gain)))
+    } else {
+        compact_number(round1(gain))
+    };
+    let items = vec![
+        StatItem::new(t("tools.media.view.after"), compact_number(round1(-1.0)))
+            .unit("dB")
+            .hero(),
+        StatItem::new(
+            t("tools.media.view.before"),
+            compact_number(round1(max_volume_db)),
+        )
+        .unit("dB"),
+        StatItem::new(t("tools.media.view.gain"), gain_text).unit("dB"),
+    ];
+    Some(ResultView::Stats(StatsView { items }))
 }
 
 // ---------------------------------------------------------------------------
@@ -823,7 +898,9 @@ impl Tool for Speed {
         args.push(path_text(&output));
         let duration = info.duration.map(|value| value / speed);
         run_ffmpeg(&args, duration, &t("tools.audio.speed.progress"), ctx)?;
-        Ok(ToolOutput::files(vec![output]))
+        let extra = speed_label(speed);
+        let view = single_file_view(&output, file_detail(&output, duration, Some(&extra)));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -901,6 +978,9 @@ impl Tool for ConvertChannels {
             &t("tools.audio.convert_channels.progress"),
             ctx,
         )?;
-        Ok(ToolOutput::files(vec![output]))
+        let result_channels = if mode == "swap" { 2 } else { 1 };
+        let extra = channels_label(result_channels);
+        let view = single_file_view(&output, file_detail(&output, info.duration, Some(&extra)));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }

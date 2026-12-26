@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use dux_contracts::result::{KeyValueGroup, KeyValueRow, KeyValuesView, ResultView};
 use dux_contracts::tool::{
     Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
@@ -21,8 +22,9 @@ use super::ffmpeg::{
 };
 use super::{
     FILTER_AUDIO_OUT, FILTER_GIF, FILTER_VIDEO, VIDEO_CATEGORIES, bool_default, descriptor,
-    optional_integer, optional_number, parse_range, path_text, required_path, resolve_output,
-    resolve_output_folder, resolve_video_container, stem_of, validate_input_file,
+    file_detail, files_view, optional_integer, optional_number, parse_range, part_label, path_text,
+    required_path, resolution_label, resolve_output, resolve_output_folder,
+    resolve_video_container, single_file_view, speed_label, stem_of, validate_input_file,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -398,7 +400,8 @@ impl Tool for Convert {
             &t("tools.video.convert.progress"),
             ctx,
         )?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -469,7 +472,8 @@ impl Tool for Trim {
             &t("tools.video.trim.progress"),
             ctx,
         )?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = single_file_view(&output, file_detail(&output, Some(end - start), None));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -575,8 +579,17 @@ impl Tool for Split {
             run_ffmpeg(&args, Some(end - start), &message, ctx)?;
             files.push(part);
         }
+        let details = files
+            .iter()
+            .enumerate()
+            .map(|(index, part)| {
+                let (start, end) = ranges[index];
+                file_detail(part, Some(end - start), Some(&part_label(index + 1)))
+            })
+            .collect();
+        let view = files_view(&files, details);
         let summary = format!("{}: {}", t("tools.video.split.out.parts"), files.len());
-        Ok(ToolOutput::mixed(Some(summary), files, Some(folder)))
+        Ok(ToolOutput::mixed(Some(summary), files, Some(folder)).with_view(view))
     }
 }
 
@@ -652,11 +665,13 @@ impl Tool for Concat {
             let result = run_ffmpeg(&args, Some(total), &t("tools.video.concat.progress"), ctx);
             let _ = fs::remove_file(&list);
             result?;
-            return Ok(ToolOutput::files(vec![output]));
+            let view = single_file_view(&output, file_detail(&output, Some(total), None));
+            return Ok(ToolOutput::files(vec![output]).with_view(view));
         }
         let args = concat_filter_args(&files, &infos, container, &output)?;
         run_ffmpeg(&args, Some(total), &t("tools.video.concat.progress"), ctx)?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = single_file_view(&output, file_detail(&output, Some(total), None));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -837,7 +852,8 @@ impl Tool for ExtractAudio {
             &t("tools.video.extract_audio.progress"),
             ctx,
         )?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -930,7 +946,8 @@ impl Tool for Resize {
         push_passthrough_audio(&mut args, container, DEFAULT_AUDIO_KBPS, &info)?;
         args.push(path_text(&output));
         run_ffmpeg(&args, info.duration, &t("tools.video.resize.progress"), ctx)?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -1011,7 +1028,8 @@ impl Tool for Rotate {
         push_passthrough_audio(&mut args, container, DEFAULT_AUDIO_KBPS, &info)?;
         args.push(path_text(&output));
         run_ffmpeg(&args, info.duration, &t("tools.video.rotate.progress"), ctx)?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -1077,7 +1095,8 @@ impl Tool for Flip {
         push_passthrough_audio(&mut args, container, DEFAULT_AUDIO_KBPS, &info)?;
         args.push(path_text(&output));
         run_ffmpeg(&args, info.duration, &t("tools.video.flip.progress"), ctx)?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -1155,7 +1174,8 @@ impl Tool for GifToVideo {
             &t("tools.video.gif_to_video.progress"),
             ctx,
         )?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -1276,7 +1296,8 @@ impl Tool for ToGif {
         let result = run_ffmpeg(&pass2, Some(span), &t("tools.video.to_gif.progress"), ctx);
         let _ = fs::remove_file(&palette);
         result?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = single_file_view(&output, file_detail(&output, Some(span), None));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -1374,7 +1395,8 @@ impl Tool for MakeGif {
                 &t("tools.video.make_gif.progress"),
                 ctx,
             )?;
-            return Ok(ToolOutput::files(vec![output]));
+            let view = single_file_view(&output, file_detail(&output, info.duration, None));
+            return Ok(ToolOutput::files(vec![output]).with_view(view));
         }
         let mut content = String::new();
         let seconds = frame_ms as f64 / 1000.0;
@@ -1402,7 +1424,8 @@ impl Tool for MakeGif {
         let result = run_ffmpeg(&args, duration, &t("tools.video.make_gif.progress"), ctx);
         let _ = fs::remove_file(&list);
         result?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = single_file_view(&output, file_detail(&output, duration, None));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -1489,7 +1512,9 @@ impl Tool for Scale {
         push_passthrough_audio(&mut args, container, DEFAULT_AUDIO_KBPS, &info)?;
         args.push(path_text(&output));
         run_ffmpeg(&args, info.duration, &t("tools.video.scale.progress"), ctx)?;
-        Ok(ToolOutput::files(vec![output]))
+        let extra = resolution_label(width, height);
+        let view = single_file_view(&output, file_detail(&output, info.duration, Some(&extra)));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -1545,7 +1570,8 @@ impl Tool for RemoveAudio {
             &t("tools.video.remove_audio.progress"),
             ctx,
         )?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -1697,7 +1723,8 @@ impl Tool for AddAudio {
             &t("tools.video.add_audio.progress"),
             ctx,
         )?;
-        Ok(ToolOutput::files(vec![output]))
+        let view = single_file_view(&output, file_detail(&output, video_info.duration, None));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -1769,7 +1796,9 @@ impl Tool for Speed {
         args.push(path_text(&output));
         let duration = info.duration.map(|value| value / speed);
         run_ffmpeg(&args, duration, &t("tools.video.speed.progress"), ctx)?;
-        Ok(ToolOutput::files(vec![output]))
+        let extra = speed_label(speed);
+        let view = single_file_view(&output, file_detail(&output, duration, Some(&extra)));
+        Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
 
@@ -1797,7 +1826,8 @@ impl Tool for Probe {
         let source = required_path(input, "file", "selecciona un archivo multimedia")?;
         validate_input_file(&source)?;
         let info = probe(&source)?;
-        Ok(ToolOutput::text(&format_probe(&info, &source)))
+        let text = format_probe(&info, &source);
+        Ok(ToolOutput::text(&text).with_view(probe_view(&info, &source)))
     }
 }
 
@@ -1809,30 +1839,55 @@ fn format_fps(fps: f64) -> String {
     compact_number((fps * 1000.0).round() / 1000.0)
 }
 
+/// Contenedor legible con su nombre largo entre paréntesis si ffprobe lo dio.
+fn container_text(info: &MediaInfo) -> String {
+    match (&info.container_long, info.container.is_empty()) {
+        (Some(long), false) if !long.is_empty() => format!("{} ({long})", info.container),
+        (_, false) => info.container.clone(),
+        _ => t("tools.video.probe.out.unknown"),
+    }
+}
+
+/// Duración legible con segundos exactos entre paréntesis: "00:00:02.000 (2 s)".
+fn duration_text(duration: f64) -> String {
+    let seconds = compact_number((duration * 1000.0).round() / 1000.0);
+    format!("{} ({seconds} s)", format_time(duration))
+}
+
+/// Códec de vídeo con su bitrate si ffprobe lo dio: "h264 (80 kb/s)".
+fn video_codec_text(codec: &str, bit_rate: Option<u64>) -> String {
+    match bit_rate {
+        Some(rate) => format!("{codec} ({})", format_bitrate(rate)),
+        None => codec.to_string(),
+    }
+}
+
+/// Códec de audio con su bitrate si ffprobe lo dio: "aac (96 kb/s)".
+fn audio_codec_text(codec: &str, bit_rate: Option<u64>) -> String {
+    match bit_rate {
+        Some(rate) => format!("{codec} ({})", format_bitrate(rate)),
+        None => codec.to_string(),
+    }
+}
+
 /// Texto legible con la ficha técnica del archivo.
-fn format_probe(info: &MediaInfo, path: &Path) -> String {
-    let unknown = t("tools.video.probe.out.unknown");
+pub(super) fn format_probe(info: &MediaInfo, path: &Path) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
         "{}: {}",
         t("tools.video.probe.out.file"),
         path_text(path)
     ));
-    let container = match (&info.container_long, info.container.is_empty()) {
-        (Some(long), false) if !long.is_empty() => format!("{} ({long})", info.container),
-        (_, false) => info.container.clone(),
-        _ => unknown.clone(),
-    };
     lines.push(format!(
-        "{}: {container}",
-        t("tools.video.probe.out.container")
+        "{}: {}",
+        t("tools.video.probe.out.container"),
+        container_text(info)
     ));
     if let Some(duration) = info.duration {
-        let seconds = compact_number((duration * 1000.0).round() / 1000.0);
         lines.push(format!(
-            "{}: {} ({seconds} s)",
+            "{}: {}",
             t("tools.video.probe.out.duration"),
-            format_time(duration)
+            duration_text(duration)
         ));
     }
     match &info.video {
@@ -1850,13 +1905,10 @@ fn format_probe(info: &MediaInfo, path: &Path) -> String {
                     format_fps(fps)
                 ));
             }
-            let mut codec = video.codec.clone();
-            if let Some(rate) = video.bit_rate {
-                codec.push_str(&format!(" ({})", format_bitrate(rate)));
-            }
             lines.push(format!(
-                "{}: {codec}",
-                t("tools.video.probe.out.video_codec")
+                "{}: {}",
+                t("tools.video.probe.out.video_codec"),
+                video_codec_text(&video.codec, video.bit_rate)
             ));
         }
         None => lines.push(format!(
@@ -1909,4 +1961,95 @@ fn format_probe(info: &MediaInfo, path: &Path) -> String {
         ));
     }
     lines.join("\n")
+}
+
+/// Vista agrupada (General, Vídeo y Audio) con los mismos datos que el texto del sondeo.
+pub(crate) fn probe_view(info: &MediaInfo, path: &Path) -> ResultView {
+    let mut general = vec![
+        KeyValueRow::new(t("tools.video.probe.out.file"), path_text(path)).mono(),
+        KeyValueRow::new(t("tools.video.probe.out.container"), container_text(info)),
+    ];
+    if let Some(duration) = info.duration {
+        general.push(
+            KeyValueRow::new(t("tools.video.probe.out.duration"), duration_text(duration)).mono(),
+        );
+    }
+    if let Some(rate) = info.bit_rate {
+        general.push(
+            KeyValueRow::new(t("tools.video.probe.out.bitrate"), format_bitrate(rate)).mono(),
+        );
+    }
+    let video = match &info.video {
+        Some(video) => {
+            let mut rows = vec![
+                KeyValueRow::new(
+                    t("tools.video.probe.out.resolution"),
+                    format!("{}x{}", video.width, video.height),
+                )
+                .mono(),
+            ];
+            if let Some(fps) = video.fps {
+                rows.push(KeyValueRow::new(t("tools.video.probe.out.fps"), format_fps(fps)).mono());
+            }
+            rows.push(
+                KeyValueRow::new(
+                    t("tools.video.probe.out.video_codec"),
+                    video_codec_text(&video.codec, video.bit_rate),
+                )
+                .mono(),
+            );
+            rows
+        }
+        None => vec![KeyValueRow::new(
+            t("tools.video.probe.out.video_codec"),
+            t("tools.video.probe.out.no_video"),
+        )],
+    };
+    let audio = match &info.audio {
+        Some(audio) => {
+            let mut rows = vec![
+                KeyValueRow::new(
+                    t("tools.video.probe.out.audio_codec"),
+                    audio_codec_text(&audio.codec, audio.bit_rate),
+                )
+                .mono(),
+            ];
+            if audio.channels > 0 {
+                rows.push(
+                    KeyValueRow::new(
+                        t("tools.video.probe.out.channels"),
+                        audio.channels.to_string(),
+                    )
+                    .mono(),
+                );
+            }
+            if let Some(rate) = audio.sample_rate {
+                rows.push(
+                    KeyValueRow::new(t("tools.video.probe.out.sample_rate"), format!("{rate} Hz"))
+                        .mono(),
+                );
+            }
+            rows
+        }
+        None => vec![KeyValueRow::new(
+            t("tools.video.probe.out.audio_codec"),
+            t("tools.video.probe.out.no_audio"),
+        )],
+    };
+    ResultView::KeyValues(KeyValuesView {
+        groups: vec![
+            KeyValueGroup {
+                title: t("tools.media.view.general"),
+                rows: general,
+            },
+            KeyValueGroup {
+                title: t("tools.category.video"),
+                rows: video,
+            },
+            KeyValueGroup {
+                title: t("tools.category.audio"),
+                rows: audio,
+            },
+        ],
+    })
 }

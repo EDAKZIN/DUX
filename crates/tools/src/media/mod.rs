@@ -17,10 +17,13 @@ pub mod video;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use dux_contracts::result::{FileItemView, FilesView, ResultView};
 use dux_contracts::tool::{Category, FileFilter, Tool, ToolError, ToolInput};
+use dux_core::format::human_bytes;
+use dux_core::i18n::t;
 
 use codec::Container;
-use ffmpeg::parse_time;
+use ffmpeg::{compact_number, format_time, parse_time};
 
 /// Categoría de las herramientas de vídeo.
 pub(crate) const VIDEO_CATEGORIES: &[Category] = &[Category::Video];
@@ -313,6 +316,120 @@ pub(crate) fn parse_range(
         return Err(ToolError::invalid("el inicio debe ser menor que el fin"));
     }
     Ok((start, end))
+}
+
+/// Nombre visible de un archivo (sin la carpeta que lo contiene).
+pub(crate) fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// Etiqueta del formato a partir de la extensión, en mayúsculas ("MP4", "MP3").
+pub(crate) fn format_label(path: &Path) -> String {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_default()
+}
+
+/// Duración breve para el detalle de un archivo: segundos con un decimal si dura
+/// menos de un minuto ("12.3 s"); a partir de ahí, `HH:MM:SS.mmm`.
+pub(crate) fn short_duration(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return format_time(0.0);
+    }
+    if seconds >= 60.0 {
+        format_time(seconds)
+    } else {
+        format!("{} s", compact_number((seconds * 10.0).round() / 10.0))
+    }
+}
+
+/// Detalle de un archivo generado: extra opcional, duración, tamaño legible y formato.
+/// Ejemplo: `"Parte 1 · 0.8 s · 4.2 kB · MP4"`.
+pub(crate) fn file_detail(path: &Path, duration: Option<f64>, extra: Option<&str>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(extra) = extra.filter(|text| !text.is_empty()) {
+        parts.push(extra.to_string());
+    }
+    if let Some(duration) = duration {
+        parts.push(short_duration(duration));
+    }
+    if let Ok(metadata) = fs::metadata(path)
+        && metadata.is_file()
+    {
+        parts.push(human_bytes(metadata.len()));
+    }
+    let format = format_label(path);
+    if !format.is_empty() {
+        parts.push(format);
+    }
+    parts.join(" · ")
+}
+
+/// Etiqueta de una parte generada: "Parte 1" / "Part 1".
+pub(crate) fn part_label(number: usize) -> String {
+    let template = t("tools.media.view.part");
+    if template.contains("{n}") {
+        template.replace("{n}", &number.to_string())
+    } else {
+        // Clave aún sin traducir: se conserva al menos el número de la parte.
+        format!("{template} {number}")
+    }
+}
+
+/// Etiqueta de resolución: "80x60".
+pub(crate) fn resolution_label(width: u32, height: u32) -> String {
+    format!("{width}x{height}")
+}
+
+/// Etiqueta de canales reutilizando el rótulo del sondeo: "Canales: 2".
+pub(crate) fn channels_label(channels: u32) -> String {
+    format!("{}: {channels}", t("tools.video.probe.out.channels"))
+}
+
+/// Etiqueta del volumen aplicado: "50 %" o "-6 dB".
+pub(crate) fn volume_label(amount: f64, unit: &str) -> String {
+    if unit == "db" {
+        format!("{} dB", compact_number(amount))
+    } else {
+        format!("{} %", compact_number(amount))
+    }
+}
+
+/// Etiqueta del factor de velocidad: "2x".
+pub(crate) fn speed_label(speed: f64) -> String {
+    format!("{}x", compact_number(speed))
+}
+
+/// Vista de lista de archivos generados; los enlaces salen de `ToolOutput::files`.
+pub(crate) fn files_view(files: &[PathBuf], details: Vec<String>) -> ResultView {
+    let items = files
+        .iter()
+        .enumerate()
+        .map(|(index, path)| FileItemView {
+            name: file_name(path),
+            detail: details.get(index).cloned().unwrap_or_default(),
+            glyph: None,
+        })
+        .collect();
+    ResultView::Files(FilesView {
+        items,
+        folder: None,
+    })
+}
+
+/// Vista de un único archivo generado con su línea de detalle.
+pub(crate) fn single_file_view(path: &Path, detail: String) -> ResultView {
+    ResultView::Files(FilesView {
+        items: vec![FileItemView {
+            name: file_name(path),
+            detail,
+            glyph: None,
+        }],
+        folder: None,
+    })
 }
 
 #[cfg(test)]
