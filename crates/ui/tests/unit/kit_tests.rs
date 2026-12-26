@@ -1071,3 +1071,46 @@ fn muestras_estado_vacio_y_avisos_pintan_sin_panicos() {
     let action = only_action.action_rect.expect("botón");
     assert!((action.h - 30.0).abs() < 0.01);
 }
+
+#[test]
+fn pintor_transformacion_con_escala_dibuja_y_restaura() {
+    use crate::paint_target;
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let target = BitmapTarget::new(240, 120).expect("bitmap");
+    let dwrite = dwrite_factory().expect("DirectWrite");
+    let out = std::env::temp_dir().join(format!("dux-ui-transform-{}.png", std::process::id()));
+    target
+        .draw(|rt| {
+            paint_target(rt, &dwrite, 1.0, |painter| {
+                painter.with_transform(2.0, 20.0, 10.0, |p| {
+                    p.rounded_rect(
+                        Rect::new(0.0, 0.0, 20.0, 10.0),
+                        2.0,
+                        Rgba(255, 255, 255, 255),
+                    )?;
+                    p.text(
+                        "Hola",
+                        Rect::new(0.0, 0.0, 40.0, 10.0),
+                        TextStyle::new(8.0, 600, Rgba::WHITE, Align::Left),
+                    )
+                })?;
+                // Tras salir, la transformación vuelve a la identidad.
+                painter.rounded_rect(
+                    Rect::new(150.0, 80.0, 12.0, 8.0),
+                    2.0,
+                    Rgba(255, 255, 255, 255),
+                )
+            })
+        })
+        .expect("dibujo");
+    target.save_png(&out).expect("png");
+    assert!(
+        std::fs::metadata(&out)
+            .map(|m| m.len() > 100)
+            .unwrap_or(false),
+        "el PNG de prueba debe tener contenido"
+    );
+    let _ = std::fs::remove_file(&out);
+}

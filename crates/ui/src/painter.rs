@@ -300,6 +300,49 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Ejecuta `draw` con el sistema de coordenadas escalado por `scale` y trasladado
+    /// `(dx, dy)` DIPs (`punto' = punto * scale + (dx, dy)`) y lo restaura al terminar.
+    /// Pensado para vistas previas reducidas; las regiones registradas dentro no están
+    /// escaladas y no deben usarse para clics.
+    pub fn with_transform<T>(
+        &mut self,
+        scale: f32,
+        dx: f32,
+        dy: f32,
+        draw: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let (dx, dy) = (
+            if dx.is_finite() { dx } else { 0.0 },
+            if dy.is_finite() { dy } else { 0.0 },
+        );
+        let mut previous = Matrix3x2::default();
+        unsafe {
+            self.target.GetTransform(&mut previous);
+            let next = Matrix3x2 {
+                m11: previous.m11 * scale,
+                m12: previous.m12 * scale,
+                m21: previous.m21 * scale,
+                m22: previous.m22 * scale,
+                m31: previous.m31 + dx * previous.m11,
+                m32: previous.m32 + dy * previous.m22,
+            };
+            self.target.SetTransform(&next);
+        }
+        let saved = self.region_offset;
+        self.region_offset = (saved.0 + dx, saved.1 + dy);
+        let result = draw(self);
+        self.region_offset = saved;
+        unsafe {
+            self.target.SetTransform(&previous);
+        }
+        result
+    }
+
     /// Ejecuta `draw` con el sistema de coordenadas trasladado `(dx, dy)` DIPs y lo
     /// restaura al terminar, también si `draw` devuelve error. Las regiones registradas
     /// dentro se acumulan en coordenadas del destino raíz.
