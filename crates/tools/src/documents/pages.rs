@@ -267,7 +267,17 @@ impl Tool for Merge {
             output.display()
         );
         let _ = bytes;
-        let view = files_view(std::slice::from_ref(&output));
+        let output_name = output
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| output.display().to_string());
+        let view = stats_view(
+            StatItem::new(t("tools.pdf.merge.out.pages"), pages.to_string()).hero(),
+            vec![
+                StatItem::new(t("tools.pdf.merge.out.files"), total.to_string()),
+                StatItem::new(t("tools.pdf.merge.out.output"), output_name),
+            ],
+        );
         Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }

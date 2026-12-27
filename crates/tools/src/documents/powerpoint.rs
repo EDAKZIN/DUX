@@ -3,6 +3,7 @@
 //! proporción de la primera página renderizada (ancho 13,333 in = 12 192 000 EMU); si las
 //! demás páginas tienen otra proporción, su imagen se estira para llenar la diapositiva.
 
+use dux_contracts::result::StatItem;
 use dux_contracts::tool::{
     FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput, ToolRunContext,
 };
@@ -16,7 +17,7 @@ use super::pdf_tools::load_pdf_bytes;
 use super::pdfium;
 use super::pdfutil::parse_page_selection;
 use super::{
-    FILTER_PDF, FILTER_PPTX, descriptor, files_view, required_path, resolve_output, write_bytes,
+    FILTER_PDF, FILTER_PPTX, descriptor, required_path, resolve_output, stats_view, write_bytes,
 };
 
 /// Resolución de renderizado de cada página (ppp); suficiente para pantalla y proyector.
@@ -397,8 +398,18 @@ impl Tool for PdfToPowerpoint {
                 t("tools.pdf.pdf_to_powerpoint.out.skipped")
             ));
         }
+        let mut extras = Vec::new();
+        if skipped > 0 {
+            extras.push(StatItem::new(
+                t("tools.pdf.pdf_to_powerpoint.out.skipped"),
+                skipped.to_string(),
+            ));
+        }
+        let view = stats_view(
+            StatItem::new(slides_label, slides.len().to_string()).hero(),
+            extras,
+        );
         let files = vec![output.clone()];
-        let view = files_view(&files);
         Ok(ToolOutput::mixed(Some(text), files, None).with_view(view))
     }
 }

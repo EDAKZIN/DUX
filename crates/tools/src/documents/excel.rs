@@ -4,6 +4,7 @@
 //! llamada según el idioma, con filas vacías entre tablas y páginas. Los valores numéricos
 //! puros (`1234.5`, `-3,50`) se escriben como número; el resto, como texto inline.
 
+use dux_contracts::result::StatItem;
 use dux_contracts::tool::{
     FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput, ToolRunContext,
 };
@@ -15,7 +16,7 @@ use super::ooxml::{XML_DECL, package_zip};
 use super::pdf_tools::{analyze_selected, load_pdf_bytes};
 use super::pdfutil::parse_page_selection;
 use super::{
-    FILTER_PDF, FILTER_XLSX, descriptor, files_view, required_path, resolve_output, write_bytes,
+    FILTER_PDF, FILTER_XLSX, descriptor, required_path, resolve_output, stats_view, write_bytes,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -328,8 +329,11 @@ impl Tool for PdfToExcel {
             "{tables_label}: {tables} · {rows_label}: {data_rows} · {output_label}: {}",
             output.display()
         );
+        let view = stats_view(
+            StatItem::new(rows_label, data_rows.to_string()).hero(),
+            vec![StatItem::new(tables_label, tables.to_string())],
+        );
         let files = vec![output.clone()];
-        let view = files_view(&files);
         Ok(ToolOutput::mixed(Some(text), files, None).with_view(view))
     }
 }

@@ -12,8 +12,8 @@ use super::pdfutil::{
     A4_MARGIN, FontKind, PdfBuilder, TextPage, decode_text, fmt_number, pdf_literal, rgb_operators,
 };
 use super::{
-    FILTER_DOCX, FILTER_MD, FILTER_PDF, FILTER_TXT, descriptor, files_view, read_bytes,
-    required_path, resolve_output, stats_view, write_bytes,
+    FILTER_DOCX, FILTER_MD, FILTER_PDF, FILTER_TXT, descriptor, read_bytes, required_path,
+    resolve_output, stats_view, write_bytes,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -983,7 +983,22 @@ impl Tool for DocxStripMetadata {
             t("tools.doc.docx_strip_metadata.out.saved"),
             output.display()
         );
-        let view = files_view(std::slice::from_ref(&output));
+        let output_name = output
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| output.display().to_string());
+        let view = stats_view(
+            StatItem::new(
+                t("tools.doc.docx_strip_metadata.out.count"),
+                fields.len().to_string(),
+            )
+            .detail(removed_text)
+            .hero(),
+            vec![StatItem::new(
+                t("tools.doc.docx_strip_metadata.out.saved"),
+                output_name,
+            )],
+        );
         Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }

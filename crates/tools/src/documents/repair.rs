@@ -155,9 +155,12 @@ impl Tool for RepairPdf {
             output.display()
         );
         let view = stats_view(
-            StatItem::new(t("tools.pdf.repair.out.pages"), pages.to_string()).hero(),
+            StatItem::new(t("tools.pdf.repair.out.pages"), pages.to_string())
+                .unit(pages_unit)
+                .hero(),
             vec![
-                StatItem::new(t("tools.pdf.repair.out.objects"), objects.to_string()),
+                StatItem::new(t("tools.pdf.repair.out.objects"), objects.to_string())
+                    .unit(objects_unit),
                 StatItem::new(rebuilt_label, rebuilt_value),
             ],
         );

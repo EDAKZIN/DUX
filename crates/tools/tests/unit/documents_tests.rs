@@ -264,9 +264,14 @@ fn unir_pdf_conserva_orden_y_paginas() {
         .with("output", path_text(&output));
     let result = run("pdf.merge", input).unwrap();
     assert_eq!(result.files, vec![output.clone()]);
-    let items = files_items(&result);
-    assert_eq!(items.len(), 1);
-    assert_file_item(&items[0], "unido.pdf", "PDF");
+    let items = stats_items(&result);
+    assert_eq!(items.len(), 3);
+    assert_eq!(hero(&result).label, t("tools.pdf.merge.out.pages"));
+    assert_eq!(hero(&result).value, "5");
+    assert_eq!(items[1].label, t("tools.pdf.merge.out.files"));
+    assert_eq!(items[1].value, "2");
+    assert_eq!(items[2].label, t("tools.pdf.merge.out.output"));
+    assert_eq!(items[2].value, "unido.pdf");
     let text = result.text.unwrap();
     assert!(text.contains(&format!("{}: 5", t("tools.pdf.merge.out.pages"))));
     let texts = page_texts(&output);
@@ -632,6 +637,20 @@ fn marca_de_agua_visible_y_recursos() {
     assert_eq!(mark_hero.label, t("tools.pdf.watermark.out.pages"));
     assert_eq!(mark_hero.value, "1");
     assert_eq!(mark_hero.detail.as_deref(), Some("CONFIDENCIAL"));
+    let mark_items = stats_items(&result);
+    assert_eq!(mark_items.len(), 5);
+    let position_label = t("tools.pdf.watermark.field.position");
+    let position_item = mark_items
+        .iter()
+        .find(|item| item.label == position_label)
+        .expect("posición en el resultado");
+    assert_eq!(position_item.value, t("tools.pdf.watermark.opt.center"));
+    let color_label = t("tools.pdf.watermark.field.color");
+    assert!(
+        mark_items
+            .iter()
+            .any(|item| item.label == color_label && item.value == "#FF0000")
+    );
     let doc = Document::load(&output).unwrap();
     assert_eq!(doc.get_pages().len(), 2);
     let content = page_content(&output, 1);
@@ -725,6 +744,17 @@ fn numeracion_de_paginas_formatos_y_rango() {
     let numbers_hero = hero(&result);
     assert_eq!(numbers_hero.label, t("tools.pdf.page_numbers.out.pages"));
     assert_eq!(numbers_hero.value, "2");
+    let number_items = stats_items(&result);
+    assert_eq!(number_items.len(), 5);
+    let format_label = t("tools.pdf.page_numbers.field.format");
+    assert!(number_items.iter().any(|item| item.label == format_label
+        && item.value == t("tools.pdf.page_numbers.opt.number_total")));
+    let start_label = t("tools.pdf.page_numbers.field.start");
+    assert!(
+        number_items
+            .iter()
+            .any(|item| item.label == start_label && item.value == "1")
+    );
     let texts = page_texts(&with_total);
     assert!(!texts[0].contains("1/2"));
     assert!(texts[1].contains("1/2"));
@@ -1932,10 +1962,20 @@ fn docx_strip_metadata_vacia_docprops_y_conserva_el_documento() {
     .unwrap();
     let output = dir.path().join("doc-sin-metadatos.docx");
     assert_eq!(result.files, vec![output.clone()]);
-    let items = files_items(&result);
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].name, "doc-sin-metadatos.docx");
-    assert!(items[0].detail.ends_with(" · DOCX"));
+    let items = stats_items(&result);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].label, t("tools.doc.docx_strip_metadata.out.count"));
+    assert_eq!(items[0].value, "12");
+    assert!(items[0].hero);
+    let title_label = t("tools.doc.docx_strip_metadata.out.title");
+    assert!(
+        items[0]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains(&title_label))
+    );
+    assert_eq!(items[1].label, t("tools.doc.docx_strip_metadata.out.saved"));
+    assert_eq!(items[1].value, "doc-sin-metadatos.docx");
     let text = result.text.unwrap();
     for key in [
         "title",
@@ -2019,9 +2059,12 @@ fn docx_strip_metadata_vacia_docprops_y_conserva_el_documento() {
     )
     .unwrap();
     let again_text = again.text.clone().unwrap_or_default();
-    let again_name = files_items(&again)[0].name.clone();
-    assert!(again_text.contains(&t("tools.doc.docx_strip_metadata.out.none")));
-    assert_eq!(again_name, "limpio2.docx");
+    let again_items = stats_items(&again);
+    let none = t("tools.doc.docx_strip_metadata.out.none");
+    assert_eq!(again_items[0].value, "0");
+    assert_eq!(again_items[0].detail.as_deref(), Some(none.as_str()));
+    assert_eq!(again_items[1].value, "limpio2.docx");
+    assert!(again_text.contains(&none));
 
     // Un archivo que no es DOCX falla como entrada inválida.
     let bad = dir.path().join("malo.docx");
@@ -3245,6 +3288,18 @@ fn reparar_pdf_sano_y_con_xref_danada() {
         items.iter().find(|item| item.hero).unwrap().value.as_str(),
         "2"
     );
+    let pages_unit = t("tools.pdf.repair.unit.pages");
+    assert_eq!(
+        items.iter().find(|item| item.hero).unwrap().unit.as_deref(),
+        Some(pages_unit.as_str())
+    );
+    let objects_label = t("tools.pdf.repair.out.objects");
+    let objects_unit = t("tools.pdf.repair.unit.objects");
+    let objects_item = items
+        .iter()
+        .find(|item| item.label == objects_label)
+        .expect("objetos en el resultado");
+    assert_eq!(objects_item.unit.as_deref(), Some(objects_unit.as_str()));
     let text = result.text.as_deref().unwrap();
     assert!(text.contains(&t("tools.pdf.repair.out.repaired")));
     assert!(text.contains(&format!(
@@ -3610,9 +3665,12 @@ fn pdf_a_excel_convierte_tabla_y_numeros() {
     .unwrap();
     let expected = dir.path().join("rico.xlsx");
     assert_eq!(result.files, vec![expected.clone()]);
-    let items = files_items(&result);
-    assert_eq!(items.len(), 1);
-    assert_file_item(&items[0], "rico.xlsx", "XLSX");
+    let items = stats_items(&result);
+    assert_eq!(items.len(), 2);
+    assert_eq!(hero(&result).label, t("tools.pdf.pdf_to_excel.out.rows"));
+    assert_eq!(hero(&result).value, "11");
+    assert_eq!(items[1].label, t("tools.pdf.pdf_to_excel.out.tables"));
+    assert_eq!(items[1].value, "1");
     let text = result.text.as_deref().unwrap();
     assert!(
         text.contains(&format!("{}: 1", t("tools.pdf.pdf_to_excel.out.tables"))),
@@ -3846,9 +3904,11 @@ fn pdf_a_powerpoint_renderiza_paginas_con_pdfium() {
     )
     .unwrap();
     assert_eq!(result.files, vec![output.clone()]);
-    let items = files_items(&result);
+    let items = stats_items(&result);
     assert_eq!(items.len(), 1);
-    assert_file_item(&items[0], "salida.pptx", "PPTX");
+    assert_eq!(items[0].label, t("tools.pdf.pdf_to_powerpoint.out.slides"));
+    assert_eq!(items[0].value, "2");
+    assert!(items[0].hero);
     let text = result.text.as_deref().unwrap();
     assert!(
         text.contains(&format!(

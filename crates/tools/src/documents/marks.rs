@@ -30,6 +30,15 @@ pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
     ]
 }
 
+/// Texto localizado de la opción seleccionada en una lista de opciones.
+fn choice_label(choices: &[Choice], value: &str) -> String {
+    choices
+        .iter()
+        .find(|choice| choice.value == value)
+        .map(|choice| t(choice.label_key))
+        .unwrap_or_else(|| value.to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Marca de agua
 // ---------------------------------------------------------------------------
@@ -218,7 +227,18 @@ impl Tool for Watermark {
             StatItem::new(t("tools.pdf.watermark.out.pages"), count.to_string())
                 .detail(text)
                 .hero(),
-            Vec::new(),
+            vec![
+                StatItem::new(
+                    t("tools.pdf.watermark.field.position"),
+                    choice_label(WATERMARK_POSITIONS, position),
+                ),
+                StatItem::new(t("tools.pdf.watermark.field.size"), fmt_number(size)),
+                StatItem::new(t("tools.pdf.watermark.field.opacity"), fmt_number(opacity)),
+                StatItem::new(
+                    t("tools.pdf.watermark.field.color"),
+                    format!("#{:02X}{:02X}{:02X}", color.0, color.1, color.2),
+                ),
+            ],
         );
         Ok(ToolOutput::mixed(Some(text_out), vec![output], None).with_view(view))
     }
@@ -420,7 +440,18 @@ impl Tool for PageNumbers {
         );
         let view = stats_view(
             StatItem::new(t("tools.pdf.page_numbers.out.pages"), count.to_string()).hero(),
-            Vec::new(),
+            vec![
+                StatItem::new(
+                    t("tools.pdf.page_numbers.field.format"),
+                    choice_label(NUMBER_FORMATS, format),
+                ),
+                StatItem::new(
+                    t("tools.pdf.page_numbers.field.position"),
+                    choice_label(NUMBER_POSITIONS, position),
+                ),
+                StatItem::new(t("tools.pdf.page_numbers.field.size"), fmt_number(size)),
+                StatItem::new(t("tools.pdf.page_numbers.field.start"), start.to_string()),
+            ],
         );
         Ok(ToolOutput::mixed(Some(text_out), vec![output], None).with_view(view))
     }
