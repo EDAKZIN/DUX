@@ -322,9 +322,15 @@ fn vistas_de_las_calculadoras_simples() {
     assert_eq!(stats.items[0].label, es("tools.calc.out.result"));
     assert_eq!(stats.items[0].value, "0.5");
     assert!(stats.items[0].hero);
+    let expected_scientific_detail = format!(
+        "{}: sin(30) · {}: {}",
+        es("tools.calc.scientific.field.expression"),
+        es("tools.calc.scientific.field.angle"),
+        es("tools.calc.scientific.opt.deg")
+    );
     assert_eq!(
         stats.items[0].detail.as_deref(),
-        Some(format!("{}: sin(30)", es("tools.calc.scientific.field.expression")).as_str())
+        Some(expected_scientific_detail.as_str())
     );
 
     // Porcentaje: héroe con el resultado y detalle con X e Y.
@@ -353,7 +359,7 @@ fn vistas_de_las_calculadoras_simples() {
         stats.items[0].detail.as_deref(),
         Some(expected_detail.as_str())
     );
-    // El modo "is" conserva el símbolo % en el valor héroe.
+    // El modo "is" conserva el símbolo % en el texto y lo separa como unidad del héroe.
     let percent_is = run(
         &CalcPercentage,
         ToolInput::new()
@@ -366,7 +372,8 @@ fn vistas_de_las_calculadoras_simples() {
     let Some(ResultView::Stats(stats)) = &percent_is.view else {
         panic!("calc.percentage debe devolver Stats");
     };
-    assert_eq!(stats.items[0].value, "15%");
+    assert_eq!(stats.items[0].value, "15");
+    assert_eq!(stats.items[0].unit.as_deref(), Some("%"));
 
     // Descuento: héroe precio final + items compactos de ahorro e impuesto.
     let discount = run(
@@ -391,6 +398,16 @@ fn vistas_de_las_calculadoras_simples() {
     assert!(stats.items[0].hero);
     assert_eq!(stats.items[0].label, es("tools.calc.discount.out.final"));
     assert_eq!(stats.items[0].value, "88");
+    let expected_discount_detail = format!(
+        "{}: 100 · {}: 20 · {}: 10",
+        es("tools.calc.discount.field.price"),
+        es("tools.calc.discount.field.discount"),
+        es("tools.calc.discount.field.tax")
+    );
+    assert_eq!(
+        stats.items[0].detail.as_deref(),
+        Some(expected_discount_detail.as_str())
+    );
     assert_eq!(stats.items[1].label, es("tools.calc.discount.out.saving"));
     assert_eq!(stats.items[1].value, "20");
     assert!(!stats.items[1].hero);

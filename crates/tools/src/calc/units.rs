@@ -7,7 +7,9 @@ use dux_contracts::tool::{
     ToolRunContext,
 };
 
-use super::{CATEGORIES, conversion_view, format_number, mono_kv};
+use dux_core::i18n::t;
+
+use super::{CATEGORIES, conversion_view, format_number, hero_view};
 
 pub(super) fn tools() -> Vec<Box<dyn Tool>> {
     vec![
@@ -113,11 +115,14 @@ fn convert_linear(
     )?;
     let to = find_unit(table, input.choice("to").unwrap_or(default_to), "destino")?;
     let result = value * from.factor / to.factor;
-    let result_text = format!("{} {}", format_number(result), to.symbol);
+    let result_number = format_number(result);
+    let result_text = format!("{result_number} {}", to.symbol);
     let view = conversion_view(
         value_label_key,
         format!("{} {}", format_number(value), from.symbol),
-        result_text.clone(),
+        result_number,
+        to.symbol,
+        None,
     );
     Ok(ToolOutput::text(&result_text).with_view(view))
 }
@@ -289,9 +294,10 @@ impl Tool for Storage {
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let value = value_input(input)?;
-        let base: f64 = match input.choice("base").unwrap_or("1024") {
-            "1024" => 1024.0,
-            "1000" => 1000.0,
+        let base_code = input.choice("base").unwrap_or("1024");
+        let (base, base_option_key): (f64, &str) = match base_code {
+            "1024" => (1024.0, "tools.calc.storage.opt.1024"),
+            "1000" => (1000.0, "tools.calc.storage.opt.1000"),
             other => return Err(ToolError::invalid(format!("base no válida: {other}"))),
         };
         let from_code = input.choice("from").unwrap_or("mb");
@@ -306,11 +312,20 @@ impl Tool for Storage {
         let from_power = exponent(from_code)?;
         let to_power = exponent(to_code)?;
         let result = value * base.powi(from_power as i32) / base.powi(to_power as i32);
-        let result_text = format!("{} {}", format_number(result), storage_symbol(to_code));
+        let result_number = format_number(result);
+        let result_text = format!("{result_number} {}", storage_symbol(to_code));
+        // La base forma parte del resultado: se muestra junto al valor de entrada.
+        let base_label = format!(
+            "{}: {}",
+            t("tools.calc.storage.field.base"),
+            t(base_option_key)
+        );
         let view = conversion_view(
             "tools.calc.storage.field.value",
             format!("{} {}", format_number(value), storage_symbol(from_code)),
-            result_text.clone(),
+            result_number,
+            storage_symbol(to_code),
+            Some(&base_label),
         );
         Ok(ToolOutput::text(&result_text).with_view(view))
     }
@@ -398,11 +413,14 @@ impl Tool for Temperature {
                 )));
             }
         };
-        let result_text = format!("{} {}", format_number(result), symbol);
+        let result_number = format_number(result);
+        let result_text = format!("{result_number} {symbol}");
         let view = conversion_view(
             "tools.calc.temperature.field.value",
             format!("{} {}", format_number(value), from_symbol),
-            result_text.clone(),
+            result_number,
+            symbol,
+            None,
         );
         Ok(ToolOutput::text(&result_text).with_view(view))
     }
@@ -574,17 +592,23 @@ impl Tool for UnitConvert {
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let category = input.choice("category").unwrap_or("length");
-        let table: &[Unit] = match category {
-            "length" => LENGTH_UNITS,
-            "weight" => WEIGHT_UNITS,
-            "speed" => SPEED_UNITS,
-            "storage" => &[],
+        let (table, category_option_key): (&[Unit], &str) = match category {
+            "length" => (LENGTH_UNITS, "tools.calc.unit_convert.opt.length"),
+            "weight" => (WEIGHT_UNITS, "tools.calc.unit_convert.opt.weight"),
+            "speed" => (SPEED_UNITS, "tools.calc.unit_convert.opt.speed"),
+            "storage" => (&[], "tools.calc.unit_convert.opt.storage"),
             _ => {
                 return Err(ToolError::invalid(format!(
                     "categoría no válida: {category}"
                 )));
             }
         };
+        // La categoría se muestra como contexto del resultado.
+        let category_label = format!(
+            "{}: {}",
+            t("tools.calc.unit_convert.field.category"),
+            t(category_option_key)
+        );
         let value = value_input(input)?;
         let from_code = input.choice("from").unwrap_or("m");
         let to_code = input.choice("to").unwrap_or("cm");
@@ -604,11 +628,14 @@ impl Tool for UnitConvert {
             };
             let result = value * base.powi(exponent(from_code)? as i32)
                 / base.powi(exponent(to_code)? as i32);
-            let result_text = format!("{} {}", format_number(result), storage_symbol(to_code));
+            let result_number = format_number(result);
+            let result_text = format!("{result_number} {}", storage_symbol(to_code));
             let view = conversion_view(
                 "tools.calc.unit_convert.field.value",
                 format!("{} {}", format_number(value), storage_symbol(from_code)),
-                result_text.clone(),
+                result_number,
+                storage_symbol(to_code),
+                Some(&category_label),
             );
             return Ok(ToolOutput::text(&result_text).with_view(view));
         }
@@ -622,11 +649,14 @@ impl Tool for UnitConvert {
         let from = lookup(from_code)?;
         let to = lookup(to_code)?;
         let result = value * from.factor / to.factor;
-        let result_text = format!("{} {}", format_number(result), to.symbol);
+        let result_number = format_number(result);
+        let result_text = format!("{result_number} {}", to.symbol);
         let view = conversion_view(
             "tools.calc.unit_convert.field.value",
             format!("{} {}", format_number(value), from.symbol),
-            result_text.clone(),
+            result_number,
+            to.symbol,
+            Some(&category_label),
         );
         Ok(ToolOutput::text(&result_text).with_view(view))
     }
@@ -729,12 +759,24 @@ impl Tool for Roman {
                 return Err(ToolError::invalid("el número debe estar entre 1 y 3999"));
             }
             let roman = to_roman(number as u32);
-            let view = mono_kv("tools.calc.roman.out.roman", roman.clone());
+            let detail = format!("{raw} → {roman}");
+            let view = hero_view(
+                t("tools.calc.roman.out.roman"),
+                roman.clone(),
+                None,
+                Some(detail),
+            );
             return Ok(ToolOutput::text(&roman).with_view(view));
         }
         if let Some(number) = from_roman(raw) {
             let arabic = number.to_string();
-            let view = mono_kv("tools.calc.roman.out.arabic", arabic.clone());
+            let detail = format!("{} → {arabic}", raw.to_ascii_uppercase());
+            let view = hero_view(
+                t("tools.calc.roman.out.arabic"),
+                arabic.clone(),
+                None,
+                Some(detail),
+            );
             return Ok(ToolOutput::text(&arabic).with_view(view));
         }
         if raw.chars().all(|ch| ch.is_ascii_alphabetic()) {

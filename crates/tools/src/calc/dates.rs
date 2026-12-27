@@ -4,16 +4,14 @@ use std::sync::OnceLock;
 
 use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveDateTime, TimeZone, Weekday};
 use chrono_tz::Tz;
-use dux_contracts::result::{
-    KeyValueGroup, KeyValueRow, KeyValuesView, ResultView, StatItem, StatsView,
-};
+use dux_contracts::result::{ResultView, StatItem, StatsView};
 use dux_contracts::tool::{
     Choice, FieldKind, RunMode, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
 };
 use dux_core::i18n::t;
 
-use super::{CATEGORIES, format_rounded, mono_kv};
+use super::{CATEGORIES, format_rounded, hero_view};
 
 pub(super) fn tools() -> Vec<Box<dyn Tool>> {
     vec![
@@ -187,9 +185,29 @@ impl Tool for DateCalc {
             t("tools.calc.dates.out.date"),
             t("tools.calc.dates.out.weekday"),
         );
+        // El detalle del héroe recuerda la fecha inicial y la operación aplicada.
+        let operation_key = match operation {
+            "add" => "tools.calc.dates.opt.add",
+            _ => "tools.calc.dates.opt.sub",
+        };
+        let unit_key = match unit {
+            "days" => "tools.calc.dates.opt.days",
+            "weeks" => "tools.calc.dates.opt.weeks",
+            "months" => "tools.calc.dates.opt.months",
+            _ => "tools.calc.dates.opt.years",
+        };
+        let detail = format!(
+            "{}: {} · {} {amount} {}",
+            t("tools.calc.dates.field.date"),
+            input.text("date").trim(),
+            t(operation_key),
+            t(unit_key),
+        );
         let view = ResultView::Stats(StatsView {
             items: vec![
-                StatItem::new(t("tools.calc.dates.out.date"), date_text).hero(),
+                StatItem::new(t("tools.calc.dates.out.date"), date_text)
+                    .detail(detail)
+                    .hero(),
                 StatItem::new(t("tools.calc.dates.out.weekday"), weekday_text),
             ],
         });
@@ -273,11 +291,24 @@ impl Tool for AgeCalc {
             t("tools.calc.age.out.months"),
             t("tools.calc.age.out.days"),
         );
+        // El héroe indica el tramo de fechas y se añade el total de días vividos.
+        let detail = format!(
+            "{} → {}",
+            birth.format("%Y-%m-%d"),
+            today.format("%Y-%m-%d")
+        );
+        let total_days = (today - birth).num_days();
         let view = ResultView::Stats(StatsView {
             items: vec![
-                StatItem::new(t("tools.calc.age.out.years"), years.to_string()).hero(),
+                StatItem::new(t("tools.calc.age.out.years"), years.to_string())
+                    .detail(detail)
+                    .hero(),
                 StatItem::new(t("tools.calc.age.out.months"), months.to_string()),
                 StatItem::new(t("tools.calc.age.out.days"), days.to_string()),
+                StatItem::new(
+                    t("tools.calc.date_diff.out.total_days"),
+                    total_days.to_string(),
+                ),
             ],
         });
         Ok(ToolOutput::text(&output).with_view(view))
@@ -332,9 +363,12 @@ impl Tool for DateDiff {
             t("tools.calc.date_diff.out.extra_days"),
             t("tools.calc.date_diff.out.approx_months"),
         );
+        let detail = format!("{} → {}", start.format("%Y-%m-%d"), end.format("%Y-%m-%d"));
         let view = ResultView::Stats(StatsView {
             items: vec![
-                StatItem::new(t("tools.calc.date_diff.out.total_days"), days.to_string()).hero(),
+                StatItem::new(t("tools.calc.date_diff.out.total_days"), days.to_string())
+                    .detail(detail)
+                    .hero(),
                 StatItem::new(t("tools.calc.date_diff.out.weeks"), weeks.to_string()),
                 StatItem::new(
                     t("tools.calc.date_diff.out.extra_days"),
@@ -425,18 +459,18 @@ impl Tool for DurationCalc {
             categories: CATEGORIES,
             fields: FIELDS.get_or_init(|| {
                 vec![
-                    ToolField::new("a", FieldKind::Text, "tools.calc.time.field.a")
-                        .required()
-                        .placeholder("tools.calc.time.field.a.placeholder"),
-                    ToolField::new("b", FieldKind::Text, "tools.calc.time.field.b")
-                        .required()
-                        .placeholder("tools.calc.time.field.b.placeholder"),
                     ToolField::new(
                         "operation",
                         FieldKind::Choice(TIME_OPS),
                         "tools.calc.time.field.operation",
                     )
                     .default_value("add"),
+                    ToolField::new("a", FieldKind::Text, "tools.calc.time.field.a")
+                        .required()
+                        .placeholder("tools.calc.time.field.a.placeholder"),
+                    ToolField::new("b", FieldKind::Text, "tools.calc.time.field.b")
+                        .required()
+                        .placeholder("tools.calc.time.field.b.placeholder"),
                 ]
             }),
             custom_view: false,
@@ -462,9 +496,18 @@ impl Tool for DurationCalc {
             t("tools.calc.time.out.minutes"),
             t("tools.calc.time.out.seconds"),
         );
+        // El detalle reproduce la operación con las duraciones originales.
+        let sign = if operation == "add" { "+" } else { "-" };
+        let detail = format!(
+            "{} {sign} {}",
+            input.text("a").trim(),
+            input.text("b").trim()
+        );
         let view = ResultView::Stats(StatsView {
             items: vec![
-                StatItem::new(t("tools.calc.time.out.total"), total_hms).hero(),
+                StatItem::new(t("tools.calc.time.out.total"), total_hms)
+                    .detail(detail)
+                    .hero(),
                 StatItem::new(t("tools.calc.time.out.minutes"), minutes_text),
                 StatItem::new(t("tools.calc.time.out.seconds"), total.to_string()),
             ],
@@ -567,15 +610,21 @@ impl Tool for TimezoneConvert {
             t("tools.calc.timezone.out.to"),
             t("tools.calc.timezone.out.to_iso"),
         );
-        let view = ResultView::KeyValues(KeyValuesView {
-            groups: vec![KeyValueGroup {
-                title: String::new(),
-                rows: vec![
-                    KeyValueRow::new(t("tools.calc.timezone.out.from"), source_text).mono(),
-                    KeyValueRow::new(t("tools.calc.timezone.out.to"), target_text).mono(),
-                    KeyValueRow::new(t("tools.calc.timezone.out.to_iso"), iso_text).mono(),
-                ],
-            }],
+        // Héroe: hora local de destino con su desfase; el origen y el ISO van debajo.
+        let view = ResultView::Stats(StatsView {
+            items: vec![
+                StatItem::new(
+                    t("tools.calc.timezone.out.to"),
+                    target.format("%Y-%m-%d %H:%M").to_string(),
+                )
+                .unit(target.format("%:z").to_string())
+                .detail(format!(
+                    "{}: {source_text}",
+                    t("tools.calc.timezone.out.from")
+                ))
+                .hero(),
+                StatItem::new(t("tools.calc.timezone.out.to_iso"), iso_text),
+            ],
         });
         Ok(ToolOutput::text(&output).with_view(view))
     }
@@ -686,7 +735,9 @@ impl Tool for TimeFormatConvert {
         } else {
             "tools.calc.time_format.out.to_12"
         };
-        Ok(ToolOutput::text(&converted).with_view(mono_kv(label_key, converted)))
+        let detail = format!("{} → {converted}", raw.trim());
+        let view = hero_view(t(label_key), converted.clone(), None, Some(detail));
+        Ok(ToolOutput::text(&converted).with_view(view))
     }
 }
 

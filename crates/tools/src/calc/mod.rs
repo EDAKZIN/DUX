@@ -7,9 +7,7 @@ mod units;
 
 use std::sync::OnceLock;
 
-use dux_contracts::result::{
-    KeyValueGroup, KeyValueRow, KeyValuesView, ResultView, StatItem, StatsView,
-};
+use dux_contracts::result::{ResultView, StatItem, StatsView};
 use dux_contracts::tool::{
     Category, Choice, FieldKind, RunMode, Tool, ToolDescriptor, ToolError, ToolField, ToolInput,
     ToolOutput, ToolRunContext,
@@ -63,27 +61,37 @@ pub(crate) fn format_rounded(value: f64, decimals: usize) -> String {
     text
 }
 
-/// Vista clave/valor de una sola fila con el valor en monoespaciada.
-pub(super) fn mono_kv(label_key: &str, value: impl Into<String>) -> ResultView {
-    ResultView::KeyValues(KeyValuesView {
-        groups: vec![KeyValueGroup {
-            title: String::new(),
-            rows: vec![KeyValueRow::new(t(label_key), value).mono()],
-        }],
-    })
+/// Vista Stats con un único resultado héroe: etiqueta, valor, unidad y detalle opcionales.
+pub(super) fn hero_view(
+    label: impl Into<String>,
+    value: impl Into<String>,
+    unit: Option<&str>,
+    detail: Option<String>,
+) -> ResultView {
+    let mut item = StatItem::new(label, value).hero();
+    if let Some(unit) = unit {
+        item = item.unit(unit);
+    }
+    if let Some(detail) = detail {
+        item = item.detail(detail);
+    }
+    ResultView::Stats(StatsView { items: vec![item] })
 }
 
-/// Vista clave/valor de una conversión: valor de entrada y resultado, ambos en monoespaciada.
-pub(super) fn conversion_view(value_label_key: &str, from: String, result: String) -> ResultView {
-    ResultView::KeyValues(KeyValuesView {
-        groups: vec![KeyValueGroup {
-            title: String::new(),
-            rows: vec![
-                KeyValueRow::new(t(value_label_key), from).mono(),
-                KeyValueRow::new(t("tools.calc.out.result"), result).mono(),
-            ],
-        }],
-    })
+/// Vista de un conversor: resultado héroe con su unidad y detalle con el valor de entrada
+/// y, si existe, un contexto adicional (base numérica o categoría).
+pub(super) fn conversion_view(
+    value_label_key: &str,
+    from: String,
+    result: String,
+    unit: &str,
+    extra: Option<&str>,
+) -> ResultView {
+    let mut detail = format!("{}: {from}", t(value_label_key));
+    if let Some(extra) = extra {
+        detail.push_str(&format!(" · {extra}"));
+    }
+    hero_view(t("tools.calc.out.result"), result, Some(unit), Some(detail))
 }
 
 fn required_expression(input: &ToolInput) -> Result<&str, ToolError> {
@@ -138,13 +146,12 @@ impl Tool for CalcBasic {
         )?;
         let result = format_number(value);
         let detail = format!("{}: {expression}", t("tools.calc.basic.field.expression"));
-        let view = ResultView::Stats(StatsView {
-            items: vec![
-                StatItem::new(t("tools.calc.out.result"), result.clone())
-                    .detail(detail)
-                    .hero(),
-            ],
-        });
+        let view = hero_view(
+            t("tools.calc.out.result"),
+            result.clone(),
+            None,
+            Some(detail),
+        );
         Ok(ToolOutput::text(&result).with_view(view))
     }
 }
@@ -201,17 +208,23 @@ impl Tool for CalcScientific {
             },
         )?;
         let result = format_number(value);
-        let detail = format!(
-            "{}: {expression}",
-            t("tools.calc.scientific.field.expression")
-        );
-        let view = ResultView::Stats(StatsView {
-            items: vec![
-                StatItem::new(t("tools.calc.out.result"), result.clone())
-                    .detail(detail)
-                    .hero(),
-            ],
+        // El detalle recuerda la expresión evaluada y la unidad angular activa.
+        let angle_label = t(if degrees {
+            "tools.calc.scientific.opt.deg"
+        } else {
+            "tools.calc.scientific.opt.rad"
         });
+        let detail = format!(
+            "{}: {expression} · {}: {angle_label}",
+            t("tools.calc.scientific.field.expression"),
+            t("tools.calc.scientific.field.angle"),
+        );
+        let view = hero_view(
+            t("tools.calc.out.result"),
+            result.clone(),
+            None,
+            Some(detail),
+        );
         Ok(ToolOutput::text(&result).with_view(view))
     }
 }
@@ -277,15 +290,20 @@ impl Tool for CalcPercentage {
         let x = required_number(input, "x", "X")?;
         let y = required_number(input, "y", "Y")?;
         let mode = input.choice("mode").unwrap_or("of");
-        let output = match mode {
-            "of" => format_number(x / 100.0 * y),
+        // El texto conserva el «%» pegado; la vista lo separa como unidad del héroe.
+        let (output, hero_value, hero_unit) = match mode {
+            "of" => {
+                let value = format_number(x / 100.0 * y);
+                (value.clone(), value, None)
+            }
             "is" => {
                 if y == 0.0 {
                     return Err(ToolError::invalid(
                         "no se puede calcular el porcentaje con Y = 0",
                     ));
                 }
-                format!("{}%", format_number(x / y * 100.0))
+                let value = format_number(x / y * 100.0);
+                (format!("{value}%"), value, Some("%"))
             }
             "base" => {
                 if x == 0.0 {
@@ -293,7 +311,8 @@ impl Tool for CalcPercentage {
                         "no se puede calcular el total con X = 0",
                     ));
                 }
-                format_number(y / (x / 100.0))
+                let value = format_number(y / (x / 100.0));
+                (value.clone(), value, None)
             }
             other => return Err(ToolError::invalid(format!("modo no válido: {other}"))),
         };
@@ -304,13 +323,12 @@ impl Tool for CalcPercentage {
             t("tools.calc.percentage.field.y"),
             input.text("y").trim(),
         );
-        let view = ResultView::Stats(StatsView {
-            items: vec![
-                StatItem::new(t("tools.calc.out.result"), output.clone())
-                    .detail(detail)
-                    .hero(),
-            ],
-        });
+        let view = hero_view(
+            t("tools.calc.out.result"),
+            hero_value,
+            hero_unit,
+            Some(detail),
+        );
         Ok(ToolOutput::text(&output).with_view(view))
     }
 }
@@ -384,9 +402,21 @@ impl Tool for CalcDiscount {
             t("tools.calc.discount.out.tax"),
             tax_text,
         );
+        // El héroe resume la operación con los tres datos de entrada.
+        let detail = format!(
+            "{}: {} · {}: {} · {}: {}",
+            t("tools.calc.discount.field.price"),
+            format_number(price),
+            t("tools.calc.discount.field.discount"),
+            format_number(discount),
+            t("tools.calc.discount.field.tax"),
+            format_number(tax),
+        );
         let view = ResultView::Stats(StatsView {
             items: vec![
-                StatItem::new(t("tools.calc.discount.out.final"), final_text).hero(),
+                StatItem::new(t("tools.calc.discount.out.final"), final_text)
+                    .detail(detail)
+                    .hero(),
                 StatItem::new(t("tools.calc.discount.out.saving"), saving_text),
                 StatItem::new(t("tools.calc.discount.out.tax"), tax_text),
             ],
@@ -441,13 +471,12 @@ impl Tool for CalcRuleOfThree {
             t("tools.calc.rule_of_three.field.c"),
             input.text("c").trim(),
         );
-        let view = ResultView::Stats(StatsView {
-            items: vec![
-                StatItem::new(t("tools.calc.out.result"), output.clone())
-                    .detail(detail)
-                    .hero(),
-            ],
-        });
+        let view = hero_view(
+            t("tools.calc.out.result"),
+            output.clone(),
+            None,
+            Some(detail),
+        );
         Ok(ToolOutput::text(&output).with_view(view))
     }
 }

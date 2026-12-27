@@ -1,6 +1,6 @@
 use super::*;
 use crate::SimpleContext;
-use dux_contracts::result::ResultView;
+use dux_contracts::result::{ResultView, StatItem};
 
 fn run(tool: &dyn Tool, input: ToolInput) -> Result<ToolOutput, ToolError> {
     let ctx = SimpleContext::new(std::env::temp_dir());
@@ -493,9 +493,20 @@ fn numeros_romanos_en_ambos_sentidos() {
     ));
 }
 
+/// Extrae el héroe de una vista Stats de un solo conversor.
+fn hero_of<'a>(output: &'a ToolOutput, id: &str) -> &'a StatItem {
+    let Some(ResultView::Stats(stats)) = &output.view else {
+        panic!("{id} debe devolver Stats");
+    };
+    assert_eq!(stats.items.len(), 1, "{id}");
+    assert!(stats.items[0].hero, "{id}");
+    assert_eq!(stats.items[0].label, es("tools.calc.out.result"), "{id}");
+    &stats.items[0]
+}
+
 #[test]
 fn vistas_de_conversores_y_romano() {
-    // Conversor lineal: grupo clave/valor con entrada y resultado en monoespaciada.
+    // Conversor lineal: héroe con el resultado y su unidad; detalle con el valor de entrada.
     let weight = run(
         &Weight,
         ToolInput::new()
@@ -505,20 +516,12 @@ fn vistas_de_conversores_y_romano() {
     )
     .unwrap();
     assert_eq!(weight.text.as_deref(), Some("1000 g"));
-    let Some(ResultView::KeyValues(kv)) = &weight.view else {
-        panic!("calc.weight debe devolver KeyValues");
-    };
-    assert_eq!(kv.groups.len(), 1);
-    let rows = &kv.groups[0].rows;
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].key, es("tools.calc.weight.field.value"));
-    assert_eq!(rows[0].value, "1 kg");
-    assert!(rows[0].mono);
-    assert_eq!(rows[1].key, es("tools.calc.out.result"));
-    assert_eq!(rows[1].value, "1000 g");
-    assert!(rows[1].mono);
+    let hero = hero_of(&weight, "calc.weight");
+    assert_eq!(hero.value, "1000");
+    assert_eq!(hero.unit.as_deref(), Some("g"));
+    assert_eq!(hero.detail.as_deref(), Some("Valor: 1 kg"));
 
-    // Temperatura: la unidad de origen y la de destino se conservan en cada fila.
+    // Temperatura: la unidad de destino va aparte y el detalle conserva la de origen.
     let temperature = run(
         &Temperature,
         ToolInput::new()
@@ -528,15 +531,12 @@ fn vistas_de_conversores_y_romano() {
     )
     .unwrap();
     assert_eq!(temperature.text.as_deref(), Some("32 °F"));
-    let Some(ResultView::KeyValues(kv)) = &temperature.view else {
-        panic!("calc.temperature debe devolver KeyValues");
-    };
-    let rows = &kv.groups[0].rows;
-    assert_eq!(rows[0].value, "0 °C");
-    assert_eq!(rows[1].value, "32 °F");
-    assert!(rows.iter().all(|row| row.mono));
+    let hero = hero_of(&temperature, "calc.temperature");
+    assert_eq!(hero.value, "32");
+    assert_eq!(hero.unit.as_deref(), Some("°F"));
+    assert_eq!(hero.detail.as_deref(), Some("Valor: 0 °C"));
 
-    // Almacenamiento: valor y resultado con sus símbolos.
+    // Almacenamiento: el detalle añade la base numérica usada.
     let storage = run(
         &Storage,
         ToolInput::new()
@@ -546,13 +546,18 @@ fn vistas_de_conversores_y_romano() {
     )
     .unwrap();
     assert_eq!(storage.text.as_deref(), Some("1024 KB"));
-    let Some(ResultView::KeyValues(kv)) = &storage.view else {
-        panic!("calc.storage debe devolver KeyValues");
-    };
-    assert_eq!(kv.groups[0].rows[0].value, "1 MB");
-    assert_eq!(kv.groups[0].rows[1].value, "1024 KB");
+    let hero = hero_of(&storage, "calc.storage");
+    assert_eq!(hero.value, "1024");
+    assert_eq!(hero.unit.as_deref(), Some("KB"));
+    let expected_storage = format!(
+        "{}: 1 MB · {}: {}",
+        es("tools.calc.storage.field.value"),
+        es("tools.calc.storage.field.base"),
+        es("tools.calc.storage.opt.1024")
+    );
+    assert_eq!(hero.detail.as_deref(), Some(expected_storage.as_str()));
 
-    // Conversor general: longitud y almacenamiento comparten vista clave/valor.
+    // Conversor general: longitud y almacenamiento añaden la categoría al detalle.
     let length = run(
         &UnitConvert,
         ToolInput::new()
@@ -563,16 +568,16 @@ fn vistas_de_conversores_y_romano() {
     )
     .unwrap();
     assert_eq!(length.text.as_deref(), Some("1000 m"));
-    let Some(ResultView::KeyValues(kv)) = &length.view else {
-        panic!("calc.unit_convert debe devolver KeyValues");
-    };
-    assert_eq!(
-        kv.groups[0].rows[0].key,
-        es("tools.calc.unit_convert.field.value")
+    let hero = hero_of(&length, "calc.unit_convert");
+    assert_eq!(hero.value, "1000");
+    assert_eq!(hero.unit.as_deref(), Some("m"));
+    let expected_length = format!(
+        "{}: 1 km · {}: {}",
+        es("tools.calc.unit_convert.field.value"),
+        es("tools.calc.unit_convert.field.category"),
+        es("tools.calc.unit_convert.opt.length")
     );
-    assert_eq!(kv.groups[0].rows[0].value, "1 km");
-    assert_eq!(kv.groups[0].rows[1].key, es("tools.calc.out.result"));
-    assert_eq!(kv.groups[0].rows[1].value, "1000 m");
+    assert_eq!(hero.detail.as_deref(), Some(expected_length.as_str()));
     let data = run(
         &UnitConvert,
         ToolInput::new()
@@ -583,30 +588,43 @@ fn vistas_de_conversores_y_romano() {
     )
     .unwrap();
     assert_eq!(data.text.as_deref(), Some("1024 MB"));
-    let Some(ResultView::KeyValues(kv)) = &data.view else {
-        panic!("calc.unit_convert debe devolver KeyValues");
-    };
-    assert_eq!(kv.groups[0].rows[0].value, "1 GB");
-    assert_eq!(kv.groups[0].rows[1].value, "1024 MB");
+    let hero = hero_of(&data, "calc.unit_convert");
+    assert_eq!(hero.value, "1024");
+    assert_eq!(hero.unit.as_deref(), Some("MB"));
+    let expected_data = format!(
+        "{}: 1 GB · {}: {}",
+        es("tools.calc.unit_convert.field.value"),
+        es("tools.calc.unit_convert.field.category"),
+        es("tools.calc.unit_convert.opt.storage")
+    );
+    assert_eq!(hero.detail.as_deref(), Some(expected_data.as_str()));
 
-    // Números romanos: una fila mono con la etiqueta según el sentido de la conversión.
+    // Números romanos: héroe con el resultado y detalle con la conversión completa.
     let to_roman = run(&Roman, ToolInput::new().with("value", "2026")).unwrap();
     assert_eq!(to_roman.text.as_deref(), Some("MMXXVI"));
-    let Some(ResultView::KeyValues(kv)) = &to_roman.view else {
-        panic!("calc.roman debe devolver KeyValues");
+    let Some(ResultView::Stats(stats)) = &to_roman.view else {
+        panic!("calc.roman debe devolver Stats");
     };
-    assert_eq!(kv.groups.len(), 1);
-    assert_eq!(kv.groups[0].rows.len(), 1);
-    assert_eq!(kv.groups[0].rows[0].key, es("tools.calc.roman.out.roman"));
-    assert_eq!(kv.groups[0].rows[0].value, "MMXXVI");
-    assert!(kv.groups[0].rows[0].mono);
+    assert_eq!(stats.items.len(), 1);
+    assert!(stats.items[0].hero);
+    assert_eq!(stats.items[0].label, es("tools.calc.roman.out.roman"));
+    assert_eq!(stats.items[0].value, "MMXXVI");
+    assert_eq!(stats.items[0].detail.as_deref(), Some("2026 → MMXXVI"));
     let to_arabic = run(&Roman, ToolInput::new().with("value", "MMXXVI")).unwrap();
     assert_eq!(to_arabic.text.as_deref(), Some("2026"));
-    let Some(ResultView::KeyValues(kv)) = &to_arabic.view else {
-        panic!("calc.roman debe devolver KeyValues");
+    let Some(ResultView::Stats(stats)) = &to_arabic.view else {
+        panic!("calc.roman debe devolver Stats");
     };
-    assert_eq!(kv.groups[0].rows.len(), 1);
-    assert_eq!(kv.groups[0].rows[0].key, es("tools.calc.roman.out.arabic"));
-    assert_eq!(kv.groups[0].rows[0].value, "2026");
-    assert!(kv.groups[0].rows[0].mono);
+    assert_eq!(stats.items.len(), 1);
+    assert!(stats.items[0].hero);
+    assert_eq!(stats.items[0].label, es("tools.calc.roman.out.arabic"));
+    assert_eq!(stats.items[0].value, "2026");
+    // El detalle muestra la conversión completa.
+    assert_eq!(stats.items[0].detail.as_deref(), Some("MMXXVI → 2026"));
+    // En minúsculas el detalle normaliza el romano a mayúsculas.
+    let lowercase = run(&Roman, ToolInput::new().with("value", " mmxxvi ")).unwrap();
+    let Some(ResultView::Stats(stats)) = &lowercase.view else {
+        panic!("calc.roman debe devolver Stats");
+    };
+    assert_eq!(stats.items[0].detail.as_deref(), Some("MMXXVI → 2026"));
 }
