@@ -349,6 +349,197 @@ fn atajos_por_defecto_desactivados_y_toml_antiguo() {
 }
 
 #[test]
+fn atajo_global_configurable_por_defecto_y_toml_antiguo() {
+    let defaults = AppConfig::default();
+    assert_eq!(defaults.hotkeys.global_open_shortcut, None);
+    assert_eq!(
+        effective_open_shortcut(&defaults.hotkeys),
+        DEFAULT_OPEN_SHORTCUT
+    );
+    assert_eq!(
+        DEFAULT_OPEN_SHORTCUT.modifiers,
+        HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT
+    );
+    assert_eq!(DEFAULT_OPEN_SHORTCUT.vk, 0x20);
+    assert_eq!(
+        DEFAULT_OPEN_SHORTCUT.register_modifiers(),
+        HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT | HOTKEY_MOD_NOREPEAT
+    );
+
+    // Un config.toml anterior (sin global_open_shortcut) carga con None y el predeterminado.
+    let path = temp_file("hotkeys-shortcut-old");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "[hotkeys]\nglobal_open = true\n").unwrap();
+    let old = load(&path).unwrap();
+    assert!(old.hotkeys.global_open);
+    assert_eq!(old.hotkeys.global_open_shortcut, None);
+    assert_eq!(effective_open_shortcut(&old.hotkeys), DEFAULT_OPEN_SHORTCUT);
+
+    // Normalización: recorta modificadores, ignora MOD_NOREPEAT y rechaza valores inválidos.
+    assert_eq!(
+        normalize_shortcut(HotkeyShortcut {
+            modifiers: HOTKEY_MOD_CONTROL | HOTKEY_MOD_SHIFT | HOTKEY_MOD_NOREPEAT | 0x100,
+            vk: 0x4B,
+        }),
+        Some(HotkeyShortcut {
+            modifiers: HOTKEY_MOD_CONTROL | HOTKEY_MOD_SHIFT,
+            vk: 0x4B,
+        })
+    );
+    for bad in [
+        HotkeyShortcut {
+            modifiers: 0,
+            vk: 0x4B,
+        },
+        HotkeyShortcut {
+            modifiers: HOTKEY_MOD_CONTROL,
+            vk: 0,
+        },
+        HotkeyShortcut {
+            modifiers: HOTKEY_MOD_CONTROL,
+            vk: 0x10,
+        },
+        HotkeyShortcut {
+            modifiers: HOTKEY_MOD_CONTROL,
+            vk: 0x5B,
+        },
+        HotkeyShortcut {
+            modifiers: HOTKEY_MOD_CONTROL,
+            vk: 0x200,
+        },
+        HotkeyShortcut {
+            modifiers: HOTKEY_MOD_NOREPEAT,
+            vk: 0x4B,
+        },
+    ] {
+        assert_eq!(normalize_shortcut(bad), None, "{bad:?}");
+    }
+    assert!(is_modifier_key(0x11) && is_modifier_key(0xA2) && is_modifier_key(0x5C));
+    assert!(!is_modifier_key(0x41) && !is_modifier_key(0x20));
+
+    // Guardar con atajo personalizado: se escribe [hotkeys.global_open_shortcut] y se relee.
+    let path = temp_file("hotkeys-shortcut-roundtrip");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut store = ConfigStore::open(&path);
+    let mut config = store.current().clone();
+    config.hotkeys.global_open = true;
+    config.hotkeys.global_open_shortcut = Some(HotkeyShortcut {
+        modifiers: HOTKEY_MOD_CONTROL | HOTKEY_MOD_SHIFT | HOTKEY_MOD_NOREPEAT,
+        vk: 0x4B,
+    });
+    store.set(config.clone()).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("hotkeys.global_open_shortcut"));
+    assert!(text.contains("[hotkeys.global_open_shortcut]"));
+    assert!(text.contains("modifiers = 6"));
+    assert!(text.contains("vk = 75"));
+    let loaded = load(&path).unwrap();
+    assert_eq!(
+        loaded.hotkeys.global_open_shortcut,
+        Some(HotkeyShortcut {
+            modifiers: HOTKEY_MOD_CONTROL | HOTKEY_MOD_SHIFT,
+            vk: 0x4B,
+        })
+    );
+    assert_eq!(effective_open_shortcut(&loaded.hotkeys).vk, 0x4B);
+
+    // Sin atajo personalizado la tabla no se escribe y se relee como None.
+    let mut plain = loaded.clone();
+    plain.hotkeys.global_open_shortcut = None;
+    store.set(plain.clone()).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("global_open_shortcut ="));
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.trim() == "[hotkeys.global_open_shortcut]")
+    );
+    assert!(text.contains("hotkeys.global_open_shortcut:"));
+    assert_eq!(load(&path).unwrap().hotkeys.global_open_shortcut, None);
+
+    // Un atajo inválido en el archivo se descarta al cargar (vuelve al predeterminado).
+    fs::write(
+        &path,
+        "[hotkeys]\nglobal_open = true\n[hotkeys.global_open_shortcut]\nmodifiers = 0\nvk = 75\n",
+    )
+    .unwrap();
+    let invalid = load(&path).unwrap();
+    assert_eq!(invalid.hotkeys.global_open_shortcut, None);
+    assert_eq!(
+        effective_open_shortcut(&invalid.hotkeys),
+        DEFAULT_OPEN_SHORTCUT
+    );
+}
+
+#[test]
+fn inicio_bloques_y_nombre_por_defecto_y_toml_antiguo() {
+    let defaults = HomeConfig::default();
+    assert!(defaults.show_summary);
+    assert!(defaults.show_weather);
+    assert!(defaults.show_events);
+    assert!(defaults.show_tasks);
+    assert_eq!(defaults.name, "");
+    assert_eq!(AppConfig::default().home, defaults);
+
+    // Un config.toml anterior (sin [home]) carga con todos los bloques activos y sin nombre.
+    let path = temp_file("home-old");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "[general]\nlanguage = \"es\"\n").unwrap();
+    assert_eq!(load(&path).unwrap().home, defaults);
+
+    // Un [home] parcial conserva los bloques ausentes activos.
+    fs::write(
+        &path,
+        "[home]\nshow_weather = false\nname = \"  Juan   Pérez  \"\n",
+    )
+    .unwrap();
+    let partial = load(&path).unwrap();
+    assert!(partial.home.show_summary);
+    assert!(!partial.home.show_weather);
+    assert!(partial.home.show_events);
+    assert!(partial.home.show_tasks);
+    assert_eq!(partial.home.name, "Juan Pérez");
+}
+
+#[test]
+fn inicio_nombre_se_normaliza_y_se_guarda() {
+    assert_eq!(normalize_home_name(""), "");
+    assert_eq!(normalize_home_name("   "), "");
+    assert_eq!(normalize_home_name("  Juan  "), "Juan");
+    assert_eq!(normalize_home_name("Juan\t\nPérez"), "Juan Pérez");
+    assert_eq!(normalize_home_name("María\u{7}José"), "María José");
+    let long = "A".repeat(40);
+    let normalized = normalize_home_name(&long);
+    assert_eq!(normalized.chars().count(), HOME_NAME_MAX_CHARS);
+    // El corte no deja espacio final.
+    let spaced = normalize_home_name("abcdefghij klmnopqrst uvwxyz");
+    assert!(!spaced.ends_with(' '));
+    assert!(spaced.chars().count() <= HOME_NAME_MAX_CHARS);
+
+    let path = temp_file("home-name");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut store = ConfigStore::open(&path);
+    let mut config = store.current().clone();
+    config.home.show_summary = false;
+    config.home.show_tasks = false;
+    config.home.name = "  Ana   López  ".into();
+    store.set(config).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[home]"));
+    assert!(text.contains("show_summary = false"));
+    assert!(text.contains("show_weather = true"));
+    assert!(text.contains("show_tasks = false"));
+    assert!(text.contains("name = \"Ana López\""));
+    assert!(text.contains("home.show_summary"));
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.home.name, "Ana López");
+    assert!(!loaded.home.show_summary);
+    assert!(loaded.home.show_weather);
+    assert!(loaded.home.show_events);
+    assert!(!loaded.home.show_tasks);
+}
+
+#[test]
 fn atajo_global_se_guarda_y_relee() {
     let path = temp_file("hotkeys-roundtrip");
     fs::create_dir_all(path.parent().unwrap()).unwrap();

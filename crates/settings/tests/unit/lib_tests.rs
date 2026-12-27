@@ -1,4 +1,5 @@
 use super::*;
+use dux_core::config::DEFAULT_OPEN_SHORTCUT;
 
 /// Icono real pequeño del propio DUX para las pruebas de render.
 const TEST_ICON_PNG: &[u8] = include_bytes!("../../../../resources/dux-32.png");
@@ -31,6 +32,8 @@ fn navegacion_cambia_seccion_y_no_devuelve_config() {
     assert_eq!(view.section(), Section::Island);
     assert_eq!(view.click(NAV_ISLAND), None);
     assert_eq!(view.section(), Section::Island);
+    assert_eq!(view.click(NAV_HOME), None);
+    assert_eq!(view.section(), Section::Home);
     assert_eq!(view.click(NAV_HOTKEYS), None);
     assert_eq!(view.section(), Section::Hotkeys);
     assert_eq!(view.click(NAV_TABS), None);
@@ -816,5 +819,560 @@ fn snapshot_ajustes_apartados() {
         target
             .save_png(&out_dir.join(format!("ajustes-apartados-{name}.png")))
             .expect("guardar png");
+    }
+}
+
+fn render_settings_hits(view: &SettingsView, theme: &Theme) -> Option<dux_ui::HitMap> {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let target = BitmapTarget::new(SIZE.0 as u32, SIZE.1 as u32).ok()?;
+    let dwrite = dwrite_factory().ok()?;
+    target
+        .draw(|rt| {
+            dux_ui::paint_target(rt, &dwrite, 1.0, |painter| view.draw(painter, theme, SIZE))
+        })
+        .ok()
+}
+
+fn tiene_region(hits: &dux_ui::HitMap, id: &str) -> bool {
+    hits.regions().iter().any(|region| region.id == id)
+}
+
+#[test]
+fn formato_y_validacion_de_atajos() {
+    assert_eq!(format_shortcut(DEFAULT_OPEN_SHORTCUT), "Ctrl+Alt+Espacio");
+    let combo = |modifiers: u32, vk: u32| HotkeyShortcut { modifiers, vk };
+    // Orden: Ctrl, Alt, Mayús, Win; luego la tecla.
+    assert_eq!(
+        format_shortcut(combo(HOTKEY_MOD_SHIFT | HOTKEY_MOD_CONTROL, 0x4B)),
+        "Ctrl+Mayús+K"
+    );
+    assert_eq!(
+        format_shortcut(combo(
+            HOTKEY_MOD_WIN | HOTKEY_MOD_ALT | HOTKEY_MOD_SHIFT | HOTKEY_MOD_CONTROL,
+            0x70
+        )),
+        "Ctrl+Alt+Mayús+Win+F1"
+    );
+    assert_eq!(format_shortcut(combo(HOTKEY_MOD_CONTROL, 0x35)), "Ctrl+5");
+    assert_eq!(format_shortcut(combo(HOTKEY_MOD_ALT, 0x7B)), "Alt+F12");
+    assert_eq!(format_shortcut(combo(HOTKEY_MOD_CONTROL, 0x09)), "Ctrl+Tab");
+    assert_eq!(
+        format_shortcut(combo(HOTKEY_MOD_CONTROL, 0x0D)),
+        "Ctrl+Intro"
+    );
+    assert_eq!(format_shortcut(combo(HOTKEY_MOD_ALT, 0x25)), "Alt+←");
+    assert_eq!(format_shortcut(combo(HOTKEY_MOD_WIN, 0x24)), "Win+Inicio");
+    assert_eq!(format_shortcut(combo(HOTKEY_MOD_WIN, 0x23)), "Win+Fin");
+    assert_eq!(
+        format_shortcut(combo(HOTKEY_MOD_CONTROL, 0x2E)),
+        "Ctrl+Supr"
+    );
+    // Tecla desconocida: nombre genérico.
+    assert_eq!(
+        format_shortcut(combo(HOTKEY_MOD_ALT, 0xE9)),
+        "Alt+Tecla 233"
+    );
+
+    // Validación de la captura: exige modificador + tecla no modificadora.
+    assert_eq!(shortcut_from_key(0x4B, KeyMods::default()), None);
+    assert_eq!(
+        shortcut_from_key(
+            0x4B,
+            KeyMods {
+                shift: true,
+                ..KeyMods::default()
+            }
+        ),
+        Some(HotkeyShortcut {
+            modifiers: HOTKEY_MOD_SHIFT,
+            vk: 0x4B,
+        })
+    );
+    assert_eq!(
+        shortcut_from_key(
+            0x11,
+            KeyMods {
+                ctrl: true,
+                ..KeyMods::default()
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        shortcut_from_key(
+            0,
+            KeyMods {
+                ctrl: true,
+                ..KeyMods::default()
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        shortcut_from_key(
+            0x20,
+            KeyMods {
+                ctrl: true,
+                alt: true,
+                ..KeyMods::default()
+            }
+        ),
+        Some(DEFAULT_OPEN_SHORTCUT)
+    );
+    assert_eq!(
+        shortcut_from_key(
+            0x7B,
+            KeyMods {
+                win: true,
+                shift: true,
+                ..KeyMods::default()
+            }
+        ),
+        Some(HotkeyShortcut {
+            modifiers: HOTKEY_MOD_SHIFT | HOTKEY_MOD_WIN,
+            vk: 0x7B,
+        })
+    );
+}
+
+#[test]
+fn atajo_se_captura_cancela_y_restablece() {
+    assert_eq!(CHANGE_SHORTCUT, "hotkeys.shortcut.change");
+    assert_eq!(RESET_SHORTCUT, "hotkeys.shortcut.reset");
+    let mut view = SettingsView::new(&AppConfig::default());
+    assert_eq!(view.click(NAV_HOTKEYS), None);
+    assert_eq!(view.section(), Section::Hotkeys);
+    assert!(!view.is_capturing());
+
+    // «Cambiar atajo» entra en modo captura sin tocar la config.
+    assert_eq!(view.click(CHANGE_SHORTCUT), None);
+    assert!(view.is_capturing());
+
+    // Pulsar solo un modificador se ignora y no sale de la captura.
+    let ctrl = KeyMods {
+        ctrl: true,
+        ..KeyMods::default()
+    };
+    assert_eq!(view.key(0x11, ctrl), KeyResult::Ignored);
+    assert_eq!(view.key(0xA2, ctrl), KeyResult::Ignored);
+    assert!(view.is_capturing());
+    // Una letra suelta tampoco vale: hace falta al menos un modificador.
+    assert_eq!(view.key(0x4B, KeyMods::default()), KeyResult::Ignored);
+    assert!(view.is_capturing());
+
+    // Esc cancela y conserva el atajo predeterminado (None).
+    assert_eq!(
+        view.key(VK_ESCAPE_KEY, KeyMods::default()),
+        KeyResult::Changed
+    );
+    assert!(!view.is_capturing());
+    assert_eq!(view.config.hotkeys.global_open_shortcut, None);
+    assert_eq!(
+        format_shortcut(effective_open_shortcut(&view.config.hotkeys)),
+        "Ctrl+Alt+Espacio"
+    );
+
+    // Captura de Ctrl+Alt+Mayús+K: devuelve la config nueva con Some(...).
+    assert_eq!(view.click(CHANGE_SHORTCUT), None);
+    let mods = KeyMods {
+        ctrl: true,
+        alt: true,
+        shift: true,
+        win: false,
+    };
+    let next = match view.key(0x4B, mods) {
+        KeyResult::Config(config) => *config,
+        other => panic!("se esperaba configuración nueva: {other:?}"),
+    };
+    assert!(!view.is_capturing());
+    let shortcut = HotkeyShortcut {
+        modifiers: HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT | HOTKEY_MOD_SHIFT,
+        vk: 0x4B,
+    };
+    assert_eq!(next.hotkeys.global_open_shortcut, Some(shortcut));
+    assert_eq!(view.config.hotkeys.global_open_shortcut, Some(shortcut));
+    assert_eq!(format_shortcut(shortcut), "Ctrl+Alt+Mayús+K");
+    assert!(
+        !next.hotkeys.global_open,
+        "capturar no activa el atajo global"
+    );
+    assert_eq!(next.home, AppConfig::default().home);
+
+    // Restablecer vuelve a None (Ctrl+Alt+Espacio); un segundo clic ya no cambia nada.
+    let reset = view
+        .click(RESET_SHORTCUT)
+        .expect("debe volver al predeterminado");
+    assert_eq!(reset.hotkeys.global_open_shortcut, None);
+    assert_eq!(view.click(RESET_SHORTCUT), None);
+
+    // Clic en otro control durante la captura la cancela sin cambiar el atajo.
+    view.click(CHANGE_SHORTCUT);
+    assert!(view.is_capturing());
+    assert!(view.click(TOGGLE_ARROW_TABS).is_some());
+    assert!(!view.is_capturing());
+    assert_eq!(view.config.hotkeys.global_open_shortcut, None);
+
+    // El modo captura solo vive en Atajos: en otra sección las teclas se ignoran.
+    view.click(NAV_HOME);
+    assert_eq!(
+        view.key(0x4B, mods),
+        KeyResult::Ignored,
+        "fuera de Atajos no se captura"
+    );
+}
+
+#[test]
+fn inicio_toggles_y_dependencias_atenuadas() {
+    assert_eq!(NAV_HOME, "nav.home");
+    assert_eq!(HOME_TOGGLES.len(), 4);
+    let mut view = SettingsView::new(&AppConfig::default());
+    assert_eq!(view.click(NAV_HOME), None);
+    assert_eq!(view.section(), Section::Home);
+
+    // Todos los bloques nacen activos y cada uno alterna solo el suyo.
+    for id in HOME_TOGGLES {
+        let mut view = SettingsView::new(&AppConfig::default());
+        view.click(NAV_HOME);
+        assert!(view.home_block_enabled(id), "{id}");
+        let off = view.click(id).expect("debe desactivar el bloque");
+        match id {
+            TOGGLE_HOME_SUMMARY => assert!(!off.home.show_summary),
+            TOGGLE_HOME_WEATHER => assert!(!off.home.show_weather),
+            TOGGLE_HOME_EVENTS => assert!(!off.home.show_events),
+            TOGGLE_HOME_TASKS => assert!(!off.home.show_tasks),
+            _ => unreachable!(),
+        }
+        for other in HOME_TOGGLES.into_iter().filter(|other| *other != id) {
+            let field = |config: &AppConfig, id: &str| match id {
+                TOGGLE_HOME_SUMMARY => config.home.show_summary,
+                TOGGLE_HOME_WEATHER => config.home.show_weather,
+                TOGGLE_HOME_EVENTS => config.home.show_events,
+                TOGGLE_HOME_TASKS => config.home.show_tasks,
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                field(&off, other),
+                field(&AppConfig::default(), other),
+                "{id}->{other}"
+            );
+        }
+        let restored = view.click(id).expect("debe volver a activarlo");
+        assert_eq!(restored, AppConfig::default(), "{id}");
+    }
+
+    // Clima depende de Varios: con weather_enabled = false el toggle no cambia nada.
+    let mut config = AppConfig::default();
+    config.extras.weather_enabled = false;
+    let mut view = SettingsView::new(&config);
+    view.click(NAV_HOME);
+    assert!(!view.home_block_enabled(TOGGLE_HOME_WEATHER));
+    assert_eq!(view.click(TOGGLE_HOME_WEATHER), None);
+    assert!(view.config.home.show_weather);
+    // Los demás siguen disponibles.
+    assert!(view.home_block_enabled(TOGGLE_HOME_EVENTS));
+    assert!(view.home_block_enabled(TOGGLE_HOME_TASKS));
+    assert!(view.click(TOGGLE_HOME_SUMMARY).is_some());
+
+    // Al reactivar Varios, el toggle vuelve a estar disponible.
+    let mut enabled = view.config.clone();
+    enabled.extras.weather_enabled = true;
+    view.set_config(&enabled);
+    assert!(view.home_block_enabled(TOGGLE_HOME_WEATHER));
+    let next = view.click(TOGGLE_HOME_WEATHER).expect("debe alternar");
+    assert!(!next.home.show_weather);
+
+    // Próximos eventos depende de Calendario y Tareas de la pestaña Tareas.
+    let mut config = AppConfig::default();
+    config.tabs.disabled = vec!["calendar".into(), "running".into()];
+    let mut view = SettingsView::new(&config);
+    view.click(NAV_HOME);
+    assert!(!view.home_block_enabled(TOGGLE_HOME_EVENTS));
+    assert!(!view.home_block_enabled(TOGGLE_HOME_TASKS));
+    assert_eq!(view.click(TOGGLE_HOME_EVENTS), None);
+    assert_eq!(view.click(TOGGLE_HOME_TASKS), None);
+    assert!(view.config.home.show_events && view.config.home.show_tasks);
+    assert!(view.click(TOGGLE_HOME_SUMMARY).is_some());
+    // Con solo Calendario desactivado, Tareas sigue disponible.
+    let mut config = AppConfig::default();
+    config.tabs.disabled = vec!["calendar".into()];
+    let mut view = SettingsView::new(&config);
+    view.click(NAV_HOME);
+    assert!(!view.home_block_enabled(TOGGLE_HOME_EVENTS));
+    assert!(view.home_block_enabled(TOGGLE_HOME_TASKS));
+    assert!(view.click(TOGGLE_HOME_TASKS).is_some());
+}
+
+#[test]
+fn inicio_campo_nombre_escribe_pega_y_limita() {
+    assert_eq!(HOME_NAME_FIELD, "home.name");
+    let mut view = SettingsView::new(&AppConfig::default());
+    view.click(NAV_HOME);
+    assert!(!view.name_focused());
+    // Escribir sin foco no hace nada.
+    assert_eq!(view.char_input('J'), None);
+
+    // Clic en el campo: enfoca y no devuelve config.
+    assert_eq!(view.click(HOME_NAME_FIELD), None);
+    assert!(view.name_focused());
+    let mut last = None;
+    for ch in "Juan".chars() {
+        last = view.char_input(ch);
+    }
+    assert_eq!(last.expect("config nueva").home.name, "Juan");
+    // Un espacio final no cambia el nombre normalizado, pero sí el texto en edición.
+    assert_eq!(view.char_input(' '), None);
+    assert_eq!(view.name_field.borrow().edit.text(), "Juan ");
+    let next = view.char_input('P').expect("siguiente letra");
+    assert_eq!(next.home.name, "Juan P");
+    // Un carácter de control se ignora.
+    assert_eq!(view.char_input('\n'), None);
+    assert_eq!(view.config.home.name, "Juan P");
+
+    // Enter desenfoca y conserva el nombre.
+    assert_eq!(
+        view.key(VK_ENTER_KEY, KeyMods::default()),
+        KeyResult::Changed
+    );
+    assert!(!view.name_focused());
+    let mut config = AppConfig::default();
+    config.home.name = "Juan P".into();
+    assert_eq!(view.config, config);
+
+    // Pegar (tras seleccionar todo): recorta espacios, colapsa y respeta el límite.
+    view.click(HOME_NAME_FIELD);
+    let ctrl = KeyMods {
+        ctrl: true,
+        ..KeyMods::default()
+    };
+    assert_eq!(view.key(0x41, ctrl), KeyResult::Changed);
+    let next = view.paste("  María   López  ").expect("pegar nombre");
+    assert_eq!(next.home.name, "María López");
+    // Al desenfocar, el campo se sincroniza con el nombre normalizado.
+    assert_eq!(
+        view.key(VK_ENTER_KEY, KeyMods::default()),
+        KeyResult::Changed
+    );
+    assert_eq!(view.name_field.borrow().edit.text(), "María López");
+    view.click(HOME_NAME_FIELD);
+    let long = "abcdefghij klmnopqrst uvwxyz 0123456789";
+    assert_eq!(view.key(0x41, ctrl), KeyResult::Changed);
+    let next = view.paste(long).expect("pegar largo con selección");
+    assert_eq!(next.home.name.chars().count(), HOME_NAME_MAX_CHARS);
+    assert_eq!(next.home.name, "abcdefghij klmnopqrst uv");
+    assert!(!next.home.name.ends_with(' '));
+    // Ya en el límite: no entran más caracteres.
+    assert_eq!(view.char_input('Z'), None);
+    assert_eq!(view.paste("más"), None);
+
+    // Retroceso y Supr editan y devuelven config.
+    let before = view.config.home.name.clone();
+    let next = match view.key(0x08, KeyMods::default()) {
+        KeyResult::Config(config) => *config,
+        other => panic!("retroceso debe cambiar el nombre: {other:?}"),
+    };
+    assert!(next.home.name.len() < before.len());
+    // Mover el cursor solo repinta (sin config nueva).
+    assert_eq!(view.key(0x25, KeyMods::default()), KeyResult::Changed);
+    // Esc desenfoca sin cambiar el nombre.
+    assert_eq!(
+        view.key(VK_ESCAPE_KEY, KeyMods::default()),
+        KeyResult::Changed
+    );
+    assert!(!view.name_focused());
+
+    // set_config externo actualiza el campo si no está enfocado, pero no mientras se escribe.
+    let mut external = AppConfig::default();
+    external.home.name = "Ana".into();
+    view.set_config(&external);
+    assert_eq!(view.name_field.borrow().edit.text(), "Ana");
+    view.click(HOME_NAME_FIELD);
+    view.char_input('s');
+    assert_eq!(view.config.home.name, "Anas");
+    external.home.name = "Otra".into();
+    view.set_config(&external);
+    assert_eq!(view.config.home.name, "Otra");
+    assert_eq!(view.name_field.borrow().edit.text(), "Anas");
+    // Clic en otro control: desenfoca y sincroniza con el nombre guardado.
+    view.click(TOGGLE_HOME_SUMMARY);
+    assert!(!view.name_focused());
+    assert_eq!(view.name_field.borrow().edit.text(), "Otra");
+    assert_eq!(view.config.home.name, "Otra");
+}
+
+#[test]
+fn inicio_y_atajos_dibujan_con_regiones_y_estados() {
+    // Inicio con todo activo: los 4 toggles, el campo de nombre y sus regiones.
+    let mut view = SettingsView::new(&AppConfig::default());
+    view.click(NAV_HOME);
+    let Some(hits) = render_settings_hits(&view, &Theme::dark()) else {
+        return;
+    };
+    assert!(tiene_region(&hits, HOME_NAME_FIELD));
+    for id in HOME_TOGGLES {
+        assert!(tiene_region(&hits, id), "toggle {id} activo");
+    }
+    // Textos de respaldo en español.
+    assert_eq!(settings_text("nav.home"), "Inicio");
+    assert_eq!(settings_text("settings.home"), "Inicio");
+    assert_eq!(
+        settings_text("settings.home.summary"),
+        "Resumen del sistema"
+    );
+    assert_eq!(settings_text("settings.home.weather"), "Clima");
+    assert_eq!(settings_text("settings.home.events"), "Próximos eventos");
+    assert_eq!(settings_text("settings.home.tasks"), "Tareas");
+    assert_eq!(
+        settings_home_fallback("settings.home.weather.locked"),
+        "Actívalo en Varios."
+    );
+    assert_eq!(
+        settings_home_fallback("settings.home.events.locked"),
+        "Activa Calendario en Apartados."
+    );
+    assert_eq!(
+        settings_home_fallback("settings.home.tasks.locked"),
+        "Activa Tareas en Apartados."
+    );
+
+    // Con dependencias desactivadas: sus toggles no registran región (no son clicables);
+    // el resto sí. Se comprueba en ambos temas y con hover sobre uno deshabilitado.
+    let mut config = AppConfig::default();
+    config.extras.weather_enabled = false;
+    config.tabs.disabled = vec!["calendar".into(), "running".into()];
+    config.home.name = "Juan".into();
+    let mut view = SettingsView::new(&config);
+    view.click(NAV_HOME);
+    view.set_hover(Some(TOGGLE_HOME_WEATHER));
+    for theme in [Theme::dark(), Theme::light()] {
+        let Some(hits) = render_settings_hits(&view, &theme) else {
+            return;
+        };
+        assert!(tiene_region(&hits, HOME_NAME_FIELD));
+        assert!(tiene_region(&hits, TOGGLE_HOME_SUMMARY));
+        assert!(!tiene_region(&hits, TOGGLE_HOME_WEATHER));
+        assert!(!tiene_region(&hits, TOGGLE_HOME_EVENTS));
+        assert!(!tiene_region(&hits, TOGGLE_HOME_TASKS));
+    }
+    // Al reactivar las dependencias vuelven a aparecer.
+    view.set_config(&AppConfig::default());
+    let Some(hits) = render_settings_hits(&view, &Theme::dark()) else {
+        return;
+    };
+    for id in HOME_TOGGLES {
+        assert!(tiene_region(&hits, id), "toggle {id} reactivado");
+    }
+
+    // Atajos: botón Cambiar siempre; Restablecer solo con atajo personalizado.
+    let mut view = SettingsView::new(&AppConfig::default());
+    view.click(NAV_HOTKEYS);
+    let Some(hits) = render_settings_hits(&view, &Theme::dark()) else {
+        return;
+    };
+    assert!(tiene_region(&hits, CHANGE_SHORTCUT));
+    assert!(!tiene_region(&hits, RESET_SHORTCUT));
+    view.click(CHANGE_SHORTCUT);
+    assert!(view.is_capturing());
+    let Some(hits) = render_settings_hits(&view, &Theme::light()) else {
+        return;
+    };
+    assert!(tiene_region(&hits, CHANGE_SHORTCUT));
+    let mods = KeyMods {
+        ctrl: true,
+        shift: true,
+        ..KeyMods::default()
+    };
+    assert!(matches!(view.key(0x4B, mods), KeyResult::Config(_)));
+    let Some(hits) = render_settings_hits(&view, &Theme::dark()) else {
+        return;
+    };
+    assert!(tiene_region(&hits, RESET_SHORTCUT));
+
+    // Tamaños reducidos: sin pánico en ninguna de las dos secciones nuevas.
+    for size in [(420.0, 360.0), (320.0, 300.0)] {
+        view.click(NAV_HOME);
+        let _ = render_settings_size(&view, &Theme::dark(), size);
+        view.click(NAV_HOTKEYS);
+        let _ = render_settings_size(&view, &Theme::light(), size);
+    }
+}
+
+/// Capturas manuales de Ajustes → Inicio y Atajos (r22):
+/// `cargo test -p dux-settings capturas_ajustes_r22 -- --ignored`.
+#[test]
+#[ignore = "genera capturas en capturas-ajustes-r22/"]
+fn capturas_ajustes_r22() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let out_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capturas-ajustes-r22");
+    std::fs::create_dir_all(&out_dir).expect("carpeta de capturas");
+    let dwrite = dwrite_factory().expect("dwrite");
+    let guardar = |view: &SettingsView, theme: &Theme, name: &str| {
+        let target = BitmapTarget::new(SIZE.0 as u32, SIZE.1 as u32).expect("bitmap");
+        target
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, 1.0, |painter| view.draw(painter, theme, SIZE))
+            })
+            .expect("dibujo");
+        target.save_png(&out_dir.join(name)).expect("guardar png");
+    };
+    for (name, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        // Atajos: atajo predeterminado y modo captura.
+        let mut view = SettingsView::new(&AppConfig::default());
+        view.click(NAV_HOTKEYS);
+        view.set_hover(Some(CHANGE_SHORTCUT));
+        guardar(&view, &theme, &format!("ajustes-atajos-{name}.png"));
+        view.click(CHANGE_SHORTCUT);
+        guardar(&view, &theme, &format!("ajustes-atajos-captura-{name}.png"));
+        // Atajo personalizado activo (Ctrl+Mayús+K) para ver Restablecer habilitado.
+        let mods = KeyMods {
+            ctrl: true,
+            shift: true,
+            ..KeyMods::default()
+        };
+        view.key(0x4B, mods);
+        view.config.hotkeys.global_open = true;
+        view.set_hover(Some(RESET_SHORTCUT));
+        guardar(
+            &view,
+            &theme,
+            &format!("ajustes-atajos-personalizado-{name}.png"),
+        );
+
+        // Inicio con todos los bloques activos y nombre.
+        let mut config = AppConfig::default();
+        config.home.name = "Juan".into();
+        let mut view = SettingsView::new(&config);
+        view.click(NAV_HOME);
+        guardar(&view, &theme, &format!("ajustes-inicio-{name}.png"));
+        view.set_hover(Some(TOGGLE_HOME_SUMMARY));
+        guardar(&view, &theme, &format!("ajustes-inicio-hover-{name}.png"));
+
+        // Inicio con dependencias deshabilitadas: Clima, Próximos eventos y Tareas atenuados.
+        let mut config = AppConfig::default();
+        config.home.name = "Juan".into();
+        config.home.show_events = false;
+        config.extras.weather_enabled = false;
+        config.tabs.disabled = vec!["calendar".into(), "running".into()];
+        let mut view = SettingsView::new(&config);
+        view.click(NAV_HOME);
+        view.set_hover(Some(TOGGLE_HOME_WEATHER));
+        guardar(
+            &view,
+            &theme,
+            &format!("ajustes-inicio-dependencias-{name}.png"),
+        );
+        // Campo de nombre enfocado (cursor visible).
+        let mut view = SettingsView::new(&AppConfig::default());
+        view.click(NAV_HOME);
+        view.click(HOME_NAME_FIELD);
+        view.char_input('J');
+        view.char_input('u');
+        view.char_input('a');
+        view.char_input('n');
+        guardar(&view, &theme, &format!("ajustes-inicio-nombre-{name}.png"));
     }
 }

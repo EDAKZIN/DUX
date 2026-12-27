@@ -1,12 +1,17 @@
-//! Ventana de ajustes de DUX: secciones General, Isla, Tiempo de pantalla y Acerca de.
+//! Ventana de ajustes de DUX: secciones General, Isla, Inicio, Atajos, Apartados, Varios,
+//! Tiempo de pantalla y Acerca de.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use dux_core::clock::ClockFormat;
 use dux_core::config::{
-    AppConfig, normalize_app_key, normalize_disabled_tabs, normalize_hidden_apps,
+    AppConfig, HOME_NAME_MAX_CHARS, HOTKEY_MOD_ALT, HOTKEY_MOD_CONTROL, HOTKEY_MOD_SHIFT,
+    HOTKEY_MOD_WIN, HotkeyShortcut, effective_open_shortcut, is_modifier_key, normalize_app_key,
+    normalize_disabled_tabs, normalize_hidden_apps, normalize_home_name, normalize_shortcut,
 };
 use dux_core::i18n;
+use dux_ui::input::{Key as EditKey, TextField};
 use dux_ui::painter::{Align, Painter, Rect, TextStyle};
 use dux_ui::widgets;
 use dux_ui::{Result, Rgba, Theme};
@@ -19,6 +24,7 @@ pub const SIZE: (f32, f32) = (820.0, 560.0);
 pub enum Section {
     General,
     Island,
+    Home,
     Hotkeys,
     Tabs,
     Extras,
@@ -29,6 +35,7 @@ pub enum Section {
 /// Ids de región de navegación y opciones.
 pub const NAV_GENERAL: &str = "nav.general";
 pub const NAV_ISLAND: &str = "nav.island";
+pub const NAV_HOME: &str = "nav.home";
 pub const NAV_HOTKEYS: &str = "nav.hotkeys";
 pub const NAV_TABS: &str = "nav.tabs";
 pub const NAV_EXTRAS: &str = "nav.extras";
@@ -64,6 +71,50 @@ pub const EXTRAS_TOGGLES: [&str; 5] = [
 ];
 /// Interruptor de una pestaña de la isla (`extra` = índice en [`TAB_ROWS`]).
 pub const TOGGLE_TAB: &str = "tabs.toggle";
+/// Interruptores de los bloques de Inicio y campo de nombre del saludo.
+pub const TOGGLE_HOME_SUMMARY: &str = "home.summary";
+pub const TOGGLE_HOME_WEATHER: &str = "home.weather";
+pub const TOGGLE_HOME_EVENTS: &str = "home.events";
+pub const TOGGLE_HOME_TASKS: &str = "home.tasks";
+pub const HOME_NAME_FIELD: &str = "home.name";
+/// Botones del atajo global configurable (Ajustes → Atajos).
+pub const CHANGE_SHORTCUT: &str = "hotkeys.shortcut.change";
+pub const RESET_SHORTCUT: &str = "hotkeys.shortcut.reset";
+
+/// Los 4 interruptores de bloques de Inicio en el orden en que se dibujan.
+pub const HOME_TOGGLES: [&str; 4] = [
+    TOGGLE_HOME_SUMMARY,
+    TOGGLE_HOME_WEATHER,
+    TOGGLE_HOME_EVENTS,
+    TOGGLE_HOME_TASKS,
+];
+
+/// Modificadores que acompañan a una tecla pulsada en la ventana de Ajustes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyMods {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+}
+
+impl KeyMods {
+    /// `true` si hay al menos un modificador pulsado.
+    pub fn any(self) -> bool {
+        self.ctrl || self.alt || self.shift || self.win
+    }
+}
+
+/// Resultado de entregar una tecla a la vista de Ajustes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyResult {
+    /// La tecla no afecta a la vista.
+    Ignored,
+    /// Cambia el estado visual (foco, captura, cursor) sin tocar la configuración.
+    Changed,
+    /// Nueva configuración que la app debe guardar y aplicar.
+    Config(Box<AppConfig>),
+}
 
 /// Pestañas desactivables desde Ajustes: (clave de config, clave del título, clave de la
 /// descripción, respaldo del título, respaldo de la descripción). Inicio no aparece.
@@ -220,6 +271,14 @@ const APP_FALLBACK_LIGHT: [Rgba; 10] = [
     Rgba(30, 120, 130, 255),
     Rgba(170, 85, 55, 255),
 ];
+/// Ancho del campo «Tu nombre» en Ajustes → Inicio y alto de la caja de texto.
+const HOME_NAME_FIELD_W: f32 = 210.0;
+const FIELD_H: f32 = 34.0;
+/// Alto de los botones de acción (Cambiar atajo / Restablecer).
+const ACTION_BTN_H: f32 = 32.0;
+const VK_TAB_KEY: u32 = 0x09;
+const VK_ENTER_KEY: u32 = 0x0D;
+const VK_ESCAPE_KEY: u32 = 0x1B;
 /// Separación entre la tarjeta del interruptor (o una lista) y el siguiente rótulo.
 const LIST_SECTION_GAP: f32 = 14.0;
 /// Filas que avanza una muesca de rueda (delta 120).
@@ -241,6 +300,12 @@ pub struct SettingsView {
     scroll_activity: f32,
     /// Desplazamiento vertical de la lista de apps ocultas.
     scroll_hidden: f32,
+    /// Ajustes → Atajos: esperando la combinación para el atajo global.
+    capture_shortcut: bool,
+    /// Ajustes → Inicio: el campo de nombre tiene el foco de edición.
+    name_focused: bool,
+    /// Campo de texto de «Tu nombre» (scroll y parpadeo incluidos); se dibuja con `&self`.
+    name_field: RefCell<TextField>,
 }
 
 impl SettingsView {
@@ -254,13 +319,227 @@ impl SettingsView {
             app_icons: BTreeMap::new(),
             scroll_activity: 0.0,
             scroll_hidden: 0.0,
+            capture_shortcut: false,
+            name_focused: false,
+            name_field: RefCell::new(TextField::with_text(true, &config.home.name)),
         }
     }
 
     /// Sincroniza la vista con la configuración vigente (por ejemplo tras recargar el archivo).
     pub fn set_config(&mut self, config: &AppConfig) {
         self.config = config.clone();
+        // Con el campo enfocado manda lo que escribe el usuario; si no, se refleja el nombre guardado.
+        if !self.name_focused {
+            let mut field = self.name_field.borrow_mut();
+            if field.edit.text() != self.config.home.name {
+                field.edit.set_text(&self.config.home.name);
+                field.scroll = 0.0;
+            }
+        }
         self.clamp_scrolls();
+    }
+
+    /// `true` mientras se espera la combinación del atajo global (modo captura).
+    pub fn is_capturing(&self) -> bool {
+        self.capture_shortcut
+    }
+
+    /// `true` si el campo «Tu nombre» tiene el foco de edición.
+    pub fn name_focused(&self) -> bool {
+        self.name_focused
+    }
+
+    /// Estado del parpadeo del cursor del campo de nombre.
+    pub fn set_blink(&mut self, on: bool) {
+        self.name_field.borrow_mut().blink_on = on;
+    }
+
+    /// `true` si el bloque de Inicio `id` se puede activar: sus dependencias están activas.
+    /// Clima depende de Varios, Próximos eventos de Calendario y Tareas de la pestaña Tareas.
+    pub fn home_block_enabled(&self, id: &str) -> bool {
+        match id {
+            TOGGLE_HOME_WEATHER => self.config.extras.weather_enabled,
+            TOGGLE_HOME_EVENTS => !self
+                .config
+                .tabs
+                .disabled
+                .iter()
+                .any(|key| key == "calendar"),
+            TOGGLE_HOME_TASKS => !self.config.tabs.disabled.iter().any(|key| key == "running"),
+            _ => true,
+        }
+    }
+
+    /// Teclado dirigido a la vista: captura del atajo global o edición del nombre.
+    pub fn key(&mut self, vk: u32, mods: KeyMods) -> KeyResult {
+        if self.capture_shortcut {
+            if vk == VK_ESCAPE_KEY && !mods.any() {
+                self.capture_shortcut = false;
+                return KeyResult::Changed;
+            }
+            // Solo modificadores (Ctrl, Alt, Mayús, Win) no forman una combinación.
+            if is_modifier_key(vk) {
+                return KeyResult::Ignored;
+            }
+            let Some(shortcut) = shortcut_from_key(vk, mods) else {
+                return KeyResult::Ignored;
+            };
+            self.capture_shortcut = false;
+            self.config.hotkeys.global_open_shortcut = Some(shortcut);
+            return KeyResult::Config(Box::new(self.config.clone()));
+        }
+        if self.name_focused {
+            return self.key_name(vk, mods);
+        }
+        KeyResult::Ignored
+    }
+
+    /// Inserta un carácter en el campo de nombre si tiene el foco y cabe en el límite.
+    pub fn char_input(&mut self, ch: char) -> Option<AppConfig> {
+        if !self.name_focused || self.capture_shortcut || ch.is_control() {
+            return None;
+        }
+        if self.name_room() == 0 {
+            return None;
+        }
+        let changed = self.name_field.borrow_mut().edit.insert_char(ch);
+        if !changed {
+            return None;
+        }
+        self.name_config_if_changed()
+    }
+
+    /// Pega texto en el campo de nombre con foco, recortado al límite de caracteres.
+    pub fn paste(&mut self, text: &str) -> Option<AppConfig> {
+        if !self.name_focused || self.capture_shortcut {
+            return None;
+        }
+        let room = self.name_room();
+        if room == 0 {
+            return None;
+        }
+        let clipped: String = text.chars().take(room).collect();
+        if clipped.is_empty() {
+            return None;
+        }
+        let changed = self.name_field.borrow_mut().edit.paste(&clipped);
+        if !changed {
+            return None;
+        }
+        self.name_config_if_changed()
+    }
+
+    /// Texto seleccionado en el campo de nombre, si lo hay.
+    pub fn copy(&self) -> Option<String> {
+        self.name_focused
+            .then(|| self.name_field.borrow().edit.copy())
+            .flatten()
+    }
+
+    /// Corta la selección del campo de nombre; devuelve la config nueva si cambió.
+    pub fn cut(&mut self) -> Option<AppConfig> {
+        if !self.name_focused || self.capture_shortcut {
+            return None;
+        }
+        self.name_field.borrow_mut().edit.cut()?;
+        self.name_config_if_changed()
+    }
+
+    /// Caracteres que aún caben en el nombre (sin contar la selección que se reemplaza).
+    fn name_room(&self) -> usize {
+        let field = self.name_field.borrow();
+        let text = field.edit.text();
+        let total = text.chars().count();
+        let selected = field
+            .edit
+            .selection()
+            .map_or(0, |(start, end)| text[start..end].chars().count());
+        HOME_NAME_MAX_CHARS.saturating_sub(total.saturating_sub(selected))
+    }
+
+    /// Config nueva si el texto del campo produce un nombre normalizado distinto al guardado.
+    fn name_config_if_changed(&mut self) -> Option<AppConfig> {
+        let normalized = normalize_home_name(self.name_field.borrow().edit.text());
+        if normalized == self.config.home.name {
+            return None;
+        }
+        self.config.home.name = normalized;
+        Some(self.config.clone())
+    }
+
+    fn key_name(&mut self, vk: u32, mods: KeyMods) -> KeyResult {
+        if (mods.alt || mods.win) && vk != VK_ESCAPE_KEY {
+            return KeyResult::Ignored;
+        }
+        match vk {
+            VK_ESCAPE_KEY | VK_ENTER_KEY | VK_TAB_KEY => {
+                self.blur_name();
+                KeyResult::Changed
+            }
+            0x41 if mods.ctrl => {
+                let changed = self.name_field.borrow_mut().edit.select_all();
+                if changed {
+                    KeyResult::Changed
+                } else {
+                    KeyResult::Ignored
+                }
+            }
+            0x5A if mods.ctrl && !mods.shift => {
+                let changed = self.name_field.borrow_mut().edit.undo();
+                if changed {
+                    self.name_config_result()
+                } else {
+                    KeyResult::Ignored
+                }
+            }
+            0x59 if mods.ctrl => {
+                let changed = self.name_field.borrow_mut().edit.redo();
+                if changed {
+                    self.name_config_result()
+                } else {
+                    KeyResult::Ignored
+                }
+            }
+            // Copiar, cortar y pegar los coordina la app con el portapapeles.
+            0x43 | 0x58 | 0x56 if mods.ctrl => KeyResult::Ignored,
+            _ => {
+                let Some(key) = edit_key_for(vk) else {
+                    return KeyResult::Ignored;
+                };
+                let changed = self
+                    .name_field
+                    .borrow_mut()
+                    .edit
+                    .key(key, mods.ctrl, mods.shift);
+                if !changed {
+                    return KeyResult::Ignored;
+                }
+                self.name_config_result()
+            }
+        }
+    }
+
+    /// Resultado tras editar el nombre: config si cambió el nombre guardado o `Changed`
+    /// si solo se movió el cursor o la selección (hay que repintar el cursor).
+    fn name_config_result(&mut self) -> KeyResult {
+        match self.name_config_if_changed() {
+            Some(config) => KeyResult::Config(Box::new(config)),
+            None => KeyResult::Changed,
+        }
+    }
+
+    /// Quita el foco del campo de nombre y lo sincroniza con el nombre normalizado guardado.
+    fn blur_name(&mut self) {
+        if !self.name_focused {
+            return;
+        }
+        self.name_focused = false;
+        let name = self.config.home.name.clone();
+        let mut field = self.name_field.borrow_mut();
+        if field.edit.text() != name {
+            field.edit.set_text(&name);
+            field.scroll = 0.0;
+        }
     }
 
     pub fn section(&self) -> Section {
@@ -392,6 +671,13 @@ impl SettingsView {
     /// Igual que [`Self::click`], con el `extra` de la región pulsada: índice de la fila
     /// en los botones Ocultar (`SCREENTIME_HIDE`) y Mostrar (`SCREENTIME_SHOW`).
     pub fn click_region(&mut self, hit: &str, extra: u64) -> Option<AppConfig> {
+        // Cualquier clic fuera del campo de nombre o del botón de captura cierra esos modos.
+        if hit != HOME_NAME_FIELD {
+            self.blur_name();
+        }
+        if hit != CHANGE_SHORTCUT {
+            self.capture_shortcut = false;
+        }
         match hit {
             NAV_GENERAL => {
                 self.section = Section::General;
@@ -399,6 +685,10 @@ impl SettingsView {
             }
             NAV_ISLAND => {
                 self.section = Section::Island;
+                None
+            }
+            NAV_HOME => {
+                self.section = Section::Home;
                 None
             }
             NAV_HOTKEYS => {
@@ -481,6 +771,28 @@ impl SettingsView {
                 self.config.extras.shutdown_enabled = !self.config.extras.shutdown_enabled;
                 Some(self.config.clone())
             }
+            HOME_NAME_FIELD => {
+                self.name_focused = true;
+                None
+            }
+            CHANGE_SHORTCUT => {
+                self.capture_shortcut = true;
+                None
+            }
+            RESET_SHORTCUT => {
+                if self.config.hotkeys.global_open_shortcut.take().is_some() {
+                    Some(self.config.clone())
+                } else {
+                    None
+                }
+            }
+            TOGGLE_HOME_SUMMARY => {
+                self.config.home.show_summary = !self.config.home.show_summary;
+                Some(self.config.clone())
+            }
+            TOGGLE_HOME_WEATHER => self.toggle_home_block(TOGGLE_HOME_WEATHER),
+            TOGGLE_HOME_EVENTS => self.toggle_home_block(TOGGLE_HOME_EVENTS),
+            TOGGLE_HOME_TASKS => self.toggle_home_block(TOGGLE_HOME_TASKS),
             TOGGLE_TAB => {
                 let (key, ..) = TAB_ROWS.get(usize::try_from(extra).ok()?)?;
                 let mut disabled = self.config.tabs.disabled.clone();
@@ -525,6 +837,20 @@ impl SettingsView {
         }
     }
 
+    /// Alterna un bloque de Inicio solo si su dependencia está activa; si no, no cambia nada.
+    fn toggle_home_block(&mut self, id: &str) -> Option<AppConfig> {
+        if !self.home_block_enabled(id) {
+            return None;
+        }
+        match id {
+            TOGGLE_HOME_WEATHER => self.config.home.show_weather = !self.config.home.show_weather,
+            TOGGLE_HOME_EVENTS => self.config.home.show_events = !self.config.home.show_events,
+            TOGGLE_HOME_TASKS => self.config.home.show_tasks = !self.config.home.show_tasks,
+            _ => return None,
+        }
+        Some(self.config.clone())
+    }
+
     fn set_language(&mut self, language: &str) -> Option<AppConfig> {
         if self.config.general.language == language {
             return None;
@@ -567,6 +893,7 @@ impl SettingsView {
         let (title_key, desc_key) = match self.section {
             Section::General => ("settings.general", "settings.general.hint"),
             Section::Island => ("settings.island", "settings.island.hint"),
+            Section::Home => ("settings.home", "settings.home.hint"),
             Section::Hotkeys => ("settings.hotkeys", "settings.hotkeys.hint"),
             Section::Tabs => ("settings.tabs", "settings.tabs.hint"),
             Section::Extras => ("settings.extras", "settings.extras.hint"),
@@ -628,6 +955,13 @@ impl SettingsView {
                 "nav.island",
                 "nav.island.hint",
                 Section::Island,
+            ),
+            (
+                NAV_HOME,
+                "\u{E80F}",
+                "nav.home",
+                "nav.home.hint",
+                Section::Home,
             ),
             (
                 NAV_HOTKEYS,
@@ -697,6 +1031,7 @@ impl SettingsView {
         match self.section {
             Section::General => self.draw_general(painter, theme, x, width),
             Section::Island => self.draw_island(painter, theme, x, width),
+            Section::Home => self.draw_home_section(painter, theme, x, width),
             Section::Hotkeys => self.draw_hotkeys(painter, theme, x, width),
             Section::Tabs => self.draw_tabs(painter, theme, x, width),
             Section::Extras => self.draw_extras(painter, theme, x, width),
@@ -1021,8 +1356,142 @@ impl SettingsView {
         )
     }
 
-    /// Sección Atajos: atajo global para abrir la isla y flechas entre apartados, ambos
-    /// opcionales y desactivados por defecto.
+    /// Sección Inicio: nombre opcional para el saludo y bloques visibles en Inicio.
+    /// Los bloques que dependen de otro ajuste desactivado se ven atenuados y no responden.
+    fn draw_home_section(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        x: f32,
+        width: f32,
+    ) -> Result<()> {
+        // SALUDO: campo «Tu nombre».
+        let top = self.draw_group_label_text(
+            painter,
+            theme,
+            x,
+            width,
+            CONTENT_Y,
+            &settings_text("settings.group.home.name"),
+        )?;
+        let card = Rect::new(x, top, width, ROW_H);
+        draw_card(painter, theme, card)?;
+        self.draw_name_row(painter, theme, x, card.y, width)?;
+
+        // BLOQUES: interruptores de Resumen, Clima, Próximos eventos y Tareas.
+        let top = self.draw_group_label_text(
+            painter,
+            theme,
+            x,
+            width,
+            card.y + card.h + GROUP_GAP,
+            &settings_text("settings.group.home.blocks"),
+        )?;
+        let rows: [(&'static str, bool, &str, &str, &str, &str); 4] = [
+            (
+                TOGGLE_HOME_SUMMARY,
+                self.config.home.show_summary,
+                "settings.home.summary",
+                "settings.home.summary.hint",
+                "settings.home.summary.hint",
+                "",
+            ),
+            (
+                TOGGLE_HOME_WEATHER,
+                self.config.home.show_weather,
+                "settings.home.weather",
+                "settings.home.weather.hint",
+                "settings.home.weather.locked",
+                "Actívalo en Varios.",
+            ),
+            (
+                TOGGLE_HOME_EVENTS,
+                self.config.home.show_events,
+                "settings.home.events",
+                "settings.home.events.hint",
+                "settings.home.events.locked",
+                "Activa Calendario en Apartados.",
+            ),
+            (
+                TOGGLE_HOME_TASKS,
+                self.config.home.show_tasks,
+                "settings.home.tasks",
+                "settings.home.tasks.hint",
+                "settings.home.tasks.locked",
+                "Activa Tareas en Apartados.",
+            ),
+        ];
+        let blocks = Rect::new(x, top, width, ROW_H * rows.len() as f32);
+        draw_card(painter, theme, blocks)?;
+        for (index, (id, on, title_key, hint_key, locked_key, locked_fb)) in
+            rows.into_iter().enumerate()
+        {
+            let y = blocks.y + ROW_H * index as f32;
+            if index > 0 {
+                draw_separator(painter, theme, x, y, width)?;
+            }
+            let enabled = self.home_block_enabled(id);
+            let hint = if enabled {
+                tr(hint_key, settings_home_fallback(hint_key))
+            } else {
+                tr(locked_key, locked_fb)
+            };
+            self.draw_toggle_row_enabled(
+                painter,
+                theme,
+                x,
+                y,
+                width,
+                id,
+                &tr(title_key, settings_home_fallback(title_key)),
+                &hint,
+                on,
+                enabled,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Fila «Tu nombre (opcional)»: título y ayuda a la izquierda, campo de texto a la derecha.
+    fn draw_name_row(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        x: f32,
+        y: f32,
+        width: f32,
+    ) -> Result<()> {
+        let field_w = HOME_NAME_FIELD_W.min((width - 40.0).max(0.0));
+        draw_row(
+            painter,
+            theme,
+            x,
+            y,
+            width,
+            &tr("settings.home.name", "Tu nombre (opcional)"),
+            &tr("settings.home.name.hint", "Aparece en el saludo de Inicio."),
+            field_w,
+        )?;
+        let rect = Rect::new(
+            x + width - 20.0 - field_w,
+            y + (ROW_H - FIELD_H) / 2.0,
+            field_w,
+            FIELD_H,
+        );
+        let placeholder = tr("settings.home.name.placeholder", "Escribe tu nombre");
+        let mut field = self.name_field.borrow_mut();
+        field.draw(
+            painter,
+            theme,
+            HOME_NAME_FIELD,
+            rect,
+            self.name_focused,
+            Some(&placeholder),
+        )
+    }
+
+    /// Sección Atajos: atajo global para abrir la isla (activación y combinación configurable)
+    /// y flechas entre apartados, ambos opcionales y desactivados por defecto.
     fn draw_hotkeys(
         &self,
         painter: &mut Painter<'_>,
@@ -1030,6 +1499,12 @@ impl SettingsView {
         x: f32,
         width: f32,
     ) -> Result<()> {
+        let shortcut = format_shortcut(effective_open_shortcut(&self.config.hotkeys));
+        let global_hint = tr(
+            "settings.hotkeys.shortcut.toggle_hint",
+            "{shortcut} · funciona con DUX en segundo plano.",
+        )
+        .replace("{shortcut}", &shortcut);
         let top = self.draw_group_label_text(
             painter,
             theme,
@@ -1038,23 +1513,26 @@ impl SettingsView {
             CONTENT_Y,
             &settings_text("settings.group.hotkeys"),
         )?;
-        let rows: [(&'static str, bool, &str, &str); 2] = [
+        let rows: [(&'static str, bool, &str, String); 2] = [
             (
                 TOGGLE_GLOBAL_HOTKEY,
                 self.config.hotkeys.global_open,
                 "settings.hotkeys.global_open",
-                "settings.hotkeys.global_open.hint",
+                global_hint,
             ),
             (
                 TOGGLE_ARROW_TABS,
                 self.config.hotkeys.arrow_tabs,
                 "settings.hotkeys.arrow_tabs",
-                "settings.hotkeys.arrow_tabs.hint",
+                tr(
+                    "settings.hotkeys.arrow_tabs.hint",
+                    settings_hotkeys_fallback("settings.hotkeys.arrow_tabs.hint"),
+                ),
             ),
         ];
         let card = Rect::new(x, top, width, ROW_H * rows.len() as f32);
         draw_card(painter, theme, card)?;
-        for (index, (id, on, title_key, hint_key)) in rows.into_iter().enumerate() {
+        for (index, (id, on, title_key, hint)) in rows.into_iter().enumerate() {
             let y = card.y + ROW_H * index as f32;
             if index > 0 {
                 draw_separator(painter, theme, x, y, width)?;
@@ -1067,11 +1545,109 @@ impl SettingsView {
                 width,
                 id,
                 &tr(title_key, settings_hotkeys_fallback(title_key)),
-                &tr(hint_key, settings_hotkeys_fallback(hint_key)),
+                &hint,
                 on,
             )?;
         }
-        Ok(())
+
+        // ATAJO GLOBAL: combinación actual, botón para capturarla y botón para restablecerla.
+        let top = self.draw_group_label_text(
+            painter,
+            theme,
+            x,
+            width,
+            card.y + card.h + GROUP_GAP,
+            &settings_text("settings.hotkeys.shortcut.group"),
+        )?;
+        let card = Rect::new(x, top, width, ROW_H * 2.0);
+        draw_card(painter, theme, card)?;
+
+        let change_label = tr("settings.hotkeys.shortcut.change", "Cambiar atajo");
+        let change_w = (painter.measure_text(&change_label, 13.0, 600) + 52.0)
+            .max(126.0)
+            .min((width - 40.0).max(0.0));
+        let hint = if self.capture_shortcut {
+            tr(
+                "settings.hotkeys.shortcut.capturing",
+                "Pulsa la combinación… · Esc cancela",
+            )
+        } else {
+            tr("settings.hotkeys.shortcut.hint", "Actual: {shortcut}")
+                .replace("{shortcut}", &shortcut)
+        };
+        let y = card.y;
+        let hovered = self.hover == Some(CHANGE_SHORTCUT);
+        if hovered {
+            draw_row_hover(painter, theme, x, y, width)?;
+        }
+        draw_row(
+            painter,
+            theme,
+            x,
+            y,
+            width,
+            &tr(
+                "settings.hotkeys.shortcut.current",
+                "Atajo para abrir o cerrar la isla",
+            ),
+            &hint,
+            change_w + 8.0,
+        )?;
+        let change_rect = action_button_rect(x, y, width, change_w);
+        draw_action_button(
+            painter,
+            theme,
+            CHANGE_SHORTCUT,
+            change_rect,
+            &change_label,
+            hovered,
+            true,
+        )?;
+
+        let y = card.y + ROW_H;
+        draw_separator(painter, theme, x, y, width)?;
+        let reset_label = tr("settings.hotkeys.shortcut.reset", "Restablecer");
+        let reset_w = (painter.measure_text(&reset_label, 13.0, 600) + 52.0)
+            .max(116.0)
+            .min((width - 40.0).max(0.0));
+        let reset_enabled = self.config.hotkeys.global_open_shortcut.is_some();
+        let hovered = reset_enabled && self.hover == Some(RESET_SHORTCUT);
+        if hovered {
+            draw_row_hover(painter, theme, x, y, width)?;
+        }
+        draw_row_colors(
+            painter,
+            theme,
+            x,
+            y,
+            width,
+            &reset_label,
+            &tr(
+                "settings.hotkeys.shortcut.reset.hint",
+                "Vuelve a Ctrl+Alt+Espacio.",
+            ),
+            reset_w + 8.0,
+            if reset_enabled {
+                theme.text
+            } else {
+                theme.text.with_alpha(110)
+            },
+            if reset_enabled {
+                theme.muted
+            } else {
+                theme.muted.with_alpha(120)
+            },
+        )?;
+        let reset_rect = action_button_rect(x, y, width, reset_w);
+        draw_action_button(
+            painter,
+            theme,
+            RESET_SHORTCUT,
+            reset_rect,
+            &reset_label,
+            hovered,
+            reset_enabled,
+        )
     }
 
     fn draw_screentime(
@@ -1497,20 +2073,43 @@ impl SettingsView {
         hint: &str,
         on: bool,
     ) -> Result<()> {
-        let hovered = self.hover == Some(id);
+        self.draw_toggle_row_enabled(painter, theme, x, y, width, id, title, hint, on, true)
+    }
+
+    /// Fila con interruptor; si `enabled` es falso se dibuja translúcida y no registra región.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_toggle_row_enabled(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        x: f32,
+        y: f32,
+        width: f32,
+        id: &'static str,
+        title: &str,
+        hint: &str,
+        on: bool,
+        enabled: bool,
+    ) -> Result<()> {
+        let hovered = enabled && self.hover == Some(id);
         if hovered {
             draw_row_hover(painter, theme, x, y, width)?;
         }
-        draw_row(painter, theme, x, y, width, title, hint, SWITCH_W)?;
+        draw_row_styled(painter, theme, x, y, width, title, hint, SWITCH_W, enabled)?;
         if width < 120.0 {
             return Ok(());
         }
-        widgets::switch_hovered(painter, theme, id, switch_rect(x, y, width), on, hovered)?;
-        // Toda la fila comparte el id del interruptor para ampliar la zona clicable.
-        painter.region(
-            id,
-            Rect::new(x + 6.0, y + 4.0, (width - 12.0).max(0.0), ROW_H - 8.0),
-        );
+        let switch = switch_rect(x, y, width);
+        if enabled {
+            widgets::switch_hovered(painter, theme, id, switch, on, hovered)?;
+            // Toda la fila comparte el id del interruptor para ampliar la zona clicable.
+            painter.region(
+                id,
+                Rect::new(x + 6.0, y + 4.0, (width - 12.0).max(0.0), ROW_H - 8.0),
+            );
+        } else {
+            draw_switch_disabled(painter, theme, switch, on)?;
+        }
         Ok(())
     }
 
@@ -1734,6 +2333,65 @@ fn draw_row(
     hint: &str,
     control_w: f32,
 ) -> Result<()> {
+    draw_row_colors(
+        painter,
+        theme,
+        x,
+        y,
+        width,
+        title,
+        hint,
+        control_w,
+        theme.text,
+        theme.muted,
+    )
+}
+
+/// Fila de tarjeta con colores explícitos; `enabled` falso la pinta atenuada.
+#[allow(clippy::too_many_arguments)]
+fn draw_row_styled(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    x: f32,
+    y: f32,
+    width: f32,
+    title: &str,
+    hint: &str,
+    control_w: f32,
+    enabled: bool,
+) -> Result<()> {
+    let (title_color, hint_color) = if enabled {
+        (theme.text, theme.muted)
+    } else {
+        (theme.text.with_alpha(110), theme.muted.with_alpha(120))
+    };
+    draw_row_colors(
+        painter,
+        theme,
+        x,
+        y,
+        width,
+        title,
+        hint,
+        control_w,
+        title_color,
+        hint_color,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_row_colors(
+    painter: &mut Painter<'_>,
+    _theme: &Theme,
+    x: f32,
+    y: f32,
+    width: f32,
+    title: &str,
+    hint: &str,
+    control_w: f32,
+    title_color: Rgba,
+    hint_color: Rgba,
+) -> Result<()> {
     let text_w = (width - 20.0 - control_w - 24.0 - 20.0).max(0.0);
     if text_w <= 20.0 {
         return Ok(());
@@ -1760,7 +2418,7 @@ fn draw_row(
     painter.text(
         title,
         Rect::new(x + 20.0, title_y, text_w, 20.0),
-        TextStyle::new(13.5, 600, theme.text, Align::Left),
+        TextStyle::new(13.5, 600, title_color, Align::Left),
     )?;
     if let Some(lines) = &wrapped {
         if multiline {
@@ -1768,18 +2426,215 @@ fn draw_row(
                 painter.text(
                     line,
                     Rect::new(x + 20.0, y + 32.0 + index as f32 * 14.0, text_w, 15.0),
-                    TextStyle::new(hint_size, 400, theme.muted, Align::Left),
+                    TextStyle::new(hint_size, 400, hint_color, Align::Left),
                 )?;
             }
         } else {
             painter.text(
                 hint,
                 Rect::new(x + 20.0, y + 35.0, text_w, 16.0),
-                TextStyle::new(hint_size, 400, theme.muted, Align::Left),
+                TextStyle::new(hint_size, 400, hint_color, Align::Left),
             )?;
         }
     }
     Ok(())
+}
+
+/// Interruptor atenuado de una fila deshabilitada: no registra región de clic.
+fn draw_switch_disabled(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    on: bool,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Ok(());
+    }
+    let radius = rect.h / 2.0;
+    let track = if on {
+        theme.accent.with_alpha(64)
+    } else {
+        theme.track.with_alpha(120)
+    };
+    painter.rounded_rect(rect, radius, track)?;
+    painter.round_rect_stroke(rect, radius, 1.0, theme.line.with_alpha(110))?;
+    let knob = (rect.h - 6.0).max(2.0).min(rect.w);
+    let x = if on {
+        rect.x + rect.w - 3.0 - knob
+    } else {
+        rect.x + 3.0
+    };
+    let y = rect.y + (rect.h - knob) / 2.0;
+    painter.rounded_rect(
+        Rect::new(x, y, knob, knob),
+        knob / 2.0,
+        theme.text.with_alpha(86),
+    )
+}
+
+/// Rectángulo del botón de acción de una fila, pegado a su derecha.
+fn action_button_rect(x: f32, y: f32, width: f32, button_w: f32) -> Rect {
+    Rect::new(
+        x + width - 20.0 - button_w,
+        y + (ROW_H - ACTION_BTN_H) / 2.0,
+        button_w,
+        ACTION_BTN_H,
+    )
+}
+
+/// Botón pill secundario de una fila de Ajustes; si `enabled` es falso no registra región.
+fn draw_action_button(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    id: &'static str,
+    rect: Rect,
+    label: &str,
+    hovered: bool,
+    enabled: bool,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Ok(());
+    }
+    let radius = rect.h / 2.0;
+    let fill = if !enabled {
+        theme.glass.with_alpha(90)
+    } else if hovered {
+        theme.glass_hover
+    } else {
+        theme.glass_strong
+    };
+    painter.rounded_rect(rect, radius, fill)?;
+    painter.round_rect_stroke(
+        rect,
+        radius,
+        1.0,
+        if enabled {
+            theme.border
+        } else {
+            theme.border.with_alpha(90)
+        },
+    )?;
+    painter.text(
+        label,
+        rect,
+        TextStyle::new(
+            13.0,
+            600,
+            if enabled {
+                theme.text
+            } else {
+                theme.text.with_alpha(100)
+            },
+            Align::Center,
+        ),
+    )?;
+    if enabled {
+        painter.region(id, rect);
+    }
+    Ok(())
+}
+
+/// Atajo a partir de una tecla virtual y los modificadores pulsados; `None` si la
+/// combinación no sirve (sin modificador, tecla vacía, fuera de rango o solo modificadores).
+pub fn shortcut_from_key(vk: u32, mods: KeyMods) -> Option<HotkeyShortcut> {
+    let mut modifiers = 0;
+    if mods.ctrl {
+        modifiers |= HOTKEY_MOD_CONTROL;
+    }
+    if mods.alt {
+        modifiers |= HOTKEY_MOD_ALT;
+    }
+    if mods.shift {
+        modifiers |= HOTKEY_MOD_SHIFT;
+    }
+    if mods.win {
+        modifiers |= HOTKEY_MOD_WIN;
+    }
+    normalize_shortcut(HotkeyShortcut { modifiers, vk })
+}
+
+/// Texto legible de un atajo, con modificadores en orden Ctrl+Alt+Mayús+Win
+/// ("Ctrl+Alt+Espacio"). Las teclas desconocidas llevan un nombre genérico.
+pub fn format_shortcut(shortcut: HotkeyShortcut) -> String {
+    let labels = [
+        (HOTKEY_MOD_CONTROL, "hotkeys.mod.ctrl", "Ctrl"),
+        (HOTKEY_MOD_ALT, "hotkeys.mod.alt", "Alt"),
+        (HOTKEY_MOD_SHIFT, "hotkeys.mod.shift", "Mayús"),
+        (HOTKEY_MOD_WIN, "hotkeys.mod.win", "Win"),
+    ];
+    let mut parts: Vec<String> = labels
+        .into_iter()
+        .filter(|(bit, ..)| shortcut.modifiers & bit != 0)
+        .map(|(_, key, fallback)| tr(key, fallback))
+        .collect();
+    parts.push(shortcut_key_label(shortcut.vk));
+    parts.join("+")
+}
+
+/// Nombre legible de una tecla virtual Win32.
+fn shortcut_key_label(vk: u32) -> String {
+    match vk {
+        0x41..=0x5A | 0x30..=0x39 => char::from_u32(vk).map(String::from).unwrap_or_default(),
+        0x70..=0x7B => format!("F{}", vk - 0x70 + 1),
+        0x20 => tr("hotkeys.key.space", "Espacio"),
+        0x09 => tr("hotkeys.key.tab", "Tab"),
+        0x0D => tr("hotkeys.key.enter", "Intro"),
+        0x1B => tr("hotkeys.key.esc", "Esc"),
+        0x08 => tr("hotkeys.key.backspace", "Retroceso"),
+        0x2E => tr("hotkeys.key.delete", "Supr"),
+        0x2D => tr("hotkeys.key.insert", "Insert"),
+        0x21 => tr("hotkeys.key.pageup", "RePág"),
+        0x22 => tr("hotkeys.key.pagedown", "AvPág"),
+        0x24 => tr("hotkeys.key.home", "Inicio"),
+        0x23 => tr("hotkeys.key.end", "Fin"),
+        0x25 => tr("hotkeys.key.left", "←"),
+        0x26 => tr("hotkeys.key.up", "↑"),
+        0x27 => tr("hotkeys.key.right", "→"),
+        0x28 => tr("hotkeys.key.down", "↓"),
+        _ => tr("hotkeys.key.generic", "Tecla {vk}").replace("{vk}", &vk.to_string()),
+    }
+}
+
+/// Tecla virtual Win32 de edición del campo de texto (retroceso, flechas, Inicio/Fin, Supr).
+fn edit_key_for(vk: u32) -> Option<EditKey> {
+    match vk {
+        0x08 => Some(EditKey::Backspace),
+        0x2E => Some(EditKey::Delete),
+        0x25 => Some(EditKey::Left),
+        0x27 => Some(EditKey::Right),
+        0x24 => Some(EditKey::Home),
+        0x23 => Some(EditKey::End),
+        _ => None,
+    }
+}
+
+/// Respaldo en español de las filas nuevas de Ajustes → Inicio.
+fn settings_home_fallback(key: &str) -> &'static str {
+    match key {
+        "settings.home" => "Inicio",
+        "settings.home.hint" => {
+            "Elige los bloques que se ven en Inicio y tu nombre para el saludo."
+        }
+        "nav.home" => "Inicio",
+        "nav.home.hint" => "Bloques y nombre de Inicio",
+        "settings.group.home.name" => "Saludo",
+        "settings.group.home.blocks" => "Bloques de Inicio",
+        "settings.home.name" => "Tu nombre (opcional)",
+        "settings.home.name.hint" => "Aparece en el saludo de Inicio.",
+        "settings.home.name.placeholder" => "Escribe tu nombre",
+        "settings.home.summary" => "Resumen del sistema",
+        "settings.home.summary.hint" => "CPU, memoria, disco, red y GPU.",
+        "settings.home.weather" => "Clima",
+        "settings.home.weather.hint" => "Tiempo actual de tu ciudad.",
+        "settings.home.weather.locked" => "Actívalo en Varios.",
+        "settings.home.events" => "Próximos eventos",
+        "settings.home.events.hint" => "Tus siguientes eventos del calendario.",
+        "settings.home.events.locked" => "Activa Calendario en Apartados.",
+        "settings.home.tasks" => "Tareas",
+        "settings.home.tasks.hint" => "La tarea en curso o el estado «Todo al día».",
+        "settings.home.tasks.locked" => "Activa Tareas en Apartados.",
+        _ => "",
+    }
 }
 
 /// Respaldo en español de las filas nuevas de Ajustes → Varios.
@@ -1828,11 +2683,18 @@ fn settings_hotkeys_fallback(key: &str) -> &'static str {
         "nav.hotkeys.hint" => "Atajos opcionales de teclado",
         "settings.group.hotkeys" => "Teclado",
         "settings.hotkeys.global_open" => "Atajo global para abrir DUX",
-        "settings.hotkeys.global_open.hint" => {
-            "Ctrl+Alt+Espacio · funciona con DUX en segundo plano."
+        "settings.hotkeys.shortcut.toggle_hint" => {
+            "{shortcut} · funciona con DUX en segundo plano."
         }
         "settings.hotkeys.arrow_tabs" => "Cambiar de apartado con ← →",
         "settings.hotkeys.arrow_tabs.hint" => "Con la isla abierta y sin escribir en un campo.",
+        "settings.hotkeys.shortcut.group" => "Atajo global",
+        "settings.hotkeys.shortcut.current" => "Atajo para abrir o cerrar la isla",
+        "settings.hotkeys.shortcut.hint" => "Actual: {shortcut}",
+        "settings.hotkeys.shortcut.capturing" => "Pulsa la combinación… · Esc cancela",
+        "settings.hotkeys.shortcut.change" => "Cambiar atajo",
+        "settings.hotkeys.shortcut.reset" => "Restablecer",
+        "settings.hotkeys.shortcut.reset.hint" => "Vuelve a Ctrl+Alt+Espacio.",
         _ => "",
     }
 }
@@ -1844,6 +2706,10 @@ fn settings_text(key: &str) -> String {
         return tr(key, fallback);
     }
     let fallback = settings_hotkeys_fallback(key);
+    if !fallback.is_empty() {
+        return tr(key, fallback);
+    }
+    let fallback = settings_home_fallback(key);
     if !fallback.is_empty() {
         return tr(key, fallback);
     }

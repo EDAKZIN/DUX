@@ -24,6 +24,52 @@ pub struct AppConfig {
     pub extras: ExtrasConfig,
     pub tabs: TabsConfig,
     pub hotkeys: HotkeysConfig,
+    pub home: HomeConfig,
+}
+
+/// Bloque de Inicio y su ajuste opcional. Todos los bloques nacen activos.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HomeConfig {
+    pub show_summary: bool,
+    pub show_weather: bool,
+    pub show_events: bool,
+    pub show_tasks: bool,
+    /// Nombre opcional del saludo de Inicio; vacío = saludo sin nombre.
+    pub name: String,
+}
+
+impl Default for HomeConfig {
+    fn default() -> Self {
+        Self {
+            show_summary: true,
+            show_weather: true,
+            show_events: true,
+            show_tasks: true,
+            name: String::new(),
+        }
+    }
+}
+
+/// Longitud máxima (en caracteres) del nombre para el saludo de Inicio.
+pub const HOME_NAME_MAX_CHARS: usize = 24;
+
+/// Normaliza el nombre del saludo: espacios colapsados, sin controles, recortado a
+/// [`HOME_NAME_MAX_CHARS`] caracteres y sin espacios sobrantes en los extremos.
+pub fn normalize_home_name(name: &str) -> String {
+    let collapsed = name
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    collapsed
+        .chars()
+        .take(HOME_NAME_MAX_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 /// Claves de las pestañas que se pueden desactivar desde Ajustes (Inicio queda fija).
@@ -53,10 +99,72 @@ pub struct TabsConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct HotkeysConfig {
-    /// Atajo global Ctrl+Alt+Espacio para abrir o cerrar la isla.
+    /// Atajo global para abrir o cerrar la isla (activado por defecto con Ctrl+Alt+Espacio).
     pub global_open: bool,
     /// Flechas izquierda/derecha para cambiar de apartado visible.
     pub arrow_tabs: bool,
+    /// Combinación del atajo global; `None` usa Ctrl+Alt+Espacio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_open_shortcut: Option<HotkeyShortcut>,
+}
+
+/// Modificadores Win32 de un atajo global (los mismos valores que `MOD_*`).
+pub const HOTKEY_MOD_ALT: u32 = 0x0001;
+pub const HOTKEY_MOD_CONTROL: u32 = 0x0002;
+pub const HOTKEY_MOD_SHIFT: u32 = 0x0004;
+pub const HOTKEY_MOD_WIN: u32 = 0x0008;
+/// Máscara de los modificadores que se guardan en la configuración.
+pub const HOTKEY_MODIFIERS_MASK: u32 =
+    HOTKEY_MOD_ALT | HOTKEY_MOD_CONTROL | HOTKEY_MOD_SHIFT | HOTKEY_MOD_WIN;
+/// `MOD_NOREPEAT` de Win32: se añade siempre al registrar y no se guarda en la config.
+pub const HOTKEY_MOD_NOREPEAT: u32 = 0x4000;
+/// Tecla virtual Win32 de Espacio.
+pub const HOTKEY_VK_SPACE: u32 = 0x20;
+
+/// Combinación de teclas global: modificadores (Ctrl/Alt/Mayús/Win) y tecla virtual Win32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyShortcut {
+    pub modifiers: u32,
+    pub vk: u32,
+}
+
+impl HotkeyShortcut {
+    /// Modificadores listos para `RegisterHotKey`: los guardados más `MOD_NOREPEAT`.
+    pub const fn register_modifiers(self) -> u32 {
+        self.modifiers | HOTKEY_MOD_NOREPEAT
+    }
+}
+
+/// Atajo global por defecto: Ctrl+Alt+Espacio.
+pub const DEFAULT_OPEN_SHORTCUT: HotkeyShortcut = HotkeyShortcut {
+    modifiers: HOTKEY_MOD_CONTROL | HOTKEY_MOD_ALT,
+    vk: HOTKEY_VK_SPACE,
+};
+
+/// `true` si `vk` es por sí sola una tecla modificadora (Ctrl, Alt, Mayús o Win).
+pub fn is_modifier_key(vk: u32) -> bool {
+    matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
+/// Normaliza un atajo: deja solo modificadores válidos (sin `MOD_NOREPEAT`) y rechaza
+/// teclas vacías, modificadores puros, códigos fuera de rango o combinaciones sin modificador.
+pub fn normalize_shortcut(shortcut: HotkeyShortcut) -> Option<HotkeyShortcut> {
+    let modifiers = shortcut.modifiers & HOTKEY_MODIFIERS_MASK;
+    if modifiers == 0 || shortcut.vk == 0 || shortcut.vk > 0xFE || is_modifier_key(shortcut.vk) {
+        return None;
+    }
+    Some(HotkeyShortcut {
+        modifiers,
+        vk: shortcut.vk,
+    })
+}
+
+/// Combinación efectiva del atajo global: la configurada o la predeterminada.
+pub fn effective_open_shortcut(hotkeys: &HotkeysConfig) -> HotkeyShortcut {
+    hotkeys
+        .global_open_shortcut
+        .and_then(normalize_shortcut)
+        .unwrap_or(DEFAULT_OPEN_SHORTCUT)
 }
 
 /// Normaliza las pestañas desactivadas: minúsculas, solo claves conocidas, sin Inicio,
@@ -305,6 +413,11 @@ fn normalize(config: &mut AppConfig) {
     config.extras.weather_city = config.extras.weather_city.trim().to_string();
     let disabled = std::mem::take(&mut config.tabs.disabled);
     config.tabs.disabled = normalize_disabled_tabs(disabled);
+    config.home.name = normalize_home_name(&config.home.name);
+    config.hotkeys.global_open_shortcut = config
+        .hotkeys
+        .global_open_shortcut
+        .and_then(normalize_shortcut);
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
@@ -330,8 +443,12 @@ pub fn save(path: &Path, config: &AppConfig) -> Result<(), ConfigError> {
          # extras.weather_enabled, stopwatch_enabled, shortcuts_enabled, reminders_enabled, shutdown_enabled: widgets visibles en Varios.\n\
          # extras.weather_city: ciudad manual para el clima (vacío = detectar por IP).\n\
          # tabs.disabled: pestañas desactivadas de la isla (running, tools, notes, calendar, search, music, performance, downloads, screentime, ports, extras).\n\
-         # hotkeys.global_open: atajo global Ctrl+Alt+Espacio para abrir/cerrar la isla (opcional, desactivado por defecto).\n\
-         # hotkeys.arrow_tabs: cambiar de apartado con las flechas izquierda/derecha (opcional).\n\n{body}"
+         # hotkeys.global_open: atajo global para abrir/cerrar la isla (opcional, desactivado por defecto).\n\
+         # hotkeys.global_open_shortcut: combinación opcional ([hotkeys.global_open_shortcut] modifiers = 3, vk = 32); si falta, Ctrl+Alt+Espacio.\n\
+         #   modifiers: Alt=1, Ctrl=2, Mayús=4, Win=8 (combinables); vk: código de tecla virtual Win32.\n\
+         # hotkeys.arrow_tabs: cambiar de apartado con las flechas izquierda/derecha (opcional).\n\
+         # home.show_summary, show_weather, show_events, show_tasks: bloques visibles en Inicio (todos activos por defecto).\n\
+         # home.name: nombre opcional para el saludo de Inicio (vacío = sin nombre).\n\n{body}"
     );
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| ConfigError::Io(error.to_string()))?;

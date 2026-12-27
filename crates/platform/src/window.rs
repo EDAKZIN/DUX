@@ -22,7 +22,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
+    GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -30,15 +30,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, RegisterClassExW, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_OVERLAPPEDWINDOW,
+    WM_NCCREATE, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSEXW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{Interface, PCWSTR, Result, w};
 
 use crate::appearance;
 use crate::gfx::{Device, Surface};
 use crate::icons;
-use crate::overlay::WM_APP_PANEL;
+use crate::overlay::{WM_APP_PANEL, note_panel_key_modifiers};
 
 const CLASS_NAME: PCWSTR = w!("DUX.Panel");
 /// Medidas mínimas del área cliente en DIPs.
@@ -379,6 +379,11 @@ fn client_point(lparam: LPARAM, scale: f32) -> (f32, f32) {
     (x, y)
 }
 
+/// `true` si la tecla virtual es por sí sola un modificador (Ctrl, Alt, Mayús o Win).
+fn is_modifier_vk(vk: u32) -> bool {
+    matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
 /// Intercambia el estado de `Panel` con el `GWLP_USERDATA` de la ventana.
 fn panel_state(hwnd: HWND) -> *const PanelState {
     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PanelState }
@@ -448,13 +453,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 state.push(PanelEvent::Wheel { delta });
                 LRESULT(0)
             }
-            WM_KEYDOWN => {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = (wparam.0 & 0xFFFF) as u32;
+                // Alt pulsado sin más abre el menú del sistema: no se entrega como tecla.
+                if msg == WM_SYSKEYDOWN && is_modifier_vk(vk) {
+                    return LRESULT(0);
+                }
                 if vk == VK_ESCAPE.0 as u32 {
                     state.push(PanelEvent::Escape);
                 } else {
                     let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                     let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                    let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                    let win =
+                        GetKeyState(VK_LWIN.0 as i32) < 0 || GetKeyState(VK_RWIN.0 as i32) < 0;
+                    note_panel_key_modifiers(ctrl, alt, shift, win);
                     state.push(PanelEvent::Key { vk, ctrl, shift });
                 }
                 LRESULT(0)

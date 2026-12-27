@@ -38,7 +38,7 @@ fn cota_maxima_cubre_todas_las_formas() {
 #[test]
 fn shape_for_tab_usa_la_tabla_y_minimos() {
     let esperados = [
-        (TabId::Home, 460.0, 288.0),
+        (TabId::Home, 460.0, 312.0),
         (TabId::Running, 480.0, 298.0),
         (TabId::Tools, 680.0, 398.0),
         (TabId::Notes, 620.0, 338.0),
@@ -128,7 +128,7 @@ fn area_de_contenido() {
     assert_eq!(CONTENT_X, 16.0);
     assert_eq!(CONTENT_Y, 64.0);
     let home = content_area(Shape::for_tab(TabId::Home));
-    assert_eq!(home, Rect::new(16.0, 64.0, 428.0, 214.0));
+    assert_eq!(home, Rect::new(16.0, 64.0, 428.0, 238.0));
     let music = content_area(Shape::for_tab(TabId::Music));
     assert_eq!(music, Rect::new(16.0, 64.0, 568.0, 204.0));
     let cal = content_area(Shape::for_tab(TabId::Calendar));
@@ -352,6 +352,9 @@ fn textos<'a>() -> Texts<'a> {
         events: "Próximos eventos",
         no_events: "Sin eventos próximos",
         running_hint: "Las descargas y conversiones aparecen aquí mientras se ejecutan",
+        empty_title: "Sin bloques en Inicio",
+        empty_hint: "Actívalos en Ajustes.",
+        open_settings: "Abrir Ajustes",
     }
 }
 
@@ -381,6 +384,10 @@ fn vista<'a>(
         events,
         recent,
         running_scroll,
+        show_summary: true,
+        show_weather: true,
+        show_events: true,
+        show_tasks: true,
     }
 }
 
@@ -597,41 +604,59 @@ fn pintar_running(theme: &Theme, size: (f32, f32), view: &View<'_>) -> Option<Hi
         .ok()
 }
 
+const HOME_SIZE_R22: (f32, f32) = (428.0, 238.0);
+const ALL_HOME_BLOCKS: HomeBlocks = HomeBlocks {
+    summary: true,
+    weather: true,
+    events: true,
+    tasks: true,
+};
+
 #[test]
 fn inicio_ocupa_sus_zonas_sin_solapes() {
-    let size = (428.0, 214.0);
+    let size = HOME_SIZE_R22;
     assert_eq!(
         content_area(Shape::for_tab(TabId::Home)),
-        Rect::new(16.0, 64.0, 428.0, 214.0)
+        Rect::new(16.0, 64.0, 428.0, 238.0)
     );
-    let layout = home_layout(size, true, 5);
+    let layout = home_layout(size, ALL_HOME_BLOCKS);
     assert_eq!(layout.header, Rect::new(0.0, 0.0, 428.0, 18.0));
-    assert!(layout.summary_label.y >= layout.header.y + layout.header.h);
-    assert!(layout.tiles.y >= layout.summary_label.y + layout.summary_label.h);
-    assert!(layout.mid.y >= layout.tiles.y + layout.tiles.h);
-    assert!(layout.task.y >= layout.mid.y + layout.mid.h);
-    assert!((layout.task.y + layout.task.h - 214.0).abs() < 0.001);
+    let label = layout.summary_label.expect("rótulo del resumen");
+    let tiles = layout.tiles.expect("tira de indicadores");
+    let mid = layout.mid.expect("fila central");
+    let task = layout.task.expect("tarjeta de tareas");
+    assert!(layout.hint.is_none());
+    // Más aire entre la cabecera y el primer bloque (antes 3 DIP; ahora 15).
+    assert!(label.y - (layout.header.y + layout.header.h) >= 10.0);
+    assert!((label.y - (layout.header.y + layout.header.h + HOME_HEADER_GAP)).abs() < 0.001);
+    assert_eq!(label.h, HOME_SUMMARY_LABEL_H);
+    assert!((tiles.y - (label.y + label.h + HOME_SUMMARY_LABEL_GAP)).abs() < 0.001);
+    assert_eq!(tiles.h, HOME_TILE_H);
+    // Los bloques no se solapan y con todos activos llenan justo el alto disponible.
+    assert!((mid.y - (tiles.y + tiles.h + HOME_BLOCK_GAP)).abs() < 0.001);
+    assert_eq!(mid.h, HOME_MID_H);
+    assert!((task.y - (mid.y + mid.h + HOME_BLOCK_GAP)).abs() < 0.001);
+    assert_eq!(task.h, HOME_TASK_H);
+    assert!((task.y + task.h - 238.0).abs() < 0.001);
     // Clima y eventos comparten la fila central sin pisarse.
     let weather = layout.weather.expect("zona de clima");
-    assert_eq!(
-        weather,
-        Rect::new(0.0, layout.mid.y, HOME_WEATHER_W, HOME_MID_H)
-    );
-    assert_eq!(layout.events.y, layout.mid.y);
-    assert_eq!(layout.events.h, HOME_MID_H);
-    assert!((layout.events.x - (weather.x + weather.w + HOME_CARD_GAP)).abs() < 0.001);
-    assert!((layout.events.x + layout.events.w - 428.0).abs() < 0.001);
+    let events = layout.events.expect("zona de eventos");
+    assert_eq!(weather, Rect::new(0.0, mid.y, HOME_WEATHER_W, HOME_MID_H));
+    assert_eq!(events.y, mid.y);
+    assert_eq!(events.h, HOME_MID_H);
+    assert!((events.x - (weather.x + weather.w + HOME_CARD_GAP)).abs() < 0.001);
+    assert!((events.x + events.w - 428.0).abs() < 0.001);
     // Cinco indicadores en una fila, iguales y dentro de la tira.
-    let mut prev_right = layout.tiles.x;
+    let mut prev_right = tiles.x;
     for index in 0..5 {
-        let rect = home_tile_rect(layout.tiles, 5, index);
+        let rect = home_tile_rect(tiles, 5, index);
         assert!(
             (rect.w - 80.8).abs() < 0.01,
             "ancho del indicador {index}: {}",
             rect.w
         );
-        assert_eq!(rect.y, layout.tiles.y);
-        assert_eq!(rect.h, layout.tiles.h);
+        assert_eq!(rect.y, tiles.y);
+        assert_eq!(rect.h, tiles.h);
         if index == 0 {
             assert_eq!(rect.x, 0.0);
         } else {
@@ -641,16 +666,102 @@ fn inicio_ocupa_sus_zonas_sin_solapes() {
     }
     assert!((prev_right - 428.0).abs() < 0.001);
     // Sin clima no hay zona de clima y los eventos ocupan toda la fila.
-    let sin_clima = home_layout(size, false, 5);
+    let sin_clima = home_layout(
+        size,
+        HomeBlocks {
+            weather: false,
+            ..ALL_HOME_BLOCKS
+        },
+    );
     assert!(sin_clima.weather.is_none());
     assert_eq!(
         sin_clima.events,
-        Rect::new(0.0, HOME_MID_Y, 428.0, HOME_MID_H)
+        Some(Rect::new(0.0, mid.y, 428.0, HOME_MID_H))
     );
-    assert!(sin_clima.task.y >= sin_clima.mid.y + sin_clima.mid.h);
-    // La fila de Inicio (460x288) deja libre la cabecera del shell.
+    // Sin eventos el clima ocupa toda la fila.
+    let sin_eventos = home_layout(
+        size,
+        HomeBlocks {
+            events: false,
+            ..ALL_HOME_BLOCKS
+        },
+    );
+    assert!(sin_eventos.events.is_none());
+    assert_eq!(
+        sin_eventos.weather,
+        Some(Rect::new(0.0, mid.y, 428.0, HOME_MID_H))
+    );
+    // Sin resumen, la fila central sube y el hueco sobrante se reparte.
+    let sin_resumen = home_layout(
+        size,
+        HomeBlocks {
+            summary: false,
+            ..ALL_HOME_BLOCKS
+        },
+    );
+    assert!(sin_resumen.summary_label.is_none() && sin_resumen.tiles.is_none());
+    let mid2 = sin_resumen.mid.expect("fila central sin resumen");
+    let task2 = sin_resumen.task.expect("tareas sin resumen");
+    assert!(mid2.y > layout.header.y + layout.header.h + HOME_HEADER_GAP);
+    assert!(mid2.y < mid.y, "la fila central sube al faltar el resumen");
+    // La tarea sube, pero menos que el alto liberado: el hueco se reparte entre todas.
+    assert!(task2.y < task.y);
+    assert!((task.y - task2.y) < HOME_SUMMARY_H - 10.0);
+    // El hueco inferior también recibe su parte (el bloque no queda pegado al borde).
+    assert!(238.0 - (task2.y + task2.h) > 10.0);
+    assert!(task2.y + task2.h <= 238.0 + 0.001);
+    // Sin tareas desaparece la tarjeta inferior y el resto se reparte hasta el fondo.
+    let sin_tareas = home_layout(
+        size,
+        HomeBlocks {
+            tasks: false,
+            ..ALL_HOME_BLOCKS
+        },
+    );
+    assert!(sin_tareas.task.is_none());
+    let mid3 = sin_tareas.mid.expect("fila central sin tareas");
+    let tiles3 = sin_tareas.tiles.expect("indicadores sin tareas");
+    assert!(mid3.y - (tiles3.y + tiles3.h) > HOME_BLOCK_GAP + 5.0);
+    assert!(mid3.y + mid3.h < 238.0 - 10.0);
+    // Solo un bloque (tareas): queda centrado en el espacio bajo la cabecera.
+    let solo_tareas = home_layout(
+        size,
+        HomeBlocks {
+            summary: false,
+            weather: false,
+            events: false,
+            tasks: true,
+        },
+    );
+    let task4 = solo_tareas.task.expect("solo tareas");
+    let top_gap = task4.y - (layout.header.y + layout.header.h);
+    let bottom_gap = 238.0 - (task4.y + task4.h);
+    // Huecos equilibrados salvo el aire base de la cabecera.
+    assert!((top_gap - bottom_gap - HOME_HEADER_GAP).abs() < 0.01);
+    assert!(bottom_gap > HOME_HEADER_GAP);
+    assert!(solo_tareas.mid.is_none() && solo_tareas.tiles.is_none());
+    // Ningún bloque: no hay zonas de bloque y queda el estado discreto.
+    let vacio = home_layout(
+        size,
+        HomeBlocks {
+            summary: false,
+            weather: false,
+            events: false,
+            tasks: false,
+        },
+    );
+    assert!(vacio.hint.is_some());
+    assert!(
+        vacio.summary_label.is_none()
+            && vacio.tiles.is_none()
+            && vacio.mid.is_none()
+            && vacio.task.is_none()
+            && vacio.weather.is_none()
+            && vacio.events.is_none()
+    );
+    // La fila de Inicio (460x312) deja libre la cabecera del shell.
     assert_eq!(Shape::for_tab(TabId::Home).width, 460.0);
-    assert_eq!(Shape::for_tab(TabId::Home).height, 288.0);
+    assert_eq!(Shape::for_tab(TabId::Home).height, 312.0);
     assert_eq!(
         content_area(Shape::for_tab(TabId::Running)),
         Rect::new(16.0, 64.0, 448.0, 224.0)
@@ -659,7 +770,7 @@ fn inicio_ocupa_sus_zonas_sin_solapes() {
 
 #[test]
 fn inicio_pinta_con_tareas_y_sin_tareas() {
-    let size = (428.0, 214.0);
+    let size = HOME_SIZE_R22;
     let tiles = tiles_ejemplo();
     let clima = clima_ejemplo();
     let eventos = eventos_ejemplo();
@@ -731,7 +842,7 @@ fn inicio_pinta_con_tareas_y_sin_tareas() {
 
 #[test]
 fn inicio_con_aviso_y_sin_resumen_no_rompe() {
-    let size = (428.0, 214.0);
+    let size = HOME_SIZE_R22;
     let theme = Theme::dark();
     // Resumen vacío (aún sin muestrear) y aviso activo en la cabecera.
     let mut view = vista(textos(), &[], &[], None, &[], &[], 0.0);
@@ -755,10 +866,17 @@ fn inicio_textos_caben_en_los_tiles_y_se_truncan_con_elipsis() {
     let Ok(dwrite) = dwrite_factory() else {
         return;
     };
-    let Ok(target) = BitmapTarget::new(428, 214) else {
+    let Ok(target) = BitmapTarget::new(428, 238) else {
         return;
     };
-    let tile_w = home_tile_rect(home_layout((428.0, 214.0), true, 5).tiles, 5, 0).w;
+    let tile_w = home_tile_rect(
+        home_layout(HOME_SIZE_R22, ALL_HOME_BLOCKS)
+            .tiles
+            .expect("tira de indicadores"),
+        5,
+        0,
+    )
+    .w;
     let inner = tile_w - 20.0;
     let mut medidas: Vec<(String, f32, f32)> = Vec::new();
     let _ = target.draw(|render_target| {
@@ -1191,5 +1309,361 @@ fn capturas_r19_home_y_tareas() {
             &vacia,
             &format!("tareas-vacio-{nombre}.png"),
         );
+    }
+}
+
+#[test]
+fn inicio_bloques_ocultos_reacomodan_sin_solapes() {
+    // Todas las combinaciones de bloques: las zonas nunca se solapan, dejan al menos
+    // 10 DIP de aire bajo la cabecera y caben en 428×238.
+    for mask in 0u8..16 {
+        let blocks = HomeBlocks {
+            summary: mask & 1 != 0,
+            weather: mask & 2 != 0,
+            events: mask & 4 != 0,
+            tasks: mask & 8 != 0,
+        };
+        let layout = home_layout(HOME_SIZE_R22, blocks);
+        let mut bands: Vec<Rect> = Vec::new();
+        if blocks.summary {
+            let label = layout.summary_label.expect("rótulo del resumen");
+            let tiles = layout.tiles.expect("tira de indicadores");
+            assert!(tiles.y >= label.y + label.h, "{blocks:?}");
+            bands.push(label);
+            bands.push(tiles);
+        }
+        if blocks.weather || blocks.events {
+            bands.push(layout.mid.expect("fila central"));
+        }
+        if blocks.tasks {
+            bands.push(layout.task.expect("tarjeta de tareas"));
+        }
+        if bands.is_empty() {
+            assert!(layout.hint.is_some(), "{blocks:?}");
+            assert_eq!(layout.hint.unwrap().y, layout.header.y + layout.header.h);
+            continue;
+        }
+        assert!(layout.hint.is_none(), "{blocks:?}");
+        let mut prev_bottom = layout.header.y + layout.header.h + 10.0;
+        for rect in &bands {
+            assert!(
+                rect.y >= prev_bottom - 0.001,
+                "{blocks:?}: solape o poco aire en {rect:?}"
+            );
+            assert!(
+                rect.y + rect.h <= HOME_SIZE_R22.1 + 0.001,
+                "{blocks:?}: se sale por abajo {rect:?}"
+            );
+            assert!(
+                rect.w <= HOME_SIZE_R22.0 + 0.001,
+                "{blocks:?}: ancho {rect:?}"
+            );
+            prev_bottom = rect.y + rect.h;
+        }
+        if let (Some(weather), Some(events)) = (layout.weather, layout.events) {
+            assert!(weather.x + weather.w <= events.x + 0.001, "{blocks:?}");
+        }
+        match (blocks.weather, blocks.events) {
+            (true, true) => {
+                assert!(layout.weather.is_some() && layout.events.is_some());
+            }
+            (true, false) => {
+                assert_eq!(
+                    layout.weather,
+                    layout
+                        .mid
+                        .map(|mid| Rect::new(0.0, mid.y, HOME_SIZE_R22.0, HOME_MID_H))
+                );
+                assert!(layout.events.is_none());
+            }
+            (false, true) => {
+                assert!(layout.weather.is_none());
+                assert_eq!(layout.events, layout.mid);
+            }
+            (false, false) => {
+                assert!(layout.weather.is_none() && layout.events.is_none());
+                assert!(layout.mid.is_none());
+            }
+        }
+    }
+
+    // En pantalla, cada combinación pinta sin salirse y solo registra las regiones de
+    // los bloques activos; con todo oculto queda la pista de Ajustes.
+    for theme in [Theme::dark(), Theme::light()] {
+        for mask in 0u8..16 {
+            let blocks = HomeBlocks {
+                summary: mask & 1 != 0,
+                weather: mask & 2 != 0,
+                events: mask & 4 != 0,
+                tasks: mask & 8 != 0,
+            };
+            let tiles = if blocks.summary {
+                tiles_ejemplo()
+            } else {
+                Vec::new()
+            };
+            let weather = blocks.weather.then(clima_ejemplo);
+            let events = if blocks.events {
+                eventos_ejemplo()
+            } else {
+                Vec::new()
+            };
+            let tareas = if blocks.tasks {
+                tareas_ejemplo()
+            } else {
+                Vec::new()
+            };
+            let view = con_bloques(
+                vista(
+                    textos(),
+                    &tareas,
+                    &tiles,
+                    weather.as_ref(),
+                    &events,
+                    &[],
+                    0.0,
+                ),
+                blocks,
+            );
+            let Some(hits) = pintar_home(&theme, HOME_SIZE_R22, &view) else {
+                return;
+            };
+            for region in hits.regions() {
+                let r = region.rect;
+                assert!(r.x >= -0.001 && r.y >= -0.001, "{blocks:?}: {region:?}");
+                assert!(
+                    r.x + r.w <= HOME_SIZE_R22.0 + 0.001,
+                    "{blocks:?}: {region:?}"
+                );
+                assert!(
+                    r.y + r.h <= HOME_SIZE_R22.1 + 0.001,
+                    "{blocks:?}: {region:?}"
+                );
+                assert!(
+                    r.y >= 18.0,
+                    "{blocks:?}: región sobre la cabecera {region:?}"
+                );
+            }
+            let ver_tareas = !regiones(&hits, VIEW_TASKS).is_empty();
+            assert_eq!(ver_tareas, blocks.tasks, "{blocks:?}: botón Ver tareas");
+            let todo_oculto = !blocks.summary && !blocks.weather && !blocks.events && !blocks.tasks;
+            assert_eq!(
+                !regiones(&hits, HOME_GO_SETTINGS).is_empty(),
+                todo_oculto,
+                "{blocks:?}: pista de Ajustes"
+            );
+            // Sin tareas no aparecen los accesos rápidos de «Todo al día».
+            assert!(regiones(&hits, HOME_GO_SEARCH).is_empty(), "{blocks:?}");
+            assert!(regiones(&hits, HOME_GO_TOOLS).is_empty(), "{blocks:?}");
+        }
+    }
+}
+
+fn con_bloques<'a>(mut view: View<'a>, blocks: HomeBlocks) -> View<'a> {
+    view.show_summary = blocks.summary;
+    view.show_weather = blocks.weather;
+    view.show_events = blocks.events;
+    view.show_tasks = blocks.tasks;
+    view
+}
+
+#[test]
+fn cabecera_de_inicio_reserva_sitio_para_la_fecha() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let Ok(dwrite) = dwrite_factory() else {
+        return;
+    };
+    let Ok(target) = BitmapTarget::new(428, 18) else {
+        return;
+    };
+    let rect = Rect::new(0.0, 0.0, 428.0, 18.0);
+    let date = "viernes, 26 de diciembre";
+    let _ = target.draw(|render_target| {
+        crate::paint_target(render_target, &dwrite, 1.0, |painter| {
+            // Saludo con nombre normal: cabe entero y la fecha queda a su lado.
+            let (greeting, w, slot) = home_header_slots(painter, rect, "Buenas tardes, Juan", date);
+            assert_eq!(greeting, "Buenas tardes, Juan");
+            let (date_text, date_rect) = slot.expect("fecha visible");
+            assert_eq!(date_text, date);
+            assert!(w > 0.0);
+            assert!(
+                date_rect.x >= rect.x + w + 7.99,
+                "hueco entre saludo y fecha"
+            );
+            assert!(date_rect.x + date_rect.w <= rect.x + rect.w + 0.01);
+            assert_eq!(date_rect.y, rect.y);
+            assert_eq!(date_rect.h, rect.h);
+
+            // Nombre muy largo: el saludo se trunca con elipsis y la fecha sigue entera.
+            let long = format!("Buenas tardes, {}", "W".repeat(24));
+            let (greeting, w, slot) = home_header_slots(painter, rect, &long, date);
+            assert!(greeting.ends_with('…'), "saludo truncado: {greeting}");
+            let date_natural = painter.measure_text(date, 11.5, 500);
+            assert!(w <= rect.w - date_natural - 8.0 + 0.01);
+            let (date_text, date_rect) = slot.expect("fecha visible con nombre largo");
+            assert_eq!(date_text, date);
+            assert!(date_rect.x >= rect.x + w + 7.99);
+            assert!(date_rect.x + date_rect.w <= rect.x + rect.w + 0.01);
+
+            // Sin fecha, el saludo usa todo el ancho; sin saludo, la fecha va al inicio.
+            let long = format!("Buenas tardes, {}", "W".repeat(24));
+            let (greeting, _, slot) = home_header_slots(painter, rect, &long, "");
+            assert!(slot.is_none());
+            let natural = painter.measure_text(&long, 13.0, 600);
+            if natural <= rect.w {
+                assert_eq!(greeting, long);
+            } else {
+                assert!(greeting.ends_with('…'));
+            }
+            let (greeting, w, slot) = home_header_slots(painter, rect, "", date);
+            assert!(greeting.is_empty() && w == 0.0);
+            let (date_text, date_rect) = slot.expect("fecha sin saludo");
+            assert_eq!(date_text, date);
+            assert_eq!(date_rect.x, rect.x);
+
+            // Saludo largo y fecha larguísima: ambos se truncan y la fecha conserva su mitad.
+            let huge = "lunes, 30 de septiembre de 2026, festivo local y puente";
+            let (greeting, w, slot) = home_header_slots(painter, rect, &long, huge);
+            assert!(greeting.ends_with('…'));
+            assert!(w > 0.0 && w <= rect.w * 0.5 + 0.01);
+            let (date_text, date_rect) = slot.expect("fecha truncada");
+            assert!(date_text.ends_with('…'));
+            assert!(painter.measure_text(&date_text, 11.5, 500) <= date_rect.w + 0.01);
+            assert!(date_rect.x >= rect.x + w + 7.99);
+            assert!(date_rect.x + date_rect.w <= rect.x + rect.w + 0.01);
+            Ok(())
+        })
+    });
+}
+
+/// Capturas manuales de Inicio (r22): `cargo test -p dux-ui capturas_r22_home -- --ignored`.
+#[test]
+#[ignore = "genera capturas de Inicio en capturas-home-r22/"]
+fn capturas_r22_home() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use std::path::Path;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capturas-home-r22");
+    std::fs::create_dir_all(&dir).expect("crear carpeta de capturas");
+    let dwrite = dwrite_factory().expect("DirectWrite");
+    let scale = 2.0_f32;
+    let guardar = |theme: &Theme, view: &View<'_>, name: &str| {
+        let shape = Shape::for_tab(TabId::Home);
+        let width = (shape.width * scale).round() as u32;
+        let height = (shape.height * scale).round() as u32;
+        let target = BitmapTarget::new(width, height).expect("bitmap");
+        target
+            .draw(|render_target| {
+                crate::paint_target(render_target, &dwrite, scale, |painter| {
+                    draw(painter, theme, shape, Content::Expanded, view)
+                })
+            })
+            .expect("dibujo");
+        target.save_png(&dir.join(name)).expect("guardar PNG");
+    };
+    let tiles = tiles_ejemplo();
+    let sin_datos = tiles_sin_datos();
+    let clima = clima_ejemplo();
+    let eventos = eventos_ejemplo();
+    let recientes = recientes_ejemplo();
+    let tareas = tareas_ejemplo();
+    let blocks = |summary, weather, events, tasks| HomeBlocks {
+        summary,
+        weather,
+        events,
+        tasks,
+    };
+    for (nombre, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        // Con nombre y todos los bloques.
+        let mut all = con_bloques(
+            vista(
+                textos(),
+                &tareas,
+                &tiles,
+                Some(&clima),
+                &eventos,
+                &recientes,
+                0.0,
+            ),
+            blocks(true, true, true, true),
+        );
+        all.greeting = "Buenas tardes, Juan";
+        guardar(&theme, &all, &format!("inicio-nombre-{nombre}.png"));
+
+        // Nombre largo (24 caracteres): el saludo se trunca y la fecha sigue visible.
+        let mut largo = all;
+        largo.greeting = "Buenas tardes, Maximiliano Alejandro";
+        guardar(&theme, &largo, &format!("inicio-nombre-largo-{nombre}.png"));
+
+        // Sin clima: los eventos ocupan toda la fila central.
+        let sin_clima = con_bloques(
+            vista(textos(), &tareas, &tiles, None, &eventos, &recientes, 0.0),
+            blocks(true, false, true, true),
+        );
+        guardar(
+            &theme,
+            &sin_clima,
+            &format!("inicio-sin-clima-{nombre}.png"),
+        );
+
+        // Sin eventos: el clima ocupa toda la fila central.
+        let sin_eventos = con_bloques(
+            vista(
+                textos(),
+                &tareas,
+                &tiles,
+                Some(&clima),
+                &[],
+                &recientes,
+                0.0,
+            ),
+            blocks(true, true, false, true),
+        );
+        guardar(
+            &theme,
+            &sin_eventos,
+            &format!("inicio-sin-eventos-{nombre}.png"),
+        );
+
+        // Sin resumen: los demás bloques suben y se reparten el alto.
+        let sin_resumen = con_bloques(
+            vista(
+                textos(),
+                &tareas,
+                &[],
+                Some(&clima),
+                &eventos,
+                &recientes,
+                0.0,
+            ),
+            blocks(false, true, true, true),
+        );
+        guardar(
+            &theme,
+            &sin_resumen,
+            &format!("inicio-sin-resumen-{nombre}.png"),
+        );
+
+        // Sin tareas: desaparece la tarjeta inferior.
+        let sin_tareas = con_bloques(
+            vista(textos(), &[], &tiles, Some(&clima), &eventos, &[], 0.0),
+            blocks(true, true, true, false),
+        );
+        guardar(
+            &theme,
+            &sin_tareas,
+            &format!("inicio-sin-tareas-{nombre}.png"),
+        );
+
+        // Todo oculto: solo cabecera con nombre y estado discreto con pista de Ajustes.
+        let mut oculto = con_bloques(
+            vista(textos(), &[], &sin_datos, None, &[], &[], 0.0),
+            blocks(false, false, false, false),
+        );
+        oculto.greeting = "Buenas tardes, Juan";
+        guardar(&theme, &oculto, &format!("inicio-todo-oculto-{nombre}.png"));
     }
 }

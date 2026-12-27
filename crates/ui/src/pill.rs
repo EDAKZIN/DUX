@@ -32,6 +32,8 @@ pub const CANCEL_ALL: &str = "task.cancel_all";
 pub const HOME_GO_SEARCH: &str = "home.search";
 /// Acceso rápido "Herramientas" del estado "Todo al día" de Inicio.
 pub const HOME_GO_TOOLS: &str = "home.tools";
+/// Pista discreta de Inicio cuando todos los bloques están ocultos: abre Ajustes → Inicio.
+pub const HOME_GO_SETTINGS: &str = "home.settings";
 /// Botón "Limpiar" de la sección Recientes de Tareas.
 pub const RECENT_CLEAR: &str = "task.recent_clear";
 
@@ -82,12 +84,17 @@ const BUTTON_RIGHT: f32 = 14.0;
 
 // Contenido local de Inicio: cabecera, resumen del sistema, clima/eventos y tarea.
 const HOME_HEADER_H: f32 = 18.0;
-const HOME_SUMMARY_LABEL_Y: f32 = 21.0;
+/// Aire entre la cabecera (saludo y fecha) y el primer bloque visible.
+const HOME_HEADER_GAP: f32 = 15.0;
+/// Separación entre bloques de Inicio.
+const HOME_BLOCK_GAP: f32 = 12.0;
 const HOME_SUMMARY_LABEL_H: f32 = 11.0;
-const HOME_TILES_Y: f32 = 34.0;
+/// Separación entre el rótulo del resumen y la tira de indicadores.
+const HOME_SUMMARY_LABEL_GAP: f32 = 2.0;
 const HOME_TILE_H: f32 = 54.0;
 const HOME_TILE_GAP: f32 = 6.0;
-const HOME_MID_Y: f32 = 94.0;
+/// Alto total del bloque de resumen: rótulo + separación + indicadores.
+const HOME_SUMMARY_H: f32 = HOME_SUMMARY_LABEL_H + HOME_SUMMARY_LABEL_GAP + HOME_TILE_H;
 const HOME_MID_H: f32 = 56.0;
 const HOME_TASK_H: f32 = 58.0;
 const HOME_CARD_GAP: f32 = 6.0;
@@ -229,7 +236,8 @@ impl TabId {
     /// Tamaño de la isla (ancho, alto) en DIPs cuando la pestaña está activa.
     pub const fn size(self) -> (f32, f32) {
         match self {
-            TabId::Home => (460.0, 288.0),
+            // Inicio creció para dar más aire entre la cabecera y el primer bloque.
+            TabId::Home => (460.0, 312.0),
             TabId::Running => (480.0, 298.0),
             TabId::Tools => (680.0, 398.0),
             TabId::Notes => (620.0, 338.0),
@@ -459,6 +467,12 @@ pub struct Texts<'a> {
     pub no_events: &'a str,
     /// Ayuda del estado vacío de Tareas.
     pub running_hint: &'a str,
+    /// Título del estado discreto de Inicio sin bloques ("Inicio sin bloques").
+    pub empty_title: &'a str,
+    /// Pista de Ajustes del estado discreto de Inicio sin bloques.
+    pub empty_hint: &'a str,
+    /// Botón de la pista de Ajustes ("Abrir Ajustes").
+    pub open_settings: &'a str,
 }
 
 /// Datos de un fotograma para [`draw`], [`draw_home`] y [`draw_running`].
@@ -495,6 +509,11 @@ pub struct View<'a> {
     pub recent: &'a [RecentItem],
     /// Desplazamiento vertical de la lista de Tareas en DIPs.
     pub running_scroll: f32,
+    /// Bloques activos de Inicio (Ajustes → Inicio); los ocultos no ocupan espacio.
+    pub show_summary: bool,
+    pub show_weather: bool,
+    pub show_events: bool,
+    pub show_tasks: bool,
 }
 
 /// Estado visual de la cabecera del shell.
@@ -1113,48 +1132,111 @@ fn draw_slim(
     Ok(())
 }
 
-/// Zonas de la vista de Inicio en coordenadas locales del área de contenido.
+/// Bloques visibles de Inicio que reparte [`home_layout`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HomeBlocks {
+    summary: bool,
+    weather: bool,
+    events: bool,
+    tasks: bool,
+}
+
+/// Zonas de la vista de Inicio en coordenadas locales del área de contenido. Los bloques
+/// ocultos (o el clima sin datos) son `None`; `hint` es el estado sin bloques.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct HomeLayout {
     header: Rect,
-    summary_label: Rect,
-    tiles: Rect,
-    mid: Rect,
-    task: Rect,
+    summary_label: Option<Rect>,
+    tiles: Option<Rect>,
+    mid: Option<Rect>,
+    task: Option<Rect>,
     weather: Option<Rect>,
-    events: Rect,
+    events: Option<Rect>,
+    hint: Option<Rect>,
 }
 
-/// Calcula las zonas de Inicio: cabecera, rótulo y tira de 5 indicadores, fila de
-/// clima/eventos y tarjeta de tarea anclada al pie. Sin clima, eventos ocupa toda la fila.
-fn home_layout(size: (f32, f32), has_weather: bool, _tile_count: usize) -> HomeLayout {
+/// Calcula las zonas de Inicio: cabecera y los bloques activos en columna (resumen,
+/// clima/eventos y tareas). El espacio sobrante se reparte por igual entre los huecos
+/// para que los bloques presentes queden equilibrados y sin huecos muertos. Con todos
+/// los bloques, 428×238 encaja exacto con [`HOME_HEADER_GAP`] y [`HOME_BLOCK_GAP`].
+fn home_layout(size: (f32, f32), blocks: HomeBlocks) -> HomeLayout {
     let (width, height) = size;
     let header = Rect::new(0.0, 0.0, width, HOME_HEADER_H);
-    let summary_label = Rect::new(0.0, HOME_SUMMARY_LABEL_Y, width, HOME_SUMMARY_LABEL_H);
-    let tiles_h = HOME_TILE_H.min((height - HOME_TILES_Y).max(0.0));
-    let tiles = Rect::new(0.0, HOME_TILES_Y, width, tiles_h);
-    let task_y = (height - HOME_TASK_H).max(HOME_TILES_Y + tiles_h + HOME_CARD_GAP);
-    let task = Rect::new(0.0, task_y, width, HOME_TASK_H);
-    let mid_y = HOME_MID_Y.min(task_y - HOME_MID_H - HOME_CARD_GAP);
-    let mid = Rect::new(0.0, mid_y, width, HOME_MID_H);
-    let (weather, events) = if has_weather {
-        let weather_w = HOME_WEATHER_W.min(width);
-        let weather = Rect::new(0.0, mid_y, weather_w, HOME_MID_H);
-        let events_x = weather_w + HOME_CARD_GAP;
-        let events = Rect::new(events_x, mid_y, (width - events_x).max(0.0), HOME_MID_H);
-        (Some(weather), events)
-    } else {
-        (None, Rect::new(0.0, mid_y, width, HOME_MID_H))
-    };
-    HomeLayout {
+    let empty = |hint: Option<Rect>| HomeLayout {
         header,
-        summary_label,
-        tiles,
-        mid,
-        task,
-        weather,
-        events,
+        summary_label: None,
+        tiles: None,
+        mid: None,
+        task: None,
+        weather: None,
+        events: None,
+        hint,
+    };
+    // Bandas en orden: 0 = resumen, 1 = clima/eventos, 2 = tareas.
+    let mut bands: Vec<(u8, f32)> = Vec::new();
+    if blocks.summary {
+        bands.push((0, HOME_SUMMARY_H));
     }
+    if blocks.weather || blocks.events {
+        bands.push((1, HOME_MID_H));
+    }
+    if blocks.tasks {
+        bands.push((2, HOME_TASK_H));
+    }
+    if bands.is_empty() {
+        return empty(Some(Rect::new(
+            0.0,
+            HOME_HEADER_H,
+            width,
+            (height - HOME_HEADER_H).max(0.0),
+        )));
+    }
+    let count = bands.len();
+    let content_h: f32 = bands.iter().map(|(_, band_h)| *band_h).sum();
+    let base_total = HOME_HEADER_GAP + HOME_BLOCK_GAP * count.saturating_sub(1) as f32;
+    let extra = (height - HOME_HEADER_H - content_h - base_total).max(0.0);
+    let share = extra / (count + 1) as f32;
+    let mut y = HOME_HEADER_H + HOME_HEADER_GAP + share;
+    let mut layout = empty(None);
+    for (kind, band_h) in bands {
+        match kind {
+            0 => {
+                layout.summary_label = Some(Rect::new(0.0, y, width, HOME_SUMMARY_LABEL_H));
+                layout.tiles = Some(Rect::new(
+                    0.0,
+                    y + HOME_SUMMARY_LABEL_H + HOME_SUMMARY_LABEL_GAP,
+                    width,
+                    HOME_TILE_H,
+                ));
+            }
+            1 => {
+                let mid = Rect::new(0.0, y, width, HOME_MID_H);
+                layout.mid = Some(mid);
+                match (blocks.weather, blocks.events) {
+                    (true, true) => {
+                        let weather_w = HOME_WEATHER_W.min(width);
+                        layout.weather = Some(Rect::new(0.0, y, weather_w, HOME_MID_H));
+                        let events_x = weather_w + HOME_CARD_GAP;
+                        layout.events = Some(Rect::new(
+                            events_x,
+                            y,
+                            (width - events_x).max(0.0),
+                            HOME_MID_H,
+                        ));
+                    }
+                    // Sin eventos, el clima ocupa toda la fila (como los eventos sin clima).
+                    (true, false) => {
+                        layout.weather = Some(Rect::new(0.0, y, width, HOME_MID_H));
+                    }
+                    (false, true) => layout.events = Some(mid),
+                    (false, false) => {}
+                }
+            }
+            _ => layout.task = Some(Rect::new(0.0, y, width, HOME_TASK_H)),
+        }
+        y += band_h + HOME_BLOCK_GAP + share;
+    }
+    layout
 }
 
 /// Rectángulo del indicador `index` de `count` en la tira de resumen.
@@ -1370,28 +1452,114 @@ fn draw_home_header(
             TextStyle::new(12.0, 600, theme.text, Align::Left),
         );
     }
-    let mut x = rect.x;
-    let greeting = view.greeting.trim();
-    if !greeting.is_empty() {
-        let fitted = fit_text(painter, greeting, 13.0, 600, rect.w);
-        let width = painter.measure_text(&fitted, 13.0, 600).min(rect.w);
+    let (greeting, width, date) =
+        home_header_slots(painter, rect, view.greeting.trim(), view.long_date);
+    if !greeting.is_empty() && width > 0.0 {
         painter.text(
-            &fitted,
-            Rect::new(x, rect.y, width + 2.0, rect.h),
+            &greeting,
+            Rect::new(rect.x, rect.y, width + 2.0, rect.h),
             TextStyle::new(13.0, 600, theme.text, Align::Left),
         )?;
-        x += width + 6.0;
     }
-    let remaining = (rect.x + rect.w - x).max(0.0);
-    if remaining > 12.0 && !view.long_date.is_empty() {
-        let date = fit_text(painter, view.long_date, 11.5, 500, remaining);
+    if let Some((date, date_rect)) = date {
         painter.text(
             &date,
-            Rect::new(x, rect.y, remaining, rect.h),
+            date_rect,
             TextStyle::new(11.5, 500, theme.muted, Align::Left),
         )?;
     }
     Ok(())
+}
+
+/// Reparte la cabecera de Inicio en una línea: el saludo (con nombre opcional) se trunca
+/// con elipsis si no cabe y la fecha reserva como mucho la mitad del ancho. Devuelve el
+/// saludo ajustado, su ancho y el texto y rect de la fecha si queda sitio para ella.
+fn home_header_slots(
+    painter: &Painter<'_>,
+    rect: Rect,
+    greeting: &str,
+    long_date: &str,
+) -> (String, f32, Option<(String, Rect)>) {
+    let gap = 8.0;
+    let has_date = !long_date.is_empty();
+    let date_reserve = if has_date {
+        painter.measure_text(long_date, 11.5, 500).min(rect.w * 0.5) + gap
+    } else {
+        0.0
+    };
+    let greeting_max = (rect.w - date_reserve).max(0.0);
+    let mut x = rect.x;
+    let mut width = 0.0;
+    let mut fitted_greeting = String::new();
+    if !greeting.is_empty() && greeting_max > 0.0 {
+        fitted_greeting = fit_text(painter, greeting, 13.0, 600, greeting_max);
+        width = painter
+            .measure_text(&fitted_greeting, 13.0, 600)
+            .min(rect.w);
+        x += width + gap;
+    }
+    let remaining = (rect.x + rect.w - x).max(0.0);
+    let date = (has_date && remaining > 12.0).then(|| {
+        let text = fit_text(painter, long_date, 11.5, 500, remaining);
+        (text, Rect::new(x, rect.y, remaining, rect.h))
+    });
+    (fitted_greeting, width, date)
+}
+
+/// Estado discreto de Inicio sin bloques: tarjeta centrada con una pista hacia Ajustes.
+fn draw_home_empty(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    view: &View<'_>,
+) -> Result<()> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return Ok(());
+    }
+    let card_w = rect.w.min(380.0);
+    let card_h = 74.0_f32.min(rect.h);
+    let card = Rect::new(
+        (rect.x + (rect.w - card_w) / 2.0).max(rect.x),
+        rect.y + ((rect.h - card_h) / 2.0).max(0.0),
+        card_w,
+        card_h,
+    );
+    widgets::glass_card(painter, theme, card, 16.0, None)?;
+    let icon = Rect::new(card.x + 16.0, card.y + (card.h - 30.0) / 2.0, 30.0, 30.0);
+    widgets::icon_badge(painter, icon, ICON_SETTINGS, theme.muted, 14.0)?;
+    let label = view.texts.open_settings;
+    // El botón reserva icono (12) y márgenes (26): el texto debe caber entero.
+    let button_w = (painter.measure_text(label, 11.5, 600) + 44.0)
+        .max(96.0)
+        .min((card.w - 28.0).max(0.0));
+    let button = Rect::new(
+        card.x + card.w - 14.0 - button_w,
+        card.y + (card.h - 26.0) / 2.0,
+        button_w,
+        26.0,
+    );
+    let text_x = icon.x + 30.0 + 12.0;
+    let text_w = (button.x - 8.0 - text_x).max(0.0);
+    let title = fit_text(painter, view.texts.empty_title, 13.0, 600, text_w);
+    painter.text(
+        &title,
+        Rect::new(text_x, card.y + 16.0, text_w, 20.0),
+        TextStyle::new(13.0, 600, theme.text, Align::Left),
+    )?;
+    let hint = fit_text(painter, view.texts.empty_hint, 11.0, 500, text_w);
+    painter.text(
+        &hint,
+        Rect::new(text_x, card.y + 38.0, text_w, 16.0),
+        TextStyle::new(11.0, 500, theme.muted, Align::Left),
+    )?;
+    draw_quick_button(
+        painter,
+        theme,
+        HOME_GO_SETTINGS,
+        button,
+        ICON_SETTINGS,
+        label,
+    )
 }
 
 fn draw_home_weather(
@@ -1676,10 +1844,11 @@ fn draw_home_task(
     Ok(())
 }
 
-/// Pestaña Inicio: vistazo de estado. Cabecera con saludo y fecha (o el aviso activo),
-/// resumen del sistema de cinco indicadores (CPU, memoria, disco, red y GPU), clima
-/// compacto, próximos eventos y la tarea principal o el estado "Todo al día" con
-/// accesos rápidos a Buscar y Herramientas.
+/// Pestaña Inicio: vistazo de estado. Cabecera con saludo (y nombre opcional) y fecha
+/// (o el aviso activo), resumen del sistema de cinco indicadores (CPU, memoria, disco,
+/// red y GPU), clima compacto, próximos eventos y la tarea principal o el estado
+/// "Todo al día" con accesos rápidos a Buscar y Herramientas. Los bloques desactivados
+/// en Ajustes no se dibujan y el resto se reparte el alto disponible.
 pub fn draw_home(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -1690,30 +1859,45 @@ pub fn draw_home(
     if width <= 0.0 || height <= 0.0 || !width.is_finite() || !height.is_finite() {
         return Ok(());
     }
-    let layout = home_layout(size, view.weather.is_some(), view.summary.len());
+    let blocks = HomeBlocks {
+        summary: view.show_summary && !view.summary.is_empty(),
+        weather: view.show_weather && view.weather.is_some(),
+        events: view.show_events,
+        tasks: view.show_tasks,
+    };
+    let layout = home_layout(size, blocks);
     draw_home_header(painter, theme, layout.header, view)?;
-    let label = fit_text(
-        painter,
-        &view.texts.summary.to_uppercase(),
-        HOME_TILE_LABEL_SIZE,
-        700,
-        layout.summary_label.w,
-    );
-    painter.text(
-        &label,
-        layout.summary_label,
-        TextStyle::new(HOME_TILE_LABEL_SIZE, 700, theme.muted, Align::Left),
-    )?;
-    let count = view.summary.len();
-    for (index, tile) in view.summary.iter().enumerate() {
-        let rect = home_tile_rect(layout.tiles, count, index);
-        draw_summary_tile(painter, theme, rect, tile)?;
+    if let Some(rect) = layout.hint {
+        return draw_home_empty(painter, theme, rect, view);
     }
-    if let (Some(weather), Some(rect)) = (view.weather, layout.weather) {
+    if let (Some(label_rect), Some(tiles)) = (layout.summary_label, layout.tiles) {
+        let label = fit_text(
+            painter,
+            &view.texts.summary.to_uppercase(),
+            HOME_TILE_LABEL_SIZE,
+            700,
+            label_rect.w,
+        );
+        painter.text(
+            &label,
+            label_rect,
+            TextStyle::new(HOME_TILE_LABEL_SIZE, 700, theme.muted, Align::Left),
+        )?;
+        let count = view.summary.len();
+        for (index, tile) in view.summary.iter().enumerate() {
+            let rect = home_tile_rect(tiles, count, index);
+            draw_summary_tile(painter, theme, rect, tile)?;
+        }
+    }
+    if let (Some(weather), Some(rect)) = (view.weather.filter(|_| blocks.weather), layout.weather) {
         draw_home_weather(painter, theme, rect, weather)?;
     }
-    draw_home_events(painter, theme, layout.events, view)?;
-    draw_home_task(painter, theme, layout.task, view)?;
+    if let Some(rect) = layout.events {
+        draw_home_events(painter, theme, rect, view)?;
+    }
+    if let Some(rect) = layout.task {
+        draw_home_task(painter, theme, rect, view)?;
+    }
     Ok(())
 }
 

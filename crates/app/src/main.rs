@@ -22,7 +22,9 @@ use dux_contracts::download::DownloadFormat;
 use dux_contracts::task::{CancelToken, TaskEvent, TaskId};
 use dux_contracts::tool::ToolOutput;
 use dux_core::clock::ClockFormat;
-use dux_core::config::{AppConfig, ConfigStore};
+use dux_core::config::{
+    AppConfig, ConfigStore, HotkeyShortcut, HotkeysConfig, effective_open_shortcut,
+};
 use dux_core::i18n;
 use dux_core::island::{self, Presence, ScreenState};
 use dux_core::logging;
@@ -37,7 +39,7 @@ use dux_performance::{
 };
 use dux_platform::gfx::{BitmapTarget, Device, dwrite_factory};
 use dux_platform::hud::{Anchor, Hud};
-use dux_platform::overlay::{HOTKEY_OPEN_MODIFIERS, HOTKEY_OPEN_VK, even_px, round_px};
+use dux_platform::overlay::{even_px, last_panel_key_modifiers, round_px};
 use dux_platform::tray::{self, MenuEntry, Tray};
 use dux_platform::window::{Panel, PanelEvent};
 use dux_platform::{
@@ -54,7 +56,7 @@ use dux_search::settings::{SettingEntry, SettingsProvider};
 use dux_search::tools::{ToolEntry, ToolNameProvider};
 use dux_search::web::WebProvider;
 use dux_sensors::{FpsBackend, WindowsSensors};
-use dux_settings::{SettingsView, TOGGLE_START_WITH_WINDOWS};
+use dux_settings::{KeyMods, KeyResult, SettingsView, TOGGLE_START_WITH_WINDOWS, format_shortcut};
 use dux_taskmanager::TaskManagerPanel;
 use dux_tools::ToolRegistry;
 use dux_ui::pill::{
@@ -154,6 +156,7 @@ const VK_RIGHT: u32 = 0x27;
 const VK_DOWN: u32 = 0x28;
 const VK_C: u32 = 0x43;
 const VK_V: u32 = 0x56;
+const VK_X: u32 = 0x58;
 const HUD_REFRESH_MS: u32 = 1000;
 /// Identificador local del atajo global que abre o cierra la isla.
 const HOTKEY_OPEN_ID: i32 = 0x4455;
@@ -1069,8 +1072,8 @@ struct App {
     /// Si `TIMER_PROGRESS` esta armado.
     progress_armed: bool,
     progress_last: Instant,
-    /// El atajo global Ctrl+Alt+Espacio esta registrado con la ventana del overlay.
-    hotkey_armed: bool,
+    /// Combinación del atajo global registrada ahora mismo con la ventana del overlay.
+    hotkey: Option<HotkeyShortcut>,
     started: bool,
     smoke: bool,
 }
@@ -1152,7 +1155,7 @@ impl App {
             bar_task: None,
             progress_armed: false,
             progress_last: Instant::now(),
-            hotkey_armed: false,
+            hotkey: None,
             started: false,
             smoke,
         };
@@ -1331,6 +1334,13 @@ impl App {
                     self.blink_on = !self.blink_on;
                     self.set_active_blink(self.blink_on);
                     self.render(overlay)?;
+                    if self
+                        .settings
+                        .as_ref()
+                        .is_some_and(|win| win.view.name_focused())
+                    {
+                        self.paint_settings()?;
+                    }
                 }
             }
             Event::Timer(TIMER_REMIND) => {
@@ -1382,16 +1392,18 @@ impl App {
                 self.home_timer = None;
                 if self.expanded && self.active == TabId::Home && self.presence != Presence::Hidden
                 {
-                    let sampled = self.sample_home();
-                    let events_due = self
-                        .home_events_at
-                        .is_none_or(|at| at.elapsed().as_millis() as u64 >= HOME_EVENTS_TTL_MS);
+                    let blocks = home_blocks(self.config.current());
+                    // Solo se muestrean los sensores o se releen eventos si su bloque está activo.
+                    let sampled = blocks.summary && self.sample_home();
+                    let events_due = blocks.events
+                        && self
+                            .home_events_at
+                            .is_none_or(|at| at.elapsed().as_millis() as u64 >= HOME_EVENTS_TTL_MS);
                     let events_changed = events_due && self.refresh_home_events();
                     if sampled || events_changed {
                         self.render(overlay)?;
                     } else {
-                        overlay.set_timer(TIMER_HOME, HOME_REFRESH_MS);
-                        self.home_timer = Some(HOME_REFRESH_MS);
+                        self.arm_home_timer(overlay);
                     }
                 }
             }
@@ -1658,11 +1670,12 @@ impl App {
         }
     }
 
-    /// Arma o limpia `TIMER_HOME`: solo activo con la isla abierta en Inicio y visible.
+    /// Arma o limpia `TIMER_HOME`: solo con la isla abierta en Inicio y visible, y solo
+    /// si hay algún bloque que refrescar (resumen o próximos eventos activos).
     fn arm_home_timer(&mut self, overlay: &Overlay) {
-        let wanted =
-            (self.expanded && self.active == TabId::Home && self.presence != Presence::Hidden)
-                .then_some(HOME_REFRESH_MS);
+        let visible =
+            self.expanded && self.active == TabId::Home && self.presence != Presence::Hidden;
+        let wanted = home_timer_ms(visible, home_blocks(self.config.current()));
         if wanted == self.home_timer {
             return;
         }
@@ -1723,8 +1736,12 @@ impl App {
         }
     }
 
-    /// Propaga el estado del caret al control visible de la pestana activa.
+    /// Propaga el estado del caret al control visible de la pestana activa y al campo
+    /// de nombre de Ajustes → Inicio.
     fn set_active_blink(&mut self, on: bool) {
+        if let Some(win) = &mut self.settings {
+            win.view.set_blink(on);
+        }
         if self.active == TabId::Performance && self.perf_section == PerfSection::Processes {
             return;
         }
@@ -1733,9 +1750,14 @@ impl App {
         }
     }
 
-    /// Arranca o detiene el parpadeo del caret segun haya un campo escribiendo.
+    /// Arranca o detiene el parpadeo del caret segun haya un campo escribiendo (en la
+    /// isla o en el campo de nombre de Ajustes).
     fn sync_blink(&mut self, overlay: &Overlay) {
-        let typing = self.expanded && self.active_is_typing();
+        let typing = (self.expanded && self.active_is_typing())
+            || self
+                .settings
+                .as_ref()
+                .is_some_and(|win| win.view.name_focused());
         if typing {
             if !self.blink_armed {
                 self.blink_armed = true;
@@ -1804,31 +1826,38 @@ impl App {
         self.animate_to(overlay, shape, margin, true)
     }
 
-    /// Aplica la preferencia del atajo global: lo registra al activarse y lo da de baja al
-    /// desactivarse. Si Windows lo rechaza (combinacion ocupada) avisa con un toast y un
-    /// aviso en el log; no se reintenta en cada repintado, solo al cambiar la configuracion.
+    /// Aplica la preferencia del atajo global: registra la combinación efectiva (la
+    /// configurada o Ctrl+Alt+Espacio) cuando está activo y la da de baja al desactivarse
+    /// o al cambiar de combinación. Si Windows la rechaza (ocupada) avisa con un toast y un
+    /// aviso en el log; no se reintenta en cada repintado, solo al cambiar la configuración.
     fn apply_hotkeys(&mut self, overlay: &Overlay) {
-        let wanted = self.config.current().hotkeys.global_open;
-        if wanted && !self.hotkey_armed {
-            if overlay.register_hotkey(HOTKEY_OPEN_ID, HOTKEY_OPEN_MODIFIERS, HOTKEY_OPEN_VK) {
-                self.hotkey_armed = true;
-                logging::info("atajo global Ctrl+Alt+Espacio activado");
-            } else {
-                self.hotkey_armed = false;
-                logging::warn(
-                    "no se pudo activar el atajo global Ctrl+Alt+Espacio; puede estar en uso por otra aplicacion",
-                );
-                self.toast = Some(Toast {
-                    text: text_or(
-                        "hotkeys.register_failed",
-                        "No se pudo activar el atajo global; puede estar en uso por otra app.",
-                    ),
-                    until: Instant::now() + Duration::from_millis(TOAST_MS),
-                });
-            }
-        } else if !wanted && self.hotkey_armed {
+        let wanted = hotkey_shortcut_for(&self.config.current().hotkeys);
+        if wanted == self.hotkey {
+            return;
+        }
+        if self.hotkey.is_some() {
             overlay.unregister_hotkey(HOTKEY_OPEN_ID);
-            self.hotkey_armed = false;
+            self.hotkey = None;
+        }
+        let Some(shortcut) = wanted else {
+            return;
+        };
+        let (modifiers, vk) = hotkey_registration(shortcut);
+        let label = format_shortcut(shortcut);
+        if overlay.register_hotkey(HOTKEY_OPEN_ID, modifiers, vk) {
+            self.hotkey = Some(shortcut);
+            logging::info(&format!("atajo global {label} activado"));
+        } else {
+            logging::warn(&format!(
+                "no se pudo activar el atajo global {label}; puede estar en uso por otra aplicacion"
+            ));
+            self.toast = Some(Toast {
+                text: text_or(
+                    "hotkeys.register_failed",
+                    "No se pudo activar el atajo global; puede estar en uso por otra app.",
+                ),
+                until: Instant::now() + Duration::from_millis(TOAST_MS),
+            });
         }
     }
 
@@ -1924,7 +1953,7 @@ impl App {
                     self.select_tab(overlay, tab)?;
                 }
             }
-            pill::SETTINGS => self.open_settings(overlay)?,
+            pill::SETTINGS | pill::HOME_GO_SETTINGS => self.open_settings(overlay)?,
             pill::VIEW_TASKS => self.select_tab(overlay, TabId::Running)?,
             pill::HOME_GO_SEARCH => self.select_tab(overlay, TabId::Search)?,
             pill::HOME_GO_TOOLS => self.select_tab(overlay, TabId::Tools)?,
@@ -2495,7 +2524,25 @@ impl App {
             )
             .map_err(|error| format!("ventana de la isla: {error}"))?;
 
+        // Inicio: muestreo perezoso al entrar (el timer refresca mientras siga abierto);
+        // solo se muestrean los bloques activos.
+        if self.expanded
+            && self.active == TabId::Home
+            && self.presence != Presence::Hidden
+            && self.home_due
+        {
+            self.home_due = false;
+            let blocks = home_blocks(self.config.current());
+            if blocks.summary {
+                self.sample_home();
+            }
+            if blocks.events {
+                self.refresh_home_events();
+            }
+        }
         let config = self.config.current();
+        let home_blocks_now = home_blocks(config);
+        let home_name = config.home.name.clone();
         let visible: Vec<TabId> = visible_tabs(&config.tabs.disabled);
         let show_clock = config.island.show_clock;
         let clock = if show_clock {
@@ -2508,16 +2555,6 @@ impl App {
         } else {
             String::new()
         };
-        // Inicio: muestreo perezoso al entrar (el timer de 1 s refresca mientras siga abierto).
-        if self.expanded
-            && self.active == TabId::Home
-            && self.presence != Presence::Hidden
-            && self.home_due
-        {
-            self.home_due = false;
-            self.sample_home();
-            self.refresh_home_events();
-        }
         let recent_items: Vec<RecentItem> = self.recent.iter().cloned().collect();
         let home_texts = HomeTexts::load(items.len());
         let texts = home_texts.texts();
@@ -2528,20 +2565,32 @@ impl App {
             .first()
             .and_then(|task| task.fraction.map(|_| self.bar_progress));
         // Datos de Inicio (se formatean aquí; la isla no guarda estado ni consulta red).
+        // Los bloques ocultos no formatean datos ni leen clima/eventos.
         let now = chrono::Local::now();
         let now_ms = unix_now_ms();
-        let greeting = greeting_text(now.hour());
+        let greeting = greeting_with_name(&greeting_text(now.hour()), &home_name);
         let long_date = long_date_now();
-        let summary_tiles = home_summary_tiles(self.home_summary.as_ref());
-        let weather_item = self.home_weather();
-        let event_items: Vec<EventItem> = self
-            .home_events
-            .iter()
-            .map(|event| EventItem {
-                title: event.title.clone(),
-                when: event_when_label(event.start_ms, now_ms, event.all_day),
-            })
-            .collect();
+        let summary_tiles = if home_blocks_now.summary {
+            home_summary_tiles(self.home_summary.as_ref())
+        } else {
+            Vec::new()
+        };
+        let weather_item = if home_blocks_now.weather {
+            self.home_weather()
+        } else {
+            None
+        };
+        let event_items: Vec<EventItem> = if home_blocks_now.events {
+            self.home_events
+                .iter()
+                .map(|event| EventItem {
+                    title: event.title.clone(),
+                    when: event_when_label(event.start_ms, now_ms, event.all_day),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         // La lista de Tareas se acota al máximo desplazable antes de dibujar.
         let run_layout = pill::running_layout(
             content_size_for(TabId::Running),
@@ -2572,6 +2621,10 @@ impl App {
             events: &event_items,
             recent: &recent_items,
             running_scroll: 0.0,
+            show_summary: home_blocks_now.summary,
+            show_weather: home_blocks_now.weather,
+            show_events: home_blocks_now.events,
+            show_tasks: home_blocks_now.tasks,
         };
         let running_view = View {
             tab: Tab::Tasks,
@@ -2858,6 +2911,8 @@ impl App {
         let config = self.config.current().clone();
         i18n::set_language(&config.general.language);
         self.apply_hotkeys(overlay);
+        // Inicio relee sus datos al repintar (los bloques recién activados se muestrean ya).
+        self.home_due = true;
         self.tray.set_visible(config.general.show_tray_icon);
         self.screentime.set_enabled(config.screentime.enabled);
         self.screentime
@@ -2946,7 +3001,7 @@ impl App {
                 // Cierra ventanas, da de baja el atajo global y cancela las tareas antes de
                 // terminar el bucle de mensajes.
                 overlay.unregister_hotkey(HOTKEY_OPEN_ID);
-                self.hotkey_armed = false;
+                self.hotkey = None;
                 self.preview = None;
                 self.settings = None;
                 self.taskmanager = None;
@@ -3056,6 +3111,41 @@ impl App {
         Ok(())
     }
 
+    /// Guarda y aplica la configuración nueva que devuelve un control de Ajustes.
+    fn apply_settings_config(
+        &mut self,
+        overlay: &mut Overlay,
+        next: AppConfig,
+        id: &str,
+    ) -> AnyResult<()> {
+        let mut accepted = true;
+        if id == TOGGLE_START_WITH_WINDOWS
+            && let Err(error) = appearance::set_start_with_windows(next.general.start_with_windows)
+        {
+            logging::warn(&format!(
+                "no se pudo cambiar el inicio con Windows: {error}"
+            ));
+            accepted = false;
+        }
+        if accepted {
+            match self.config.set(next) {
+                Ok(()) => {
+                    self.config_mtime = mtime(self.config.path());
+                    self.apply_config(overlay)?;
+                }
+                Err(error) => {
+                    logging::warn(&format!("no se pudo guardar config.toml: {error}"));
+                    if let Some(win) = &mut self.settings {
+                        win.view.set_config(self.config.current());
+                    }
+                }
+            }
+        } else if let Some(win) = &mut self.settings {
+            win.view.set_config(self.config.current());
+        }
+        Ok(())
+    }
+
     fn handle_settings_events(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
         let events = match &self.settings {
             Some(win) => win.panel.drain_events(),
@@ -3096,9 +3186,82 @@ impl App {
                         repaint = true;
                     }
                 }
-                PanelEvent::CloseRequested | PanelEvent::Escape => {
+                PanelEvent::CloseRequested => {
                     self.settings = None;
+                    self.sync_blink(overlay);
                     return Ok(());
+                }
+                PanelEvent::Escape => {
+                    // Escape cancela la captura del atajo o desenfoca el nombre antes que
+                    // cerrar la ventana; si la vista no lo usa, cierra Ajustes.
+                    let outcome = match &mut self.settings {
+                        Some(win) => win.view.key(VK_ESCAPE, KeyMods::default()),
+                        None => KeyResult::Ignored,
+                    };
+                    match outcome {
+                        KeyResult::Ignored => {
+                            self.settings = None;
+                            self.sync_blink(overlay);
+                            return Ok(());
+                        }
+                        KeyResult::Changed => repaint = true,
+                        KeyResult::Config(next) => {
+                            self.apply_settings_config(overlay, *next, "")?;
+                            repaint = true;
+                        }
+                    }
+                }
+                PanelEvent::Key { vk, ctrl, shift } => {
+                    let Some(win) = self.settings.as_mut() else {
+                        continue;
+                    };
+                    let (last_ctrl, alt, last_shift, win_mod) = last_panel_key_modifiers();
+                    let mods = KeyMods {
+                        ctrl: ctrl || last_ctrl,
+                        alt,
+                        shift: shift || last_shift,
+                        win: win_mod,
+                    };
+                    let mut next_config = None;
+                    let mut changed = false;
+                    // Copiar, cortar y pegar en el campo de nombre los coordina la app.
+                    let editing_name = win.view.name_focused() && !win.view.is_capturing();
+                    if editing_name && mods.ctrl && vk == VK_C {
+                        if let Some(text) = win.view.copy() {
+                            clipboard::set_text(&text);
+                        }
+                    } else if editing_name && mods.ctrl && vk == VK_X {
+                        if let Some(text) = win.view.copy() {
+                            clipboard::set_text(&text);
+                        }
+                        next_config = win.view.cut();
+                    } else if editing_name && mods.ctrl && vk == VK_V {
+                        if let Some(text) = clipboard::get_text() {
+                            next_config = win.view.paste(&text);
+                        }
+                    } else {
+                        match win.view.key(vk, mods) {
+                            KeyResult::Ignored => {}
+                            KeyResult::Changed => changed = true,
+                            KeyResult::Config(next) => next_config = Some(*next),
+                        }
+                    }
+                    if let Some(next) = next_config {
+                        self.apply_settings_config(overlay, next, "")?;
+                        repaint = true;
+                    } else if changed {
+                        repaint = true;
+                    }
+                }
+                PanelEvent::Char(ch) => {
+                    let next = match &mut self.settings {
+                        Some(win) => win.view.char_input(ch),
+                        None => None,
+                    };
+                    if let Some(next) = next {
+                        self.apply_settings_config(overlay, next, "")?;
+                    }
+                    repaint = true;
                 }
                 PanelEvent::Click { x, y } => {
                     let Some(region) = self
@@ -3118,42 +3281,15 @@ impl App {
                         None => None,
                     };
                     if let Some(next) = next {
-                        let mut accepted = true;
-                        if id == TOGGLE_START_WITH_WINDOWS
-                            && let Err(error) =
-                                appearance::set_start_with_windows(next.general.start_with_windows)
-                        {
-                            logging::warn(&format!(
-                                "no se pudo cambiar el inicio con Windows: {error}"
-                            ));
-                            accepted = false;
-                        }
-                        if accepted {
-                            match self.config.set(next) {
-                                Ok(()) => {
-                                    self.config_mtime = mtime(self.config.path());
-                                    self.apply_config(overlay)?;
-                                }
-                                Err(error) => {
-                                    logging::warn(&format!(
-                                        "no se pudo guardar config.toml: {error}"
-                                    ));
-                                    if let Some(win) = &mut self.settings {
-                                        win.view.set_config(self.config.current());
-                                    }
-                                }
-                            }
-                        } else if let Some(win) = &mut self.settings {
-                            win.view.set_config(self.config.current());
-                        }
+                        self.apply_settings_config(overlay, next, id)?;
                     }
                     repaint = true;
                 }
                 PanelEvent::ThemeChanged => self.retheme(overlay)?,
-                _ => {}
             }
         }
         if repaint {
+            self.sync_blink(overlay);
             self.paint_settings()?;
         }
         Ok(())
@@ -3302,15 +3438,7 @@ impl App {
                     .or_else(|| target.strip_prefix("settings:"))
                 {
                     self.open_settings(overlay)?;
-                    let nav = match rest {
-                        "island" => Some(dux_settings::NAV_ISLAND),
-                        "tabs" => Some(dux_settings::NAV_TABS),
-                        "extras" => Some(dux_settings::NAV_EXTRAS),
-                        "general" => Some(dux_settings::NAV_GENERAL),
-                        "screentime" => Some(dux_settings::NAV_SCREENTIME),
-                        "about" => Some(dux_settings::NAV_ABOUT),
-                        _ => None,
-                    };
+                    let nav = settings_nav_target(rest);
                     if let Some(nav) = nav
                         && let Some(win) = &mut self.settings
                     {
@@ -4050,12 +4178,29 @@ fn taskmanager_action(action: dux_taskmanager::PanelAction) -> ModuleAction {
     }
 }
 
+/// Sección de Ajustes a la que apunta un enlace `settings:<clave>` o `setting:<clave>`.
+fn settings_nav_target(rest: &str) -> Option<&'static str> {
+    match rest {
+        "island" => Some(dux_settings::NAV_ISLAND),
+        "home" => Some(dux_settings::NAV_HOME),
+        "hotkeys" => Some(dux_settings::NAV_HOTKEYS),
+        "tabs" => Some(dux_settings::NAV_TABS),
+        "extras" => Some(dux_settings::NAV_EXTRAS),
+        "general" => Some(dux_settings::NAV_GENERAL),
+        "screentime" => Some(dux_settings::NAV_SCREENTIME),
+        "about" => Some(dux_settings::NAV_ABOUT),
+        _ => None,
+    }
+}
+
 /// Proveedores de la busqueda unificada.
 fn build_search_service(registry: &ToolRegistry) -> SearchService {
     let mut service = SearchService::new();
     service.register(Box::new(SettingsProvider::new(vec![
         SettingEntry::new("general", "settings.general", "settings:general"),
         SettingEntry::new("island", "settings.island", "settings:island"),
+        SettingEntry::new("home", "settings.home", "settings:home"),
+        SettingEntry::new("hotkeys", "settings.hotkeys", "settings:hotkeys"),
         SettingEntry::new("tabs", "settings.tabs", "settings:tabs"),
         SettingEntry::new("extras", "settings.extras", "settings:extras"),
         SettingEntry::new("taskmanager", "taskmanager.title", "taskmanager:"),
@@ -4215,6 +4360,66 @@ const MONTHS_LONG: [&str; 12] = [
     "noviembre",
     "diciembre",
 ];
+
+/// Combinación que debe estar registrada como atajo global: `None` si está desactivado.
+fn hotkey_shortcut_for(hotkeys: &HotkeysConfig) -> Option<HotkeyShortcut> {
+    hotkeys
+        .global_open
+        .then(|| effective_open_shortcut(hotkeys))
+}
+
+/// Modificadores (con `MOD_NOREPEAT`) y tecla virtual para `RegisterHotKey`.
+fn hotkey_registration(shortcut: HotkeyShortcut) -> (u32, u32) {
+    (shortcut.register_modifiers(), shortcut.vk)
+}
+
+/// Bloques de Inicio que se muestran y refrescan con la configuración vigente: los
+/// desactivados en Ajustes y los que dependen de un ajuste apagado no cuentan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HomeBlocks {
+    summary: bool,
+    weather: bool,
+    events: bool,
+    tasks: bool,
+}
+
+/// Bloques efectivos de Inicio: Clima exige Varios, Próximos eventos Calendario y
+/// Tareas la pestaña Tareas (Apartados).
+fn home_blocks(config: &AppConfig) -> HomeBlocks {
+    let disabled = |key: &str| config.tabs.disabled.iter().any(|item| item == key);
+    HomeBlocks {
+        summary: config.home.show_summary,
+        weather: config.home.show_weather && config.extras.weather_enabled,
+        events: config.home.show_events && !disabled("calendar"),
+        tasks: config.home.show_tasks && !disabled("running"),
+    }
+}
+
+/// Cadencia de `TIMER_HOME`: 1 s si el resumen se muestrea, el TTL de los eventos si
+/// solo hay eventos que releer, y `None` si no hay nada que refrescar. Solo con Inicio
+/// abierto y visible.
+fn home_timer_ms(visible_home: bool, blocks: HomeBlocks) -> Option<u32> {
+    if !visible_home {
+        return None;
+    }
+    if blocks.summary {
+        Some(HOME_REFRESH_MS)
+    } else if blocks.events {
+        Some(HOME_EVENTS_TTL_MS as u32)
+    } else {
+        None
+    }
+}
+
+/// Saludo de Inicio con el nombre opcional: «Buenas tardes» o «Buenas tardes, Juan».
+fn greeting_with_name(greeting: &str, name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        greeting.to_string()
+    } else {
+        format!("{greeting}, {name}")
+    }
+}
 
 /// Clave i18n del saludo según la hora local (0..=23).
 fn greeting_key(hour: u32) -> &'static str {
@@ -4545,6 +4750,9 @@ struct HomeTexts {
     events: String,
     no_events: String,
     running_hint: String,
+    empty_title: String,
+    empty_hint: String,
+    open_settings: String,
 }
 
 impl HomeTexts {
@@ -4578,6 +4786,9 @@ impl HomeTexts {
                 "island.tasks.empty_hint",
                 "Las descargas y conversiones aparecen aquí mientras se ejecutan",
             ),
+            empty_title: text_or("island.home.empty_title", "Sin bloques en Inicio"),
+            empty_hint: text_or("island.home.empty_hint", "Actívalos en Ajustes."),
+            open_settings: text_or("island.home.open_settings", "Abrir Ajustes"),
         }
     }
 
@@ -4600,6 +4811,9 @@ impl HomeTexts {
             events: &self.events,
             no_events: &self.no_events,
             running_hint: &self.running_hint,
+            empty_title: &self.empty_title,
+            empty_hint: &self.empty_hint,
+            open_settings: &self.open_settings,
         }
     }
 }
@@ -4910,7 +5124,8 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
             detail: Some("Cancelada".into()),
         },
     ];
-    let greeting = greeting_text(15);
+    // Inicio con el nombre de ejemplo para que `--snapshot` muestre el saludo completo.
+    let greeting = greeting_with_name(&greeting_text(15), "Juan");
     let long_date = long_date_text(4, 26, 12);
     let save = |shape: Shape, content: Content, view: &View<'_>, file: &Path| -> AnyResult<()> {
         let width = (shape.width * scale).round() as u32;
@@ -4945,6 +5160,10 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
         events: &events,
         recent: &recent,
         running_scroll: 0.0,
+        show_summary: true,
+        show_weather: true,
+        show_events: true,
+        show_tasks: true,
     };
     let tasks_view = View {
         tab: Tab::Tasks,
@@ -5103,12 +5322,22 @@ fn snapshot_settings_to(path: &Path) -> AnyResult<()> {
     about.click(dux_settings::NAV_ABOUT);
     let about_path = variant(path, "-about");
     save(&about, &about_path)?;
+    let mut home = SettingsView::new(&config);
+    home.click(dux_settings::NAV_HOME);
+    let home_path = variant(path, "-home");
+    save(&home, &home_path)?;
+    let mut hotkeys = SettingsView::new(&config);
+    hotkeys.click(dux_settings::NAV_HOTKEYS);
+    let hotkeys_path = variant(path, "-hotkeys");
+    save(&hotkeys, &hotkeys_path)?;
     eprintln!(
-        "dux: capturas en {}, {}, {} y {}",
+        "dux: capturas en {}, {}, {}, {}, {} y {}",
         path.display(),
         island_path.display(),
         screentime_path.display(),
-        about_path.display()
+        about_path.display(),
+        home_path.display(),
+        hotkeys_path.display()
     );
     Ok(())
 }

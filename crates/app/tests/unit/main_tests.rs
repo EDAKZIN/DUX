@@ -1183,7 +1183,7 @@ fn clima_compacto_desde_los_datos_de_varios() {
 
 #[test]
 fn desplazamiento_de_tareas_con_teclado_y_tamano_de_contenido() {
-    assert_eq!(content_size_for(TabId::Home), (428.0, 214.0));
+    assert_eq!(content_size_for(TabId::Home), (428.0, 238.0));
     assert_eq!(content_size_for(TabId::Running), (448.0, 224.0));
     let layout = pill::running_layout(content_size_for(TabId::Running), 8, 3);
     // 8*54 + 7*5 + 6 + 24 + 3*32 + 4 = 597 DIP; viewport 192; máximo 405.
@@ -1212,4 +1212,236 @@ fn desplazamiento_de_tareas_con_teclado_y_tamano_de_contenido() {
     assert_eq!(corto.max_scroll, 0.0);
     assert_eq!(running_scroll_after(0.0, VK_DOWN, &corto), None);
     assert_eq!(running_scroll_after(0.0, VK_END, &corto), None);
+}
+
+#[test]
+fn saludo_con_nombre_opcional() {
+    let tarde = greeting_text(15);
+    assert_eq!(tarde, "Buenas tardes");
+    // Sin nombre (o solo espacios) el saludo no cambia.
+    assert_eq!(greeting_with_name(&tarde, ""), "Buenas tardes");
+    assert_eq!(greeting_with_name(&tarde, "   "), "Buenas tardes");
+    // Con nombre se une con coma y espacio.
+    assert_eq!(greeting_with_name(&tarde, "Juan"), "Buenas tardes, Juan");
+    assert_eq!(
+        greeting_with_name(&tarde, "  Juan  "),
+        "Buenas tardes, Juan"
+    );
+    assert_eq!(
+        greeting_with_name(&greeting_text(8), "María José"),
+        "Buenos días, María José"
+    );
+    assert_eq!(
+        greeting_with_name(&greeting_text(22), "Ana"),
+        "Buenas noches, Ana"
+    );
+    // El nombre normalizado de la config encaja tal cual en el saludo.
+    let mut config = AppConfig::default();
+    config.home.name = dux_core::config::normalize_home_name("  Juan   Pérez  ");
+    assert_eq!(
+        greeting_with_name(&tarde, &config.home.name),
+        "Buenas tardes, Juan Pérez"
+    );
+}
+
+#[test]
+fn bloques_de_inicio_respetan_ajustes_y_dependencias() {
+    // Por defecto: los cuatro bloques activos.
+    let all = home_blocks(&AppConfig::default());
+    assert_eq!(
+        all,
+        HomeBlocks {
+            summary: true,
+            weather: true,
+            events: true,
+            tasks: true,
+        }
+    );
+    // Cada toggle oculta solo su bloque.
+    for (nombre, cambio) in [
+        (
+            "summary",
+            (|c: &mut AppConfig| c.home.show_summary = false) as fn(&mut AppConfig),
+        ),
+        ("weather", |c: &mut AppConfig| c.home.show_weather = false),
+        ("events", |c: &mut AppConfig| c.home.show_events = false),
+        ("tasks", |c: &mut AppConfig| c.home.show_tasks = false),
+    ] {
+        let mut config = AppConfig::default();
+        cambio(&mut config);
+        let blocks = home_blocks(&config);
+        assert_eq!(blocks.summary, nombre != "summary", "{nombre}");
+        assert_eq!(blocks.weather, nombre != "weather", "{nombre}");
+        assert_eq!(blocks.events, nombre != "events", "{nombre}");
+        assert_eq!(blocks.tasks, nombre != "tasks", "{nombre}");
+    }
+    // Clima depende de Varios: desactivado allí, no cuenta aunque su toggle siga activo.
+    let mut config = AppConfig::default();
+    config.extras.weather_enabled = false;
+    let blocks = home_blocks(&config);
+    assert!(!blocks.weather);
+    assert!(blocks.summary && blocks.events && blocks.tasks);
+    // Próximos eventos depende de Calendario y Tareas de la pestaña Tareas (Apartados).
+    let mut config = AppConfig::default();
+    config.tabs.disabled = vec!["calendar".into()];
+    let blocks = home_blocks(&config);
+    assert!(!blocks.events);
+    assert!(blocks.summary && blocks.weather && blocks.tasks);
+    let mut config = AppConfig::default();
+    config.tabs.disabled = vec!["running".into()];
+    let blocks = home_blocks(&config);
+    assert!(!blocks.tasks);
+    assert!(blocks.summary && blocks.weather && blocks.events);
+    // Todo apagado: ningún bloque visible.
+    let mut config = AppConfig::default();
+    config.home.show_summary = false;
+    config.home.show_weather = false;
+    config.home.show_events = false;
+    config.home.show_tasks = false;
+    assert_eq!(
+        home_blocks(&config),
+        HomeBlocks {
+            summary: false,
+            weather: false,
+            events: false,
+            tasks: false,
+        }
+    );
+}
+
+#[test]
+fn temporizador_de_inicio_solo_con_bloques_que_refrescar() {
+    let blocks = |summary, weather, events, tasks| HomeBlocks {
+        summary,
+        weather,
+        events,
+        tasks,
+    };
+    // Resumen activo: cadencia de 1 s (también refresca eventos si están).
+    assert_eq!(
+        home_timer_ms(true, blocks(true, true, true, true)),
+        Some(HOME_REFRESH_MS)
+    );
+    assert_eq!(
+        home_timer_ms(true, blocks(true, false, false, false)),
+        Some(HOME_REFRESH_MS)
+    );
+    // Sin resumen pero con eventos: solo el TTL de eventos.
+    assert_eq!(
+        home_timer_ms(true, blocks(false, false, true, true)),
+        Some(HOME_EVENTS_TTL_MS as u32)
+    );
+    // Solo clima o solo tareas: nada que refrescar periódicamente.
+    assert_eq!(home_timer_ms(true, blocks(false, true, false, true)), None);
+    assert_eq!(home_timer_ms(true, blocks(false, false, false, true)), None);
+    assert_eq!(home_timer_ms(true, blocks(false, true, false, false)), None);
+    assert_eq!(
+        home_timer_ms(true, blocks(false, false, false, false)),
+        None
+    );
+    // Con Inicio no visible nunca se arma.
+    assert_eq!(home_timer_ms(false, blocks(true, true, true, true)), None);
+}
+
+#[test]
+fn atajo_global_registra_la_combinacion_efectiva() {
+    // Desactivado: no se registra nada aunque haya combinación configurada.
+    let mut hotkeys = HotkeysConfig::default();
+    assert_eq!(hotkey_shortcut_for(&hotkeys), None);
+    hotkeys.global_open_shortcut = Some(HotkeyShortcut {
+        modifiers: dux_core::config::HOTKEY_MOD_CONTROL | dux_core::config::HOTKEY_MOD_SHIFT,
+        vk: 0x4B,
+    });
+    assert_eq!(hotkey_shortcut_for(&hotkeys), None);
+    // Activado sin combinación: rige Ctrl+Alt+Espacio con MOD_NOREPEAT.
+    hotkeys.global_open = true;
+    hotkeys.global_open_shortcut = None;
+    let effective = hotkey_shortcut_for(&hotkeys).expect("atajo por defecto");
+    assert_eq!(effective, dux_core::config::DEFAULT_OPEN_SHORTCUT);
+    let (modifiers, vk) = hotkey_registration(effective);
+    assert_eq!(
+        modifiers,
+        dux_core::config::HOTKEY_MOD_CONTROL
+            | dux_core::config::HOTKEY_MOD_ALT
+            | dux_core::config::HOTKEY_MOD_NOREPEAT
+    );
+    assert_eq!(vk, dux_core::config::HOTKEY_VK_SPACE);
+    // Activado con combinación propia: se registra esa con MOD_NOREPEAT añadido.
+    hotkeys.global_open_shortcut = Some(HotkeyShortcut {
+        modifiers: dux_core::config::HOTKEY_MOD_CONTROL
+            | dux_core::config::HOTKEY_MOD_SHIFT
+            | dux_core::config::HOTKEY_MOD_NOREPEAT,
+        vk: 0x4B,
+    });
+    let effective = hotkey_shortcut_for(&hotkeys).expect("atajo configurado");
+    let (modifiers, vk) = hotkey_registration(effective);
+    assert_eq!(
+        modifiers,
+        dux_core::config::HOTKEY_MOD_CONTROL
+            | dux_core::config::HOTKEY_MOD_SHIFT
+            | dux_core::config::HOTKEY_MOD_NOREPEAT
+    );
+    assert_eq!(vk, 0x4B);
+    assert_eq!(format_shortcut(effective), "Ctrl+Mayús+K");
+}
+
+#[test]
+fn enlaces_a_ajustes_abren_su_seccion() {
+    assert_eq!(settings_nav_target("home"), Some(dux_settings::NAV_HOME));
+    assert_eq!(
+        settings_nav_target("hotkeys"),
+        Some(dux_settings::NAV_HOTKEYS)
+    );
+    assert_eq!(
+        settings_nav_target("island"),
+        Some(dux_settings::NAV_ISLAND)
+    );
+    assert_eq!(settings_nav_target("tabs"), Some(dux_settings::NAV_TABS));
+    assert_eq!(
+        settings_nav_target("extras"),
+        Some(dux_settings::NAV_EXTRAS)
+    );
+    assert_eq!(
+        settings_nav_target("general"),
+        Some(dux_settings::NAV_GENERAL)
+    );
+    assert_eq!(
+        settings_nav_target("screentime"),
+        Some(dux_settings::NAV_SCREENTIME)
+    );
+    assert_eq!(settings_nav_target("about"), Some(dux_settings::NAV_ABOUT));
+    assert_eq!(settings_nav_target("no-existe"), None);
+}
+
+#[test]
+fn buscador_incluye_ajustes_de_inicio() {
+    i18n::set_language("es");
+    let service = build_search_service(&ToolRegistry::with_builtin());
+    let provider = service
+        .providers()
+        .iter()
+        .find(|provider| provider.kind() == dux_contracts::search::SearchKind::Setting)
+        .expect("proveedor de ajustes");
+    // Inicio y Atajos ya tienen traducción en los locales: se encuentran por su título visible.
+    let results = provider.query("Inicio", 20);
+    assert!(
+        results.iter().any(|result| result.launch == "setting:home"),
+        "el buscador debe encontrar Ajustes → Inicio"
+    );
+    let results = provider.query("Atajos", 20);
+    assert!(
+        results
+            .iter()
+            .any(|result| result.launch == "setting:hotkeys")
+    );
+}
+
+/// Captura manual de Inicio (r22) por la app: `cargo test -p dux captura_inicio_r22 -- --ignored`.
+/// (Las capturas completas por tema y combinación están en `dux-ui`.)
+#[test]
+#[ignore = "ejecuta --snapshot y deja las capturas generadas por la app"]
+fn captura_inicio_r22() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capturas-home-r22");
+    std::fs::create_dir_all(&dir).expect("carpeta de capturas");
+    snapshot_to(&dir.join("app-snapshot.png")).expect("snapshot");
 }

@@ -65,6 +65,24 @@ pub const HOTKEY_OPEN_MODIFIERS: u32 = MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.
 /// Tecla virtual del atajo global de DUX (Espacio).
 pub const HOTKEY_OPEN_VK: u32 = VK_SPACE.0 as u32;
 
+thread_local! {
+    /// Modificadores observados en la última tecla entregada por una ventana de panel.
+    static LAST_PANEL_KEY_MODIFIERS: Cell<u8> = const { Cell::new(0) };
+}
+
+/// Registra los modificadores de una tecla de panel para la captura de atajos.
+pub(crate) fn note_panel_key_modifiers(ctrl: bool, alt: bool, shift: bool, win: bool) {
+    let bits = u8::from(ctrl) | u8::from(alt) << 1 | u8::from(shift) << 2 | u8::from(win) << 3;
+    LAST_PANEL_KEY_MODIFIERS.with(|slot| slot.set(bits));
+}
+
+/// Modificadores (Ctrl, Alt, Mayús, Win) de la última tecla entregada por una ventana
+/// de panel. Se anotan en su WNDPROC, cuando el estado del teclado es el de la pulsación.
+pub fn last_panel_key_modifiers() -> (bool, bool, bool, bool) {
+    let bits = LAST_PANEL_KEY_MODIFIERS.with(|slot| slot.get());
+    (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0)
+}
+
 /// Redondea una longitud en DIPs a píxeles enteros del monitor.
 pub fn round_px(dip: f32, scale: f32) -> i32 {
     if dip.is_finite() && scale.is_finite() && scale > 0.0 {
