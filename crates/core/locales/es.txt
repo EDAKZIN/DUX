@@ -2203,3 +2203,5 @@ downloads.error.invalid_url = Escribe un enlace válido que empiece por http:// 
 downloads.error.probe_generic = No se pudo analizar el enlace. Comprueba que sea correcto
 # Ronda 19: Tiempo de pantalla
 screentime.background_extra = +{time} en segundo plano
+# Ronda 19: Tiempo de pantalla (apps UWP)
+screentime.app.photos = Fotos
