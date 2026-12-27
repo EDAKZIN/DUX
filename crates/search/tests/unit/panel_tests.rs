@@ -1,6 +1,27 @@
 use super::*;
 use dux_contracts::search::SearchProvider;
 
+/// Avanza el panel hasta que la consulta en segundo plano y los índices estén al día.
+fn esperar(panel: &mut SearchPanel) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        panel.tick();
+        let vacia = panel.query().trim().is_empty();
+        let al_dia = !panel.searching
+            && (vacia
+                || (!panel.service.is_indexing()
+                    && panel.service.index_version() == panel.index_version));
+        if al_dia {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "la consulta en segundo plano no terminó a tiempo"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 struct Fake {
     results: Vec<SearchResult>,
 }
@@ -78,6 +99,7 @@ fn panel_mixto() -> SearchPanel {
 fn set_query_busca_y_selecciona_el_primero() {
     let mut panel = panel();
     panel.set_query("a");
+    esperar(&mut panel);
     let ids: Vec<&str> = panel.results().iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec!["alpha", "beta", "gamma"]);
     assert_eq!(panel.selected(), Some(0));
@@ -91,6 +113,7 @@ fn set_query_busca_y_selecciona_el_primero() {
 fn move_selection_cambia_y_limita() {
     let mut panel = panel();
     panel.set_query("a");
+    esperar(&mut panel);
     assert!(!panel.move_selection(-1));
     assert_eq!(panel.selected(), Some(0));
     assert!(panel.move_selection(1));
@@ -111,6 +134,7 @@ fn move_selection_cambia_y_limita() {
 fn lista_vacia_no_selecciona_ni_activa() {
     let mut panel = panel();
     panel.set_query("zzz");
+    esperar(&mut panel);
     assert!(panel.results().is_empty());
     assert_eq!(panel.selected(), None);
     assert_eq!(panel.activate_selected(), None);
@@ -125,6 +149,7 @@ fn lista_vacia_no_selecciona_ni_activa() {
 fn enter_devuelve_la_accion_seleccionada() {
     let mut panel = panel();
     panel.set_query("a");
+    esperar(&mut panel);
     assert!(panel.key(VK_DOWN, false, false));
     assert_eq!(panel.selected(), Some(1));
     assert!(panel.key(VK_RETURN, false, false));
@@ -140,6 +165,7 @@ fn enter_sin_resultados_no_hace_nada() {
     let mut panel = panel();
     assert!(!panel.key(VK_RETURN, false, false));
     panel.set_query("zzz");
+    esperar(&mut panel);
     assert!(!panel.key(VK_RETURN, false, false));
     assert_eq!(panel.take_action(), None);
 }
@@ -150,6 +176,7 @@ fn pegar_recalcula_y_selecciona() {
     assert!(!panel.paste(""));
     assert!(!panel.paste("\r"));
     assert!(panel.paste("al"));
+    esperar(&mut panel);
     assert_eq!(panel.query(), "al");
     assert_eq!(panel.results().len(), 1);
     assert_eq!(panel.selected(), Some(0));
@@ -163,11 +190,14 @@ fn pegar_recalcula_y_selecciona() {
 fn escribir_y_borrar_actualiza_resultados() {
     let mut panel = panel();
     assert!(panel.char_input('a'));
+    esperar(&mut panel);
     assert_eq!(panel.query(), "a");
     assert_eq!(panel.results().len(), 3);
     assert!(panel.char_input('l'));
+    esperar(&mut panel);
     assert_eq!(panel.results().len(), 1);
     assert!(panel.key(VK_BACK, false, false));
+    esperar(&mut panel);
     assert_eq!(panel.query(), "a");
     assert_eq!(panel.results().len(), 3);
     assert_eq!(panel.selected(), Some(0));
@@ -181,9 +211,11 @@ fn escribir_y_borrar_actualiza_resultados() {
 fn seleccion_vuelve_al_primero_al_cambiar_texto() {
     let mut panel = panel();
     panel.set_query("a");
+    esperar(&mut panel);
     assert!(panel.move_selection(2));
     assert_eq!(panel.selected(), Some(2));
     assert!(panel.char_input('l'));
+    esperar(&mut panel);
     assert_eq!(panel.query(), "al");
     assert_eq!(panel.selected(), Some(0));
 }
@@ -198,6 +230,7 @@ fn la_caja_siempre_tiene_foco() {
 fn copiar_deshacer_y_rehacer() {
     let mut panel = panel();
     panel.set_query("alpha");
+    esperar(&mut panel);
     assert_eq!(panel.copy(), None);
     assert!(panel.key(VK_A, true, false));
     assert_eq!(panel.copy().as_deref(), Some("alpha"));
@@ -208,16 +241,21 @@ fn copiar_deshacer_y_rehacer() {
     assert!(panel.char_input('b'));
     assert_eq!(panel.query(), "ab");
     assert!(panel.key(VK_Z, true, false));
+    esperar(&mut panel);
     assert_eq!(panel.query(), "a");
     assert_eq!(panel.results().len(), 3);
     assert!(panel.key(VK_Y, true, false));
+    esperar(&mut panel);
     assert_eq!(panel.query(), "ab");
     assert!(panel.key(VK_END, false, false));
     assert!(panel.key(VK_BACK, false, false));
+    esperar(&mut panel);
     assert_eq!(panel.query(), "a");
     assert!(panel.key(VK_Z, true, false));
+    esperar(&mut panel);
     assert_eq!(panel.query(), "ab");
     assert!(panel.key(VK_Z, true, true));
+    esperar(&mut panel);
     assert_eq!(panel.query(), "a");
 }
 
@@ -363,6 +401,7 @@ fn navegacion_salta_encabezados_y_mantiene_visible_la_seleccion() {
 fn filtro_en_panel_agrupa_y_navega_sobre_los_resultados_visibles() {
     let mut panel = panel_mixto();
     panel.set_query("x");
+    esperar(&mut panel);
     let ids: Vec<&str> = panel.results().iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
         ids,
@@ -401,6 +440,7 @@ fn filtro_en_panel_agrupa_y_navega_sobre_los_resultados_visibles() {
         service
     });
     solo_apps.set_query("x");
+    esperar(&mut solo_apps);
     assert!(solo_apps.set_filter(SearchFilter::Files));
     assert!(solo_apps.results().is_empty());
     assert_eq!(solo_apps.selected(), None);
@@ -412,6 +452,7 @@ fn filtro_en_panel_agrupa_y_navega_sobre_los_resultados_visibles() {
 fn enter_con_filtro_herramientas_y_web_abre_su_resultado() {
     let mut panel = panel_mixto();
     panel.set_query("x");
+    esperar(&mut panel);
 
     // Filtro Herramientas (índice 4 en FILTERS).
     assert!(panel.select_filter(4));
@@ -444,6 +485,7 @@ fn enter_con_filtro_herramientas_y_web_abre_su_resultado() {
 fn clic_en_chip_cambia_el_filtro_sin_abrir_nada() {
     let mut panel = panel_mixto();
     panel.set_query("x");
+    esperar(&mut panel);
     panel.filter_rects = FILTERS
         .iter()
         .enumerate()
@@ -493,6 +535,7 @@ fn panel_dos_archivos() -> SearchPanel {
     }));
     let mut panel = SearchPanel::new(service);
     panel.set_query("file");
+    esperar(&mut panel);
     panel.set_filter(SearchFilter::Files);
     panel
 }
@@ -501,6 +544,7 @@ fn panel_dos_archivos() -> SearchPanel {
 fn clic_en_archivo_abre_menu_y_cada_opcion_devuelve_su_accion() {
     let mut panel = panel_mixto();
     panel.set_query("x");
+    esperar(&mut panel);
     assert!(panel.set_filter(SearchFilter::Files));
     con_lista(&mut panel, (528.0, 262.0));
     let path = "launch:file-x";
@@ -547,6 +591,7 @@ fn clic_en_archivo_abre_menu_y_cada_opcion_devuelve_su_accion() {
 fn menu_en_app_tiene_dos_opciones_y_abre_ubicacion() {
     let mut panel = panel_mixto();
     panel.set_query("x");
+    esperar(&mut panel);
     assert!(panel.set_filter(SearchFilter::Apps));
     con_lista(&mut panel, (528.0, 262.0));
     let x = panel.list_rect.x + 40.0;
@@ -605,6 +650,7 @@ fn clic_fuera_del_menu_lo_cierra_sin_activar_la_fila_de_debajo() {
 fn escape_cierra_el_menu_y_consume_la_tecla() {
     let mut panel = panel_mixto();
     panel.set_query("x");
+    esperar(&mut panel);
     assert!(panel.set_filter(SearchFilter::Files));
     con_lista(&mut panel, (528.0, 262.0));
     let x = panel.list_rect.x + 40.0;
@@ -623,6 +669,7 @@ fn escape_cierra_el_menu_y_consume_la_tecla() {
 fn enter_abre_directo_y_cierra_el_menu() {
     let mut panel = panel_mixto();
     panel.set_query("x");
+    esperar(&mut panel);
     assert!(panel.set_filter(SearchFilter::Files));
     con_lista(&mut panel, (528.0, 262.0));
     let x = panel.list_rect.x + 40.0;
@@ -643,6 +690,7 @@ fn enter_abre_directo_y_cierra_el_menu() {
 fn herramientas_ajustes_web_y_otros_abren_directo_con_clic() {
     let mut panel = panel_mixto();
     panel.set_query("x");
+    esperar(&mut panel);
     con_lista(&mut panel, (528.0, 262.0));
     let x = panel.list_rect.x + 40.0;
     let y = panel.list_rect.y + 10.0;
@@ -665,6 +713,7 @@ fn herramientas_ajustes_web_y_otros_abren_directo_con_clic() {
         service
     });
     solo_otro.set_query("x");
+    esperar(&mut solo_otro);
     con_lista(&mut solo_otro, (528.0, 262.0));
     assert_eq!(
         solo_otro.click(x, solo_otro.list_rect.y + HEADER_H + 10.0),
@@ -690,24 +739,30 @@ fn filtro_consulta_y_flechas_cierran_el_menu() {
 
     // Cambiar la consulta (set_query, escritura o pegar) también lo cierra.
     panel.set_query("file");
+    esperar(&mut panel);
     assert!(panel.set_filter(SearchFilter::Files));
     abrir(&mut panel);
     panel.set_query("file");
+    esperar(&mut panel);
     assert!(!panel.menu_open());
 
     abrir(&mut panel);
     assert!(panel.char_input('a'));
+    esperar(&mut panel);
     assert_eq!(panel.query(), "filea");
     assert!(!panel.menu_open());
 
     panel.set_query("file");
+    esperar(&mut panel);
     abrir(&mut panel);
     assert!(panel.paste("x"));
+    esperar(&mut panel);
     assert_eq!(panel.query(), "filex");
     assert!(!panel.menu_open());
 
     // Las flechas cierran el menú y mueven la selección.
     panel.set_query("file");
+    esperar(&mut panel);
     abrir(&mut panel);
     assert!(panel.key(VK_DOWN, false, false));
     assert!(!panel.menu_open());
@@ -724,6 +779,7 @@ fn filtro_consulta_y_flechas_cierran_el_menu() {
 fn tecla_menu_abre_y_cierra_el_menu_del_seleccionado() {
     let mut panel = panel_mixto();
     panel.set_query("x");
+    esperar(&mut panel);
     assert!(panel.set_filter(SearchFilter::Tools));
     con_lista(&mut panel, (528.0, 262.0));
     // Una herramienta no tiene menú de acciones.
@@ -748,6 +804,7 @@ fn tecla_menu_abre_y_cierra_el_menu_del_seleccionado() {
 fn menu_se_abre_hacia_arriba_cerca_del_borde_inferior() {
     let mut panel = panel_mixto();
     panel.set_query("x");
+    esperar(&mut panel);
     assert!(panel.set_filter(SearchFilter::Files));
     con_lista(&mut panel, (528.0, 262.0));
     // Fila única pegada al borde inferior: debajo no cabe el menú de 3 opciones.
@@ -799,6 +856,7 @@ fn pintar_embebido(panel: &mut SearchPanel, size: (f32, f32)) -> Option<Vec<dux_
 fn dibujo_embebido_registra_el_menu_de_acciones_encima_de_la_lista() {
     let mut panel = panel_mixto();
     panel.set_query("x");
+    esperar(&mut panel);
     assert!(panel.set_filter(SearchFilter::Files));
     let size = (528.0, 262.0);
     let Some(regiones) = pintar_embebido(&mut panel, size) else {
@@ -857,4 +915,98 @@ fn dibujo_embebido_registra_el_menu_de_acciones_encima_de_la_lista() {
         Some(PanelAction::Reveal("launch:file-x".into()))
     );
     assert!(!panel.menu_open());
+}
+
+struct Slow {
+    delay: std::time::Duration,
+}
+
+impl SearchProvider for Slow {
+    fn kind(&self) -> SearchKind {
+        SearchKind::File
+    }
+
+    fn query(&self, text: &str, _limit: usize) -> Vec<SearchResult> {
+        std::thread::sleep(self.delay);
+        vec![typed(text, SearchKind::File, 1.0)]
+    }
+}
+
+#[test]
+fn teclear_no_bloquea_con_proveedor_lento_y_descarta_resultados_viejos() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let mut service = SearchService::new();
+    service.register(Box::new(Slow {
+        delay: Duration::from_millis(150),
+    }));
+    let mut panel = SearchPanel::new(service);
+    let wakes = std::sync::Arc::new(AtomicUsize::new(0));
+    let waker_wakes = std::sync::Arc::clone(&wakes);
+    panel.set_waker(move || {
+        waker_wakes.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let t = Instant::now();
+    assert!(panel.char_input('a'));
+    let first = t.elapsed();
+    let t = Instant::now();
+    assert!(panel.char_input('b'));
+    let second = t.elapsed();
+    let t = Instant::now();
+    assert!(panel.paste("c"));
+    let paste = t.elapsed();
+    let t = Instant::now();
+    panel.set_query("abc");
+    let set = t.elapsed();
+    println!(
+        "teclear con proveedor lento: 1a={first:?} 2a={second:?} paste={paste:?} set_query={set:?}"
+    );
+    for (name, elapsed) in [
+        ("char_input 1a", first),
+        ("char_input 2a", second),
+        ("paste", paste),
+        ("set_query", set),
+    ] {
+        assert!(
+            elapsed < Duration::from_millis(10),
+            "{name} bloqueó el hilo de UI: {elapsed:?}"
+        );
+    }
+
+    // El waker avisa cuando hay resultados; solo se aplica la última consulta.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while wakes.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(wakes.load(Ordering::SeqCst) > 0, "el waker no avisó");
+    esperar(&mut panel);
+    assert_eq!(panel.results().len(), 1);
+    assert_eq!(panel.results()[0].title, "abc");
+}
+
+#[test]
+fn indice_de_archivos_en_segundo_plano_refresca_la_vista() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("dux-search-panel-r21-{nanos}"));
+    let docs = root.join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("informe_2026.pdf"), b"x").unwrap();
+
+    let mut service = SearchService::new();
+    service.register_indexed(crate::files::FilesProvider::new(vec![root.clone()]));
+    let mut panel = SearchPanel::new(service);
+    panel.set_query("informe");
+    // La consulta vuelve al instante; el índice de archivos aún se está construyendo.
+    assert!(panel.results().is_empty());
+    esperar(&mut panel);
+    assert_eq!(panel.results().len(), 1);
+    assert_eq!(panel.results()[0].title, "informe_2026.pdf");
+    std::fs::remove_dir_all(&root).unwrap();
 }

@@ -24,11 +24,16 @@
 //!   anclado a la fila (Abrir, Mostrar en el explorador / Abrir ubicación y Copiar
 //!   ruta); el resto de tipos se abren directamente. Enter siempre abre el seleccionado.
 
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread;
+
 use dux_contracts::search::{SearchKind, SearchResult};
 use dux_ui::input::{Key, TextField};
 use dux_ui::list::ListState;
 use dux_ui::{Align, Painter, Rect, Result, Rgba, TextStyle, Theme};
 
+use crate::index::Wake;
 use crate::search::SearchService;
 use crate::text::t_or;
 
@@ -517,10 +522,85 @@ fn draw_filters(
     Ok(())
 }
 
+/// Consulta enviada al hilo de búsqueda.
+struct SearchRequest {
+    epoch: u64,
+    query: String,
+    limit: usize,
+}
+
+/// Respuesta del hilo de búsqueda; `epoch` descarta resultados de consultas viejas e
+/// `index_version` es la versión de los índices en segundo plano usada al consultar.
+struct SearchResponse {
+    epoch: u64,
+    index_version: u64,
+    results: Vec<SearchResult>,
+}
+
+/// Hilo único de consulta: agrupa las teclas pendientes y solo busca la más reciente.
+/// Descarta el resultado si mientras buscaba llegó una consulta nueva.
+fn search_worker(
+    service: Arc<SearchService>,
+    requests: Receiver<SearchRequest>,
+    responses: Sender<SearchResponse>,
+    wake: Arc<Wake>,
+) {
+    let mut request = match requests.recv() {
+        Ok(request) => request,
+        Err(_) => return,
+    };
+    loop {
+        while let Ok(newer) = requests.try_recv() {
+            request = newer;
+        }
+        let index_version = service.index_version();
+        let results = service.query(&request.query, request.limit);
+        match requests.try_recv() {
+            Ok(newer) => {
+                request = newer;
+                continue;
+            }
+            Err(TryRecvError::Empty) => {
+                let _ = responses.send(SearchResponse {
+                    epoch: request.epoch,
+                    index_version,
+                    results,
+                });
+                wake.notify();
+            }
+            Err(TryRecvError::Disconnected) => {
+                let _ = responses.send(SearchResponse {
+                    epoch: request.epoch,
+                    index_version,
+                    results,
+                });
+                wake.notify();
+                return;
+            }
+        }
+        request = match requests.recv() {
+            Ok(request) => request,
+            Err(_) => return,
+        };
+    }
+}
+
 /// Panel de búsqueda unificada. Mantiene el foco en la caja de texto, el filtro activo y
 /// una selección en la lista; la app redibuja tras cada evento.
 pub struct SearchPanel {
-    service: SearchService,
+    service: Arc<SearchService>,
+    /// Envío de consultas al hilo de búsqueda; `None` si no se pudo crear el hilo.
+    request_tx: Option<Sender<SearchRequest>>,
+    /// Respuestas del hilo de búsqueda, recogidas en `tick`.
+    response_rx: Receiver<SearchResponse>,
+    /// Callback que despierta al hilo de UI al llegar resultados o publicarse un índice.
+    wake: Arc<Wake>,
+    /// Última consulta emitida; solo se aplican respuestas de esta época.
+    epoch: u64,
+    /// Verdadero mientras haya una consulta enviada sin respuesta aplicada.
+    searching: bool,
+    /// Versión de los índices en segundo plano ya reflejada en `all_results`.
+    index_version: u64,
     field: TextField,
     /// Resultados crudos de la última consulta, antes de filtrar y agrupar.
     all_results: Vec<SearchResult>,
@@ -551,8 +631,28 @@ impl SearchPanel {
     pub fn new(service: SearchService) -> Self {
         let mut field = TextField::new(true);
         field.blink_on = true;
+        let service = Arc::new(service);
+        let wake = Arc::new(Wake::default());
+        let (request_tx, request_rx) = mpsc::channel();
+        let (response_tx, response_rx) = mpsc::channel();
+        let worker_service = Arc::clone(&service);
+        let worker_wake = Arc::clone(&wake);
+        let spawned = thread::Builder::new()
+            .name("dux-search-query".into())
+            .spawn(move || search_worker(worker_service, request_rx, response_tx, worker_wake));
+        let request_tx = if spawned.is_ok() {
+            Some(request_tx)
+        } else {
+            None
+        };
         Self {
             service,
+            request_tx,
+            response_rx,
+            wake,
+            epoch: 0,
+            searching: false,
+            index_version: 0,
             field,
             all_results: Vec::new(),
             results: Vec::new(),
@@ -570,6 +670,48 @@ impl SearchPanel {
             menu_rects: Vec::new(),
             pending: None,
         }
+    }
+
+    /// Callback que despierta el hilo de UI cuando hay resultados nuevos o cambia un
+    /// índice en segundo plano; la app debe llamar a [`SearchPanel::tick`] al despertar.
+    pub fn set_waker(&mut self, waker: impl Fn() + Send + Sync + 'static) {
+        let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(waker);
+        self.wake.set(Arc::clone(&waker));
+        self.service.set_index_waker(move || waker());
+    }
+
+    /// Verdadero si hay una consulta esperando resultados o un índice por publicarse.
+    pub fn wants_ticks(&self) -> bool {
+        if self.field.edit.text().trim().is_empty() {
+            return false;
+        }
+        self.searching
+            || self.service.is_indexing()
+            || self.service.index_version() != self.index_version
+    }
+
+    /// Recoge resultados del hilo de búsqueda y repite la consulta si cambió algún
+    /// índice en segundo plano. Devuelve si la vista cambió.
+    pub fn tick(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(response) = self.response_rx.try_recv() {
+            if response.epoch == self.epoch && self.searching {
+                self.all_results = response.results;
+                self.index_version = response.index_version;
+                self.searching = false;
+                self.rebuild_visible();
+                changed = true;
+            }
+        }
+        if self.field.edit.text().trim().is_empty() {
+            self.index_version = self.service.index_version();
+            return changed;
+        }
+        if self.service.index_version() != self.index_version {
+            self.refresh_results();
+            changed = true;
+        }
+        changed
     }
 
     /// Verdadero si la caja de búsqueda tiene el foco (siempre en este panel).
@@ -1036,13 +1178,34 @@ impl SearchPanel {
     }
 
     fn refresh_results(&mut self) {
-        let query = self.field.edit.text();
-        self.all_results = if query.trim().is_empty() {
-            Vec::new()
-        } else {
-            self.service.query(query, QUERY_LIMIT)
+        let query = self.field.edit.text().to_string();
+        self.epoch = self.epoch.wrapping_add(1);
+        self.pending = None;
+        self.close_menu();
+        self.list.scroll = 0.0;
+        self.list.selected = (!self.results.is_empty()).then_some(0);
+        if query.trim().is_empty() {
+            self.searching = false;
+            self.index_version = self.service.index_version();
+            self.all_results.clear();
+            self.rebuild_visible();
+            return;
+        }
+        let Some(request_tx) = &self.request_tx else {
+            // Respaldo si no se pudo crear el hilo de búsqueda.
+            self.index_version = self.service.index_version();
+            self.all_results = self.service.query(&query, QUERY_LIMIT);
+            self.searching = false;
+            self.rebuild_visible();
+            return;
         };
-        self.rebuild_visible();
+        self.searching = true;
+        self.index_version = self.service.index_version();
+        let _ = request_tx.send(SearchRequest {
+            epoch: self.epoch,
+            query,
+            limit: QUERY_LIMIT,
+        });
     }
 
     /// Recalcula resultados visibles, secuencia dibujada y selección tras cambiar la

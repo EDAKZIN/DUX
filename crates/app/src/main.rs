@@ -770,6 +770,7 @@ impl Module {
     fn wants_ticks(&self) -> bool {
         match self {
             Module::Tools(panel) => panel.wants_ticks(),
+            Module::Search(panel) => panel.wants_ticks(),
             Module::ScreenTime(panel) => panel.wants_ticks(),
             Module::Performance(panel) => panel.wants_ticks(),
             Module::Downloads(panel) => panel.wants_ticks(),
@@ -782,6 +783,9 @@ impl Module {
     fn tick(&mut self) {
         match self {
             Module::Tools(panel) => panel.tick(),
+            Module::Search(panel) => {
+                panel.tick();
+            }
             Module::ScreenTime(panel) => panel.tick(),
             Module::Performance(panel) => panel.tick(),
             Module::Downloads(panel) => panel.tick(),
@@ -1486,7 +1490,10 @@ impl App {
                 self.paths.module_file("calendar"),
             ))),
             TabId::Search => {
-                Module::Search(SearchPanel::new(build_search_service(&self.tools_registry)))
+                let mut panel = SearchPanel::new(build_search_service(&self.tools_registry));
+                let waker = overlay.waker();
+                panel.set_waker(move || waker.wake_tasks());
+                Module::Search(panel)
             }
             TabId::Music => {
                 let waker = overlay.waker();
@@ -3777,6 +3784,9 @@ impl App {
         self.poll_fps_job();
         let _ = self.sync_fps_capture(overlay.waker());
         self.sync_extras(overlay);
+        if let Some(Module::Search(panel)) = self.module_mut(TabId::Search) {
+            panel.tick();
+        }
 
         self.render(overlay)?;
         Ok(())
@@ -4062,8 +4072,8 @@ fn build_search_service(registry: &ToolRegistry) -> SearchService {
         })
         .collect();
     service.register(Box::new(ToolNameProvider::new(tools)));
-    service.register(Box::new(AppsProvider::new()));
-    service.register(Box::new(FilesProvider::new(user_search_roots())));
+    service.register_indexed(AppsProvider::new());
+    service.register_indexed(FilesProvider::new(user_search_roots()));
     service.register(Box::new(WebProvider::new()));
     service
 }

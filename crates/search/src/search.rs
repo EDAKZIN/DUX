@@ -1,11 +1,14 @@
 //! Servicio de búsqueda unificada y re-exportación de los proveedores.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use dux_contracts::search::{SearchKind, SearchProvider, SearchResult};
 
 pub use crate::apps::{AppEntry, AppsProvider, build_index};
 pub use crate::files::FilesProvider;
+use crate::index::IndexState;
+pub use crate::index::IndexedProvider;
 pub use crate::settings::{SettingEntry, SettingsProvider};
 pub use crate::text::{fold, score_match};
 pub use crate::tools::{ToolEntry, ToolNameProvider};
@@ -27,6 +30,8 @@ fn kind_rank(kind: SearchKind) -> u8 {
 #[derive(Default)]
 pub struct SearchService {
     providers: Vec<Box<dyn SearchProvider>>,
+    indexes: Vec<Arc<IndexState>>,
+    index_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl SearchService {
@@ -37,6 +42,47 @@ impl SearchService {
     /// Registra un proveedor; se consultan en el orden de registro.
     pub fn register(&mut self, provider: Box<dyn SearchProvider>) {
         self.providers.push(provider);
+    }
+
+    /// Registra un proveedor con índice en segundo plano; el servicio sigue su versión
+    /// para saber si hay que repetir la consulta cuando termine de construirse.
+    pub fn register_indexed<P>(&mut self, provider: P)
+    where
+        P: SearchProvider + IndexedProvider + 'static,
+    {
+        let state = provider.index_state();
+        let current = self
+            .index_waker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(waker) = current {
+            state.set_waker(waker);
+        }
+        self.indexes.push(state);
+        self.providers.push(Box::new(provider));
+    }
+
+    /// Instala el callback que despierta a la UI al publicarse un índice en segundo plano.
+    pub fn set_index_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(waker);
+        for index in &self.indexes {
+            index.set_waker(Arc::clone(&waker));
+        }
+        *self
+            .index_waker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(waker);
+    }
+
+    /// Verdadero mientras algún proveedor esté construyendo su índice en segundo plano.
+    pub fn is_indexing(&self) -> bool {
+        self.indexes.iter().any(|index| index.is_indexing())
+    }
+
+    /// Suma de versiones de los índices en segundo plano; cambia cuando se publica uno.
+    pub fn index_version(&self) -> u64 {
+        self.indexes.iter().map(|index| index.version()).sum()
     }
 
     /// Proveedores registrados en orden.

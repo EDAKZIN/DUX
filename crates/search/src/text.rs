@@ -29,13 +29,23 @@ pub(crate) fn t_or(key: &str, fallback: &str) -> String {
 }
 
 fn initials_match(candidate: &str, query: &str) -> bool {
-    let mut initials = String::new();
+    let mut wanted = query.chars();
+    let Some(mut next) = wanted.next() else {
+        return false;
+    };
     for word in candidate.split(|c: char| !c.is_alphanumeric()) {
-        if let Some(first) = word.chars().next() {
-            initials.push(first);
+        let Some(first) = word.chars().next() else {
+            continue;
+        };
+        if first != next {
+            return false;
+        }
+        match wanted.next() {
+            Some(ch) => next = ch,
+            None => return true,
         }
     }
-    !initials.is_empty() && initials.starts_with(query)
+    false
 }
 
 /// Puntúa una consulta ya plegada con [`fold`] frente a un texto ya plegado.
@@ -70,6 +80,25 @@ pub(crate) fn score_folded(query: &str, candidate: &str) -> Option<f32> {
     None
 }
 
+/// Puntúa una consulta ya plegada frente a un texto ya plegado (misma lógica que
+/// [`score_match`], sin volver a normalizar en cada consulta).
+pub(crate) fn score_match_folded(folded_query: &str, folded_candidate: &str) -> Option<f32> {
+    if folded_query.is_empty() || folded_candidate.is_empty() {
+        return None;
+    }
+    if let Some(score) = score_folded(folded_query, folded_candidate) {
+        return Some(score);
+    }
+    folded_query.split_whitespace().nth(1)?;
+    let mut total = 0.0;
+    let mut count = 0usize;
+    for token in folded_query.split_whitespace() {
+        total += score_folded(token, folded_candidate)?;
+        count += 1;
+    }
+    Some(total / count as f32 * 0.95)
+}
+
 /// Puntúa una consulta frente a un texto: exacto > empieza por > inicio de palabra >
 /// contiene > iniciales. Con varias palabras exige que todas aparezcan.
 pub fn score_match(query: &str, candidate: &str) -> Option<f32> {
@@ -78,21 +107,7 @@ pub fn score_match(query: &str, candidate: &str) -> Option<f32> {
         return None;
     }
     let folded_candidate = fold(candidate);
-    if folded_candidate.is_empty() {
-        return None;
-    }
-    if let Some(score) = score_folded(&folded_query, &folded_candidate) {
-        return Some(score);
-    }
-    let tokens: Vec<&str> = folded_query.split_whitespace().collect();
-    if tokens.len() < 2 {
-        return None;
-    }
-    let mut total = 0.0;
-    for token in &tokens {
-        total += score_folded(token, &folded_candidate)?;
-    }
-    Some(total / tokens.len() as f32 * 0.95)
+    score_match_folded(&folded_query, &folded_candidate)
 }
 
 #[cfg(test)]

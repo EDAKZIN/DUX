@@ -2,6 +2,7 @@
 
 pub mod apps;
 pub mod files;
+pub mod index;
 pub mod panel;
 pub mod search;
 pub mod settings;

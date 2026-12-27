@@ -4,6 +4,8 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use dux_contracts::search::{SearchKind, SearchProvider, SearchResult};
 use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
@@ -14,6 +16,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::core::{Interface, PCWSTR};
 
+use crate::index::{IndexState, IndexedProvider};
 use crate::text::score_match;
 
 /// Límite de accesos directos recogidos del menú Inicio.
@@ -193,40 +196,101 @@ pub fn build_index() -> Result<Vec<AppEntry>, String> {
 }
 
 /// Proveedor de apps del menú Inicio; `launch` es la ruta del `.lnk` (o `.url`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct AppsProvider {
-    entries: Vec<AppEntry>,
+    entries: Arc<RwLock<Vec<AppEntry>>>,
+    index: Arc<IndexState>,
+}
+
+impl Default for AppsProvider {
+    fn default() -> Self {
+        Self::with_entries(Vec::new())
+    }
 }
 
 impl AppsProvider {
-    /// Construye el índice desde el menú Inicio real; si falla, queda vacío.
+    /// Lanza la construcción del índice desde el menú Inicio en segundo plano; las
+    /// consultas devuelven lo que haya mientras tanto y el índice se publica al terminar.
     pub fn new() -> Self {
-        Self {
-            entries: build_index().unwrap_or_default(),
-        }
+        let provider = Self {
+            entries: Arc::new(RwLock::new(Vec::new())),
+            index: Arc::new(IndexState::new()),
+        };
+        provider.refresh();
+        provider
     }
 
     /// Proveedor con entradas ya construidas (pruebas o índice propio).
     pub fn with_entries(entries: Vec<AppEntry>) -> Self {
-        Self { entries }
+        let index = Arc::new(IndexState::new());
+        index.publish_ready();
+        Self {
+            entries: Arc::new(RwLock::new(entries)),
+            index,
+        }
     }
 
-    pub fn entries(&self) -> &[AppEntry] {
-        &self.entries
+    pub fn entries(&self) -> Vec<AppEntry> {
+        self.entries
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
-    /// Vuelve a recorrer el menú Inicio y sustituye el índice.
-    pub fn refresh(&mut self) -> Result<usize, String> {
-        self.entries = build_index()?;
-        Ok(self.entries.len())
+    /// Verdadero mientras el índice se está construyendo en segundo plano.
+    pub fn is_indexing(&self) -> bool {
+        self.index.is_indexing()
+    }
+
+    /// Vuelve a recorrer el menú Inicio en segundo plano y sustituye el índice al
+    /// terminar; no bloquea. Devuelve falso si ya había una construcción en curso.
+    pub fn refresh(&self) -> bool {
+        if !self.index.begin() {
+            return false;
+        }
+        let entries = Arc::clone(&self.entries);
+        let index = Arc::clone(&self.index);
+        let spawned = std::thread::Builder::new()
+            .name("dux-search-apps".into())
+            .spawn(move || {
+                let built = build_index().unwrap_or_default();
+                *entries.write().unwrap_or_else(|error| error.into_inner()) = built;
+                index.finish();
+            });
+        if spawned.is_err() {
+            self.index.abort();
+            return false;
+        }
+        true
+    }
+
+    /// Espera hasta `timeout` a que el índice esté listo; útil para pruebas.
+    pub fn wait_ready(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while self.index.is_indexing() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
+}
+
+impl IndexedProvider for AppsProvider {
+    fn index_state(&self) -> Arc<IndexState> {
+        Arc::clone(&self.index)
     }
 }
 
@@ -239,8 +303,11 @@ impl SearchProvider for AppsProvider {
         if limit == 0 || text.trim().is_empty() {
             return Vec::new();
         }
-        let mut results: Vec<SearchResult> = self
+        let entries = self
             .entries
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut results: Vec<SearchResult> = entries
             .iter()
             .filter_map(|entry| {
                 let score = score_match(text, &entry.name)?;

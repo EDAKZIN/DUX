@@ -51,3 +51,19 @@ fn puntua_y_ordena_por_nombre_sin_tildes_ni_mayusculas() {
     assert!(provider.query("inexistente", 5).is_empty());
     assert!(provider.query("   ", 5).is_empty());
 }
+
+#[test]
+fn new_no_bloquea_y_publica_el_indice_al_terminar() {
+    let start = Instant::now();
+    let provider = AppsProvider::new();
+    let elapsed = start.elapsed();
+    println!("AppsProvider::new volvió en {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "AppsProvider::new bloqueó el hilo de UI: {elapsed:?}"
+    );
+    assert!(provider.wait_ready(Duration::from_secs(10)));
+    assert_eq!(provider.len(), provider.entries().len());
+    assert!(provider.len() <= MAX_APP_FILES);
+    assert!(!provider.is_indexing());
+}
