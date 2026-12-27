@@ -3,23 +3,12 @@ use crate::image::ImgFormat;
 use crate::image::test_util::{
     gradient_jpeg, gradient_png, gradient_rgb, path_text, rgba_png, run, save_webp, temp_dir,
 };
-use dux_contracts::result::{FileItemView, ResultView};
-use dux_core::format::human_bytes;
+use dux_contracts::result::ResultView;
 use image::{DynamicImage, GenericImageView};
 use img_parts::png::PngChunk;
 
 fn tool_input(path: &Path) -> ToolInput {
     ToolInput::new().with("file", path_text(path))
-}
-
-fn view_items(output: &ToolOutput) -> Vec<FileItemView> {
-    match output.view.as_ref() {
-        Some(ResultView::Files(view)) => {
-            assert_eq!(view.folder, None);
-            view.items.clone()
-        }
-        other => panic!("se esperaba vista Files, hay {other:?}"),
-    }
 }
 
 fn tiff_with_make(make: &str) -> Vec<u8> {
@@ -126,7 +115,7 @@ fn paleta_ordena_por_frecuencia() {
     let result = run(&Palette, tool_input(&png).with("colors", "3")).unwrap();
     match result.view.as_ref().expect("vista de paleta") {
         ResultView::Palette(palette) => {
-            assert!(palette.title.is_none());
+            assert_eq!(palette.title.as_deref(), Some("colores.png"));
             assert_eq!(palette.colors.len(), 2);
             assert_eq!(palette.colors[0].hex, "#FF0000");
             assert_eq!(palette.colors[0].rgb, [255, 0, 0]);
@@ -223,7 +212,7 @@ fn visor_exif_lee_etiquetas_y_dimensiones() {
             }));
             assert!(general.rows.iter().any(|row| {
                 row.key == t("tools.image.exif_view.out.dimensions")
-                    && row.value == "24 x 16"
+                    && row.value == "24×16 px"
                     && row.mono
             }));
             let exif_group = &view.groups[1];
@@ -241,7 +230,7 @@ fn visor_exif_lee_etiquetas_y_dimensiones() {
     let out = result.text.unwrap();
     assert!(out.contains(&format!("{}: JPEG", t("tools.image.exif_view.out.format"))));
     assert!(out.contains(&format!(
-        "{}: 24 x 16",
+        "{}: 24×16 px",
         t("tools.image.exif_view.out.dimensions")
     )));
     assert!(out.contains(&format!("{}:", t("tools.image.exif_view.out.exif"))));
@@ -261,14 +250,15 @@ fn visor_exif_lee_etiquetas_y_dimensiones() {
                 exif_group.rows[0].key,
                 t("tools.image.exif_view.out.no_exif")
             );
+            assert_eq!(exif_group.rows[0].value, "—");
             assert_eq!(view.groups[0].rows[0].value, "PNG");
-            assert_eq!(view.groups[0].rows[1].value, "10 x 6");
+            assert_eq!(view.groups[0].rows[1].value, "10×6 px");
         }
         other => panic!("se esperaba vista KeyValues, hay {other:?}"),
     }
     let out = result.text.unwrap();
     assert!(out.contains("PNG"));
-    assert!(out.contains("10 x 6"));
+    assert!(out.contains("10×6 px"));
     assert!(out.contains(&t("tools.image.exif_view.out.no_exif")));
 
     let falso = dir.path().join("falso.jpg");
@@ -316,16 +306,31 @@ fn eliminar_metadatos_jpeg_sin_recomprimir() {
     .unwrap();
     let out = dir.path().join("limpio.jpg");
     assert_eq!(result.files, vec![out.clone()]);
-    let items = view_items(&result);
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].name, "limpio.jpg");
-    assert!(items[0].detail.contains("JPEG"));
-    assert!(
-        items[0]
-            .detail
-            .contains(&human_bytes(fs::metadata(&out).unwrap().len()))
-    );
-    assert_eq!(items[0].glyph, None);
+    match result.view.as_ref().expect("vista de metadatos") {
+        ResultView::KeyValues(view) => {
+            assert_eq!(view.groups.len(), 1);
+            let rows = &view.groups[0].rows;
+            assert!(rows.iter().any(|row| {
+                row.key == t("tools.image.exif_view.out.format") && row.value == "JPEG" && row.mono
+            }));
+            assert!(rows.iter().any(|row| {
+                row.key == t("tools.image.exif_view.out.dimensions") && row.value == "32×24 px"
+            }));
+            assert!(
+                rows.iter()
+                    .any(|row| row.key == t("tools.image.compress.out.before"))
+            );
+            assert!(
+                rows.iter()
+                    .any(|row| row.key == t("tools.image.compress.out.after"))
+            );
+            assert!(
+                rows.iter()
+                    .any(|row| row.key == t("tools.image.compress.out.saved"))
+            );
+        }
+        other => panic!("se esperaba vista KeyValues, hay {other:?}"),
+    }
     let clean = fs::read(&out).unwrap();
     assert!(
         exif::Reader::new()
@@ -351,10 +356,18 @@ fn eliminar_metadatos_jpeg_sin_recomprimir() {
         default.files,
         vec![dir.path().join("con_exif-sin-metadatos.jpg")]
     );
-    let items = view_items(&default);
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].name, "con_exif-sin-metadatos.jpg");
-    assert!(items[0].detail.contains("JPEG"));
+    match default.view.as_ref().expect("vista de metadatos") {
+        ResultView::KeyValues(view) => {
+            assert!(
+                view.groups[0]
+                    .rows
+                    .iter()
+                    .any(|row| row.key == t("tools.image.exif_view.out.format")
+                        && row.value == "JPEG")
+            );
+        }
+        other => panic!("se esperaba vista KeyValues, hay {other:?}"),
+    }
 }
 
 #[test]

@@ -13,9 +13,10 @@ use lopdf::{Dictionary, Document, Object, Stream, dictionary};
 
 use super::{
     FILTER_ICO, FILTER_IMAGES, FILTER_PDF, FILTER_PNG, FILTER_SVG, ImgFormat, center_square,
-    decode_image, descriptor, detect_format, encode_image, file_item, file_item_note, file_kind,
-    files_view, flatten_rgb8, load_image_file, parse_hex_color, read_input_bytes, required_path,
-    resolve_output, resolve_output_folder, same_existing_file, write_output,
+    decode_image, descriptor, detect_format, dimensions_from_path, dimensions_text, encode_image,
+    file_item, file_item_note, file_kind, files_view, flatten_rgb8, load_image_file,
+    parse_hex_color, read_input_bytes, required_path, resolve_output, resolve_output_folder,
+    same_existing_file, write_output,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -158,7 +159,7 @@ impl Tool for SvgToPng {
         let view = files_view(vec![file_item_note(
             &output,
             "PNG",
-            &format!("{target_width}×{target_height}"),
+            &dimensions_text(target_width, target_height),
         )]);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
@@ -260,7 +261,15 @@ impl Tool for PngToIco {
         let ico_bytes = build_ico(&square, &sizes)?;
         let output = resolve_output(&source, input.text("output"), "ico", "-icono")?;
         write_output(&output, &ico_bytes)?;
-        let view = files_view(vec![file_item(&output, "ICO")]);
+        let sizes_note = format!(
+            "{} px",
+            sizes
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let view = files_view(vec![file_item_note(&output, "ICO", &sizes_note)]);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -562,7 +571,15 @@ impl Tool for PdfExtract {
         let view = files_view(
             extracted
                 .iter()
-                .map(|path| file_item(path, &file_kind(path)))
+                .map(|path| {
+                    let kind = file_kind(path);
+                    match dimensions_from_path(path) {
+                        Some((width, height)) => {
+                            file_item_note(path, &kind, &dimensions_text(width, height))
+                        }
+                        None => file_item(path, &kind),
+                    }
+                })
                 .collect(),
         );
         Ok(ToolOutput::mixed(Some(text), extracted, Some(folder)).with_view(view))

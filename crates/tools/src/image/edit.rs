@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use ab_glyph::{FontArc, PxScale};
+use dux_contracts::result::{KeyValueGroup, KeyValueRow, KeyValuesView, ResultView};
 use dux_contracts::tool::{
     Choice, FieldKind, Tool, ToolError, ToolField, ToolInput, ToolOutput, ToolRunContext,
 };
@@ -11,9 +12,9 @@ use dux_core::i18n::t;
 use image::{DynamicImage, Rgba, RgbaImage};
 
 use super::{
-    FILTER_IMAGES, FILTER_PNG, ImgFormat, REENCODE_QUALITY, encode_image, file_item_note,
-    files_view, load_image_file, optional_number, output_format, parse_hex_color, required_path,
-    resolve_output_suffixed, rgb_hex, write_output,
+    FILTER_IMAGES, FILTER_PNG, ImgFormat, REENCODE_QUALITY, dimensions_text, encode_image,
+    file_item_note, files_view, load_image_file, optional_number, output_format, parse_hex_color,
+    required_path, resolve_output_suffixed, rgb_hex, write_output,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -75,7 +76,8 @@ impl Tool for Rotate {
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let source = required_path(input, "file", "selecciona una imagen")?;
         let (_, image, format) = load_image_file(&source)?;
-        let rotated = match input.choice("angle").unwrap_or("90") {
+        let angle = input.choice("angle").unwrap_or("90");
+        let rotated = match angle {
             "90" => image.rotate90(),
             "180" => image.rotate180(),
             "270" => image.rotate270(),
@@ -94,11 +96,11 @@ impl Tool for Rotate {
             "-rotado",
         )?;
         write_output(&output, &bytes)?;
-        let view = files_view(vec![file_item_note(
-            &output,
-            target_format.name(),
-            &format!("{}×{}", rotated.width(), rotated.height()),
-        )]);
+        let note = format!(
+            "{angle}° · {}",
+            dimensions_text(rotated.width(), rotated.height())
+        );
+        let view = files_view(vec![file_item_note(&output, target_format.name(), &note)]);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -153,7 +155,8 @@ impl Tool for Flip {
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let source = required_path(input, "file", "selecciona una imagen")?;
         let (_, image, format) = load_image_file(&source)?;
-        let flipped = match input.choice("direction").unwrap_or("horizontal") {
+        let direction = input.choice("direction").unwrap_or("horizontal");
+        let flipped = match direction {
             "horizontal" => image.fliph(),
             "vertical" => image.flipv(),
             "both" => image.fliph().flipv(),
@@ -172,11 +175,16 @@ impl Tool for Flip {
             "-volteado",
         )?;
         write_output(&output, &bytes)?;
-        let view = files_view(vec![file_item_note(
-            &output,
-            target_format.name(),
-            &format!("{}×{}", flipped.width(), flipped.height()),
-        )]);
+        let direction_label = FLIP_DIRECTIONS
+            .iter()
+            .find(|choice| choice.value == direction)
+            .map(|choice| t(choice.label_key))
+            .unwrap_or_else(|| direction.to_string());
+        let note = format!(
+            "{direction_label} · {}",
+            dimensions_text(flipped.width(), flipped.height())
+        );
+        let view = files_view(vec![file_item_note(&output, target_format.name(), &note)]);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -312,6 +320,7 @@ impl Tool for Watermark {
                     FieldKind::Text,
                     "tools.image.watermark.field.color",
                 )
+                .default_value("#FFFFFF")
                 .placeholder("tools.image.watermark.field.color.placeholder")
                 .hint("tools.image.watermark.field.color.hint"),
                 ToolField::new(
@@ -328,8 +337,8 @@ impl Tool for Watermark {
         let source = required_path(input, "file", "selecciona una imagen")?;
         let (_, image, format) = load_image_file(&source)?;
         let text = input.required_text("text")?;
-        let (horizontal, vertical) =
-            position_align(input.choice("position").unwrap_or("bottom_right"))?;
+        let position = input.choice("position").unwrap_or("bottom_right");
+        let (horizontal, vertical) = position_align(position)?;
         let size_raw = input.text("size").trim();
         let requested_size = if size_raw.is_empty() {
             None
@@ -415,11 +424,16 @@ impl Tool for Watermark {
             "-marca",
         )?;
         write_output(&output, &bytes)?;
-        let view = files_view(vec![file_item_note(
-            &output,
-            target_format.name(),
-            &format!("{}×{}", image.width(), image.height()),
-        )]);
+        let position_label = POSITIONS
+            .iter()
+            .find(|choice| choice.value == position)
+            .map(|choice| t(choice.label_key))
+            .unwrap_or_else(|| position.to_string());
+        let note = format!(
+            "{position_label} · {}",
+            dimensions_text(image.width(), image.height())
+        );
+        let view = files_view(vec![file_item_note(&output, target_format.name(), &note)]);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -529,11 +543,35 @@ impl Tool for RemoveBackground {
             t("tools.image.remove_background.out.background"),
             rgb_hex(background)
         );
-        let view = files_view(vec![file_item_note(
-            &output,
-            ImgFormat::Png.name(),
-            &format!("{}×{}", image.width(), image.height()),
-        )]);
+        let tolerance_text = if tolerance.fract() == 0.0 {
+            format!("{tolerance:.0}")
+        } else {
+            format!("{tolerance}")
+        };
+        let view = ResultView::KeyValues(KeyValuesView {
+            groups: vec![KeyValueGroup {
+                title: String::new(),
+                rows: vec![
+                    KeyValueRow::new(
+                        t("tools.image.remove_background.out.background"),
+                        rgb_hex(background),
+                    )
+                    .mono(),
+                    KeyValueRow::new(
+                        t("tools.image.remove_background.field.tolerance"),
+                        tolerance_text,
+                    )
+                    .mono(),
+                    KeyValueRow::new(
+                        t("tools.image.exif_view.out.dimensions"),
+                        dimensions_text(image.width(), image.height()),
+                    )
+                    .mono(),
+                    KeyValueRow::new(t("tools.image.exif_view.out.format"), ImgFormat::Png.name())
+                        .mono(),
+                ],
+            }],
+        });
         Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
     }
 }

@@ -28,7 +28,7 @@ fn ascii_blanco_y_negro_respeta_proporcion_e_inversion() {
     .unwrap();
     match result.view.as_ref().expect("vista ASCII") {
         ResultView::Code(code) => {
-            assert!(code.title.is_none());
+            assert_eq!(code.title.as_deref(), Some("mitades.png"));
             assert_eq!(code.source, result.text.as_deref().unwrap());
         }
         other => panic!("se esperaba vista Code, hay {other:?}"),
@@ -92,6 +92,7 @@ fn ascii_con_color_ansi_y_errores() {
     .unwrap();
     match result.view.as_ref().expect("vista ASCII") {
         ResultView::Code(code) => {
+            assert_eq!(code.title.as_deref(), Some("rojo.png"));
             assert_eq!(code.source, result.text.as_deref().unwrap());
             assert!(code.source.contains("\x1b[38;2;255;0;0m"));
         }

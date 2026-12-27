@@ -16,8 +16,8 @@ use dux_core::logging;
 use dux_core::process::{self, CommandSpec, ProcessError};
 
 use super::{
-    FILTER_IMAGES, ImgFormat, descriptor, encode_image, file_item_note, files_view,
-    optional_number, read_input_bytes, required_path, resolve_output, write_output,
+    FILTER_IMAGES, ImgFormat, descriptor, dimensions_text, encode_image, file_item_note,
+    files_view, optional_number, read_input_bytes, required_path, resolve_output, write_output,
 };
 
 const FILTER_HEIC: &[FileFilter] = &[FileFilter {
@@ -192,7 +192,7 @@ impl Tool for HeicToJpg {
         let view = files_view(vec![file_item_note(
             &output,
             "JPG",
-            &format!("{width}×{height}"),
+            &dimensions_text(width, height),
         )]);
         let text = format!(
             "{}: {}",

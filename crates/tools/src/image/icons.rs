@@ -1,8 +1,9 @@
 //! Generadores de favicon e iconos de aplicación.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use dux_contracts::result::FileItemView;
 use dux_contracts::tool::{
     FieldKind, Tool, ToolError, ToolField, ToolInput, ToolOutput, ToolRunContext,
 };
@@ -12,8 +13,9 @@ use image::{DynamicImage, RgbaImage};
 
 use super::docs::build_ico;
 use super::{
-    FILTER_IMAGES, ImgFormat, center_square, descriptor, encode_image, file_item, file_kind,
-    files_view, load_image_file, required_path, resolve_output_folder, write_output,
+    FILTER_IMAGES, ImgFormat, center_square, descriptor, dimensions_from_path, dimensions_text,
+    encode_image, file_item_note, file_kind, files_view, load_image_file, required_path,
+    resolve_output_folder, write_output,
 };
 
 const FAVICON_SIZES: [u32; 3] = [16, 32, 48];
@@ -38,7 +40,7 @@ fn square_png(square: &RgbaImage, size: u32) -> Result<Vec<u8>, ToolError> {
     encode_image(&DynamicImage::ImageRgba8(resized), ImgFormat::Png, 85)
 }
 
-fn listing(files: &[std::path::PathBuf]) -> String {
+fn listing(files: &[PathBuf]) -> String {
     files
         .iter()
         .map(|path| {
@@ -51,6 +53,32 @@ fn listing(files: &[std::path::PathBuf]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Filas de salida de iconos: el ICO muestra sus tamaños y cada PNG sus dimensiones.
+fn icon_items(files: &[PathBuf], ico_sizes: &[u32]) -> Vec<FileItemView> {
+    let ico_note = format!(
+        "{} px",
+        ico_sizes
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    files
+        .iter()
+        .map(|path| {
+            let kind = file_kind(path);
+            let note = if kind == "ICO" {
+                ico_note.clone()
+            } else {
+                dimensions_from_path(path)
+                    .map(|(width, height)| dimensions_text(width, height))
+                    .unwrap_or_default()
+            };
+            file_item_note(path, &kind, &note)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -96,12 +124,7 @@ impl Tool for Favicon {
             write_output(&path, &square_png(&square, size)?)?;
             files.push(path);
         }
-        let view = files_view(
-            files
-                .iter()
-                .map(|path| file_item(path, &file_kind(path)))
-                .collect(),
-        );
+        let view = files_view(icon_items(&files, &FAVICON_SIZES));
         Ok(ToolOutput::mixed(Some(listing(&files)), files, Some(folder)).with_view(view))
     }
 }
@@ -148,12 +171,7 @@ impl Tool for AppIcons {
         let ico_path = folder.join("app.ico");
         write_output(&ico_path, &ico_bytes)?;
         files.push(ico_path);
-        let view = files_view(
-            files
-                .iter()
-                .map(|path| file_item(path, &file_kind(path)))
-                .collect(),
-        );
+        let view = files_view(icon_items(&files, &APP_ICON_SIZES));
         Ok(ToolOutput::mixed(Some(listing(&files)), files, Some(folder)).with_view(view))
     }
 }

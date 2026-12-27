@@ -14,10 +14,11 @@ use image::DynamicImage;
 
 use super::{
     BATCH_FORMAT_CHOICES, FILTER_IMAGES, FORMAT_CHOICES, ImgFormat, REENCODE_QUALITY,
-    RESIZE_FILTERS, decode_image, descriptor, detect_format, encode_image, file_item,
-    file_item_note, files_view, load_image_file, optional_integer, optional_number, output_format,
-    read_input_bytes, required_integer, required_path, resize_filter, resolve_output,
-    same_existing_file, write_output,
+    RESIZE_FILTERS, decode_image, descriptor, detect_format, dimensions_from_bytes,
+    dimensions_from_path, dimensions_text, encode_image, file_item_note, files_view,
+    load_image_file, optional_integer, optional_number, output_format, read_input_bytes,
+    required_integer, required_path, resize_filter, resolve_output, same_existing_file,
+    write_output,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -89,7 +90,10 @@ impl Tool for Convert {
     }
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
-        let (source, image, _) = load_single(input)?;
+        let source = required_path(input, "file", "selecciona una imagen")?;
+        let original = read_input_bytes(&source)?;
+        let source_format = detect_format(&original, &source)?;
+        let image = decode_image(&original, &source)?;
         let format = ImgFormat::parse(input.choice("format").unwrap_or("png"))?;
         let quality = quality_value(input, "quality", 85)?;
         let bytes = encode_image(&image, format, quality)?;
@@ -100,11 +104,35 @@ impl Tool for Convert {
             "-convertido",
         )?;
         write_output(&output, &bytes)?;
-        let view = files_view(vec![file_item_note(
-            &output,
-            format.name(),
-            &format!("{}×{}", image.width(), image.height()),
-        )]);
+        let final_size = fs::metadata(&output)
+            .map(|meta| meta.len())
+            .unwrap_or(bytes.len() as u64);
+        let original_size = original.len() as u64;
+        let dimensions = dimensions_text(image.width(), image.height());
+        let mut format_item = StatItem::new(t("tools.image.exif_view.out.format"), format.name());
+        if matches!(format, ImgFormat::Jpeg | ImgFormat::WebP) {
+            format_item = format_item.detail(format!(
+                "{}: {quality}",
+                t("tools.image.convert.field.quality")
+            ));
+        }
+        let view = ResultView::Stats(StatsView {
+            items: vec![
+                StatItem::new(t("tools.image.compress.out.after"), human_bytes(final_size))
+                    .detail(format!(
+                        "{} → {} · {dimensions}",
+                        source_format.name(),
+                        format.name()
+                    ))
+                    .hero(),
+                StatItem::new(
+                    t("tools.image.compress.out.before"),
+                    human_bytes(original_size),
+                )
+                .detail(format!("{} · {dimensions}", source_format.name())),
+                format_item,
+            ],
+        });
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -200,6 +228,14 @@ impl Tool for Compress {
         } else {
             format!("-{}", human_bytes(saved.unsigned_abs()))
         };
+        let detail = |source_bytes: &[u8]| match dimensions_from_bytes(source_bytes) {
+            Some((width, height)) => {
+                format!("{} · {}", format.name(), dimensions_text(width, height))
+            }
+            None => format.name().to_string(),
+        };
+        let before_detail = detail(&original);
+        let after_detail = detail(&compressed);
         let text = format!(
             "{}: {}\n{}: {}\n{}: {saved_text} ({percent:.1}%)",
             t("tools.image.compress.out.before"),
@@ -214,8 +250,10 @@ impl Tool for Compress {
                     .unit("%")
                     .detail(saved_text)
                     .hero(),
-                StatItem::new(t("tools.image.compress.out.before"), human_bytes(before)),
-                StatItem::new(t("tools.image.compress.out.after"), human_bytes(after)),
+                StatItem::new(t("tools.image.compress.out.before"), human_bytes(before))
+                    .detail(before_detail),
+                StatItem::new(t("tools.image.compress.out.after"), human_bytes(after))
+                    .detail(after_detail),
             ],
         });
         Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
@@ -314,7 +352,13 @@ impl Tool for Resize {
             (None, Some(height)) => (proportional(height, image.width(), image.height()), height),
             (None, None) => unreachable!("ya se comprobó que falta al menos una dimensión"),
         };
+        let filter_value = input.choice("filter").unwrap_or("lanczos3");
         let filter = resize_filter(input)?;
+        let filter_label = RESIZE_FILTERS
+            .iter()
+            .find(|choice| choice.value == filter_value)
+            .map(|choice| t(choice.label_key))
+            .unwrap_or_else(|| filter_value.to_string());
         let resized = super::resize_image(&image, new_width, new_height, filter);
         let target_format = output_format(format, input.text("output"));
         let bytes = encode_image(&resized, target_format, REENCODE_QUALITY)?;
@@ -325,11 +369,28 @@ impl Tool for Resize {
             "-redimensionado",
         )?;
         write_output(&output, &bytes)?;
-        let view = files_view(vec![file_item_note(
-            &output,
-            target_format.name(),
-            &format!("{new_width}×{new_height}"),
-        )]);
+        let before = format!("{}×{}", image.width(), image.height());
+        let after = format!("{new_width}×{new_height}");
+        let view = ResultView::Stats(StatsView {
+            items: vec![
+                StatItem::new(t("tools.image.exif_view.out.dimensions"), after)
+                    .unit("px")
+                    .detail(format!(
+                        "{} → {}",
+                        dimensions_text(image.width(), image.height()),
+                        dimensions_text(new_width, new_height)
+                    ))
+                    .hero(),
+                StatItem::new(t("tools.image.compress.out.before"), before)
+                    .unit("px")
+                    .detail(if target_format == format {
+                        format.name().to_string()
+                    } else {
+                        format!("{} → {}", format.name(), target_format.name())
+                    }),
+                StatItem::new(t("tools.image.resize.field.filter"), filter_label),
+            ],
+        });
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -528,7 +589,12 @@ impl Tool for BatchConvert {
         let view = files_view(
             created
                 .iter()
-                .map(|path| file_item(path, format.name()))
+                .map(|path| {
+                    let note = dimensions_from_path(path)
+                        .map(|(width, height)| dimensions_text(width, height))
+                        .unwrap_or_default();
+                    file_item_note(path, format.name(), &note)
+                })
                 .collect(),
         );
         Ok(ToolOutput::mixed(Some(text), created, folder).with_view(view))

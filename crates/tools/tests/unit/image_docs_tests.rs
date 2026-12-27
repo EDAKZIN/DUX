@@ -41,7 +41,7 @@ fn svg_a_png_con_tamano_fondo_y_errores() {
             .detail
             .contains(&human_bytes(fs::metadata(&out).unwrap().len()))
     );
-    assert!(items[0].detail.ends_with("20×10"));
+    assert!(items[0].detail.ends_with("20×10 px"));
     assert_eq!(items[0].glyph, None);
     let image = load_rgba(&out);
     assert_eq!((image.width(), image.height()), (20, 10));
@@ -119,6 +119,7 @@ fn png_a_ico_con_tamanos_personalizados() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].name, "logo.ico");
     assert!(items[0].detail.contains("ICO"));
+    assert!(items[0].detail.contains("16, 32, 48, 64, 128, 256 px"));
     assert!(
         items[0]
             .detail
@@ -267,7 +268,9 @@ fn imagenes_a_pdf_y_extraer_de_vuelta() {
         vec!["image_001.png", "image_002.jpg"]
     );
     assert!(items[0].detail.contains("PNG"));
+    assert!(items[0].detail.contains("40×30 px"));
     assert!(items[1].detail.contains("JPG"));
+    assert!(items[1].detail.contains("20×10 px"));
     assert!(items.iter().all(|item| item.glyph.is_none()));
     let text = output.text.unwrap();
     assert!(text.contains(&format!(
@@ -396,6 +399,7 @@ fn pdf_extract_omite_formatos_no_admitidos_y_valida_entrada() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].name, "image_001.png");
     assert!(items[0].detail.contains("PNG"));
+    assert!(items[0].detail.contains("4×4 px"));
     assert_eq!(image::open(&result.files[0]).unwrap().dimensions(), (4, 4));
     let text = result.text.unwrap();
     assert!(text.contains(&format!(

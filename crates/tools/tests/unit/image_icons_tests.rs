@@ -48,7 +48,10 @@ fn favicon_genera_ico_y_png() {
         ]
     );
     assert!(items[0].detail.contains("ICO"));
+    assert!(items[0].detail.contains("16, 32, 48 px"));
     assert!(items[1..].iter().all(|item| item.detail.contains("PNG")));
+    assert!(items[1].detail.contains("16×16 px"));
+    assert!(items[3].detail.contains("48×48 px"));
     assert!(items.iter().all(|item| item.glyph.is_none()));
     for (item, path) in items.iter().zip(result.files.iter()) {
         assert!(
@@ -129,7 +132,10 @@ fn iconos_de_aplicacion_generan_png_y_app_ico() {
         expected
     );
     assert!(items[..7].iter().all(|item| item.detail.contains("PNG")));
+    assert!(items[0].detail.contains("16×16 px"));
+    assert!(items[6].detail.contains("256×256 px"));
     assert!(items[7].detail.contains("ICO"));
+    assert!(items[7].detail.contains("16, 24, 32, 48, 64, 128, 256 px"));
     assert!(items.iter().all(|item| item.glyph.is_none()));
     for (path, size) in result.files[..7].iter().zip(APP_ICON_SIZES) {
         let image = image::open(path).unwrap();

@@ -36,7 +36,8 @@ fn rotar_90_180_y_270() {
     let item = view_item(&r90);
     assert_eq!(item.name, "foto-rotado.png");
     assert!(item.detail.contains("PNG"));
-    assert!(item.detail.ends_with("3×2"));
+    assert!(item.detail.contains("90°"));
+    assert!(item.detail.ends_with("3×2 px"));
     assert_eq!(item.glyph, None);
     let image = load_rgba(&dir.path().join("foto-rotado.png"));
     assert_eq!((image.width(), image.height()), (3, 2));
@@ -96,7 +97,8 @@ fn voltear_horizontal_vertical_y_ambos() {
     let item = view_item(&horizontal);
     assert_eq!(item.name, "foto-volteado.png");
     assert!(item.detail.contains("PNG"));
-    assert!(item.detail.ends_with("2×2"));
+    assert!(item.detail.contains(&t("tools.image.flip.opt.horizontal")));
+    assert!(item.detail.ends_with("2×2 px"));
     assert_eq!(item.glyph, None);
     let reds: Vec<u8> = load_rgba(&dir.path().join("foto-volteado.png"))
         .pixels()
@@ -161,7 +163,11 @@ fn marca_de_agua_con_color_posicion_y_opacidad() {
     let item = view_item(&result);
     assert_eq!(item.name, "foto-marca.png");
     assert!(item.detail.contains("PNG"));
-    assert!(item.detail.ends_with("160×100"));
+    assert!(
+        item.detail
+            .contains(&t("tools.image.watermark.opt.bottom_right"))
+    );
+    assert!(item.detail.ends_with("160×100 px"));
     assert_eq!(item.glyph, None);
     let marked = load_rgba(&out);
     assert_eq!((marked.width(), marked.height()), (160, 100));
@@ -263,11 +269,29 @@ fn eliminar_fondo_por_color_detectado() {
     .unwrap();
     let out = dir.path().join("foto-sin-fondo.png");
     assert_eq!(result.files, vec![out.clone()]);
-    let item = view_item(&result);
-    assert_eq!(item.name, "foto-sin-fondo.png");
-    assert!(item.detail.contains("PNG"));
-    assert!(item.detail.ends_with("40×40"));
-    assert_eq!(item.glyph, None);
+    match result.view.as_ref().expect("vista de fondo") {
+        ResultView::KeyValues(view) => {
+            assert_eq!(view.groups.len(), 1);
+            let rows = &view.groups[0].rows;
+            assert!(rows.iter().any(|row| {
+                row.key == t("tools.image.remove_background.out.background")
+                    && row.value == "#FFFFFF"
+                    && row.mono
+            }));
+            assert!(rows.iter().any(|row| {
+                row.key == t("tools.image.remove_background.field.tolerance") && row.value == "10"
+            }));
+            assert!(rows.iter().any(|row| {
+                row.key == t("tools.image.exif_view.out.dimensions")
+                    && row.value == "40×40 px"
+                    && row.mono
+            }));
+            assert!(rows.iter().any(|row| {
+                row.key == t("tools.image.exif_view.out.format") && row.value == "PNG"
+            }));
+        }
+        other => panic!("se esperaba vista KeyValues, hay {other:?}"),
+    }
     let image = load_rgba(&out);
     assert_eq!(image.get_pixel(0, 0).0, [255, 255, 255, 0]);
     assert_eq!(image.get_pixel(39, 39).0[3], 0);

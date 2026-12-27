@@ -312,6 +312,25 @@ pub(crate) fn same_existing_file(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Dimensiones en píxeles con formato `1920×1080 px`.
+pub(crate) fn dimensions_text(width: u32, height: u32) -> String {
+    format!("{width}×{height} px")
+}
+
+/// Dimensiones de una imagen en memoria leyendo solo la cabecera.
+pub(crate) fn dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
+/// Dimensiones de un archivo de imagen leyendo solo la cabecera.
+pub(crate) fn dimensions_from_path(path: &Path) -> Option<(u32, u32)> {
+    image::image_dimensions(path).ok()
+}
+
 /// Elemento de lista para un archivo generado: nombre, tamaño legible y tipo.
 pub(crate) fn file_item(path: &Path, kind: &str) -> FileItemView {
     let size = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);

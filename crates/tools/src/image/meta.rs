@@ -12,6 +12,7 @@ use dux_contracts::result::{
 use dux_contracts::tool::{
     FieldKind, RunMode, Tool, ToolError, ToolField, ToolInput, ToolOutput, ToolRunContext,
 };
+use dux_core::format::human_bytes;
 use dux_core::i18n::t;
 use image::RgbaImage;
 use img_parts::jpeg::{Jpeg, markers};
@@ -22,8 +23,9 @@ use img_parts::{Bytes, ImageEXIF, ImageICC};
 
 use super::{
     FILTER_IMAGES, ImgFormat, REENCODE_QUALITY, decode_image, descriptor, detect_format,
-    encode_image, file_item, files_view, load_image_file, output_format, read_input_bytes,
-    required_integer, required_path, resolve_output_suffixed, rgb_hex, write_output,
+    dimensions_from_bytes, dimensions_text, encode_image, load_image_file, output_format,
+    read_input_bytes, required_integer, required_path, resolve_output_suffixed, rgb_hex,
+    write_output,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -190,8 +192,11 @@ impl Tool for Palette {
             .map(|(color, percent)| format!("{} {percent:.1}%", rgb_hex(*color)))
             .collect::<Vec<_>>()
             .join("\n");
+        let title = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
         let view = ResultView::Palette(PaletteView {
-            title: None,
+            title,
             colors: palette
                 .iter()
                 .map(|(color, percent)| PaletteColor {
@@ -286,6 +291,7 @@ impl Tool for ExifView {
                 source.display()
             ))
         })?;
+        let dimensions = dimensions_text(width, height);
         let mut lines = vec![
             format!(
                 "{}: {}",
@@ -293,7 +299,7 @@ impl Tool for ExifView {
                 format.name()
             ),
             format!(
-                "{}: {width} x {height}",
+                "{}: {dimensions}",
                 t("tools.image.exif_view.out.dimensions")
             ),
         ];
@@ -330,17 +336,16 @@ impl Tool for ExifView {
             title: String::new(),
             rows: vec![
                 KeyValueRow::new(t("tools.image.exif_view.out.format"), format.name()).mono(),
-                KeyValueRow::new(
-                    t("tools.image.exif_view.out.dimensions"),
-                    format!("{width} x {height}"),
-                )
-                .mono(),
+                KeyValueRow::new(t("tools.image.exif_view.out.dimensions"), dimensions).mono(),
             ],
         }];
         if exif_rows.is_empty() {
             groups.push(KeyValueGroup {
                 title: t("tools.image.exif_view.out.exif"),
-                rows: vec![KeyValueRow::new(t("tools.image.exif_view.out.no_exif"), "")],
+                rows: vec![KeyValueRow::new(
+                    t("tools.image.exif_view.out.no_exif"),
+                    "—",
+                )],
             });
         } else {
             groups.push(KeyValueGroup {
@@ -397,7 +402,46 @@ impl Tool for StripMetadata {
             "-sin-metadatos",
         )?;
         write_output(&output, &stripped)?;
-        let view = files_view(vec![file_item(&output, target_format.name())]);
+        let before = original.len() as u64;
+        let after = stripped.len() as u64;
+        let percent = if before == 0 {
+            0.0
+        } else {
+            (before as f64 - after as f64) * 100.0 / before as f64
+        };
+        let mut rows = vec![
+            KeyValueRow::new(t("tools.image.exif_view.out.format"), target_format.name()).mono(),
+        ];
+        if let Some((width, height)) = dimensions_from_bytes(&stripped) {
+            rows.push(
+                KeyValueRow::new(
+                    t("tools.image.exif_view.out.dimensions"),
+                    dimensions_text(width, height),
+                )
+                .mono(),
+            );
+        }
+        rows.push(KeyValueRow::new(
+            t("tools.image.compress.out.before"),
+            human_bytes(before),
+        ));
+        rows.push(KeyValueRow::new(
+            t("tools.image.compress.out.after"),
+            human_bytes(after),
+        ));
+        rows.push(
+            KeyValueRow::new(
+                t("tools.image.compress.out.saved"),
+                format!("{percent:.1} %"),
+            )
+            .mono(),
+        );
+        let view = ResultView::KeyValues(KeyValuesView {
+            groups: vec![KeyValueGroup {
+                title: String::new(),
+                rows,
+            }],
+        });
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }

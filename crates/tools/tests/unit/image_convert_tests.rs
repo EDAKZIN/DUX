@@ -3,7 +3,7 @@ use crate::SimpleContext;
 use crate::image::test_util::{
     gradient_jpeg, gradient_png, load_rgba, path_text, rgba_png, run, temp_dir,
 };
-use dux_contracts::result::{FileItemView, ResultView};
+use dux_contracts::result::{FileItemView, ResultView, StatItem};
 use dux_contracts::tool::Tool;
 use image::GenericImageView;
 
@@ -21,11 +21,19 @@ fn view_items(output: &ToolOutput) -> Vec<FileItemView> {
     }
 }
 
+fn stat_items(output: &ToolOutput) -> Vec<StatItem> {
+    match output.view.as_ref() {
+        Some(ResultView::Stats(view)) => view.items.clone(),
+        other => panic!("se esperaba vista Stats, hay {other:?}"),
+    }
+}
+
 #[test]
 fn convertir_a_jpg_webp_gif_y_png() {
     let dir = temp_dir("convert");
     let png = dir.path().join("foto.png");
     gradient_png(&png, 40, 30);
+    let original_size = fs::metadata(&png).unwrap().len();
 
     let result = run(
         &Convert,
@@ -34,17 +42,26 @@ fn convertir_a_jpg_webp_gif_y_png() {
     .unwrap();
     let jpg = dir.path().join("foto.jpg");
     assert_eq!(result.files, vec![jpg.clone()]);
-    let items = view_items(&result);
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].name, "foto.jpg");
-    assert_eq!(items[0].glyph, None);
-    assert!(
-        items[0]
-            .detail
-            .contains(&human_bytes(fs::metadata(&jpg).unwrap().len()))
+    let stats = stat_items(&result);
+    assert_eq!(stats.len(), 3);
+    assert!(stats[0].hero);
+    assert_eq!(stats[0].label, t("tools.image.compress.out.after"));
+    assert_eq!(
+        stats[0].value,
+        human_bytes(fs::metadata(&jpg).unwrap().len())
     );
-    assert!(items[0].detail.contains("JPEG"));
-    assert!(items[0].detail.contains("40×30"));
+    assert_eq!(stats[0].detail.as_deref(), Some("PNG → JPEG · 40×30 px"));
+    assert_eq!(stats[1].label, t("tools.image.compress.out.before"));
+    assert_eq!(stats[1].value, human_bytes(original_size));
+    assert_eq!(stats[1].detail.as_deref(), Some("PNG · 40×30 px"));
+    assert!(!stats[1].hero);
+    assert_eq!(stats[2].label, t("tools.image.exif_view.out.format"));
+    assert_eq!(stats[2].value, "JPEG");
+    assert_eq!(
+        stats[2].detail.as_deref(),
+        Some(format!("{}: 80", t("tools.image.convert.field.quality")).as_str())
+    );
+    assert!(!stats[2].hero);
     let decoded = image::open(&jpg).unwrap();
     assert_eq!(decoded.dimensions(), (40, 30));
 
@@ -216,17 +233,19 @@ fn redimensionar_con_y_sin_proporcion() {
     let only_width = run(&Resize, tool_input(&png).with("width", "40")).unwrap();
     let out = dir.path().join("foto-redimensionado.png");
     assert_eq!(only_width.files, vec![out.clone()]);
-    let items = view_items(&only_width);
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].name, "foto-redimensionado.png");
-    assert!(
-        items[0]
-            .detail
-            .contains(&human_bytes(fs::metadata(&out).unwrap().len()))
-    );
-    assert!(items[0].detail.contains("PNG"));
-    assert!(items[0].detail.ends_with("40×20"));
-    assert_eq!(items[0].glyph, None);
+    let stats = stat_items(&only_width);
+    assert_eq!(stats.len(), 3);
+    assert!(stats[0].hero);
+    assert_eq!(stats[0].label, t("tools.image.exif_view.out.dimensions"));
+    assert_eq!(stats[0].value, "40×20");
+    assert_eq!(stats[0].unit.as_deref(), Some("px"));
+    assert_eq!(stats[0].detail.as_deref(), Some("80×40 px → 40×20 px"));
+    assert_eq!(stats[1].label, t("tools.image.compress.out.before"));
+    assert_eq!(stats[1].value, "80×40");
+    assert_eq!(stats[1].unit.as_deref(), Some("px"));
+    assert_eq!(stats[1].detail.as_deref(), Some("PNG"));
+    assert_eq!(stats[2].label, t("tools.image.resize.field.filter"));
+    assert_eq!(stats[2].value, t("tools.image.resize.opt.lanczos3"));
     assert_eq!(image::open(&out).unwrap().dimensions(), (40, 20));
 
     let only_height = run(
@@ -413,6 +432,8 @@ fn lote_por_carpeta_y_por_lista() {
         vec!["a.jpg", "b.jpg"]
     );
     assert!(items.iter().all(|item| item.detail.contains("JPEG")));
+    assert!(items[0].detail.contains("16×12 px"));
+    assert!(items[1].detail.contains("20×10 px"));
     assert!(items.iter().all(|item| item.glyph.is_none()));
     for (item, path) in items.iter().zip(result.files.iter()) {
         assert!(

@@ -99,8 +99,11 @@ impl Tool for ToAscii {
         let invert = input.bool("invert");
         let color = input.bool("color");
         let art = to_ascii(&image.to_rgba8(), columns, charset, invert, color);
+        let title = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
         let view = ResultView::Code(CodeView {
-            title: None,
+            title,
             source: art.clone(),
         });
         Ok(ToolOutput::text(&art).with_view(view))
