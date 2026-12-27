@@ -24,15 +24,14 @@
 //! - `calendar.day.add`, `calendar.day.empty_add`: añaden un evento en el día seleccionado
 //!   (también enfocan el alta con la fecha ya puesta).
 //! - `calendar.event` (`extra` = índice en la lista del día): abre la edición del evento.
-//! - `calendar.event.copy` (`extra` = índice): devuelve `PanelAction::Copy` con el resumen.
-//! - `calendar.event.remove` (`extra` = índice): elimina el evento base sin confirmación.
+//!   La fila es un único objetivo: ya no tiene botones de copiar ni eliminar.
 //! - `calendar.quick`: enfoca la caja de alta rápida; `calendar.quick.add`: crea el evento.
 //! - Edición: `calendar.edit.card` (fondo de la tarjeta, consume el clic),
-//!   `calendar.edit.close`, `calendar.edit.field` (`extra` = `EditField`),
-//!   `calendar.edit.allday`, `calendar.edit.repeat` (cicla la repetición),
+//!   `calendar.edit.field` (`extra` = `EditField`), `calendar.edit.allday`,
+//!   `calendar.edit.repeat` (cicla la repetición),
 //!   `calendar.edit.open` (devuelve `PanelAction::Open` con la ubicación no vacía),
 //!   `calendar.edit.delete` (dos clics para confirmar) y `calendar.edit.save`.
-//!   Un clic fuera de la tarjeta o Escape cierra la edición.
+//!   Un clic fuera de la tarjeta o Escape cierra la edición; no hay botón de cerrar.
 //!
 //! Reglas decididas:
 //! - Alta rápida: se prueba `natural::parse` con el texto completo y, si no lo entiende, con
@@ -50,7 +49,10 @@
 //!   recurrente. Eliminar exige dos clics seguidos en el mismo botón. La repetición se
 //!   muestra en legible y se cicla (diaria, semanal, mensual, anual, ninguna) conservando
 //!   el resto de la regla (COUNT, UNTIL, etc.).
-//! - El botón «×» de la lista y el de la tarjeta de edición eliminan el evento base completo.
+//! - Eliminar solo existe en la tarjeta de edición; las filas del día no llevan acciones.
+//! - Días de la rejilla: el seleccionado usa solo un fondo suave (sin aro), «hoy» lleva el
+//!   número en tinta de acento, negrita y un punto a su lado; hoy seleccionado combina
+//!   ambas cosas sin círculos ni marcos concéntricos.
 
 use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use dux_core::i18n;
@@ -85,10 +87,7 @@ const EMPTY_ADD: &str = "calendar.day.empty_add";
 const QUICK: &str = "calendar.quick";
 const QUICK_ADD: &str = "calendar.quick.add";
 const EVENT: &str = "calendar.event";
-const EVENT_COPY: &str = "calendar.event.copy";
-const EVENT_REMOVE: &str = "calendar.event.remove";
 const EDIT_CARD: &str = "calendar.edit.card";
-const EDIT_CLOSE: &str = "calendar.edit.close";
 const EDIT_FIELD: &str = "calendar.edit.field";
 const EDIT_ALLDAY: &str = "calendar.edit.allday";
 const EDIT_REPEAT: &str = "calendar.edit.repeat";
@@ -99,7 +98,6 @@ const EDIT_SAVE: &str = "calendar.edit.save";
 const GLYPH_CALENDAR: &str = "\u{E787}";
 const GLYPH_PREV: &str = "\u{E76B}";
 const GLYPH_NEXT: &str = "\u{E76C}";
-const GLYPH_COPY: &str = "\u{E8C8}";
 const GLYPH_OPEN: &str = "\u{E8A7}";
 const GLYPH_ADD: &str = "\u{E710}";
 const GLYPH_BELL: &str = "\u{E7ED}";
@@ -158,6 +156,43 @@ type Hover = (&'static str, u64);
 /// tarjeta de edición dibujan su borde bajo el relleno, así que el relleno debe taparlo.
 fn glass_fill(theme: &Theme) -> Rgba {
     blend_over(theme.window, theme.glass_strong)
+}
+
+/// Relleno de botones primarios: acento si contrasta en tema claro; si el acento del módulo
+/// es un gris medio (pestaña en tema claro), usa el texto para mantener contraste alto.
+fn primary_fill(theme: &Theme) -> Rgba {
+    if theme.is_light && theme.accent.luminance() > 0.18 {
+        theme.text
+    } else {
+        theme.accent
+    }
+}
+
+/// Tinta de acento legible: en tema claro el acento del módulo puede ser gris; se usa texto.
+fn accent_ink(theme: &Theme) -> Rgba {
+    if theme.is_light {
+        theme.text
+    } else {
+        theme.accent
+    }
+}
+
+/// Tema de los campos: tarjeta opaca derivada del vidrio en modo embebido y acento oscuro
+/// en tema claro para que el foco se lea aunque el acento del módulo sea gris.
+fn field_theme_for(theme: &Theme, embedded: bool) -> Theme {
+    let mut result = if embedded {
+        Theme {
+            card: glass_fill(theme),
+            ..*theme
+        }
+    } else {
+        *theme
+    };
+    if result.is_light {
+        result.accent = theme.text;
+        result.accent_soft = theme.text.with_alpha(51);
+    }
+    result
 }
 
 /// Color opaco que aproxima `glass` sobre la superficie de la isla (fondo de tarjetas).
@@ -242,7 +277,8 @@ pub struct GridDay {
 /// Acción que el panel pide a la app tras un clic.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PanelAction {
-    /// Copiar el texto al portapapeles (botón copiar de una fila de la lista).
+    /// Copiar el texto al portapapeles. Se conserva en la API para la app, aunque las filas
+    /// del día ya no pintan botón de copiar.
     Copy(String),
     /// Abrir la ubicación del evento en edición (URL, ruta o carpeta).
     Open(String),
@@ -778,14 +814,7 @@ impl CalendarPanel {
         self.list_view_h = 0.0;
         self.list_row_h = if embedded { EMBED_ROW_H } else { ROW_H };
         // En modo embebido los campos usan un vidrio oscuro en vez de tarjeta opaca.
-        let field_theme = if embedded {
-            Theme {
-                card: glass_fill(theme),
-                ..*theme
-            }
-        } else {
-            *theme
-        };
+        let field_theme = field_theme_for(theme, embedded);
 
         let view_year = self.view_year;
         let view_month = self.view_month;
@@ -953,20 +982,6 @@ impl CalendarPanel {
                     .map(|occurrence| occurrence.event_id.clone())
                 {
                     self.edit_event(&id);
-                }
-            }
-            EVENT_COPY => {
-                if let Some(occurrence) = self.day_items.get(region.extra as usize) {
-                    return Some(PanelAction::Copy(self.event_summary(occurrence)));
-                }
-            }
-            EVENT_REMOVE => {
-                if let Some(id) = self
-                    .day_items
-                    .get(region.extra as usize)
-                    .map(|occurrence| occurrence.event_id.clone())
-                {
-                    self.remove_event(&id);
                 }
             }
             _ => {
@@ -1188,7 +1203,6 @@ impl CalendarPanel {
     fn click_edit(&mut self, region: Region) -> Option<PanelAction> {
         match region.id {
             EDIT_CARD => {}
-            EDIT_CLOSE => self.close_edit(),
             EDIT_FIELD => {
                 if let Some(field) = EditField::from_index(region.extra) {
                     self.focus = Some(Focus::Edit(field));
@@ -1213,37 +1227,6 @@ impl CalendarPanel {
             _ => {}
         }
         None
-    }
-
-    fn remove_event(&mut self, id: &str) {
-        match self.store.delete(id) {
-            Ok(_) => {
-                if self.edit.as_ref().is_some_and(|edit| edit.id == id) {
-                    self.close_edit();
-                }
-            }
-            Err(_) => self.quick_error = Some("calendar.save_error"),
-        }
-    }
-
-    fn event_summary(&self, occurrence: &Occurrence) -> String {
-        let title = self
-            .store
-            .get(&occurrence.event_id)
-            .map(|event| event.title.as_str())
-            .unwrap_or("");
-        if occurrence.all_day {
-            format!(
-                "{} {} - {title}",
-                ms_to_local(occurrence.start).format("%Y-%m-%d"),
-                i18n::t("calendar.all_day")
-            )
-        } else {
-            format!(
-                "{} - {title}",
-                ms_to_local(occurrence.start).format("%Y-%m-%d %H:%M")
-            )
-        }
     }
 
     fn key_quick(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
@@ -1732,6 +1715,10 @@ fn ellipsize(painter: &Painter<'_>, text: &str, size: f32, weight: u16, max_w: f
         }
     }
     let mut fitted: String = chars[..low].iter().collect();
+    // Sin espacios colgando antes de los puntos suspensivos («Clase…», no «Clase …»).
+    while fitted.ends_with(' ') {
+        fitted.pop();
+    }
     fitted.push('…');
     fitted
 }
@@ -1748,9 +1735,6 @@ fn interactive(id: &str) -> bool {
             | EMPTY_ADD
             | QUICK_ADD
             | EVENT
-            | EVENT_COPY
-            | EVENT_REMOVE
-            | EDIT_CLOSE
             | EDIT_ALLDAY
             | EDIT_REPEAT
             | EDIT_OPEN
@@ -1876,10 +1860,11 @@ fn draw_pill_button(
 ) -> Result<()> {
     let radius = (rect.h / 2.0).max(0.0);
     let (fill, fg) = if primary {
+        let base = primary_fill(theme);
         let fill = if hovered {
-            theme.accent.lerp(theme.on_accent, 0.14)
+            base.lerp(theme.on_accent, 0.14)
         } else {
-            theme.accent
+            base
         };
         (fill, theme.on_accent)
     } else if hovered {
@@ -1951,7 +1936,6 @@ fn draw_top_row(
             theme.glass
         };
         painter.rounded_rect(rect, radius, fill)?;
-        painter.round_rect_stroke(rect, radius, 1.0, theme.line)?;
         painter.icon(glyph, rect, icon_size, theme.text, Align::Center)?;
         reg(painter, regions, id, rect, 0);
     }
@@ -1980,26 +1964,29 @@ fn draw_top_row(
         font,
     )?;
 
-    // Botón «Hoy» discreto: al final de la cabecera del mes o junto al de nuevo evento.
+    // Botón «Hoy» discreto junto a los chevrones, dentro del bloque de navegación.
     let today_label = i18n::t("calendar.today");
     let today_w = painter.measure_text(&today_label, font, 600) + 20.0;
-    let today_rect = if layout.wide {
-        Rect::new(
-            layout.left_header.x + layout.left_header.w - today_w,
-            layout.left_header.y + (layout.left_header.h - btn_h) / 2.0,
-            today_w,
-            btn_h,
-        )
+    let today_rect = Rect::new(
+        next.x + next.w + if embedded { 6.0 } else { 8.0 },
+        prev.y + (nav - btn_h) / 2.0,
+        today_w,
+        btn_h,
+    );
+    let today_limit = if layout.wide {
+        header.x + header.w
     } else {
-        Rect::new(new_rect.x - 6.0 - today_w, new_rect.y, today_w, btn_h)
+        new_rect.x - 6.0
     };
-    let today_visible = today_rect.x > next.x + next.w + 4.0;
+    let today_visible = today_rect.x + today_rect.w <= today_limit;
     if today_visible {
         let hovered = hover == Some((TODAY, 0));
-        if hovered {
-            painter.rounded_rect(today_rect, btn_h / 2.0, theme.glass_hover)?;
-            painter.round_rect_stroke(today_rect, btn_h / 2.0, 1.0, theme.line)?;
-        }
+        let fill = if hovered {
+            theme.glass_hover
+        } else {
+            theme.glass
+        };
+        painter.rounded_rect(today_rect, btn_h / 2.0, fill)?;
         painter.text(
             &today_label,
             today_rect,
@@ -2013,10 +2000,14 @@ fn draw_top_row(
         reg(painter, regions, TODAY, today_rect, 0);
     }
 
-    // Título «diciembre 2026» entre los chevrones y «Hoy».
-    let title_x = next.x + next.w + if embedded { 8.0 } else { 12.0 };
-    let title_right = if today_visible {
-        today_rect.x - 6.0
+    // Título «diciembre 2026» tras el bloque de navegación.
+    let title_x = if today_visible {
+        today_rect.x + today_rect.w + if embedded { 8.0 } else { 10.0 }
+    } else {
+        next.x + next.w + if embedded { 8.0 } else { 12.0 }
+    };
+    let title_right = if layout.wide {
+        header.x + header.w
     } else {
         new_rect.x - 6.0
     };
@@ -2067,9 +2058,9 @@ fn draw_chip(
     if rect.w <= 2.0 || rect.h <= 2.0 {
         return Ok(());
     }
-    let alpha = if theme.is_light { 26 } else { 36 };
-    painter.rounded_rect(rect, 3.5, ink.with_alpha(alpha))?;
-    let text_rect = Rect::new(rect.x + 4.0, rect.y, (rect.w - 8.0).max(0.0), rect.h);
+    let alpha = if theme.is_light { 30 } else { 40 };
+    painter.rounded_rect(rect, 4.0, ink.with_alpha(alpha))?;
+    let text_rect = Rect::new(rect.x + 4.0, rect.y, (rect.w - 7.0).max(0.0), rect.h);
     let fitted = ellipsize(painter, text, 11.0, 600, text_rect.w);
     if !fitted.is_empty() {
         painter.text(
@@ -2079,6 +2070,62 @@ fn draw_chip(
         )?;
     }
     Ok(())
+}
+
+/// Aspecto de una celda del mes. No hay aros ni círculos: el día seleccionado solo cambia
+/// el fondo de la celda y «hoy» se distingue por tinta de acento, negrita y un punto junto
+/// al número. Así «hoy» y «seleccionado» nunca dibujan dos bordes concéntricos.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DayLook {
+    fill: Option<Rgba>,
+    number: Rgba,
+    weight: u16,
+    today_dot: bool,
+}
+
+fn day_look(
+    theme: &Theme,
+    is_today: bool,
+    is_selected: bool,
+    in_month: bool,
+    weekend: bool,
+    hovered: bool,
+) -> DayLook {
+    let fill = if is_selected {
+        Some(if hovered {
+            theme.glass_hover
+        } else {
+            theme.glass_strong
+        })
+    } else if hovered {
+        Some(theme.glass)
+    } else {
+        None
+    };
+    let number = if is_today {
+        accent_ink(theme)
+    } else if is_selected {
+        theme.text
+    } else if !in_month {
+        theme.muted_faint
+    } else if weekend {
+        theme.muted
+    } else {
+        theme.text
+    };
+    let weight = if is_today {
+        700
+    } else if is_selected {
+        600
+    } else {
+        500
+    };
+    DayLook {
+        fill,
+        number,
+        weight,
+        today_dot: is_today,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2118,12 +2165,15 @@ fn draw_month_grid(
         )?;
     }
     let grid_top = area.y + weekday_h + 2.0;
+    painter.hline(area.x, grid_top - 1.0, area.w, 1.0, theme.line)?;
     let grid_h = (area.y + area.h - grid_top).max(0.0);
     let rows = (days.len() / 7).max(1) as f32;
     let row_h = grid_h / rows;
     let gap = if embedded { 1.0 } else { 2.0 };
     let cell_radius = (row_h * 0.18).clamp(5.0, 10.0);
-    let num_size = if embedded { 11.5 } else { 12.5 };
+    let num_size = if embedded { 12.0 } else { 13.0 };
+    // Banda superior de la celda para el número: deja el máximo alto posible a los chips.
+    let head_h = (row_h * 0.34).clamp(16.0, 21.0);
     if row_h < 12.0 {
         // Sin alto para pintar días: se registran igualmente las celdas vacías.
         for (index, day) in days.iter().enumerate() {
@@ -2138,6 +2188,7 @@ fn draw_month_grid(
         }
         return Ok(());
     }
+    let dot_size = if embedded { 3.2 } else { 3.6 };
     for (index, day) in days.iter().enumerate() {
         let row = index / 7;
         let col = index % 7;
@@ -2154,153 +2205,128 @@ fn draw_month_grid(
         let is_today = day.date == today;
         let is_selected = day.date == selected;
         let hovered = hover == Some((DAY, index as u64));
-        if is_selected {
-            painter.rounded_rect(
-                cell,
-                cell_radius,
-                if hovered {
-                    theme.glass_hover
-                } else {
-                    theme.glass_strong
-                },
-            )?;
-            painter.round_rect_stroke(
-                cell,
-                cell_radius,
-                1.2,
-                theme
-                    .accent
-                    .with_alpha(if theme.is_light { 120 } else { 140 }),
-            )?;
-        } else if hovered {
-            painter.rounded_rect(cell, cell_radius, theme.glass)?;
+        let look = day_look(
+            theme,
+            is_today,
+            is_selected,
+            day.in_month,
+            col >= 5,
+            hovered,
+        );
+        if let Some(fill) = look.fill {
+            painter.rounded_rect(cell, cell_radius, fill)?;
         }
 
-        let cx = cell.x + cell.w / 2.0;
-        let radius = (row_h * 0.16).clamp(6.5, 10.0).min(cell.w * 0.22);
-        let cy = cell.y + 1.0 + radius;
-        if is_today {
-            painter.rounded_rect(
-                Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0),
-                radius,
-                theme.accent_soft,
-            )?;
-            if is_selected {
-                painter.round_rect_stroke(
-                    Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0),
-                    radius,
-                    1.2,
-                    theme.accent.with_alpha(170),
-                )?;
-            }
-        }
-        let color = if is_today {
-            // En tema claro el acento del módulo es gris; el texto garantiza contraste.
-            if theme.is_light {
-                theme.text
-            } else {
-                theme.accent
-            }
-        } else if is_selected {
-            theme.text
-        } else if !day.in_month {
-            theme.muted_faint
-        } else if col >= 5 {
-            theme.muted
+        // Número centrado en su banda; el punto de «hoy» va a su lado para no restar
+        // altura a los chips en los meses de seis filas.
+        let number = day.date.day().to_string();
+        let dot_gap = if look.today_dot { 3.0 } else { 0.0 };
+        let shift = if look.today_dot {
+            -(dot_size + dot_gap) / 2.0
         } else {
-            theme.text
+            0.0
         };
-        let weight = if is_today || is_selected { 700 } else { 500 };
+        let num_rect = Rect::new(
+            cell.x + shift,
+            cell.y + 0.5,
+            cell.w,
+            (head_h - 1.0).max(10.0),
+        );
         painter.text(
-            &day.date.day().to_string(),
-            Rect::new(cell.x, cy - 9.0, cell.w, 18.0),
-            TextStyle::new(num_size, weight, color, Align::Center),
+            &number,
+            num_rect,
+            TextStyle::new(num_size, look.weight, look.number, Align::Center),
         )?;
+        if look.today_dot {
+            let text_w = painter.measure_text(&number, num_size, look.weight);
+            let cx = cell.x + cell.w / 2.0 + shift;
+            let cy = cell.y + 0.5 + (head_h - 1.0) / 2.0 + 0.4;
+            let dot_x = cx + text_w / 2.0 + dot_gap;
+            painter.rounded_rect(
+                Rect::new(dot_x, cy - dot_size / 2.0, dot_size, dot_size),
+                dot_size / 2.0,
+                look.number,
+            )?;
+        }
 
         if day.in_month
             && let Some(chips) = cells.get(index)
             && !chips.is_empty()
         {
-            {
-                let chips_top = cy + radius + 0.5;
-                let available = (cell.y + cell.h - 0.5 - chips_top).max(0.0);
-                let slots = chip_slots(available);
-                if slots > 0 {
-                    let chip_x = cell.x + 2.0;
-                    let chip_w = (cell.w - 4.0).max(0.0);
-                    let total = chips.len();
-                    if slots == 1 && total > 1 {
-                        // Sin alto para dos filas: puntos de color (máx. 3) y contador.
-                        let dots = total.min(3);
-                        let extra = total.saturating_sub(3);
-                        let extra_text = if extra > 0 {
-                            format!("+{extra}")
-                        } else {
-                            String::new()
-                        };
-                        let extra_w = if extra > 0 {
-                            painter.measure_text(&extra_text, 11.0, 600) + 2.0
-                        } else {
-                            0.0
-                        };
-                        let dot = 4.5;
-                        let dot_gap = 2.5;
-                        let dots_w = dots as f32 * dot + (dots.saturating_sub(1)) as f32 * dot_gap;
-                        let start = cell.x + ((cell.w - dots_w - extra_w) / 2.0).max(1.0);
-                        let dot_y = chips_top + 0.5;
-                        for (n, chip) in chips.iter().take(dots).enumerate() {
-                            let x = start + n as f32 * (dot + dot_gap);
+            let chips_top = cell.y + head_h;
+            let available = (cell.y + cell.h - 0.5 - chips_top).max(0.0);
+            let slots = chip_slots(available);
+            if slots > 0 {
+                let chip_x = cell.x + 2.0;
+                let chip_w = (cell.w - 4.0).max(0.0);
+                let total = chips.len();
+                if slots == 1 && total > 1 {
+                    // Sin alto para dos filas: puntos de color (máx. 3) y contador.
+                    let dots = total.min(3);
+                    let extra = total.saturating_sub(3);
+                    let extra_text = if extra > 0 {
+                        format!("+{extra}")
+                    } else {
+                        String::new()
+                    };
+                    let extra_w = if extra > 0 {
+                        painter.measure_text(&extra_text, 11.0, 600) + 2.0
+                    } else {
+                        0.0
+                    };
+                    let dot = 4.5;
+                    let dot_gap = 2.5;
+                    let dots_w = dots as f32 * dot + (dots.saturating_sub(1)) as f32 * dot_gap;
+                    let start = cell.x + ((cell.w - dots_w - extra_w) / 2.0).max(1.0);
+                    let dot_y = chips_top + 0.5;
+                    for (n, chip) in chips.iter().take(dots).enumerate() {
+                        let x = start + n as f32 * (dot + dot_gap);
+                        painter.rounded_rect(Rect::new(x, dot_y, dot, dot), dot / 2.0, chip.ink)?;
+                    }
+                    if extra > 0 {
+                        painter.text(
+                            &extra_text,
+                            Rect::new(start + dots_w + 2.0, dot_y - 5.0, extra_w, 14.0),
+                            TextStyle::new(11.0, 600, theme.muted, Align::Left),
+                        )?;
+                    }
+                } else {
+                    let shown = if total > slots { slots - 1 } else { total };
+                    let mut y = chips_top;
+                    for chip in chips.iter().take(shown) {
+                        draw_chip(
+                            painter,
+                            theme,
+                            Rect::new(chip_x, y, chip_w, CHIP_H),
+                            &chip.title,
+                            chip.ink,
+                        )?;
+                        y += CHIP_H + CHIP_GAP;
+                    }
+                    if total > shown {
+                        let hidden = total - shown;
+                        let more = format!("+{hidden}");
+                        let more_w = painter.measure_text(&more, 11.0, 600);
+                        let dot = 4.0;
+                        let start_x = chip_x + 3.0;
+                        if let Some(chip) = chips.get(shown) {
                             painter.rounded_rect(
-                                Rect::new(x, dot_y, dot, dot),
+                                Rect::new(start_x, y + (CHIP_H - dot) / 2.0 + 0.5, dot, dot),
                                 dot / 2.0,
                                 chip.ink,
                             )?;
                         }
-                        if extra > 0 {
-                            painter.text(
-                                &extra_text,
-                                Rect::new(start + dots_w + 2.0, dot_y - 5.0, extra_w, 14.0),
-                                TextStyle::new(11.0, 600, theme.muted, Align::Left),
-                            )?;
-                        }
-                    } else {
-                        let shown = if total > slots { slots - 1 } else { total };
-                        let mut y = chips_top;
-                        for chip in chips.iter().take(shown) {
-                            draw_chip(
-                                painter,
-                                theme,
-                                Rect::new(chip_x, y, chip_w, CHIP_H),
-                                &chip.title,
-                                chip.ink,
-                            )?;
-                            y += CHIP_H + CHIP_GAP;
-                        }
-                        if total > shown {
-                            let hidden = total - shown;
-                            let more = format!("+{hidden}");
-                            let more_w = painter.measure_text(&more, 11.0, 600);
-                            let dot = 4.0;
-                            let start_x = chip_x + 3.0;
-                            if let Some(chip) = chips.get(shown) {
-                                painter.rounded_rect(
-                                    Rect::new(start_x, y + (CHIP_H - dot) / 2.0 + 0.5, dot, dot),
-                                    dot / 2.0,
-                                    chip.ink,
-                                )?;
-                            }
-                            painter.text(
-                                &more,
-                                Rect::new(
-                                    start_x + dot + 3.0,
-                                    y,
-                                    (more_w + 1.0)
-                                        .min((chip_x + chip_w - start_x - dot - 3.0).max(0.0)),
-                                    CHIP_H,
-                                ),
-                                TextStyle::new(11.0, 600, theme.muted, Align::Left),
-                            )?;
-                        }
+                        painter.text(
+                            &more,
+                            Rect::new(
+                                start_x + dot + 3.0,
+                                y,
+                                (more_w + 1.0)
+                                    .min((chip_x + chip_w - start_x - dot - 3.0).max(0.0)),
+                                CHIP_H,
+                            ),
+                            TextStyle::new(11.0, 600, theme.muted, Align::Left),
+                        )?;
                     }
                 }
             }
@@ -2424,15 +2450,16 @@ fn draw_day_panel(
     let scroll = list.scroll;
     let (first, last) = visible_range(scroll, row_h, view.h, items.len());
     let all_day_label = i18n::t("calendar.all_day");
-    let action = if embedded { 22.0 } else { 24.0 };
-    let actions_w = action * 2.0 + 10.0;
+    // Sin botones de acción a la derecha: la fila entera abre el editor.
+    let gutter = if max_scroll > 0.0 { 7.0 } else { 0.0 };
     let time_x = 18.0;
     let time_w = if embedded { 44.0 } else { 50.0 };
     let title_x_off = time_x + time_w;
+    let bar_h = if embedded { 24.0 } else { 28.0 };
     painter.push_clip(view);
     for index in first..last {
         let top = view.y - scroll + index as f32 * row_h;
-        let row = Rect::new(view.x, top, view.w, row_h);
+        let row = Rect::new(view.x, top, (view.w - gutter).max(0.0), row_h);
         let Some(occurrence) = items.get(index) else {
             continue;
         };
@@ -2440,9 +2467,7 @@ fn draw_day_panel(
         let ink = event
             .map(|event| event_accent(event, theme.is_light))
             .unwrap_or(theme.accent);
-        let row_hover = hover.is_some_and(|(id, extra)| {
-            extra == index as u64 && matches!(id, EVENT | EVENT_COPY | EVENT_REMOVE)
-        });
+        let row_hover = hover.is_some_and(|(id, extra)| id == EVENT && extra == index as u64);
         if row_hover {
             painter.rounded_rect(
                 Rect::new(row.x + 2.0, top + 2.0, (row.w - 4.0).max(0.0), row_h - 4.0),
@@ -2452,7 +2477,7 @@ fn draw_day_panel(
         }
         // Barra de color del evento.
         painter.rounded_rect(
-            Rect::new(row.x + 8.0, top + 9.0, 3.0, (row_h - 18.0).max(0.0)),
+            Rect::new(row.x + 9.0, top + (row_h - bar_h) / 2.0, 3.0, bar_h),
             1.5,
             ink,
         )?;
@@ -2461,7 +2486,7 @@ fn draw_day_panel(
         if occurrence.all_day {
             painter.icon(
                 GLYPH_CALENDAR,
-                Rect::new(tx, top + 7.0, 16.0, 16.0),
+                Rect::new(tx, top + 5.0, 16.0, 17.0),
                 11.0,
                 ink,
                 Align::Left,
@@ -2482,11 +2507,12 @@ fn draw_day_panel(
                 )?;
             }
         }
-        // Título y acciones.
+        // Título y, si aplica, icono de repetición al final de la fila.
         let title_x = row.x + title_x_off;
         let recurring = event.is_some_and(CalendarEvent::is_recurring);
-        let repeat_w = if recurring { 14.0 } else { 0.0 };
-        let title_w = (row.x + row.w - actions_w - 6.0 - repeat_w - title_x).max(0.0);
+        let trailing_w = if recurring { 16.0 } else { 0.0 };
+        let right = row.x + row.w - 10.0;
+        let title_w = (right - trailing_w - title_x).max(0.0);
         let title = event.map(|event| event.title.as_str()).unwrap_or("");
         let title_size = if embedded { 12.5 } else { 13.0 };
         let fitted = ellipsize(painter, title, title_size, 600, title_w);
@@ -2500,12 +2526,7 @@ fn draw_day_panel(
         if recurring {
             painter.icon(
                 GLYPH_REPEAT,
-                Rect::new(
-                    row.x + row.w - actions_w - 6.0 - 12.0,
-                    top + 5.0,
-                    12.0,
-                    16.0,
-                ),
+                Rect::new(right - 11.0, top + 5.0, 11.0, 17.0),
                 9.5,
                 theme.muted,
                 Align::Center,
@@ -2515,7 +2536,7 @@ fn draw_day_panel(
         let meta_y = top + 23.0;
         let meta_h = 15.0;
         let mut meta_x = title_x;
-        let meta_right = row.x + row.w - actions_w - 6.0;
+        let meta_right = right - trailing_w;
         if let Some(minutes) = event.and_then(|event| event.reminder_minutes_before) {
             let label = reminder_label(minutes);
             let text_w = painter.measure_text(&label, 11.0, 500);
@@ -2580,48 +2601,13 @@ fn draw_day_panel(
         }
         if index + 1 < items.len() {
             painter.hline(
-                row.x + 16.0,
+                row.x + 18.0,
                 top + row_h - 0.5,
-                (row.w - 32.0).max(0.0),
+                (row.w - 28.0).max(0.0),
                 1.0,
                 theme.line,
             )?;
         }
-        // Botones copiar y eliminar de la fila.
-        let btn_y = top + (row_h - action) / 2.0;
-        let remove_rect = Rect::new(row.x + row.w - 6.0 - action, btn_y, action, action);
-        let copy_rect = Rect::new(remove_rect.x - action - 2.0, btn_y, action, action);
-        for (rect, id, glyph) in [
-            (copy_rect, EVENT_COPY, Some(GLYPH_COPY)),
-            (remove_rect, EVENT_REMOVE, None),
-        ] {
-            let hovered = hover == Some((id, index as u64));
-            if hovered {
-                painter.rounded_rect(rect, 6.0, theme.glass_hover)?;
-            }
-            let color = if hovered { theme.text } else { theme.muted };
-            if let Some(glyph) = glyph {
-                painter.icon(
-                    glyph,
-                    rect,
-                    if embedded { 10.5 } else { 11.0 },
-                    color,
-                    Align::Center,
-                )?;
-            } else {
-                painter.text(
-                    "×",
-                    rect,
-                    TextStyle::new(
-                        if embedded { 14.5 } else { 15.5 },
-                        500,
-                        color,
-                        Align::Center,
-                    ),
-                )?;
-            }
-        }
-
         let visible_top = top.max(view.y);
         let visible_bottom = (top + row_h).min(view.y + view.h);
         if visible_bottom > visible_top {
@@ -2632,11 +2618,6 @@ fn draw_day_panel(
                 Rect::new(row.x, visible_top, row.w, visible_bottom - visible_top),
                 index as u64,
             );
-        }
-        // Los botones solo responden si la fila está completa dentro de la vista.
-        if top >= view.y - 0.01 && top + row_h <= view.y + view.h + 0.01 {
-            reg(painter, regions, EVENT_COPY, copy_rect, index as u64);
-            reg(painter, regions, EVENT_REMOVE, remove_rect, index as u64);
         }
     }
     painter.pop_clip();
@@ -2867,7 +2848,6 @@ struct EditMetrics {
     title_size: f32,
     label_size: f32,
     button_size: f32,
-    close_size: f32,
     delete_w: f32,
     save_w: f32,
     open_w: f32,
@@ -2887,7 +2867,6 @@ impl EditMetrics {
             title_size: 16.0,
             label_size: 11.5,
             button_size: 13.0,
-            close_size: 26.0,
             delete_w: 126.0,
             save_w: 116.0,
             open_w: 32.0,
@@ -2898,16 +2877,15 @@ impl EditMetrics {
         Self {
             pad: 10.0,
             head: 22.0,
-            gap: 4.0,
+            gap: 5.0,
             label_h: 12.0,
-            field_h: 25.0,
+            field_h: 26.0,
             btn_h: 26.0,
             error_h: 14.0,
             extra_gap: 4.0,
             title_size: 14.5,
             label_size: 11.0,
             button_size: 12.5,
-            close_size: 22.0,
             delete_w: 108.0,
             save_w: 100.0,
             open_w: 28.0,
@@ -3009,34 +2987,22 @@ fn draw_edit(
     reg(painter, regions, EDIT_CARD, card, 0);
 
     // Campos con el relleno opaco derivado del vidrio en modo embebido.
-    let field_theme = if embedded {
-        Theme {
-            card: glass_fill(theme),
-            ..*theme
-        }
-    } else {
-        *theme
-    };
+    let field_theme = field_theme_for(theme, embedded);
 
     let inner_x = card.x + inner_pad;
     let inner_w = (card.w - inner_pad * 2.0).max(0.0);
     let half_w = ((inner_w - 12.0) / 2.0).floor();
     let row_y = card.y + m.pad;
 
-    // Cabecera: título, píldora de repetición y cierre.
-    let close_rect = Rect::new(
-        card.x + card.w - inner_pad - m.close_size,
-        row_y + ((m.head - m.close_size) / 2.0).max(0.0),
-        m.close_size,
-        m.close_size,
-    );
+    // Cabecera: título a la izquierda y píldora de repetición a la derecha. Sin botón de
+    // cerrar: se cierra con Escape, con Guardar o con un clic fuera de la tarjeta.
     let pill_h = (m.head - 4.0).clamp(20.0, 24.0);
     let repeat_text = repeat_label(edit.rrule.as_deref());
     let repeat_font = if embedded { 11.0 } else { 11.5 };
     let repeat_text_w = painter.measure_text(&repeat_text, repeat_font, 600);
     let repeat_w = 8.0 + 10.0 + 4.0 + repeat_text_w + 10.0;
     let repeat_rect = Rect::new(
-        close_rect.x - 8.0 - repeat_w,
+        inner_x + inner_w - repeat_w,
         row_y + (m.head - pill_h) / 2.0,
         repeat_w,
         pill_h,
@@ -3068,7 +3034,11 @@ fn draw_edit(
     } else {
         theme.glass_strong
     };
-    let repeat_fg = if repeating { theme.accent } else { theme.muted };
+    let repeat_fg = if repeating {
+        accent_ink(theme)
+    } else {
+        theme.muted
+    };
     painter.rounded_rect(repeat_rect, pill_h / 2.0, repeat_fill)?;
     painter.round_rect_stroke(repeat_rect, pill_h / 2.0, 1.0, theme.line)?;
     painter.icon(
@@ -3089,28 +3059,6 @@ fn draw_edit(
         TextStyle::new(repeat_font, 600, repeat_fg, Align::Left),
     )?;
     reg(painter, regions, EDIT_REPEAT, repeat_rect, 0);
-
-    let close_hover = hover == Some((EDIT_CLOSE, 0));
-    painter.rounded_rect(
-        close_rect,
-        if embedded { 7.0 } else { 8.0 },
-        if close_hover {
-            theme.glass_hover
-        } else {
-            theme.glass_strong
-        },
-    )?;
-    painter.text(
-        "×",
-        close_rect,
-        TextStyle::new(
-            if embedded { 13.5 } else { 15.0 },
-            500,
-            theme.text,
-            Align::Center,
-        ),
-    )?;
-    reg(painter, regions, EDIT_CLOSE, close_rect, 0);
 
     let date_hint = tr("calendar.date_placeholder", "AAAA-MM-DD HH:MM");
     let mut y = row_y + m.head + m.gap;
@@ -3196,7 +3144,7 @@ fn draw_edit(
     let switch_rect = Rect::new(second_x, y + control_offset, 44.0, 24.0);
     widgets::switch_hovered(
         painter,
-        theme,
+        &field_theme,
         EDIT_ALLDAY,
         switch_rect,
         edit.all_day,
@@ -3323,7 +3271,7 @@ fn draw_edit(
     let (delete_fill, delete_color, delete_label) = if edit.confirm_delete {
         (
             theme.danger,
-            Rgba::WHITE,
+            theme.on_accent,
             i18n::t("calendar.delete_confirm"),
         )
     } else {

@@ -672,41 +672,6 @@ fn ocurrencias_del_dia_incluyen_recurrentes() {
 }
 
 #[test]
-fn resumen_para_copiar() {
-    let (mut panel, _dir) = panel("resumen");
-    let timed = CalendarEvent::new(
-        "Cita",
-        ms(dt(2026, 12, 24, 17, 0)),
-        ms(dt(2026, 12, 24, 18, 0)),
-    );
-    let mut all_day = CalendarEvent::new(
-        "Festivo",
-        ms(dt(2026, 12, 25, 0, 0)),
-        ms(dt(2026, 12, 26, 0, 0)),
-    );
-    all_day.all_day = true;
-    panel.store.add(timed.clone()).unwrap();
-    panel.store.add(all_day.clone()).unwrap();
-    let timed_occ = Occurrence {
-        event_id: timed.id.clone(),
-        start: timed.start,
-        end: timed.end,
-        all_day: false,
-    };
-    assert_eq!(panel.event_summary(&timed_occ), "2026-12-24 17:00 - Cita");
-    let all_day_occ = Occurrence {
-        event_id: all_day.id.clone(),
-        start: all_day.start,
-        end: all_day.end,
-        all_day: true,
-    };
-    assert_eq!(
-        panel.event_summary(&all_day_occ),
-        format!("2026-12-25 {} - Festivo", i18n::t("calendar.all_day"))
-    );
-}
-
-#[test]
 fn is_typing_y_editor_cabe_en_la_isla() {
     let (mut panel, _dir) = panel("typing");
     // Sin foco no hay campo de texto activo.

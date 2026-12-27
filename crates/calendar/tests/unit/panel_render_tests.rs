@@ -1,4 +1,4 @@
-//! Pruebas de render (BitmapTarget) y de interacción de la ronda 19-C del panel Calendario.
+//! Pruebas de render (BitmapTarget) y de interacción de la ronda 20-B del panel Calendario.
 //! Se incluyen dentro de `panel.rs` para reutilizar sus tipos privados y las métricas.
 
 use super::*;
@@ -247,20 +247,22 @@ fn render_668x324_oscuro_y_claro_con_regiones() {
         let days = regions.iter().filter(|region| region.id == DAY).count();
         assert!(days == 35 || days == 42, "celdas de día: {days}");
         for id in [
-            PREV,
-            NEXT,
-            TODAY,
-            NEW_EVENT,
-            DAY_ADD,
-            QUICK,
-            QUICK_ADD,
-            EVENT,
-            EVENT_COPY,
-            EVENT_REMOVE,
+            PREV, NEXT, TODAY, NEW_EVENT, DAY_ADD, QUICK, QUICK_ADD, EVENT,
         ] {
             assert!(
                 regions.iter().any(|region| region.id == id),
                 "falta la región {id}"
+            );
+        }
+        // Las filas ya no tienen acciones y el editor no tiene botón de cerrar.
+        for retirada in [
+            "calendar.event.copy",
+            "calendar.event.remove",
+            "calendar.edit.close",
+        ] {
+            assert!(
+                !regions.iter().any(|region| region.id == retirada),
+                "no debe existir la región retirada {retirada}"
             );
         }
         // Cuatro eventos en el día seleccionado.
@@ -299,6 +301,16 @@ fn render_668x294_668x324_y_ventana_760x480_sin_panicos() {
                 assert!(
                     regions.iter().any(|region| region.id == id),
                     "falta {id} a {w}x{h}"
+                );
+            }
+            for retirada in [
+                "calendar.event.copy",
+                "calendar.event.remove",
+                "calendar.edit.close",
+            ] {
+                assert!(
+                    !regions.iter().any(|region| region.id == retirada),
+                    "región retirada {retirada} a {w}x{h}"
                 );
             }
             for region in &regions {
@@ -369,20 +381,43 @@ fn regiones_clave_no_se_solapan_entre_si() {
             );
         }
     }
-    // Los botones de copiar y eliminar de una fila quedan dentro de su fila.
-    for region in panel.regions.iter().filter(|region| region.id == EVENT) {
-        if let Some(copy) = find_region(&panel, EVENT_COPY, Some(region.extra)) {
+    // Todas las filas de evento quedan dentro de la tarjeta del día, sin botones internos
+    // de copiar ni eliminar, y no se pisan entre sí.
+    let layout = compute_layout(true, 668.0, 0.0, 324.0);
+    let rows: Vec<Rect> = panel
+        .regions
+        .iter()
+        .filter(|region| region.id == EVENT)
+        .map(|region| region.rect)
+        .collect();
+    assert!(!rows.is_empty());
+    for row in &rows {
+        assert!(
+            row.x >= layout.day_card.x - 0.05
+                && row.y >= layout.day_card.y - 0.05
+                && row.x + row.w <= layout.day_card.x + layout.day_card.w + 0.05
+                && row.y + row.h <= layout.day_card.y + layout.day_card.h + 0.05,
+            "la fila {row:?} se sale de la tarjeta {:?}",
+            layout.day_card
+        );
+    }
+    for (i, a) in rows.iter().enumerate() {
+        for b in rows.iter().skip(i + 1) {
             assert!(
-                intersects(region.rect, copy),
-                "el botón copiar debe caer dentro de la fila"
+                !intersects(*a, *b),
+                "filas de evento solapadas: {a:?} / {b:?}"
             );
         }
-        if let Some(remove) = find_region(&panel, EVENT_REMOVE, Some(region.extra)) {
-            assert!(
-                intersects(region.rect, remove),
-                "el botón eliminar debe caer dentro de la fila"
-            );
-        }
+    }
+    for retirada in [
+        "calendar.event.copy",
+        "calendar.event.remove",
+        "calendar.edit.close",
+    ] {
+        assert!(
+            !panel.regions.iter().any(|region| region.id == retirada),
+            "región retirada presente: {retirada}"
+        );
     }
 }
 
@@ -549,7 +584,7 @@ fn clic_en_evento_abre_edicion_y_la_cierra() {
     render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
 
     let row = find_region(&panel, EVENT, Some(0)).expect("fila 0");
-    // Clic en la zona izquierda de la fila (lejos de los botones de acción).
+    // Clic en la zona izquierda de la fila: abre el editor.
     panel.click(row.x + 80.0, row.y + row.h / 2.0);
     assert_eq!(panel.editing(), Some(first.id.as_str()));
     assert_eq!(panel.focus, Some(Focus::Edit(EditField::Title)));
@@ -557,7 +592,6 @@ fn clic_en_evento_abre_edicion_y_la_cierra() {
     let regions = render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
     for id in [
         EDIT_CARD,
-        EDIT_CLOSE,
         EDIT_ALLDAY,
         EDIT_REPEAT,
         EDIT_OPEN,
@@ -565,6 +599,16 @@ fn clic_en_evento_abre_edicion_y_la_cierra() {
         EDIT_SAVE,
     ] {
         assert!(regions.iter().any(|region| region.id == id), "falta {id}");
+    }
+    for retirada in [
+        "calendar.event.copy",
+        "calendar.event.remove",
+        "calendar.edit.close",
+    ] {
+        assert!(
+            !regions.iter().any(|region| region.id == retirada),
+            "no debe existir la región {retirada}"
+        );
     }
     assert_eq!(
         regions
@@ -583,8 +627,8 @@ fn clic_en_evento_abre_edicion_y_la_cierra() {
         );
     }
 
-    // Cerrar con la ×.
-    click_region(&mut panel, EDIT_CLOSE, None);
+    // Sin botón de cerrar: Escape cierra y devuelve el control.
+    assert!(panel.key(VK_ESCAPE, false, false));
     assert_eq!(panel.editing(), None);
     assert_eq!(panel.focus, None);
 
@@ -638,27 +682,52 @@ fn clic_en_evento_abre_edicion_y_la_cierra() {
 }
 
 #[test]
-fn clic_copiar_y_eliminar_en_fila() {
+fn filas_sin_acciones_y_eliminar_solo_en_editor() {
     let (mut panel, _dir) = nuevo_panel("acciones-fila");
     let first = add_timed(&mut panel, "Primero", date(2026, 12, 10), (10, 0), (11, 0));
     let second = add_timed(&mut panel, "Segundo", date(2026, 12, 10), (12, 0), (13, 0));
     panel.select_day(date(2026, 12, 10));
-    render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
+    let regions = render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
+    assert!(
+        !regions
+            .iter()
+            .any(|region| region.id == "calendar.event.copy")
+    );
+    assert!(
+        !regions
+            .iter()
+            .any(|region| region.id == "calendar.event.remove")
+    );
+    assert_eq!(
+        regions.iter().filter(|region| region.id == EVENT).count(),
+        2
+    );
 
-    let action = click_region(&mut panel, EVENT_COPY, Some(0)).expect("acción de copiar");
-    match action {
-        PanelAction::Copy(text) => {
-            assert!(text.contains("2026-12-10 10:00"), "texto: {text}");
-            assert!(text.contains("Primero"), "texto: {text}");
-        }
-        other => panic!("acción inesperada: {other:?}"),
-    }
+    // Toda la fila es clicable, también su borde derecho: abre el editor del evento.
+    let row = find_region(&panel, EVENT, Some(1)).expect("fila 1");
+    panel.click(row.x + row.w - 4.0, row.y + row.h / 2.0);
+    assert_eq!(panel.editing(), Some(second.id.as_str()));
     render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
-    click_region(&mut panel, EVENT_REMOVE, Some(1));
+    assert!(
+        !panel
+            .regions
+            .iter()
+            .any(|region| region.id.starts_with("calendar.event.")),
+        "no hay regiones de acción en las filas"
+    );
+
+    // Eliminar desde el editor pide confirmación en dos clics y borra el evento base.
+    click_region(&mut panel, EDIT_DELETE, None);
+    assert_eq!(panel.store.len(), 2, "el primer clic solo confirma");
+    assert_eq!(panel.editing(), Some(second.id.as_str()));
+    render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
+    click_region(&mut panel, EDIT_DELETE, None);
     assert_eq!(panel.store.len(), 1);
     assert!(panel.store.get(&first.id).is_some());
     assert!(panel.store.get(&second.id).is_none());
-    // La edición devuelve la acción de abrir la ubicación.
+    assert_eq!(panel.editing(), None);
+
+    // La edición sigue devolviendo la acción de abrir la ubicación.
     let mut event = panel.store.list()[0].clone();
     event.location = "https://example.com".into();
     panel.store.update(event.clone()).unwrap();
@@ -666,6 +735,16 @@ fn clic_copiar_y_eliminar_en_fila() {
     render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
     let open = click_region(&mut panel, EDIT_OPEN, None);
     assert_eq!(open, Some(PanelAction::Open("https://example.com".into())));
+
+    // La API de acciones que usa la app conserva Copy y Open.
+    assert_eq!(
+        PanelAction::Copy("resumen".into()),
+        PanelAction::Copy("resumen".into())
+    );
+    assert_eq!(
+        PanelAction::Open("destino".into()),
+        PanelAction::Open("destino".into())
+    );
 }
 
 #[test]
@@ -843,9 +922,9 @@ fn hover_en_celdas_botones_y_filas() {
     let row = find_region(&panel, EVENT, Some(0)).expect("fila 0");
     assert!(panel.mouse_move(row.x + row.w / 2.0, row.y + row.h / 2.0));
     assert_eq!(panel.hovered(), Some((EVENT, 0)));
-    let copy = find_region(&panel, EVENT_COPY, Some(0)).expect("copiar fila 0");
-    assert!(panel.mouse_move(copy.x + copy.w / 2.0, copy.y + copy.h / 2.0));
-    assert_eq!(panel.hovered(), Some((EVENT_COPY, 0)));
+    // El borde derecho de la fila sigue siendo parte de la propia fila (sin botones).
+    assert!(!panel.mouse_move(row.x + row.w - 3.0, row.y + row.h / 2.0));
+    assert_eq!(panel.hovered(), Some((EVENT, 0)));
 
     // Con la tarjeta de edición abierta solo cuentan sus controles.
     let id = panel.day_items[0].event_id.clone();
@@ -858,9 +937,16 @@ fn hover_en_celdas_botones_y_filas() {
     );
     assert!(!panel.mouse_move(bx, by)); // la celda queda tapada por la tarjeta
     assert_eq!(panel.hovered(), None);
-    let close = find_region(&panel, EDIT_CLOSE, None).expect("cerrar edición");
-    assert!(panel.mouse_move(close.x + close.w / 2.0, close.y + close.h / 2.0));
-    assert_eq!(panel.hovered(), Some((EDIT_CLOSE, 0)));
+    let save = find_region(&panel, EDIT_SAVE, None).expect("guardar edición");
+    assert!(panel.mouse_move(save.x + save.w / 2.0, save.y + save.h / 2.0));
+    assert_eq!(panel.hovered(), Some((EDIT_SAVE, 0)));
+    let repeat = find_region(&panel, EDIT_REPEAT, None).expect("repetición");
+    assert!(panel.mouse_move(repeat.x + repeat.w / 2.0, repeat.y + repeat.h / 2.0));
+    assert_eq!(panel.hovered(), Some((EDIT_REPEAT, 0)));
+    assert!(
+        find_region(&panel, "calendar.edit.close", None).is_none(),
+        "el editor no registra región de cerrar"
+    );
     panel.key(VK_ESCAPE, false, false);
     assert_eq!(panel.hovered(), None);
 }
@@ -914,6 +1000,61 @@ fn capacidad_de_chips_segun_alto() {
     assert_eq!(chip_slots(CHIP_H * 3.0 + CHIP_GAP * 2.0 - 0.1), 2);
     assert_eq!(chip_slots(CHIP_H * 3.0 + CHIP_GAP * 2.0), 3);
     assert_eq!(chip_slots(200.0), 3);
+}
+
+#[test]
+fn numeros_sin_doble_borde_y_estados_de_celda() {
+    for theme in [Theme::dark(), Theme::light()] {
+        // Hoy sin seleccionar: sin relleno, negrita y punto junto al número.
+        let today = day_look(&theme, true, false, true, false, false);
+        assert_eq!(today.fill, None);
+        assert!(today.today_dot);
+        assert_eq!(today.weight, 700);
+        assert_eq!(today.number, accent_ink(&theme));
+
+        // Seleccionado sin ser hoy: solo fondo suave, sin punto y sin aro.
+        let selected = day_look(&theme, false, true, true, false, false);
+        assert_eq!(selected.fill, Some(theme.glass_strong));
+        assert!(!selected.today_dot);
+        assert_eq!(selected.weight, 600);
+        assert_eq!(selected.number, theme.text);
+
+        // Hoy y seleccionado a la vez: mismo fondo que la selección y mismo número que hoy.
+        let both = day_look(&theme, true, true, true, false, false);
+        assert_eq!(both.fill, selected.fill);
+        assert_eq!(both.number, today.number);
+        assert_eq!(both.weight, 700);
+        assert!(both.today_dot);
+
+        // Hover: fondo tenue; sobre la celda seleccionada se intensifica sin cambiar aro.
+        let hovered = day_look(&theme, false, false, true, false, true);
+        assert_eq!(hovered.fill, Some(theme.glass));
+        assert!(!hovered.today_dot);
+        let hovered_selected = day_look(&theme, false, true, true, false, true);
+        assert_eq!(hovered_selected.fill, Some(theme.glass_hover));
+        assert!(!hovered_selected.today_dot);
+
+        // Otro mes y fin de semana: solo cambia la tinta, nunca el relleno.
+        let out = day_look(&theme, false, false, false, false, false);
+        assert_eq!(out.fill, None);
+        assert_eq!(out.number, theme.muted_faint);
+        let weekend = day_look(&theme, false, false, true, true, false);
+        assert_eq!(weekend.fill, None);
+        assert_eq!(weekend.number, theme.muted);
+        let weekday = day_look(&theme, false, false, true, false, false);
+        assert_eq!(weekday.number, theme.text);
+        assert_eq!(weekend.weight, weekday.weight);
+        assert!(!weekend.today_dot);
+    }
+    // El color de hoy es legible sobre ambos fondos (no se confunde con el texto normal
+    // en tema oscuro y usa texto en tema claro, donde el acento del módulo es gris).
+    assert_eq!(accent_ink(&Theme::dark()), Theme::dark().accent);
+    let gris_claro = Theme::light().with_accent(Rgba(0x84, 0x85, 0x88, 255));
+    assert_eq!(accent_ink(&gris_claro), gris_claro.text);
+    assert_eq!(primary_fill(&gris_claro), gris_claro.text);
+    assert_eq!(accent_ink(&Theme::light()), Theme::light().text);
+    assert_eq!(primary_fill(&Theme::light()), Theme::light().accent);
+    assert_eq!(primary_fill(&Theme::dark()), Theme::dark().accent);
 }
 
 #[test]
@@ -1093,20 +1234,69 @@ fn save_island(out_dir: &std::path::Path, name: &str, theme: &Theme, panel: &mut
         .expect("guardar captura PNG");
 }
 
-/// Capturas de la ronda 19-C: `cargo test -p dux-calendar -- --ignored captura_calendario_r19`.
-/// Escribe en `capturas-calendar-r19` la isla de 700x398 (contenido 668x324) en oscuro y claro.
+/// Datos de ejemplo de noviembre de 2026 (mes de 6 filas) para las capturas.
+fn seed_noviembre(panel: &mut CalendarPanel) -> NaiveDate {
+    let selected = date(2026, 11, 16);
+    add_all_day(panel, "Puente de noviembre", selected, 1);
+    let mut review = add_timed(
+        panel,
+        "Revisar diseño de la isla",
+        selected,
+        (11, 30),
+        (12, 30),
+    );
+    review.description = "Comentarios del equipo".into();
+    review.reminder_minutes_before = Some(15);
+    review.color = Some("#93C5FD".into());
+    panel.store.update(review).expect("actualizar");
+    let mut lunch = add_timed(panel, "Comida con Ana", selected, (13, 30), (14, 30));
+    lunch.location = "Café Central".into();
+    lunch.color = Some("#F9A8D4".into());
+    panel.store.update(lunch).expect("actualizar");
+    let mut class = add_timed(panel, "Clase de idiomas", selected, (19, 0), (20, 0));
+    class.rrule = Some("FREQ=WEEKLY;COUNT=6".into());
+    class.reminder_minutes_before = Some(60);
+    class.color = Some("#86EFAC".into());
+    panel.store.update(class).expect("actualizar");
+    add_timed(panel, "Dentista", date(2026, 11, 4), (16, 0), (17, 0));
+    let mut report = add_timed(
+        panel,
+        "Entrega de informe",
+        date(2026, 11, 11),
+        (12, 0),
+        (13, 0),
+    );
+    report.reminder_minutes_before = Some(30);
+    report.color = Some("#C4B5FD".into());
+    panel.store.update(report).expect("actualizar");
+    let mut call = add_timed(
+        panel,
+        "Llamar a mamá",
+        date(2026, 11, 17),
+        (10, 0),
+        (10, 30),
+    );
+    call.color = Some("#FDE68A".into());
+    panel.store.update(call).expect("actualizar");
+    add_timed(panel, "Gimnasio", date(2026, 11, 24), (18, 0), (19, 0));
+    add_timed(panel, "Dentista", date(2026, 11, 26), (16, 0), (17, 0));
+    selected
+}
+
+/// Capturas de la ronda 20-B: `cargo test -p dux-calendar -- --ignored captura_calendario_r20`.
+/// Escribe en `capturas-calendar-r20` la isla de 700x398 (contenido 668x324) en oscuro y claro.
 #[test]
-#[ignore = "genera capturas PNG en capturas-calendar-r19"]
-fn captura_calendario_r19() {
+#[ignore = "genera capturas PNG en capturas-calendar-r20"]
+fn captura_calendario_r20() {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let _textos = TextosNuevos::set();
     let out_dir =
-        PathBuf::from(r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-calendar-r19");
+        PathBuf::from(r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-calendar-r20");
     fs::create_dir_all(&out_dir).expect("crear carpeta de capturas");
     let themes = [("oscuro", Theme::dark()), ("claro", Theme::light())];
 
     for (suffix, theme) in &themes {
-        // 1. Mes con eventos (hoy seleccionado, 2 eventos en la lista).
+        // 1. Mes con eventos (hoy seleccionado, 2 eventos en la lista) y variante con hover.
         let (mut panel, _dir) = nuevo_panel("cap-mes");
         seed_demo(&mut panel);
         let today = panel.today;
@@ -1117,8 +1307,18 @@ fn captura_calendario_r19() {
             theme,
             &mut panel,
         );
+        if let Some(cell) = find_region(&panel, DAY, Some(19)) {
+            let (x, y) = center(cell);
+            panel.mouse_move(x, y);
+        }
+        save_island(
+            &out_dir,
+            &format!("mes-con-eventos-hover-{suffix}.png"),
+            theme,
+            &mut panel,
+        );
 
-        // 2. Día seleccionado distinto de hoy, con 4 eventos (y hover en una celda).
+        // 2. Día seleccionado distinto de hoy, con 4 eventos.
         let (mut panel, _dir) = nuevo_panel("cap-dia");
         let selected = seed_demo(&mut panel);
         panel.select_day(selected);
@@ -1128,26 +1328,16 @@ fn captura_calendario_r19() {
             theme,
             &mut panel,
         );
-        if let Some(cell) = find_region(&panel, DAY, Some(3)) {
-            let (x, y) = center(cell);
-            panel.mouse_move(x, y);
-        }
-        save_island(
-            &out_dir,
-            &format!("dia-seleccionado-hover-{suffix}.png"),
-            theme,
-            &mut panel,
-        );
 
         // 3. Alta rápida con la fecha puesta y un título escrito.
         let (mut panel, _dir) = nuevo_panel("cap-alta");
         panel.select_day(today);
         let now = Local::now().naive_local();
         panel.start_quick_for_day_with_now(today, now);
-        panel.paste("Cena con Ana");
+        panel.paste("Cena con Ana ");
         save_island(&out_dir, &format!("alta-{suffix}.png"), theme, &mut panel);
 
-        // 4. Día vacío.
+        // 4. Día vacío (hoy seleccionado).
         let (mut panel, _dir) = nuevo_panel("cap-vacio");
         panel.select_day(today);
         save_island(&out_dir, &format!("vacio-{suffix}.png"), theme, &mut panel);
@@ -1170,5 +1360,79 @@ fn captura_calendario_r19() {
             theme,
             &mut panel,
         );
+
+        // 6. Edición con error en línea y confirmación de borrado.
+        let (mut panel, _dir) = nuevo_panel("cap-editar-error");
+        let selected = seed_demo(&mut panel);
+        panel.select_day(selected);
+        let meeting = panel
+            .store
+            .list()
+            .into_iter()
+            .find(|event| event.title == "Reunión de equipo")
+            .map(|event| event.id.clone())
+            .expect("evento con reunión");
+        assert!(panel.edit_event(&meeting));
+        panel.set_edit_field(EditField::Start, "24/11/2026 09:00");
+        assert!(!panel.save_edit());
+        save_island(
+            &out_dir,
+            &format!("editar-evento-error-{suffix}.png"),
+            theme,
+            &mut panel,
+        );
+        if let Some(delete) = find_region(&panel, EDIT_DELETE, None) {
+            let (x, y) = center(delete);
+            panel.click(x, y);
+        }
+        assert!(
+            panel.edit.as_ref().is_some_and(|edit| edit.confirm_delete),
+            "el primer clic pide confirmación"
+        );
+        save_island(
+            &out_dir,
+            &format!("editar-evento-confirmar-{suffix}.png"),
+            theme,
+            &mut panel,
+        );
+
+        // 7. Mes de 6 filas (noviembre de 2026) con eventos y día seleccionado.
+        let (mut panel, _dir) = nuevo_panel("cap-seis-filas");
+        let selected = seed_noviembre(&mut panel);
+        panel.select_day(selected);
+        save_island(
+            &out_dir,
+            &format!("mes-6-filas-{suffix}.png"),
+            theme,
+            &mut panel,
+        );
+
+        // 8. Modo ventana 760x480 con el día seleccionado y sus eventos.
+        let (mut panel, _dir) = nuevo_panel("cap-ventana");
+        let selected = seed_demo(&mut panel);
+        panel.select_day(selected);
+        save_window(
+            &out_dir,
+            &format!("ventana-760x480-{suffix}.png"),
+            theme,
+            &mut panel,
+        );
     }
+}
+
+fn save_window(out_dir: &std::path::Path, name: &str, theme: &Theme, panel: &mut CalendarPanel) {
+    let scale = 2.0_f32;
+    let target =
+        BitmapTarget::new((760.0 * scale) as u32, (480.0 * scale) as u32).expect("bitmap ventana");
+    let dwrite = dwrite_factory().expect("DirectWrite");
+    target
+        .draw(|rt| {
+            paint_target(rt, &dwrite, scale, |painter| {
+                panel.draw(painter, theme, (760.0, 480.0))
+            })
+        })
+        .expect("dibujo de ventana");
+    target
+        .save_png(&out_dir.join(name))
+        .expect("guardar captura de ventana PNG");
 }
