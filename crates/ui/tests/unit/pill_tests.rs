@@ -4,11 +4,11 @@ use crate::{HitMap, Region};
 #[test]
 fn formas_base() {
     assert_eq!(Shape::COLLAPSED.width, 150.0);
-    assert_eq!(Shape::COLLAPSED.height, 34.0);
-    assert_eq!(Shape::COLLAPSED.corner_radius(), 17.0);
+    assert_eq!(Shape::COLLAPSED.height, 38.0);
+    assert_eq!(Shape::COLLAPSED.corner_radius(), 19.0);
     assert_eq!(Shape::SLIM.width, 96.0);
-    assert_eq!(Shape::SLIM.height, 24.0);
-    assert_eq!(Shape::SLIM.corner_radius(), 12.0);
+    assert_eq!(Shape::SLIM.height, 32.0);
+    assert_eq!(Shape::SLIM.corner_radius(), 16.0);
     assert_eq!(Shape::NOTCH.width, 84.0);
     assert_eq!(Shape::NOTCH.height, 10.0);
     assert_eq!(Shape::NOTCH.radius, 6.0);
@@ -220,8 +220,8 @@ fn pestanas_visibles_quitan_las_desactivadas_menos_inicio() {
 fn lerp_interpola_y_limita() {
     let mid = Shape::lerp(Shape::COLLAPSED, Shape::EXPANDED, 0.5);
     assert_eq!(mid.width, 265.0);
-    assert_eq!(mid.height, 142.0);
-    assert_eq!(mid.radius, 22.5);
+    assert_eq!(mid.height, 144.0);
+    assert_eq!(mid.radius, 23.5);
     assert_eq!(
         Shape::lerp(Shape::SLIM, Shape::COLLAPSED, -1.0),
         Shape::SLIM
@@ -266,17 +266,18 @@ fn mensaje_vacio_se_ignora() {
 #[test]
 fn barra_inferior_respeta_las_esquinas() {
     let bar = bottom_bar_rect(Shape::COLLAPSED, 2.0);
-    assert_eq!(bar.y, 32.0);
+    assert_eq!(bar.y, 36.0);
     assert_eq!(bar.h, 2.0);
-    assert!((bar.x - 9.0).abs() < 0.01);
-    assert!((bar.w - 132.0).abs() < 0.01);
+    assert!((bar.x - 10.51).abs() < 0.02);
+    assert!((bar.w - 128.97).abs() < 0.04);
 
     let slim = bottom_bar_rect(Shape::SLIM, 2.0);
-    assert!((slim.x - 5.37).abs() < 0.02);
-    assert!((slim.w - 85.26).abs() < 0.02);
+    assert_eq!(slim.y, 30.0);
+    assert!((slim.x - 8.25).abs() < 0.02);
+    assert!((slim.w - 79.49).abs() < 0.04);
 
     let tiny = bottom_bar_rect(Shape::SLIM, 40.0);
-    assert_eq!(tiny.h, 24.0);
+    assert_eq!(tiny.h, 32.0);
     assert!(tiny.x.abs() < 0.001);
     assert!((tiny.w - 96.0).abs() < 0.001);
 }
@@ -1559,7 +1560,7 @@ fn con_painter<R>(width: u32, height: u32, draw: impl FnOnce(&mut Painter<'_>) -
 }
 
 #[test]
-fn slim_muestra_hora_y_fecha_en_es_y_en_12h_y_24h() {
+fn slim_muestra_hora_y_fecha_apiladas_en_es_y_en_12h_y_24h() {
     let clocks = ["16:37", "00:05", "23:59", "4:37 PM", "12:59 PM", "11:05 AM"];
     let dates = [
         "lun 24 dic",
@@ -1575,7 +1576,7 @@ fn slim_muestra_hora_y_fecha_en_es_y_en_12h_y_24h() {
     ];
     for clock in clocks {
         for date in dates {
-            let layout = con_painter(96, 24, |painter| {
+            let layout = con_painter(96, 32, |painter| {
                 Ok(pair_layout(
                     painter,
                     Shape::SLIM.width,
@@ -1590,24 +1591,23 @@ fn slim_muestra_hora_y_fecha_en_es_y_en_12h_y_24h() {
             };
             assert_eq!(layout.date_text, date, "{clock} / {date}: fecha recortada");
             assert_eq!(layout.clock_text, clock);
-            assert!(c_rect.x >= 4.0, "{clock} / {date}: hora pegada al borde");
-            assert!(c_rect.x + c_rect.w <= d_rect.x, "{clock} / {date}: solape");
-            // El rect de dibujo añade 2 DIP de holgura al ancho medido del texto.
+            // La fecha va debajo de la hora, sin solaparse y dentro de la pill.
             assert!(
-                d_rect.x + d_rect.w - 2.0 <= Shape::SLIM.width - 4.0 + 0.01,
-                "{clock} / {date}: fecha fuera de la pill (x={} w={})",
-                d_rect.x,
-                d_rect.w
+                d_rect.y >= c_rect.y + c_rect.h - 0.01,
+                "{clock} / {date}: la fecha no queda debajo de la hora"
             );
-            assert!(layout.clock_size >= 9.5, "{clock} / {date}: hora ilegible");
+            assert!(
+                c_rect.y >= 0.0 && d_rect.y + d_rect.h <= Shape::SLIM.height + 0.01,
+                "{clock} / {date}: filas fuera de la pill"
+            );
+            assert!(c_rect.x >= 4.0 && d_rect.x >= 4.0);
+            assert!(c_rect.x + c_rect.w <= Shape::SLIM.width - 4.0 + 0.01);
+            assert!(d_rect.x + d_rect.w <= Shape::SLIM.width - 4.0 + 0.01);
+            // Ambas líneas ocupan el mismo ancho útil: quedan centradas.
+            assert!((c_rect.x - d_rect.x).abs() < 0.01);
+            assert!((c_rect.w - d_rect.w).abs() < 0.01);
+            assert!(layout.clock_size >= 10.0, "{clock} / {date}: hora ilegible");
             assert!(layout.date_size >= 8.0, "{clock} / {date}: fecha ilegible");
-            // El grupo hora+fecha queda centrado en la pill.
-            let left = c_rect.x;
-            let right = Shape::SLIM.width - (d_rect.x + d_rect.w - 2.0);
-            assert!(
-                (left - right).abs() <= 0.75,
-                "{clock} / {date}: descentrado"
-            );
         }
     }
 }
@@ -1620,7 +1620,7 @@ fn slim_pinta_la_fecha_en_es_con_reloj_de_12_horas() {
     let dwrite = dwrite_factory().expect("DirectWrite");
     let clock = "4:37 PM";
     let date = "mié 24 sept";
-    let layout = con_painter(96, 24, |painter| {
+    let layout = con_painter(96, 32, |painter| {
         Ok(pair_layout(
             painter,
             Shape::SLIM.width,
@@ -1638,7 +1638,7 @@ fn slim_pinta_la_fecha_en_es_con_reloj_de_12_horas() {
         ..view
     };
     for theme in [Theme::dark(), Theme::light()] {
-        let target = BitmapTarget::new(96 * 2, 24 * 2).expect("bitmap");
+        let target = BitmapTarget::new(96 * 2, 32 * 2).expect("bitmap");
         target
             .draw(|rt| {
                 crate::paint_target(rt, &dwrite, 2.0, |painter| {
@@ -1647,12 +1647,14 @@ fn slim_pinta_la_fecha_en_es_con_reloj_de_12_horas() {
             })
             .expect("dibujo");
         let (w, h, pixels) = target.pixels_bgra().expect("pixeles");
-        assert_eq!((w, h), (192, 48));
-        // En la zona de la fecha debe haber glifos: contraste claro dentro del vidrio.
+        assert_eq!((w, h), (192, 64));
+        // En la fila de la fecha debe haber glifos: contraste claro dentro del vidrio.
         let x0 = (date_rect.x * 2.0).floor() as u32;
         let x1 = ((date_rect.x + date_rect.w) * 2.0).ceil().min(192.0) as u32;
+        let y0 = (date_rect.y * 2.0).floor() as u32;
+        let y1 = ((date_rect.y + date_rect.h) * 2.0).ceil().min(64.0) as u32;
         let (mut min, mut max) = (255u8, 0u8);
-        for y in 0..h {
+        for y in y0..y1 {
             for x in x0..x1 {
                 let i = ((y * w + x) * 4) as usize;
                 let luma =
@@ -1670,11 +1672,11 @@ fn slim_pinta_la_fecha_en_es_con_reloj_de_12_horas() {
 
 #[test]
 fn collapsed_larga_mantiene_fecha_y_hora_dentro() {
-    let layout = con_painter(150, 34, |painter| {
+    let layout = con_painter(150, 38, |painter| {
         Ok(pair_layout(
             painter,
             150.0,
-            34.0,
+            38.0,
             "12:59 PM",
             "mié 30 sept",
             &collapsed_pair_spec(),
@@ -1683,9 +1685,12 @@ fn collapsed_larga_mantiene_fecha_y_hora_dentro() {
     let clock = layout.clock.expect("hora");
     let date = layout.date.expect("fecha");
     assert_eq!(layout.date_text, "mié 30 sept");
-    assert!(clock.x >= 8.0);
-    assert!(clock.x + clock.w <= date.x);
-    assert!(date.x + date.w - 2.0 <= 150.0 - 8.0 + 0.01);
+    assert!(date.y >= clock.y + clock.h - 0.01);
+    assert!(clock.y >= 0.0);
+    assert!(date.y + date.h <= 38.0 + 0.01);
+    assert!(clock.x >= 8.0 && date.x >= 8.0);
+    assert!(clock.x + clock.w <= 150.0 - 8.0 + 0.01);
+    assert!(date.x + date.w <= 150.0 - 8.0 + 0.01);
 }
 
 #[test]
@@ -1755,27 +1760,26 @@ fn shell_acepta_niveles_de_hover_interpolados() {
     );
 }
 
-/// Capturas manuales de la pill slim (r23):
-/// `cargo test -p dux-ui capturas_r23_pill -- --ignored`.
+/// Capturas manuales de la pill slim (r24, fecha debajo de la hora):
+/// `cargo test -p dux-ui capturas_r24_pill -- --ignored`.
 #[test]
-#[ignore = "genera capturas de la pill en capturas-fluidez-r23/"]
-fn capturas_r23_pill() {
+#[ignore = "genera capturas de la pill en capturas-pill-r24/"]
+fn capturas_r24_pill() {
     use dux_platform::gfx::{BitmapTarget, dwrite_factory};
     use std::path::Path;
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capturas-fluidez-r23");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capturas-pill-r24");
     std::fs::create_dir_all(&dir).expect("crear carpeta de capturas");
     let dwrite = dwrite_factory().expect("DirectWrite");
     let scale = 4.0_f32;
-    let shape = Shape::SLIM;
-    let width = (shape.width * scale).round() as u32;
-    let height = (shape.height * scale).round() as u32;
     let casos = [
         ("es-24h", "16:37", "mié 24 sept"),
         ("es-12h", "4:37 PM", "mié 24 sept"),
         ("en-24h", "16:37", "Wed 24 Sep"),
         ("en-12h", "4:37 PM", "Wed 24 Sep"),
+        ("es-solo-hora", "16:37", ""),
+        ("es-solo-fecha", "", "mié 24 sept"),
     ];
     for (modo, theme, fondo) in [
         ("oscuro", Theme::dark(), Rgba(36, 40, 52, 255)),
@@ -1789,18 +1793,25 @@ fn capturas_r23_pill() {
                 toast: None,
                 ..base
             };
-            let target = BitmapTarget::new(width, height).expect("bitmap");
-            target
-                .draw(|rt| {
-                    crate::paint_target(rt, &dwrite, scale, |painter| {
-                        painter.clear(fondo);
-                        draw(painter, &theme, shape, Content::Slim, &view)
+            for (forma, contenido, prefijo) in [
+                (Shape::SLIM, Content::Slim, "pill-slim"),
+                (Shape::COLLAPSED, Content::Collapsed, "pill-collapsed"),
+            ] {
+                let width = (forma.width * scale).round() as u32;
+                let height = (forma.height * scale).round() as u32;
+                let target = BitmapTarget::new(width, height).expect("bitmap");
+                target
+                    .draw(|rt| {
+                        crate::paint_target(rt, &dwrite, scale, |painter| {
+                            painter.clear(fondo);
+                            draw(painter, &theme, forma, contenido, &view)
+                        })
                     })
-                })
-                .expect("dibujo");
-            target
-                .save_png(&dir.join(format!("pill-slim-{clave}-{modo}.png")))
-                .expect("guardar PNG");
+                    .expect("dibujo");
+                target
+                    .save_png(&dir.join(format!("{prefijo}-{clave}-{modo}.png")))
+                    .expect("guardar PNG");
+            }
         }
     }
 }

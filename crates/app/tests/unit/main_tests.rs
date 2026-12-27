@@ -201,10 +201,8 @@ fn morph_centra_el_contenido_en_pixeles_enteros() {
 #[test]
 fn formas_se_cuantizan_a_pixeles_enteros() {
     // A escala 1 el ancho par se conserva y el alto y el radio quedan enteros.
-    assert_eq!(
-        quantize_shape(Shape::SLIM, 1.0),
-        Shape::new(96.0, 24.0, 12.0)
-    );
+    let prefer = Shape::new(96.0, 32.0, 16.0);
+    assert_eq!(quantize_shape(Shape::SLIM, 1.0), prefer);
     // Un ancho impar se lleva al par más cercano; el alto y el radio se redondean.
     assert_eq!(
         quantize_shape(Shape::new(101.0, 24.4, 12.6), 1.0),
@@ -691,9 +689,10 @@ fn herramientas_usa_tick_rapido_solo_mientras_necesita_ticks() {
     assert_eq!(TOOLS_TICK_MS, 33);
     // Sin ejecucion ni debounce no se arma temporizador.
     assert_eq!(module_tick_ms(false, true, false), None);
-    // El resto de modulos mantiene 1 s y Musica su cadencia propia.
+    // El resto de modulos mantiene 1 s y Musica su cadencia propia solo si suena.
     assert_eq!(module_tick_ms(false, false, true), Some(MODULE_TICK_MS));
     assert_eq!(module_tick_ms(true, true, true), Some(MUSIC_TICK_MS));
+    assert_eq!(module_tick_ms(true, false, false), None);
     assert_eq!(module_tick_ms(false, false, false), None);
 }
 

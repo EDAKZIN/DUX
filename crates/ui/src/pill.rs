@@ -272,8 +272,8 @@ impl Shape {
 
     pub const COLLAPSED: Self = Self {
         width: 150.0,
-        height: 34.0,
-        radius: 17.0,
+        height: 38.0,
+        radius: 19.0,
     };
     /// Tamaño de compatibilidad para `--snapshot` y tests; el shell usa [`Shape::for_tab`].
     pub const EXPANDED: Self = Self {
@@ -281,11 +281,11 @@ impl Shape {
         height: 250.0,
         radius: 28.0,
     };
-    /// Pill pequeña y translúcida: único modo cerrado de la isla.
+    /// Pill pequeña y translúcida: único modo cerrado de la isla. Hora arriba y fecha debajo.
     pub const SLIM: Self = Self {
         width: 96.0,
-        height: 24.0,
-        radius: 12.0,
+        height: 32.0,
+        radius: 16.0,
     };
     /// Muesca que cuelga del borde superior en pantalla completa (sin regiones).
     pub const NOTCH: Self = Self {
@@ -970,22 +970,23 @@ fn bar(
     Ok(())
 }
 
-/// Medidas de la hora y la fecha cuando comparten una pill cerrada.
+/// Medidas de la hora y la fecha apiladas en una pill cerrada.
 #[derive(Clone, Copy, Debug)]
 struct PairSpec {
     clock_size: f32,
     clock_weight: u16,
     date_size: f32,
     date_weight: u16,
+    /// Separación vertical entre hora y fecha.
     gap: f32,
     min_clock: f32,
     min_date: f32,
-    min_gap: f32,
-    pad: f32,
+    pad_x: f32,
+    pad_y: f32,
 }
 
-/// Resultado del reparto de ancho entre hora y fecha: tamaños efectivos, textos
-/// (la fecha puede acortarse con puntos suspensivos) y rectángulos de dibujo.
+/// Resultado del reparto vertical: tamaños efectivos, textos (la fecha puede acortarse
+/// con puntos suspensivos si no cabe a lo ancho) y rectángulos de dibujo.
 #[derive(Clone, Debug, PartialEq)]
 struct PairLayout {
     clock: Option<Rect>,
@@ -996,9 +997,36 @@ struct PairLayout {
     date_size: f32,
 }
 
-/// Reparte `width` entre la hora y la fecha: primero prueba los tamaños base; si no
-/// caben reduce ambos de forma proporcional hasta los mínimos y, solo como último
-/// recurso, recorta la fecha con elipsis para no esconderla nunca.
+/// Alto de línea de una fuente de `size` DIPs.
+fn pair_line_height(size: f32) -> f32 {
+    size * 1.15
+}
+
+/// Ajusta una línea al ancho disponible: reduce el tamaño hasta `min_size` y, si aún no
+/// cabe, recorta el texto con puntos suspensivos.
+fn fit_pair_line(
+    painter: &Painter<'_>,
+    text: &str,
+    size: f32,
+    weight: u16,
+    min_size: f32,
+    avail_w: f32,
+) -> (f32, String) {
+    let width = painter.measure_text(text, size, weight);
+    if width <= avail_w {
+        return (size, text.to_string());
+    }
+    let k = (avail_w / width.max(0.001)).clamp(0.0, 1.0);
+    let size = (size * k).max(min_size).min(size);
+    if painter.measure_text(text, size, weight) <= avail_w {
+        return (size, text.to_string());
+    }
+    (size, fit_text(painter, text, size, weight, avail_w))
+}
+
+/// Reparte la altura entre la hora (arriba) y la fecha (debajo), ambas centradas en el
+/// ancho de la pill. Si no caben, reduce los tamaños y, como último recurso, recorta el
+/// texto con elipsis para no esconder nunca la fecha.
 fn pair_layout(
     painter: &Painter<'_>,
     width: f32,
@@ -1020,89 +1048,112 @@ fn pair_layout(
     if !has_clock && !has_date {
         return layout;
     }
-    let avail = (width - spec.pad * 2.0).max(0.0);
+    let avail_w = (width - spec.pad_x * 2.0).max(0.0);
+    let avail_h = (height - spec.pad_y * 2.0).max(0.0);
     if has_clock && !has_date {
-        let w = painter.measure_text(clock, spec.clock_size, spec.clock_weight);
-        let x = ((width - w) / 2.0).max(spec.pad);
-        layout.clock = Some(Rect::new(x, 0.0, w + 2.0, height));
+        let (size, text) = fit_pair_line(
+            painter,
+            clock,
+            spec.clock_size,
+            spec.clock_weight,
+            spec.min_clock,
+            avail_w,
+        );
+        layout.clock_size = size;
+        layout.clock_text = text;
+        layout.clock = Some(Rect::new(spec.pad_x, spec.pad_y, avail_w, avail_h));
         return layout;
     }
     if has_date && !has_clock {
-        let w = painter.measure_text(date, spec.date_size, spec.date_weight);
-        let x = ((width - w) / 2.0).max(spec.pad);
-        layout.date = Some(Rect::new(x, 0.0, w + 2.0, height));
+        let (size, text) = fit_pair_line(
+            painter,
+            date,
+            spec.date_size,
+            spec.date_weight,
+            spec.min_date,
+            avail_w,
+        );
+        layout.date_size = size;
+        layout.date_text = text;
+        layout.date = Some(Rect::new(spec.pad_x, spec.pad_y, avail_w, avail_h));
         return layout;
     }
     let mut cs = spec.clock_size;
     let mut ds = spec.date_size;
     let mut gap = spec.gap;
-    let mut wc = painter.measure_text(clock, cs, spec.clock_weight);
-    let mut wd = painter.measure_text(date, ds, spec.date_weight);
-    if wc + gap + wd > avail {
-        // Dos pasadas de reducción proporcional para absorber el redondeo de glifos.
-        for _ in 0..2 {
-            let room = (avail - gap).max(0.0);
-            let k = (room / (wc + wd).max(0.001)).clamp(0.0, 1.0);
-            cs = (cs * k).max(spec.min_clock);
-            ds = (ds * k).max(spec.min_date);
-            gap = (gap * k).max(spec.min_gap);
-            wc = painter.measure_text(clock, cs, spec.clock_weight);
-            wd = painter.measure_text(date, ds, spec.date_weight);
-            if wc + gap + wd <= avail {
-                break;
-            }
+    let mut clock_text = clock.to_string();
+    let mut date_text = date.to_string();
+    // Primero el ancho de cada línea; después la altura total de las dos apiladas.
+    for _ in 0..3 {
+        let (c_size, c_text) = fit_pair_line(
+            painter,
+            clock,
+            cs,
+            spec.clock_weight,
+            spec.min_clock,
+            avail_w,
+        );
+        let (d_size, d_text) =
+            fit_pair_line(painter, date, ds, spec.date_weight, spec.min_date, avail_w);
+        cs = c_size;
+        ds = d_size;
+        clock_text = c_text;
+        date_text = d_text;
+        let total = pair_line_height(cs) + gap + pair_line_height(ds);
+        if total <= avail_h + 0.01 {
+            break;
         }
-        if wc + gap + wd > avail {
-            // La fecha manda: el reloj al mínimo y la fecha se recorta si aún no cabe.
-            cs = spec.min_clock;
-            ds = spec.min_date.max(ds.min(spec.date_size));
-            gap = spec.min_gap;
-            wc = painter.measure_text(clock, cs, spec.clock_weight);
-            let room = (avail - gap - wc).max(0.0);
-            if room > 0.0 {
-                layout.date_text = fit_text(painter, date, ds, spec.date_weight, room);
-            }
-            wd = painter
-                .measure_text(&layout.date_text, ds, spec.date_weight)
-                .min(room);
+        let room = (avail_h - gap).max(0.0);
+        let k = (room / (pair_line_height(cs) + pair_line_height(ds)).max(0.001)).clamp(0.0, 1.0);
+        let next_cs = (cs * k).max(spec.min_clock);
+        let next_ds = (ds * k).max(spec.min_date);
+        gap = (gap * k).max(0.0);
+        if (next_cs - cs).abs() < 0.01 && (next_ds - ds).abs() < 0.01 {
+            break;
         }
+        cs = next_cs;
+        ds = next_ds;
     }
-    let total = wc + gap + wd;
-    let x = ((width - total) / 2.0).max(spec.pad);
+    let clock_h = pair_line_height(cs);
+    let date_h = pair_line_height(ds);
+    let total = clock_h + gap + date_h;
+    let top = spec.pad_y + ((avail_h - total) / 2.0).max(0.0);
     layout.clock_size = cs;
+    layout.clock_text = clock_text;
     layout.date_size = ds;
-    layout.clock = Some(Rect::new(x, 0.0, wc + 2.0, height));
-    layout.date = Some(Rect::new(x + wc + gap, 0.0, wd + 2.0, height));
+    layout.date_text = date_text;
+    layout.clock = Some(Rect::new(spec.pad_x, top, avail_w, clock_h));
+    layout.date = Some(Rect::new(spec.pad_x, top + clock_h + gap, avail_w, date_h));
     layout
 }
 
-/// Medidas base de la pill heredada (`Collapsed`).
+/// Medidas base de la pill heredada (`Collapsed`): hora arriba y fecha debajo.
 fn collapsed_pair_spec() -> PairSpec {
     PairSpec {
         clock_size: 14.5,
         clock_weight: 600,
         date_size: 11.5,
         date_weight: 500,
-        gap: 8.0,
+        gap: 1.0,
         min_clock: 11.5,
         min_date: 9.5,
-        min_gap: 4.0,
-        pad: 8.0,
+        pad_x: 8.0,
+        pad_y: 3.0,
     }
 }
 
-/// Medidas de la pill compacta (`Slim`): caben hora y fecha en 96 DIP.
+/// Medidas de la pill compacta (`Slim`): 96×32 con la fecha bajo la hora.
 fn slim_pair_spec() -> PairSpec {
     PairSpec {
-        clock_size: 11.5,
-        clock_weight: 500,
+        clock_size: 12.0,
+        clock_weight: 600,
         date_size: 9.5,
         date_weight: 500,
-        gap: 4.0,
-        min_clock: 9.5,
+        gap: 0.5,
+        min_clock: 10.0,
         min_date: 8.0,
-        min_gap: 2.0,
-        pad: 4.0,
+        pad_x: 4.0,
+        pad_y: 2.5,
     }
 }
 
@@ -1128,54 +1179,29 @@ fn draw_collapsed(
         None => {
             let spec = collapsed_pair_spec();
             let layout = pair_layout(painter, width, h, view.clock, view.date, &spec);
-            match (layout.clock, layout.date) {
-                (Some(clock), Some(date)) => {
-                    painter.text(
-                        &layout.clock_text,
-                        clock,
-                        TextStyle::new(
-                            layout.clock_size,
-                            spec.clock_weight,
-                            theme.text,
-                            Align::Left,
-                        ),
-                    )?;
-                    painter.text(
-                        &layout.date_text,
-                        date,
-                        TextStyle::new(
-                            layout.date_size,
-                            spec.date_weight,
-                            theme.muted,
-                            Align::Left,
-                        ),
-                    )?;
-                }
-                (Some(_), None) => {
-                    painter.text(
-                        &layout.clock_text,
-                        Rect::new(0.0, 0.0, width, h),
-                        TextStyle::new(
-                            layout.clock_size,
-                            spec.clock_weight,
-                            theme.text,
-                            Align::Center,
-                        ),
-                    )?;
-                }
-                (None, Some(_)) => {
-                    painter.text(
-                        &layout.date_text,
-                        Rect::new(0.0, 0.0, width, h),
-                        TextStyle::new(
-                            layout.date_size,
-                            spec.date_weight,
-                            theme.muted,
-                            Align::Center,
-                        ),
-                    )?;
-                }
-                (None, None) => {}
+            if let Some(clock) = layout.clock {
+                painter.text(
+                    &layout.clock_text,
+                    clock,
+                    TextStyle::new(
+                        layout.clock_size,
+                        spec.clock_weight,
+                        theme.text,
+                        Align::Center,
+                    ),
+                )?;
+            }
+            if let Some(date) = layout.date {
+                painter.text(
+                    &layout.date_text,
+                    date,
+                    TextStyle::new(
+                        layout.date_size,
+                        spec.date_weight,
+                        theme.muted,
+                        Align::Center,
+                    ),
+                )?;
             }
         }
     }
@@ -1275,54 +1301,29 @@ fn draw_slim(
         None => {
             let spec = slim_pair_spec();
             let layout = pair_layout(painter, width, h, view.clock, view.date, &spec);
-            match (layout.clock, layout.date) {
-                (Some(clock), Some(date)) => {
-                    painter.text(
-                        &layout.clock_text,
-                        clock,
-                        TextStyle::new(
-                            layout.clock_size,
-                            spec.clock_weight,
-                            theme.text.with_alpha(220),
-                            Align::Left,
-                        ),
-                    )?;
-                    painter.text(
-                        &layout.date_text,
-                        date,
-                        TextStyle::new(
-                            layout.date_size,
-                            spec.date_weight,
-                            theme.muted,
-                            Align::Left,
-                        ),
-                    )?;
-                }
-                (Some(_), None) => {
-                    painter.text(
-                        &layout.clock_text,
-                        Rect::new(0.0, 0.0, width, h),
-                        TextStyle::new(
-                            layout.clock_size,
-                            spec.clock_weight,
-                            theme.text.with_alpha(220),
-                            Align::Center,
-                        ),
-                    )?;
-                }
-                (None, Some(_)) => {
-                    painter.text(
-                        &layout.date_text,
-                        Rect::new(0.0, 0.0, width, h),
-                        TextStyle::new(
-                            layout.date_size,
-                            spec.date_weight,
-                            theme.muted,
-                            Align::Center,
-                        ),
-                    )?;
-                }
-                (None, None) => {}
+            if let Some(clock) = layout.clock {
+                painter.text(
+                    &layout.clock_text,
+                    clock,
+                    TextStyle::new(
+                        layout.clock_size,
+                        spec.clock_weight,
+                        theme.text.with_alpha(220),
+                        Align::Center,
+                    ),
+                )?;
+            }
+            if let Some(date) = layout.date {
+                painter.text(
+                    &layout.date_text,
+                    date,
+                    TextStyle::new(
+                        layout.date_size,
+                        spec.date_weight,
+                        theme.muted,
+                        Align::Center,
+                    ),
+                )?;
             }
         }
     }
