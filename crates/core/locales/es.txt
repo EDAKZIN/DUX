@@ -2205,3 +2205,6 @@ downloads.error.probe_generic = No se pudo analizar el enlace. Comprueba que sea
 screentime.background_extra = +{time} en segundo plano
 # Ronda 19: Tiempo de pantalla (apps UWP)
 screentime.app.photos = Fotos
+# Ronda 20: resultados de Herramientas
+tools.panel.no_data = Sin datos que mostrar
+tools.panel.cancelled_hint = Puedes ejecutar la herramienta de nuevo cuando quieras

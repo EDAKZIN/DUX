@@ -2205,3 +2205,6 @@ downloads.error.probe_generic = Couldn't analyze the link. Check that it's corre
 screentime.background_extra = +{time} in background
 # Ronda 19: Tiempo de pantalla (apps UWP)
 screentime.app.photos = Photos
+# Ronda 20: resultados de Herramientas
+tools.panel.no_data = No data to show
+tools.panel.cancelled_hint = You can run the tool again whenever you like
