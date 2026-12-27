@@ -2,15 +2,19 @@
 //! timeline y reproductor del rango seleccionado (fotogramas + audio con `waveOut`).
 
 use std::fmt;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use dux_ui::kit::{self, BannerKind};
 use dux_ui::painter::{Align, Painter, Rect, TextStyle};
-use dux_ui::{Theme, widgets};
+use dux_ui::{Rgba, Theme, widgets};
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::Value;
 
 use crate::common::{self, draw_button, fit_text, format_time_ms, tr, tr_args};
@@ -442,6 +446,45 @@ enum MediaBackground {
     Waveform(Vec<(f32, f32)>),
 }
 
+/// Resultado de la extracción en segundo plano de un tramo para reproducir.
+struct PreparedPlayback {
+    frames: Result<Vec<Frame>, String>,
+    audio: Result<Vec<i16>, String>,
+}
+
+/// Extracción en curso: el hilo de trabajo envía el resultado y `tick` lo recoge sin
+/// bloquear. Si se detiene la reproducción se descarta el receptor y el envío se pierde.
+struct PendingPlayback {
+    receiver: Receiver<PreparedPlayback>,
+    origin_ms: u64,
+    duration_ms: u64,
+    notices: Vec<String>,
+}
+
+fn encode_rgba_png(image: &RgbaImage) -> Option<Vec<u8>> {
+    let mut cursor = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(image.clone())
+        .write_to(&mut cursor, ImageFormat::Png)
+        .ok()?;
+    Some(cursor.into_inner())
+}
+
+fn fill_rgba_rect(image: &mut RgbaImage, x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) {
+    if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) {
+        return;
+    }
+    let (iw, ih) = image.dimensions();
+    let x0 = x.max(0.0).floor() as u32;
+    let y0 = y.max(0.0).floor() as u32;
+    let x1 = ((x + w).min(iw as f32).ceil() as u32).min(iw);
+    let y1 = ((y + h).min(ih as f32).ceil() as u32).min(ih);
+    for py in y0..y1 {
+        for px in x0..x1 {
+            image.put_pixel(px, py, image::Rgba(color));
+        }
+    }
+}
+
 /// Estado de los modos de vídeo y audio.
 pub(crate) struct MediaState {
     /// Vídeo (true) o audio (false).
@@ -460,9 +503,10 @@ pub(crate) struct MediaState {
     scrub_ms: Option<u64>,
     scrub_drag: bool,
     // Reproductor.
-    source: Box<dyn MediaSource>,
+    source: Arc<dyn MediaSource>,
     output: Box<dyn AudioOutput>,
     phase: PlayPhase,
+    pending: Option<PendingPlayback>,
     play_started: Option<Instant>,
     play_origin_ms: u64,
     play_duration_ms: u64,
@@ -470,6 +514,11 @@ pub(crate) struct MediaState {
     playhead_ms: Option<u64>,
     play_frames: Vec<Frame>,
     notice: Option<String>,
+    /// Filmstrip compuesta en una sola imagen (ancho, alto, PNG) para no redimensionar y
+    /// decodificar 12 PNG en cada repintado.
+    filmstrip_cache: Option<(u32, u32, Vec<u8>)>,
+    /// Onda pre-renderizada (ancho, alto, color, PNG) por el mismo motivo.
+    waveform_cache: Option<(u32, u32, Rgba, Vec<u8>)>,
 }
 
 impl Drop for MediaState {
@@ -526,9 +575,10 @@ impl MediaState {
                     timeline_card: None,
                     scrub_ms: None,
                     scrub_drag: false,
-                    source: Box::new(FfmpegSource),
+                    source: Arc::new(FfmpegSource),
                     output: Box::new(WaveOut::new()),
                     phase: PlayPhase::Idle,
+                    pending: None,
                     play_started: None,
                     play_origin_ms: 0,
                     play_duration_ms: 0,
@@ -536,6 +586,8 @@ impl MediaState {
                     playhead_ms: None,
                     play_frames: Vec::new(),
                     notice: None,
+                    filmstrip_cache: None,
+                    waveform_cache: None,
                 };
                 Ok((state, subtitle))
             }
@@ -576,9 +628,10 @@ impl MediaState {
                     timeline_card: None,
                     scrub_ms: None,
                     scrub_drag: false,
-                    source: Box::new(FfmpegSource),
+                    source: Arc::new(FfmpegSource),
                     output: Box::new(WaveOut::new()),
                     phase: PlayPhase::Idle,
+                    pending: None,
                     play_started: None,
                     play_origin_ms: 0,
                     play_duration_ms: 0,
@@ -586,6 +639,8 @@ impl MediaState {
                     playhead_ms: None,
                     play_frames: Vec::new(),
                     notice: None,
+                    filmstrip_cache: None,
+                    waveform_cache: None,
                 };
                 Ok((state, subtitle))
             }
@@ -659,7 +714,7 @@ impl MediaState {
         source: Box<dyn MediaSource>,
         output: Box<dyn AudioOutput>,
     ) {
-        self.source = source;
+        self.source = Arc::from(source);
         self.output = output;
     }
 
@@ -689,9 +744,11 @@ impl MediaState {
         self.phase != PlayPhase::Idle
     }
 
-    /// Detiene la salida de audio y reinicia el estado visual del reproductor.
+    /// Detiene la salida de audio y reinicia el estado visual del reproductor. Si había una
+    /// preparación en curso se descarta su resultado (el hilo termina solo).
     fn stop_playback(&mut self) {
         self.output.stop();
+        self.pending = None;
         self.phase = PlayPhase::Idle;
         self.play_started = None;
         self.play_origin_ms = 0;
@@ -718,8 +775,7 @@ impl MediaState {
                 // La reproducción arranca desde el inicio de la selección, no del scrub.
                 self.scrub_ms = None;
                 self.scrub_drag = false;
-                self.phase = PlayPhase::Preparing;
-                true
+                self.start_preparation()
             }
         }
     }
@@ -762,14 +818,12 @@ impl MediaState {
         }
     }
 
-    /// Avanza la reproducción. Devuelve `true` si cambió el estado y hay que repintar.
+    /// Avanza la reproducción. Nunca bloquea: durante `Preparing` sondea el hilo de
+    /// extracción y solo repinta cuando llega el resultado (o cambia el estado).
     pub fn tick(&mut self) -> bool {
         match self.phase {
             PlayPhase::Idle => false,
-            PlayPhase::Preparing => {
-                self.prepare_playback();
-                true
-            }
+            PlayPhase::Preparing => self.poll_preparation(),
             PlayPhase::Playing => {
                 let elapsed = self
                     .play_started
@@ -790,8 +844,8 @@ impl MediaState {
         }
     }
 
-    /// Extrae el tramo y arranca la reproducción (síncrono y acotado: 10 s de vídeo o 15 s de audio).
-    fn prepare_playback(&mut self) {
+    /// Arranca la extracción del tramo en un hilo y pasa a `Preparing` (vuelve al instante).
+    fn start_preparation(&mut self) -> bool {
         let (origin, selected) = if self.applicable {
             (self.range.start_ms, self.range.selected_ms())
         } else {
@@ -817,6 +871,106 @@ impl MediaState {
                 )
             });
         }
+        if duration == 0 {
+            self.notice = (!notices.is_empty()).then(|| notices.join(" · "));
+            return true;
+        }
+        let (tx, rx) = mpsc::channel();
+        let source = Arc::clone(&self.source);
+        let path = self.path.clone();
+        let video = self.video;
+        let has_audio = self.has_audio;
+        let spawned = std::thread::Builder::new()
+            .name("dux-preview-play".to_string())
+            .spawn(move || {
+                let frames = if video {
+                    source
+                        .extract_frames(&path, origin, duration)
+                        .and_then(|frames| {
+                            if frames.is_empty() {
+                                Err("sin fotogramas".to_string())
+                            } else {
+                                Ok(frames)
+                            }
+                        })
+                } else {
+                    Ok(Vec::new())
+                };
+                // El vídeo intenta también su audio; si falla sigue sin sonido.
+                let audio = if !video || has_audio {
+                    source.decode_audio(&path, origin, duration, AUDIO_PLAY_RATE)
+                } else {
+                    Ok(Vec::new())
+                };
+                let _ = tx.send(PreparedPlayback { frames, audio });
+            });
+        if spawned.is_err() {
+            let error = if self.video {
+                tr(
+                    "preview.error.play_video",
+                    "No se pudo reproducir el vídeo.",
+                )
+            } else {
+                tr(
+                    "preview.error.play_audio",
+                    "No se pudo reproducir el audio.",
+                )
+            };
+            notices.push(error);
+            self.notice = Some(notices.join(" · "));
+            self.phase = PlayPhase::Idle;
+            return true;
+        }
+        self.pending = Some(PendingPlayback {
+            receiver: rx,
+            origin_ms: origin,
+            duration_ms: duration,
+            notices,
+        });
+        self.phase = PlayPhase::Preparing;
+        true
+    }
+
+    /// Recoge (sin bloquear) el resultado de la extracción en curso.
+    fn poll_preparation(&mut self) -> bool {
+        let Some(pending) = self.pending.as_ref() else {
+            self.phase = PlayPhase::Idle;
+            return true;
+        };
+        match pending.receiver.try_recv() {
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                let mut notices = self
+                    .pending
+                    .take()
+                    .map(|pending| pending.notices)
+                    .unwrap_or_default();
+                notices.push(if self.video {
+                    tr(
+                        "preview.error.play_video",
+                        "No se pudo reproducir el vídeo.",
+                    )
+                } else {
+                    tr(
+                        "preview.error.play_audio",
+                        "No se pudo reproducir el audio.",
+                    )
+                });
+                self.phase = PlayPhase::Idle;
+                self.notice = Some(notices.join(" · "));
+                true
+            }
+            Ok(prepared) => {
+                let Some(pending) = self.pending.take() else {
+                    return false;
+                };
+                self.finish_playback(pending, prepared)
+            }
+        }
+    }
+
+    /// Aplica el resultado de la extracción: arranca el audio y pasa a `Playing` o avisa.
+    fn finish_playback(&mut self, pending: PendingPlayback, prepared: PreparedPlayback) -> bool {
         let audio_error = tr(
             "preview.error.play_audio",
             "No se pudo reproducir el audio.",
@@ -825,19 +979,16 @@ impl MediaState {
             "preview.error.play_video",
             "No se pudo reproducir el vídeo.",
         );
-        if duration == 0 {
-            self.phase = PlayPhase::Idle;
-            self.notice = (!notices.is_empty()).then(|| notices.join(" · "));
-            return;
-        }
+        let mut notices = pending.notices;
         if self.video {
-            let frames = match self.source.extract_frames(&self.path, origin, duration) {
-                Ok(frames) if !frames.is_empty() => Ok(frames),
-                Ok(_) => Err("sin fotogramas".to_string()),
-                Err(detail) => Err(detail),
-            };
-            match frames {
-                Ok(frames) => self.play_frames = frames,
+            match prepared.frames {
+                Ok(frames) if !frames.is_empty() => self.play_frames = frames,
+                Ok(_) => {
+                    notices.push(video_error);
+                    self.phase = PlayPhase::Idle;
+                    self.notice = Some(notices.join(" · "));
+                    return true;
+                }
                 Err(detail) => {
                     common::log_detail(
                         &format!("reproducir vídeo {}", self.path.display()),
@@ -846,15 +997,12 @@ impl MediaState {
                     notices.push(video_error);
                     self.phase = PlayPhase::Idle;
                     self.notice = Some(notices.join(" · "));
-                    return;
+                    return true;
                 }
             }
             // El vídeo sigue sin sonido si el audio falla.
             if self.has_audio {
-                match self
-                    .source
-                    .decode_audio(&self.path, origin, duration, AUDIO_PLAY_RATE)
-                {
+                match prepared.audio {
                     Ok(pcm) if !pcm.is_empty() => {
                         if let Err(detail) = self.output.play(&pcm, AUDIO_PLAY_RATE) {
                             common::log_detail(
@@ -881,15 +1029,11 @@ impl MediaState {
                 }
             }
         } else {
-            let decoded =
-                match self
-                    .source
-                    .decode_audio(&self.path, origin, duration, AUDIO_PLAY_RATE)
-                {
-                    Ok(pcm) if !pcm.is_empty() => Ok(pcm),
-                    Ok(_) => Err("ffmpeg no devolvió audio".to_string()),
-                    Err(detail) => Err(detail),
-                };
+            let decoded = match prepared.audio {
+                Ok(pcm) if !pcm.is_empty() => Ok(pcm),
+                Ok(_) => Err("ffmpeg no devolvió audio".to_string()),
+                Err(detail) => Err(detail),
+            };
             match decoded {
                 Ok(pcm) => {
                     if let Err(detail) = self.output.play(&pcm, AUDIO_PLAY_RATE) {
@@ -900,7 +1044,7 @@ impl MediaState {
                         notices.push(audio_error);
                         self.phase = PlayPhase::Idle;
                         self.notice = Some(notices.join(" · "));
-                        return;
+                        return true;
                     }
                 }
                 Err(detail) => {
@@ -911,17 +1055,18 @@ impl MediaState {
                     notices.push(audio_error);
                     self.phase = PlayPhase::Idle;
                     self.notice = Some(notices.join(" · "));
-                    return;
+                    return true;
                 }
             }
         }
         self.phase = PlayPhase::Playing;
-        self.play_origin_ms = origin;
-        self.play_duration_ms = duration;
+        self.play_origin_ms = pending.origin_ms;
+        self.play_duration_ms = pending.duration_ms;
         self.play_elapsed_ms = 0;
-        self.playhead_ms = Some(origin);
+        self.playhead_ms = Some(pending.origin_ms);
         self.play_started = Some(Instant::now());
         self.notice = (!notices.is_empty()).then(|| notices.join(" · "));
+        true
     }
 
     /// Fotograma visible en el recuadro de vídeo: el de reproducción, el de la posición
@@ -1206,10 +1351,26 @@ impl MediaState {
         // 2) Tarjeta de línea de tiempo con la tira de fotogramas o la forma de onda.
         let card = Rect::new(inner.x, y, inner.w, card_h);
         self.timeline_card = Some(card);
-        self.track_rect = editable.then(|| track_rect(card));
+        let track = track_rect(card);
+        self.track_rect = editable.then_some(track);
+        // La filmstrip/onda se pre-renderiza a un único PNG cacheado para que cada tick
+        // solo decodifique una imagen en vez de doce.
+        self.ensure_background_cache(theme, track);
         {
             let range = &self.range;
             let background = &self.background;
+            let cached_png: Option<&[u8]> = match background {
+                MediaBackground::Filmstrip(_) => self
+                    .filmstrip_cache
+                    .as_ref()
+                    .map(|(_, _, png)| png.as_slice())
+                    .filter(|png| !png.is_empty()),
+                MediaBackground::Waveform(_) => self
+                    .waveform_cache
+                    .as_ref()
+                    .map(|(_, _, _, png)| png.as_slice())
+                    .filter(|png| !png.is_empty()),
+            };
             draw_timeline(
                 painter,
                 theme,
@@ -1218,7 +1379,10 @@ impl MediaState {
                 editable,
                 playhead,
                 hover == Some((TIMELINE_ID, 0)),
-                |painter, rect| draw_background(painter, theme, rect, background),
+                |painter, rect| match cached_png {
+                    Some(png) => painter.image(rect, 8.0, png),
+                    None => draw_background(painter, theme, rect, background),
+                },
             )?;
         }
         y += card_h + gap_card;
@@ -1350,6 +1514,107 @@ impl MediaState {
             )?;
         }
         Ok(())
+    }
+
+    /// Construye (solo si cambia el tamaño o el tema) el PNG único de la filmstrip o de la
+    /// forma de onda para la pista `rect`.
+    fn ensure_background_cache(&mut self, theme: &Theme, rect: Rect) {
+        let w = rect.w.round().clamp(1.0, 4096.0) as u32;
+        let h = rect.h.round().clamp(1.0, 2048.0) as u32;
+        match &self.background {
+            MediaBackground::Filmstrip(frames) => {
+                if self
+                    .filmstrip_cache
+                    .as_ref()
+                    .is_some_and(|(cw, ch, _)| *cw == w && *ch == h)
+                {
+                    return;
+                }
+                let mut composite = RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 0]));
+                if !frames.is_empty() {
+                    let slot_w = w as f32 / frames.len() as f32;
+                    for (index, frame) in frames.iter().enumerate() {
+                        if frame.w == 0 || frame.h == 0 {
+                            continue;
+                        }
+                        let Ok(decoded) = image::load_from_memory(&frame.png) else {
+                            continue;
+                        };
+                        let source = decoded.to_rgba8();
+                        let center_x = (index as f32 + 0.5) * slot_w;
+                        let avail_w = (slot_w - 2.0).max(1.0);
+                        let avail_h = (h as f32 - 6.0).max(1.0);
+                        let scale = (avail_w / frame.w as f32).min(avail_h / frame.h as f32);
+                        let tw = ((frame.w as f32 * scale).max(1.0).round() as u32).max(1);
+                        let th = ((frame.h as f32 * scale).max(1.0).round() as u32).max(1);
+                        let resized =
+                            image::imageops::resize(&source, tw, th, FilterType::Triangle);
+                        let x0 = (center_x - tw as f32 / 2.0).round() as i64;
+                        let y0 = ((h as f32 - th as f32) / 2.0).round() as i64;
+                        for (px, py, pixel) in resized.enumerate_pixels() {
+                            let dx = x0 + px as i64;
+                            let dy = y0 + py as i64;
+                            if dx >= 0 && dy >= 0 && (dx as u32) < w && (dy as u32) < h {
+                                composite.put_pixel(dx as u32, dy as u32, *pixel);
+                            }
+                        }
+                    }
+                }
+                let png = encode_rgba_png(&composite).unwrap_or_default();
+                self.filmstrip_cache = Some((w, h, png));
+            }
+            MediaBackground::Waveform(peaks) => {
+                let color = theme.load;
+                if self
+                    .waveform_cache
+                    .as_ref()
+                    .is_some_and(|(cw, ch, cc, _)| *cw == w && *ch == h && *cc == color)
+                {
+                    return;
+                }
+                let mut image = RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 0]));
+                let center_y = h as f32 / 2.0;
+                let line = theme.muted_faint.with_alpha(80);
+                fill_rgba_rect(
+                    &mut image,
+                    0.0,
+                    center_y - 0.5,
+                    w as f32,
+                    1.0,
+                    [line.0, line.1, line.2, line.3],
+                );
+                if !peaks.is_empty() {
+                    let cols = ((w as f32 / 2.0).floor() as usize).clamp(1, 480);
+                    let bar_w = w as f32 / cols as f32;
+                    let half = (h as f32 * 0.42).max(1.0);
+                    for col in 0..cols {
+                        let start = col * peaks.len() / cols;
+                        let end =
+                            (((col + 1) * peaks.len() / cols).max(start + 1)).min(peaks.len());
+                        let mut low = 0.0_f32;
+                        let mut high = 0.0_f32;
+                        for &(min, max) in &peaks[start..end] {
+                            low = low.min(min);
+                            high = high.max(max);
+                        }
+                        let top = center_y - high * half;
+                        let bottom = center_y - low * half;
+                        let height = (bottom - top).max(1.5);
+                        let x = col as f32 * bar_w;
+                        fill_rgba_rect(
+                            &mut image,
+                            x,
+                            top,
+                            (bar_w - 0.7).max(1.0),
+                            height,
+                            [color.0, color.1, color.2, 255],
+                        );
+                    }
+                }
+                let png = encode_rgba_png(&image).unwrap_or_default();
+                self.waveform_cache = Some((w, h, color, png));
+            }
+        }
     }
 
     fn draw_monitor(

@@ -480,11 +480,10 @@ impl Tool for Concat {
             vec![
                 ToolField::new(
                     "files",
-                    FieldKind::Multiline,
+                    FieldKind::Files(FILTER_AUDIO),
                     "tools.audio.concat.field.files",
                 )
                 .required()
-                .placeholder("tools.audio.concat.field.files.placeholder")
                 .hint("tools.audio.concat.field.files.hint"),
                 ToolField::new(
                     "output",
@@ -497,14 +496,10 @@ impl Tool for Concat {
     }
 
     fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
-        let files = collect_input_files(
-            input,
-            "files",
-            "indica al menos dos archivos de audio (uno por línea)",
-        )?;
+        let files = collect_input_files(input, "files", "indica al menos dos archivos de audio")?;
         if files.len() < 2 {
             return Err(ToolError::invalid(
-                "indica al menos dos archivos de audio para unir (uno por línea)",
+                "indica al menos dos archivos de audio para unir",
             ));
         }
         let mut infos = Vec::new();

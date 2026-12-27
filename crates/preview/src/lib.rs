@@ -16,6 +16,7 @@
 mod common;
 mod image_view;
 mod media;
+mod pdf_merge;
 mod pdf_view;
 mod playback;
 mod timeline;
@@ -32,11 +33,14 @@ use windows::Win32::Foundation::HWND;
 use crate::common::{FOOTER_H, HEADER_H, PAD_X, fit_text, tr};
 use crate::image_view::ImageState;
 use crate::media::MediaState;
+use crate::pdf_merge::MergeState;
 use crate::pdf_view::PdfState;
 
 pub use crate::image_view::image_dimensions;
 pub use crate::pdf_view::page_count as pdf_page_count;
-pub use crate::playback::{MAX_AUDIO_PLAY_MS, MAX_VIDEO_PLAY_MS, PLAYBACK_TICK_MS, VIDEO_PLAY_FPS};
+pub use crate::playback::{
+    MAX_AUDIO_PLAY_MS, MAX_VIDEO_PLAY_MS, PLAYBACK_TICK_MS, VIDEO_PLAY_FPS, VIDEO_PLAY_WIDTH,
+};
 
 /// Tamaño cliente inicial de la ventana en DIPs.
 pub const WINDOW_SIZE: (f32, f32) = (1000.0, 640.0);
@@ -51,6 +55,8 @@ pub const OPEN_ID: &str = "preview.open";
 pub enum PreviewKind {
     Image,
     Pdf,
+    /// Vista de unión de varios PDF (la lista llega en `PreviewValues::PdfMergeFiles`).
+    PdfMerge,
     Video,
     Audio,
 }
@@ -71,9 +77,13 @@ pub enum PreviewValues {
     TimeRange { start_ms: u64, end_ms: u64 },
     /// Páginas incluidas (índices 0-based) en el orden final deseado.
     PdfPages { pages: Vec<usize> },
+    /// Lista final de archivos a unir, en el orden elegido (incluye los añadidos en la vista).
+    PdfMergeFiles { files: Vec<String> },
 }
 
-/// Petición para abrir la ventana de vista previa.
+/// Petición para abrir la ventana de vista previa. En `PreviewKind::PdfMerge` la lista
+/// de archivos a unir llega en `initial` como `PreviewValues::PdfMergeFiles` y `path` es
+/// el primer archivo (para el título y «Abrir»).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreviewRequest {
     pub kind: PreviewKind,
@@ -111,6 +121,7 @@ pub enum PreviewAction {
 enum Content {
     Image(ImageState),
     Pdf(PdfState),
+    PdfMerge(MergeState),
     Video(MediaState),
     Audio(MediaState),
 }
@@ -126,6 +137,7 @@ impl Content {
         match self {
             Content::Image(state) => state.draw(painter, theme, body, hover),
             Content::Pdf(state) => state.draw(painter, theme, body, hover),
+            Content::PdfMerge(state) => state.draw(painter, theme, body, hover),
             Content::Video(state) | Content::Audio(state) => {
                 state.draw(painter, theme, body, hover)
             }
@@ -136,6 +148,7 @@ impl Content {
         match self {
             Content::Image(state) => state.apply_state(),
             Content::Pdf(state) => state.apply_state(),
+            Content::PdfMerge(state) => state.apply_state(),
             Content::Video(state) | Content::Audio(state) => state.apply_state(),
         }
     }
@@ -144,6 +157,7 @@ impl Content {
         match self {
             Content::Image(state) => state.apply(),
             Content::Pdf(state) => state.apply(),
+            Content::PdfMerge(state) => state.apply(),
             Content::Video(state) | Content::Audio(state) => state.apply(),
         }
     }
@@ -152,6 +166,7 @@ impl Content {
         match self {
             Content::Image(state) => state.status(),
             Content::Pdf(state) => state.status(),
+            Content::PdfMerge(state) => state.status(),
             Content::Video(state) | Content::Audio(state) => state.status(),
         }
     }
@@ -160,6 +175,7 @@ impl Content {
         match self {
             Content::Image(state) => state.click(id, extra, x, y),
             Content::Pdf(state) => state.click(id, extra, x, y),
+            Content::PdfMerge(state) => state.click(id, extra, x, y),
             Content::Video(state) | Content::Audio(state) => state.click(id, extra, x, y),
         }
     }
@@ -168,6 +184,7 @@ impl Content {
         match self {
             Content::Image(state) => state.pointer_move(x, y, held),
             Content::Pdf(state) => state.pointer_move(x, y, held),
+            Content::PdfMerge(state) => state.pointer_move(x, y, held),
             Content::Video(state) | Content::Audio(state) => state.pointer_move(x, y, held),
         }
     }
@@ -176,6 +193,7 @@ impl Content {
         match self {
             Content::Image(state) => state.end_drag(),
             Content::Pdf(state) => state.end_drag(),
+            Content::PdfMerge(state) => state.end_drag(),
             Content::Video(state) | Content::Audio(state) => state.end_drag(),
         }
     }
@@ -184,6 +202,7 @@ impl Content {
         match self {
             Content::Image(state) => state.wheel(delta, pointer),
             Content::Pdf(state) => state.wheel(delta),
+            Content::PdfMerge(state) => state.wheel(delta),
             Content::Video(state) | Content::Audio(state) => state.wheel(delta, pointer),
         }
     }
@@ -192,6 +211,7 @@ impl Content {
         match self {
             Content::Image(state) => state.key(vk, shift),
             Content::Pdf(state) => state.key(vk, shift),
+            Content::PdfMerge(state) => state.key(vk, shift),
             Content::Video(state) | Content::Audio(state) => state.key(vk, shift),
         }
     }
@@ -199,21 +219,36 @@ impl Content {
     fn tick(&mut self) -> bool {
         match self {
             Content::Video(state) | Content::Audio(state) => state.tick(),
-            Content::Image(_) | Content::Pdf(_) => false,
+            Content::Image(_) | Content::Pdf(_) | Content::PdfMerge(_) => false,
         }
     }
 
     fn wants_ticks(&self) -> bool {
         match self {
             Content::Video(state) | Content::Audio(state) => state.wants_ticks(),
-            Content::Image(_) | Content::Pdf(_) => false,
+            Content::Image(_) | Content::Pdf(_) | Content::PdfMerge(_) => false,
         }
     }
 
     fn stop_playback(&mut self) {
         match self {
-            Content::Image(_) | Content::Pdf(_) => {}
+            Content::Image(_) | Content::Pdf(_) | Content::PdfMerge(_) => {}
             Content::Video(state) | Content::Audio(state) => state.stop(),
+        }
+    }
+
+    /// Añade archivos soltados a la vista (solo la unión de PDF los acepta).
+    fn add_dropped_paths(&mut self, paths: &[String], at: Option<(f32, f32)>) -> bool {
+        match self {
+            Content::PdfMerge(state) => state.add_paths_at(paths, at),
+            _ => false,
+        }
+    }
+
+    fn take_add_dialog_request(&mut self) -> bool {
+        match self {
+            Content::PdfMerge(state) => state.take_add_dialog_request(),
+            _ => false,
         }
     }
 }
@@ -222,7 +257,9 @@ impl Content {
 fn load_error_message(kind: PreviewKind) -> String {
     match kind {
         PreviewKind::Image => tr("preview.error.open_image", "No se pudo abrir la imagen."),
-        PreviewKind::Pdf => tr("preview.error.open_pdf", "No se pudo abrir el PDF."),
+        PreviewKind::Pdf | PreviewKind::PdfMerge => {
+            tr("preview.error.open_pdf", "No se pudo abrir el PDF.")
+        }
         PreviewKind::Video => tr("preview.error.read_video", "No se pudo leer el vídeo."),
         PreviewKind::Audio => tr("preview.error.read_audio", "No se pudo leer el audio."),
     }
@@ -263,6 +300,10 @@ impl PreviewView {
                 let (state, subtitle) = PdfState::load(&request)?;
                 Ok((Content::Pdf(state), subtitle))
             }
+            PreviewKind::PdfMerge => {
+                let (state, subtitle) = MergeState::load(&request)?;
+                Ok((Content::PdfMerge(state), subtitle))
+            }
             PreviewKind::Video => {
                 let (state, subtitle) = MediaState::load(&request)?;
                 Ok((Content::Video(state), subtitle))
@@ -279,6 +320,10 @@ impl PreviewView {
                     &format!("cargar {kind:?} {}", request.path.display()),
                     &detail,
                 );
+                // La unión de PDF ya devuelve avisos cortos y claros (p. ej. faltan archivos).
+                if kind == PreviewKind::PdfMerge {
+                    return Err(detail);
+                }
                 return Err(load_error_message(kind));
             }
         };
@@ -331,10 +376,22 @@ impl PreviewView {
     fn kind_glyph(&self) -> &'static str {
         match self.request.kind {
             PreviewKind::Image => "\u{E8B9}",
-            PreviewKind::Pdf => "\u{E7C3}",
+            PreviewKind::Pdf | PreviewKind::PdfMerge => "\u{E7C3}",
             PreviewKind::Video => "\u{E714}",
             PreviewKind::Audio => "\u{E767}",
         }
+    }
+
+    /// Añade archivos soltados (o elegidos en el diálogo) a la vista; solo la unión de PDF
+    /// los acepta y los `.pdf` se agregan a la lista existente sin reemplazarla.
+    pub fn add_dropped_paths(&mut self, paths: &[String], at: Option<(f32, f32)>) -> bool {
+        self.content.add_dropped_paths(paths, at)
+    }
+
+    /// `true` si el usuario pulsó «Añadir PDF»; la ventana abre el diálogo y luego llama a
+    /// [`Self::add_dropped_paths`].
+    pub fn take_add_dialog_request(&mut self) -> bool {
+        self.content.take_add_dialog_request()
     }
 
     /// Dibuja la vista completa (cabecera, tarjeta de contenido y pie) en `size` DIPs.
@@ -533,7 +590,27 @@ impl PreviewView {
             PanelEvent::Wheel { delta } => self.wheel(delta),
             PanelEvent::Key { vk, ctrl, shift } => self.key(vk, ctrl, shift),
             PanelEvent::Char(_) => false,
+            PanelEvent::DropFiles { paths, x, y } => {
+                self.content.add_dropped_paths(&paths, Some((x, y)))
+            }
         }
+    }
+
+    /// Atiende el clic en «Añadir PDF» abriendo el diálogo nativo del sistema. Lo usa la
+    /// ventana real (que conoce su `HWND`); en pruebas se añaden rutas directamente con
+    /// [`Self::add_dropped_paths`].
+    fn pick_pdfs(&mut self, owner: HWND) -> bool {
+        if !self.content.take_add_dialog_request() {
+            return false;
+        }
+        let title = tr("preview.pdf_merge.add_dialog_title", "Añadir PDF");
+        let filter = tr("preview.pdf_merge.add_dialog_filter", "Documentos PDF");
+        let picked = dux_platform::dialog::open_files(Some(owner), &title, &[(&filter, &["pdf"])]);
+        let paths: Vec<String> = picked
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        self.content.add_dropped_paths(&paths, None)
     }
 }
 
@@ -576,6 +653,8 @@ impl PreviewWindow {
         )
         .map_err(|error| open_window_error(&error.to_string()))?;
         panel.set_dark_title(dark);
+        // La vista previa recibe archivos soltados desde el Explorador (unión de PDF).
+        panel.accept_dropped_files();
         Ok(Self {
             panel,
             device,
@@ -660,6 +739,9 @@ impl PreviewWindow {
             if self.view.handle_panel_event(event) {
                 self.dirty = true;
             }
+        }
+        if self.view.pick_pdfs(self.panel.hwnd()) {
+            self.dirty = true;
         }
         let actions = self.view.take_actions();
         if actions

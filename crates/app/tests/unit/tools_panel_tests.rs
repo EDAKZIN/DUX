@@ -431,6 +431,58 @@ fn soltar_rutas_rellena_el_primer_campo_de_archivo() {
     assert!(panel.is_result_view());
 }
 
+#[test]
+fn soltar_rutas_acumula_en_las_siete_herramientas_de_varios_archivos() {
+    let mut panel = panel("drop-accumulate");
+    for id in [
+        "pdf.merge",
+        "image.to_pdf",
+        "image.batch_convert",
+        "files.join",
+        "video.concat",
+        "audio.concat",
+        "video.make_gif",
+    ] {
+        assert!(panel.select_tool(id), "{id} debe existir");
+        assert_eq!(
+            panel.form.as_ref().unwrap().value("files"),
+            Some(""),
+            "{id}"
+        );
+        let first = format!(r"C:\entrada\{id}-uno.bin");
+        let second = format!(r"C:\entrada\{id}-dos.bin");
+        // Primer drop: la lista empieza con un archivo.
+        assert!(
+            panel.accept_dropped_paths(std::slice::from_ref(&first)),
+            "{id} primer drop"
+        );
+        assert_eq!(
+            panel.form.as_ref().unwrap().value("files"),
+            Some(first.as_str()),
+            "{id} tras primer drop"
+        );
+        // Segundo drop con otro archivo: se acumula, no reemplaza.
+        assert!(
+            panel.accept_dropped_paths(std::slice::from_ref(&second)),
+            "{id} segundo drop"
+        );
+        let expected = format!("{first}\n{second}");
+        assert_eq!(
+            panel.form.as_ref().unwrap().value("files"),
+            Some(expected.as_str()),
+            "{id} tras segundo drop"
+        );
+        // Repetir una ruta (aunque cambien mayúsculas o barra) no duplica ni toca el campo.
+        let duplicate = second.replace('\\', "/").to_uppercase();
+        assert!(!panel.accept_dropped_paths(&[duplicate]), "{id} duplicado");
+        assert_eq!(
+            panel.form.as_ref().unwrap().value("files"),
+            Some(expected.as_str()),
+            "{id} tras duplicado"
+        );
+    }
+}
+
 fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
     let path =
         std::env::temp_dir().join(format!("dux-tools-panel-{name}-{}.tmp", std::process::id()));
@@ -3043,17 +3095,50 @@ fn vista_previa_reconoce_pdf_y_el_primer_archivo_de_files() {
         );
     }
 
-    // Campo files: se usa solo el primer archivo como visor.
+    // pdf.merge: abre la vista de unión con todas las rutas del campo `files`.
     let mut merge = panel("prev-pdf-merge");
     assert!(merge.select_tool("pdf.merge"));
+    // Con un solo PDF no se ofrece la vista de unión.
+    set_field(&mut merge, "files", r"C:\docs\uno.pdf");
+    assert!(render_panel(&mut merge, &theme, 648.0, 324.0));
+    assert!(
+        region_for(&merge, PREVIEW_ID).is_none(),
+        "pdf.merge necesita al menos dos PDF"
+    );
     set_field(&mut merge, "files", "C:\\docs\\uno.pdf\nC:\\docs\\dos.pdf");
     assert!(render_panel(&mut merge, &theme, 648.0, 324.0));
     assert!(region_for(&merge, PREVIEW_ID).is_some());
     let _ = click_region(&mut merge, PREVIEW_ID);
     let request = merge.take_preview_request().expect("peticion merge");
-    assert_eq!(request.kind, PreviewKind::Pdf);
+    assert_eq!(request.kind, PreviewKind::PdfMerge);
     assert_eq!(request.path, PathBuf::from(r"C:\docs\uno.pdf"));
-    assert_eq!(request.initial, PreviewValues::None);
+    assert_eq!(
+        request.initial,
+        PreviewValues::PdfMergeFiles {
+            files: vec![
+                r"C:\docs\uno.pdf".to_string(),
+                r"C:\docs\dos.pdf".to_string()
+            ]
+        }
+    );
+    // Aplicar el orden nuevo reescribe el campo `files` del formulario.
+    assert!(merge.apply_preview_values(PreviewValues::PdfMergeFiles {
+        files: vec![
+            r"C:\docs\dos.pdf".to_string(),
+            r"C:\docs\uno.pdf".to_string(),
+            r"C:\docs\tres.pdf".to_string(),
+        ],
+    }));
+    assert_eq!(
+        merge.form.as_ref().expect("formulario").value("files"),
+        Some("C:\\docs\\dos.pdf\nC:\\docs\\uno.pdf\nC:\\docs\\tres.pdf")
+    );
+    // Un valor vacío no borra el campo.
+    assert!(!merge.apply_preview_values(PreviewValues::PdfMergeFiles { files: Vec::new() }));
+    assert_eq!(
+        merge.form.as_ref().expect("formulario").value("files"),
+        Some("C:\\docs\\dos.pdf\nC:\\docs\\uno.pdf\nC:\\docs\\tres.pdf")
+    );
 
     let mut concat = panel("prev-video-concat");
     assert!(concat.select_tool("video.concat"));

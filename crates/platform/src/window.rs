@@ -24,13 +24,16 @@ use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IDC_ARROW, IsWindow, LoadCursorW, MINMAXINFO,
     PostMessageW, RegisterClassExW, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSEXW,
+    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSEXW,
     WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{Interface, PCWSTR, Result, w};
@@ -46,7 +49,7 @@ const MIN_WIDTH_DIP: f32 = 620.0;
 const MIN_HEIGHT_DIP: f32 = 420.0;
 
 /// Sucesos que la ventana del panel entrega a la app.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PanelEvent {
     /// Toca redibujar (primer fotograma, exposición, cambio de tamaño...).
     Paint,
@@ -68,6 +71,9 @@ pub enum PanelEvent {
     ThemeChanged,
     /// El usuario pidió cerrar la ventana (X o Alt+F4); la app decide y llama a `close`.
     CloseRequested,
+    /// El usuario soltó archivos sobre la ventana (solo si se activó
+    /// [`Panel::accept_dropped_files`]); coordenadas del puntero en DIPs relativas al cliente.
+    DropFiles { paths: Vec<String>, x: f32, y: f32 },
 }
 
 /// Datos que el WNDPROC necesita; se apunta aquí desde `GWLP_USERDATA`.
@@ -328,6 +334,14 @@ impl Panel {
     pub fn set_dark_title(&self, dark: bool) {
         apply_dark_title(self.hwnd, dark);
     }
+
+    /// Acepta archivos soltados desde el Explorador (`WM_DROPFILES`); cada suelta llega
+    /// como [`PanelEvent::DropFiles`]. Las ventanas de Ajustes no lo activan.
+    pub fn accept_dropped_files(&self) {
+        unsafe {
+            DragAcceptFiles(self.hwnd, true);
+        }
+    }
 }
 
 impl Drop for Panel {
@@ -373,10 +387,34 @@ fn apply_dark_title(hwnd: HWND, dark: bool) {
 
 /// Posición del ratón en DIPs a partir de `lparam`.
 fn client_point(lparam: LPARAM, scale: f32) -> (f32, f32) {
+    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+    pixel_point(x, y, scale)
+}
+
+/// Convierte píxeles de cliente en DIPs.
+fn pixel_point(x: i32, y: i32, scale: f32) -> (f32, f32) {
     let scale = scale.max(0.01);
-    let x = (lparam.0 & 0xFFFF) as u16 as i16 as f32 / scale;
-    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32 / scale;
-    (x, y)
+    (x as f32 / scale, y as f32 / scale)
+}
+
+/// Rutas de un `HDROP` (lista UTF-16 terminada en doble nulo).
+unsafe fn hdrop_paths(hdrop: HDROP) -> Vec<String> {
+    let count = unsafe { DragQueryFileW(hdrop, 0xFFFF_FFFF, None) };
+    let mut paths = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let len = unsafe { DragQueryFileW(hdrop, index, None) };
+        if len == 0 {
+            continue;
+        }
+        let mut buffer = vec![0u16; len as usize + 1];
+        let written = unsafe { DragQueryFileW(hdrop, index, Some(&mut buffer)) };
+        if written > 0 {
+            buffer.truncate(written as usize);
+            paths.push(String::from_utf16_lossy(&buffer));
+        }
+    }
+    paths
 }
 
 /// `true` si la tecla virtual es por sí sola un modificador (Ctrl, Alt, Mayús o Win).
@@ -511,6 +549,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // La app decide si cierra; aquí solo se avisa.
             WM_CLOSE => {
                 state.push(PanelEvent::CloseRequested);
+                LRESULT(0)
+            }
+            WM_DROPFILES => {
+                let hdrop = HDROP(wparam.0 as *mut c_void);
+                let paths = hdrop_paths(hdrop);
+                let mut point = POINT::default();
+                let _ = DragQueryPoint(hdrop, &mut point);
+                DragFinish(hdrop);
+                if !paths.is_empty() {
+                    let (x, y) = pixel_point(point.x, point.y, state.scale.get());
+                    state.push(PanelEvent::DropFiles { paths, x, y });
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),

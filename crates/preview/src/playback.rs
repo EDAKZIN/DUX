@@ -21,9 +21,9 @@ pub const MAX_AUDIO_PLAY_MS: u64 = 15_000;
 /// Duración máxima que se reproduce en vídeo (10 s).
 pub const MAX_VIDEO_PLAY_MS: u64 = 10_000;
 /// Fotogramas por segundo del vídeo reproducido.
-pub const VIDEO_PLAY_FPS: u32 = 8;
+pub const VIDEO_PLAY_FPS: u32 = 24;
 /// Ancho al que se decodifican los fotogramas de reproducción.
-pub const VIDEO_PLAY_WIDTH: u32 = 480;
+pub const VIDEO_PLAY_WIDTH: u32 = 384;
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(30);
 const DECODE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -35,18 +35,19 @@ pub trait AudioOutput {
     fn stop(&mut self);
 }
 
-/// Fuente de medios del reproductor (ffmpeg en producción; dobles en pruebas).
-pub trait MediaSource {
+/// Fuente de medios del reproductor (ffmpeg en producción; dobles en pruebas). Es `Send +
+/// Sync` porque la extracción se ejecuta en un hilo mientras la UI sigue respondiendo.
+pub trait MediaSource: Send + Sync {
     /// Extrae fotogramas del tramo `[start_ms, start_ms + duration_ms)` a ~[`VIDEO_PLAY_FPS`] fps.
     fn extract_frames(
-        &mut self,
+        &self,
         path: &std::path::Path,
         start_ms: u64,
         duration_ms: u64,
     ) -> Result<Vec<Frame>, String>;
     /// Decodifica PCM mono i16 del tramo `[start_ms, start_ms + duration_ms)` a `rate` Hz.
     fn decode_audio(
-        &mut self,
+        &self,
         path: &std::path::Path,
         start_ms: u64,
         duration_ms: u64,
@@ -226,7 +227,7 @@ pub struct FfmpegSource;
 
 impl MediaSource for FfmpegSource {
     fn extract_frames(
-        &mut self,
+        &self,
         path: &std::path::Path,
         start_ms: u64,
         duration_ms: u64,
@@ -265,7 +266,7 @@ impl MediaSource for FfmpegSource {
     }
 
     fn decode_audio(
-        &mut self,
+        &self,
         path: &std::path::Path,
         start_ms: u64,
         duration_ms: u64,

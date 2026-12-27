@@ -853,6 +853,11 @@ impl ToolsPanel {
                 }
                 _ => {}
             },
+            PreviewValues::PdfMergeFiles { files } => {
+                if descriptor.id == "pdf.merge" && !files.is_empty() {
+                    updates.push(("files", files.join("\n")));
+                }
+            }
         }
         let mut changed = false;
         for (key, value) in updates {
@@ -5264,7 +5269,8 @@ fn map_edit_key(vk: u32) -> Option<Key> {
 /// Campo del formulario que aporta el archivo para la vista previa y su ruta: primero
 /// `file`, luego `video` (para `video.add_audio`) y, si no hay, el primer archivo no vacío
 /// de `files` (que puede ser `Files` o un `Multiline` con una ruta por línea). Con `files`
-/// solo se previsualiza el primer archivo; la vista previa de varios a la vez queda pendiente.
+/// se previsualiza el primer archivo, salvo `pdf.merge` que abre la vista de unión con
+/// todas las rutas (ver [`preview_merge_files`]).
 fn preview_source(form: &FormState) -> Option<&str> {
     for key in ["file", "video"] {
         if let Some(value) = form
@@ -5330,6 +5336,24 @@ fn preview_request_for(
     form: &FormState,
     cache: &mut PageCountCache,
 ) -> Option<PreviewRequest> {
+    // Unir PDF abre la vista de unión con todas las rutas del campo `files`; con menos de
+    // dos archivos no se ofrece la vista previa.
+    if descriptor.id == "pdf.merge" {
+        let files = preview_merge_files(form);
+        if files.len() < 2 {
+            return None;
+        }
+        let kind = preview_kind_for(descriptor, &files[0])?;
+        if kind != PreviewKind::Pdf {
+            return None;
+        }
+        return Some(PreviewRequest {
+            kind: PreviewKind::PdfMerge,
+            path: PathBuf::from(&files[0]),
+            title: i18n::t(descriptor.name_key),
+            initial: PreviewValues::PdfMergeFiles { files },
+        });
+    }
     let file = preview_source(form)?;
     let kind = preview_kind_for(descriptor, file)?;
     let path = PathBuf::from(file);
@@ -5410,6 +5434,7 @@ fn preview_request_for(
             }
             _ => PreviewValues::None,
         },
+        PreviewKind::PdfMerge => PreviewValues::None,
     };
     Some(PreviewRequest {
         kind,
@@ -5417,6 +5442,17 @@ fn preview_request_for(
         title: i18n::t(descriptor.name_key),
         initial,
     })
+}
+
+/// Rutas no vacías del campo `files` para la vista de unión de PDF (recortadas, en orden).
+fn preview_merge_files(form: &FormState) -> Vec<String> {
+    form.value("files")
+        .unwrap_or("")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Convierte el texto de un campo de tiempo (`HH:MM:SS.mmm`, `MM:SS` o segundos) a ms.

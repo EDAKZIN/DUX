@@ -3,7 +3,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dux_platform::gfx::{BitmapTarget, dwrite_factory};
 use dux_platform::window::PanelEvent;
@@ -19,10 +19,8 @@ use crate::image_view::{
 use crate::media::{
     Frame, PlayPhase, TIME_ACTIVE_END, TIME_ACTIVE_START, TIME_ALL, TIME_PLAY, TIME_STEP,
 };
-use crate::pdf_view::{
-    PDF_ALL, PDF_EXCLUDE, PDF_LEFT, PDF_MODE_ORIGINAL, PDF_MODE_RESULT, PDF_NONE, PDF_PAGE,
-    PDF_RIGHT, PDF_ROTATE,
-};
+use crate::pdf_merge::{PDF_ADD, PDF_MERGE_ITEM, PDF_MERGE_REMOVE};
+use crate::pdf_view::{PDF_ALL, PDF_EXCLUDE, PDF_NONE, PDF_PAGE, PDF_ROTATE};
 use crate::playback::{AudioOutput, FfmpegSource, MediaSource, SilentOutput};
 use crate::timeline::{GRAB_HALF, Handle, KNOB_DIAMETER, TIMELINE_ID, scrub_rect, track_rect};
 
@@ -201,6 +199,7 @@ struct FakeSource {
     pcm: Vec<i16>,
     frames_error: Option<&'static str>,
     audio_error: Option<&'static str>,
+    delay: Duration,
 }
 
 impl FakeSource {
@@ -211,13 +210,14 @@ impl FakeSource {
             pcm: Vec::new(),
             frames_error: None,
             audio_error: None,
+            delay: Duration::ZERO,
         }
     }
 }
 
 impl MediaSource for FakeSource {
     fn extract_frames(
-        &mut self,
+        &self,
         _path: &Path,
         start_ms: u64,
         duration_ms: u64,
@@ -227,6 +227,9 @@ impl MediaSource for FakeSource {
             .unwrap()
             .frame_calls
             .push((start_ms, duration_ms));
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
         if let Some(error) = self.frames_error {
             return Err(error.to_string());
         }
@@ -234,7 +237,7 @@ impl MediaSource for FakeSource {
     }
 
     fn decode_audio(
-        &mut self,
+        &self,
         _path: &Path,
         start_ms: u64,
         duration_ms: u64,
@@ -245,6 +248,9 @@ impl MediaSource for FakeSource {
             .unwrap()
             .audio_calls
             .push((start_ms, duration_ms, rate));
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
         if let Some(error) = self.audio_error {
             return Err(error.to_string());
         }
@@ -285,6 +291,31 @@ fn inject_media(view: &mut PreviewView, source: FakeSource, output_log: Arc<Mute
             state.inject_playback(Box::new(source), Box::new(output));
         }
         _ => panic!("se esperaba un modo de medios"),
+    }
+}
+
+fn media_phase(view: &PreviewView) -> PlayPhase {
+    match &view.content {
+        Content::Video(state) | Content::Audio(state) => state.phase(),
+        _ => panic!("se esperaba un modo de medios"),
+    }
+}
+
+/// Avanza con `tick` (sin bloquear) hasta que el reproductor llegue a la fase pedida.
+fn wait_for_phase(view: &mut PreviewView, wanted: PlayPhase) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut changed = false;
+    loop {
+        if media_phase(view) == wanted {
+            return changed;
+        }
+        if Instant::now() > deadline {
+            panic!("tiempo agotado esperando la fase {wanted:?}");
+        }
+        if view.tick() {
+            changed = true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -877,7 +908,7 @@ fn sorted_by_x(hits: &HitMap, id: &str) -> Vec<u64> {
 }
 
 #[test]
-fn pdf_seleccion_orden_y_rotacion() {
+fn pdf_organizar_excluir_girar_arrastrar_y_aplicar() {
     if need_sidecar("pdfium.dll").is_none() {
         return;
     }
@@ -912,34 +943,32 @@ fn pdf_seleccion_orden_y_rotacion() {
             "falta la página {page}"
         );
         assert!(find_region(&hits, PDF_ROTATE, Some(page)).is_some());
+        assert!(find_region(&hits, PDF_EXCLUDE, Some(page)).is_some());
     }
     assert!(find_region(&hits, PDF_ALL, None).is_some());
     assert!(find_region(&hits, PDF_NONE, None).is_some());
-    assert!(find_region(&hits, PDF_MODE_ORIGINAL, None).is_some());
-    assert!(find_region(&hits, PDF_MODE_RESULT, None).is_some());
-    // Sin flechas en los extremos del orden.
-    assert!(find_region(&hits, PDF_LEFT, Some(0)).is_none());
-    assert!(find_region(&hits, PDF_RIGHT, Some(0)).is_some());
-    assert!(find_region(&hits, PDF_RIGHT, Some(4)).is_none());
-    // Contador único en la cabecera de la tarjeta; el pie no lo repite.
+    // Sin pestañas «Original | Resultado»: vista única en el orden actual.
+    assert!(find_region(&hits, "preview.pdf.mode.original", None).is_none());
+    assert!(find_region(&hits, "preview.pdf.mode.result", None).is_none());
     match &view.content {
         Content::Pdf(state) => {
             assert_eq!(state.counter_text(), "5 de 5 seleccionadas");
-            assert!(!state.view_result());
             assert_eq!(state.status().0, "");
+            assert!(state.excluded().is_empty());
+            assert!(!state.is_dragging());
         }
         _ => panic!("se esperaba el modo PDF"),
     }
     // Sin cambios todavía: Aplicar deshabilitado.
     assert!(find_region(&hits, APPLY_ID, None).is_none());
-    // Render claro.
     let _ = render(&mut view, &Theme::light(), SIZE);
 
-    // Excluir la página de índice 1: 4 de 5 seleccionadas y Aplicar habilitado.
+    // Clic en la tarjeta excluye y agrupa la página al final, atenuada.
     assert!(click(&mut view, &theme, PDF_PAGE, Some(1)).is_empty());
     match &view.content {
         Content::Pdf(state) => {
             assert_eq!(state.included(), &[0, 2, 3, 4]);
+            assert_eq!(state.excluded(), &[1]);
             assert!(state.status().0.is_empty());
             assert_eq!(state.counter_text(), "4 de 5 seleccionadas");
         }
@@ -947,43 +976,34 @@ fn pdf_seleccion_orden_y_rotacion() {
     }
     let hits = render(&mut view, &theme, SIZE);
     assert!(find_region(&hits, APPLY_ID, None).is_some());
+    assert_eq!(sorted_by_x(&hits, PDF_PAGE), vec![0, 2, 3, 4, 1]);
+    assert_eq!(sorted_by_x(&hits, PDF_PAGE), sorted_by_x(&hits, PDF_ROTATE));
 
-    // Resultado: solo las incluidas, en su orden final; la excluida no aparece.
-    assert!(click(&mut view, &theme, PDF_MODE_RESULT, None).is_empty());
+    // Excluir la página 3 con su clic y volver a incluir la 1 con el botón del pie.
+    let _ = click(&mut view, &theme, PDF_PAGE, Some(3));
+    assert!(click(&mut view, &theme, PDF_EXCLUDE, Some(1)).is_empty());
     match &view.content {
         Content::Pdf(state) => {
-            assert!(state.view_result());
-            assert_eq!(state.counter_text(), "Quedan 4 de 5 páginas");
+            assert_eq!(state.included(), &[0, 2, 4, 1]);
+            assert_eq!(state.excluded(), &[3]);
+        }
+        _ => panic!("se esperaba el modo PDF"),
+    }
+    // Clic en la tarjeta 1 (incluida) la vuelve a excluir; el botón reincluye la 3 al final.
+    let _ = click(&mut view, &theme, PDF_PAGE, Some(1));
+    assert!(click(&mut view, &theme, PDF_EXCLUDE, Some(3)).is_empty());
+    match &view.content {
+        Content::Pdf(state) => {
+            assert_eq!(state.included(), &[0, 2, 4, 3]);
+            assert_eq!(state.excluded(), &[1]);
+            assert_eq!(state.counter_text(), "4 de 5 seleccionadas");
         }
         _ => panic!("se esperaba el modo PDF"),
     }
     let hits = render(&mut view, &theme, SIZE);
-    assert!(find_region(&hits, PDF_PAGE, None).is_none());
-    assert!(find_region(&hits, PDF_EXCLUDE, Some(1)).is_none());
-    for page in [0u64, 2, 3, 4] {
-        assert!(find_region(&hits, PDF_EXCLUDE, Some(page)).is_some());
-        assert!(find_region(&hits, PDF_ROTATE, Some(page)).is_some());
-    }
-    assert_eq!(sorted_by_x(&hits, PDF_ROTATE), vec![0, 2, 3, 4]);
-    // En Resultado también se puede reordenar: flechas habilitadas solo donde cabe mover.
-    assert!(find_region(&hits, PDF_LEFT, Some(0)).is_none());
-    assert!(find_region(&hits, PDF_RIGHT, Some(0)).is_some());
-    assert!(find_region(&hits, PDF_LEFT, Some(4)).is_some());
-    assert!(find_region(&hits, PDF_RIGHT, Some(4)).is_none());
-    assert!(click(&mut view, &theme, PDF_RIGHT, Some(2)).is_empty());
-    match &view.content {
-        Content::Pdf(state) => assert_eq!(state.included(), &[0, 3, 2, 4]),
-        _ => panic!("se esperaba el modo PDF"),
-    }
-    let hits = render(&mut view, &theme, SIZE);
-    assert_eq!(sorted_by_x(&hits, PDF_ROTATE), vec![0, 3, 2, 4]);
-    assert!(click(&mut view, &theme, PDF_LEFT, Some(2)).is_empty());
-    match &view.content {
-        Content::Pdf(state) => assert_eq!(state.included(), &[0, 2, 3, 4]),
-        _ => panic!("se esperaba el modo PDF"),
-    }
+    assert_eq!(sorted_by_x(&hits, PDF_PAGE), vec![0, 2, 4, 3, 1]);
 
-    // Girar la página 2 desde Resultado: la miniatura intercambia ancho y alto.
+    // Girar la página 2: la miniatura intercambia ancho y alto.
     let (before_w, before_h) = match &view.content {
         Content::Pdf(state) => state.thumb_dims(2).expect("miniatura"),
         _ => panic!("se esperaba el modo PDF"),
@@ -996,62 +1016,96 @@ fn pdf_seleccion_orden_y_rotacion() {
         }
         _ => panic!("se esperaba el modo PDF"),
     }
-    // Excluir la página 4 desde Resultado: quedan 3.
-    assert!(click(&mut view, &theme, PDF_EXCLUDE, Some(4)).is_empty());
-    match &view.content {
-        Content::Pdf(state) => {
-            assert_eq!(state.included(), &[0, 2, 3]);
-            assert_eq!(state.counter_text(), "Quedan 3 de 5 páginas");
-        }
-        _ => panic!("se esperaba el modo PDF"),
-    }
-    // Clic en la miniatura de la tarjeta (fuera de los botones) también excluye la página.
-    let hits = render(&mut view, &theme, SIZE);
-    let rot = find_region(&hits, PDF_ROTATE, Some(3))
-        .expect("girar página 3")
-        .rect;
-    let _ = click_at(&mut view, &theme, rot.x + 25.0, rot.y - 90.0);
-    match &view.content {
-        Content::Pdf(state) => {
-            assert_eq!(state.included(), &[0, 2]);
-            assert_eq!(state.counter_text(), "Quedan 2 de 5 páginas");
-        }
-        _ => panic!("se esperaba el modo PDF"),
-    }
 
-    // Volver a Original e incluir de nuevo la página 3 con un clic en su tarjeta.
-    assert!(click(&mut view, &theme, PDF_MODE_ORIGINAL, None).is_empty());
-    assert!(click(&mut view, &theme, PDF_PAGE, Some(3)).is_empty());
-    match &view.content {
-        Content::Pdf(state) => assert_eq!(state.included(), &[0, 2, 3]),
-        _ => panic!("se esperaba el modo PDF"),
-    }
-    // Reordenar: la página 0 pasa a la derecha → [2, 0, 3].
-    assert!(click(&mut view, &theme, PDF_RIGHT, Some(0)).is_empty());
-    match &view.content {
-        Content::Pdf(state) => assert_eq!(state.included(), &[2, 0, 3]),
-        _ => panic!("se esperaba el modo PDF"),
-    }
-    // Resultado refleja el reorden en vivo; Aplicar devuelve el orden final (0-based).
-    assert!(click(&mut view, &theme, PDF_MODE_RESULT, None).is_empty());
+    // Arrastrar la página 0 y soltarla tras la página 4 (mitad derecha de su tarjeta):
+    // [0, 2, 4, 3] → [2, 4, 0, 3]. El clic inicial se deshace al empezar el arrastre.
     let hits = render(&mut view, &theme, SIZE);
-    assert_eq!(sorted_by_x(&hits, PDF_ROTATE), vec![2, 0, 3]);
-    assert!(find_region(&hits, PDF_ROTATE, Some(3)).is_some());
+    let from = find_region(&hits, PDF_PAGE, Some(0))
+        .expect("página 0")
+        .rect;
+    let target = find_region(&hits, PDF_PAGE, Some(4))
+        .expect("página 4")
+        .rect;
+    let (fx, fy) = (from.x + from.w / 2.0, from.y + from.h / 2.0);
+    let (tx, ty) = (target.x + target.w - 6.0, target.y + target.h / 2.0);
+    view.handle_panel_event(PanelEvent::Click { x: fx, y: fy });
+    match &view.content {
+        Content::Pdf(state) => assert_eq!(state.included(), &[2, 4, 3]),
+        _ => panic!("se esperaba el modo PDF"),
+    }
+    assert!(view.pointer_move(fx + 12.0, fy + 6.0, true));
+    match &view.content {
+        Content::Pdf(state) => {
+            assert!(state.is_dragging());
+            assert_eq!(state.drag_page(), Some(0));
+            // El clic se revirtió: la página vuelve a estar incluida en su sitio.
+            assert_eq!(state.included(), &[0, 2, 4, 3]);
+            assert_eq!(state.excluded(), &[1]);
+        }
+        _ => panic!("se esperaba el modo PDF"),
+    }
+    let hits = render(&mut view, &theme, SIZE);
+    // Mientras dura el arrastre el origen es un hueco sin región y el resto sigue fijo.
+    assert!(find_region(&hits, PDF_PAGE, Some(0)).is_none());
+    assert!(find_region(&hits, PDF_PAGE, Some(2)).is_some());
+    assert!(find_region(&hits, PDF_ROTATE, Some(0)).is_none());
+    assert!(view.pointer_move(tx, ty, true));
+    match &view.content {
+        Content::Pdf(state) => assert_eq!(state.insert_slot(), Some(2)),
+        _ => panic!("se esperaba el modo PDF"),
+    }
+    let _ = render(&mut view, &theme, SIZE);
+    assert!(view.pointer_move(tx, ty, false));
+    match &view.content {
+        Content::Pdf(state) => {
+            assert!(!state.is_dragging());
+            assert_eq!(state.included(), &[2, 4, 0, 3]);
+            assert_eq!(state.excluded(), &[1]);
+        }
+        _ => panic!("se esperaba el modo PDF"),
+    }
+    let hits = render(&mut view, &theme, SIZE);
+    assert_eq!(sorted_by_x(&hits, PDF_PAGE), vec![2, 4, 0, 3, 1]);
+    // Aplicar devuelve el orden final (0-based) de las incluidas.
     assert_eq!(
         click(&mut view, &theme, APPLY_ID, None),
         vec![PreviewAction::Apply(PreviewValues::PdfPages {
-            pages: vec![2, 0, 3]
+            pages: vec![2, 4, 0, 3]
         })]
     );
 
-    // Ninguna: estado vacío en Resultado, aviso en el pie y Aplicar deshabilitado.
+    // Soltar fuera de la rejilla cancela el arrastre sin cambiar el orden.
+    let hits = render(&mut view, &theme, SIZE);
+    let from = find_region(&hits, PDF_PAGE, Some(2))
+        .expect("página 2")
+        .rect;
+    view.handle_panel_event(PanelEvent::Click {
+        x: from.x + from.w / 2.0,
+        y: from.y + from.h / 2.0,
+    });
+    assert!(view.pointer_move(from.x + 20.0, from.y + 10.0, true));
+    match &view.content {
+        Content::Pdf(state) => assert!(state.is_dragging()),
+        _ => panic!("se esperaba el modo PDF"),
+    }
+    let _ = click_at(&mut view, &theme, 20.0, SIZE.1 - 20.0);
+    match &view.content {
+        Content::Pdf(state) => {
+            assert!(!state.is_dragging());
+            assert_eq!(state.included(), &[2, 4, 0, 3]);
+        }
+        _ => panic!("se esperaba el modo PDF"),
+    }
+
+    // Ninguna: todas quedan excluidas (visibles para poder reincluirlas) y Aplicar se apaga.
     let _ = click(&mut view, &theme, PDF_NONE, None);
     match &view.content {
         Content::Pdf(state) => {
             assert!(state.included().is_empty());
+            assert_eq!(state.excluded().len(), 5);
             assert!(state.status().1);
             assert!(state.apply().is_none());
-            assert_eq!(state.counter_text(), "Quedan 0 de 5 páginas");
+            assert_eq!(state.counter_text(), "0 de 5 seleccionadas");
             assert!(
                 state.status().0.contains("al menos una"),
                 "{}",
@@ -1062,25 +1116,35 @@ fn pdf_seleccion_orden_y_rotacion() {
     }
     let hits = render(&mut view, &theme, SIZE);
     assert!(find_region(&hits, APPLY_ID, None).is_none());
-    assert!(find_region(&hits, PDF_ROTATE, None).is_none());
-    assert!(find_region(&hits, PDF_EXCLUDE, None).is_none());
-    assert!(find_region(&hits, PDF_MODE_RESULT, None).is_some());
-
-    // Todas: vuelve al estado inicial (sin cambios) → Aplicar deshabilitado.
+    for page in 0..5u64 {
+        assert!(find_region(&hits, PDF_PAGE, Some(page)).is_some());
+        assert!(find_region(&hits, PDF_ROTATE, Some(page)).is_some());
+        assert!(find_region(&hits, PDF_EXCLUDE, Some(page)).is_some());
+    }
+    // Reincluir una excluida con clic en su tarjeta la añade al final.
+    let _ = click(&mut view, &theme, PDF_PAGE, Some(2));
+    match &view.content {
+        Content::Pdf(state) => {
+            assert_eq!(state.included(), &[2]);
+            assert_eq!(state.counter_text(), "1 de 5 seleccionadas");
+        }
+        _ => panic!("se esperaba el modo PDF"),
+    }
+    // Todas: orden original completo, sin cambios respecto al inicial → Aplicar apagado.
     let _ = click(&mut view, &theme, PDF_ALL, None);
     match &view.content {
         Content::Pdf(state) => {
             assert_eq!(state.included(), &[0, 1, 2, 3, 4]);
-            assert_eq!(state.counter_text(), "Quedan 5 de 5 páginas");
+            assert!(state.excluded().is_empty());
+            assert_eq!(state.counter_text(), "5 de 5 seleccionadas");
         }
         _ => panic!("se esperaba el modo PDF"),
     }
-    let _ = click(&mut view, &theme, PDF_MODE_ORIGINAL, None);
     assert!(find_region(&render(&mut view, &theme, SIZE), APPLY_ID, None).is_none());
     // La rueda no rompe aunque la rejilla quepa entera.
     view.handle_panel_event(PanelEvent::Wheel { delta: -120 });
 
-    // Visor (initial None): sin selección, orden, giro ni pestañas; solo rejilla y scroll.
+    // Visor (initial None): sin selección, orden ni giro; solo rejilla y scroll.
     let mut viewer = PreviewView::new(
         PreviewRequest::new(PreviewKind::Pdf, &path, "Ver PDF"),
         true,
@@ -1090,15 +1154,7 @@ fn pdf_seleccion_orden_y_rotacion() {
     assert!(find_region(&hits, APPLY_ID, None).is_none());
     assert!(find_region(&hits, "preview.close", None).is_none());
     assert!(find_region(&hits, "preview.close_footer", None).is_none());
-    for id in [
-        PDF_MODE_ORIGINAL,
-        PDF_MODE_RESULT,
-        PDF_LEFT,
-        PDF_RIGHT,
-        PDF_EXCLUDE,
-        PDF_ALL,
-        PDF_NONE,
-    ] {
+    for id in [PDF_EXCLUDE, PDF_ALL, PDF_NONE] {
         assert!(
             find_region(&hits, id, None).is_none(),
             "el visor no debe mostrar {id}"
@@ -1114,7 +1170,7 @@ fn pdf_seleccion_orden_y_rotacion() {
 }
 
 #[test]
-fn pdf_resultado_rejilla_sin_filas_cortadas() {
+fn pdf_rejilla_sin_filas_cortadas_en_vista_unica() {
     if need_sidecar("pdfium.dll").is_none() {
         return;
     }
@@ -1192,24 +1248,218 @@ fn pdf_resultado_rejilla_sin_filas_cortadas() {
             cell.rect
         );
     }
-    // Y en Resultado ocurre lo mismo: 11 incluidas → 3 filas (5 + 5 + 1) y, en la posición
-    // de scroll actual, se ven 2 filas completas (5 + 1) sin ninguna tarjeta cortada.
+    // Excluir dos páginas visibles: 10 incluidas (2 filas) y 2 excluidas al final;
+    // con el scroll actual se ven completas las filas visibles sin cortar ninguna tarjeta.
     let _ = click(&mut view, &theme, PDF_PAGE, Some(5));
-    let _ = click(&mut view, &theme, PDF_MODE_RESULT, None);
+    let _ = click(&mut view, &theme, PDF_PAGE, Some(6));
     let hits = render(&mut view, &theme, SIZE);
-    let cells: Vec<_> = hits
+    let mut pages: Vec<u64> = hits
         .regions()
         .iter()
-        .filter(|region| region.id == PDF_ROTATE)
+        .filter(|region| region.id == PDF_PAGE)
+        .map(|region| region.extra)
         .collect();
-    assert_eq!(cells.len(), 6);
-    for cell in &cells {
+    pages.sort_unstable();
+    assert_eq!(pages, vec![5, 6, 7, 8, 9, 10, 11]);
+    for cell in hits.regions().iter().filter(|region| region.id == PDF_PAGE) {
         assert!(
             cell.rect.y >= 64.0 && cell.rect.y + cell.rect.h <= bottom_limit + 0.5,
-            "fila cortada en Resultado: {:?}",
+            "fila cortada con excluidas: {:?}",
             cell.rect
         );
     }
+}
+
+#[test]
+fn pdf_merge_reordena_quita_anade_por_drop_y_aplica() {
+    if need_sidecar("pdfium.dll").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temporal");
+    let a = dir.path().join("uno.pdf");
+    let b = dir.path().join("dos.pdf");
+    let c = dir.path().join("tres.pdf");
+    let d = dir.path().join("cuatro.pdf");
+    let e = dir.path().join("cinco.pdf");
+    let txt = dir.path().join("notas.txt");
+    fs::write(&a, make_pdf(&[(420.0, 595.0); 2])).expect("pdf a");
+    fs::write(&b, make_pdf(&[(420.0, 595.0); 3])).expect("pdf b");
+    fs::write(&c, make_pdf(&[(420.0, 595.0); 1])).expect("pdf c");
+    fs::write(&d, make_pdf(&[(420.0, 595.0); 4])).expect("pdf d");
+    fs::write(&e, make_pdf(&[(420.0, 595.0); 5])).expect("pdf e");
+    fs::write(&txt, b"no es un pdf").expect("txt");
+    let files = vec![
+        a.to_string_lossy().into_owned(),
+        b.to_string_lossy().into_owned(),
+        c.to_string_lossy().into_owned(),
+    ];
+    let theme = Theme::dark();
+    let request = PreviewRequest {
+        kind: PreviewKind::PdfMerge,
+        path: a.clone(),
+        title: "Unir PDF".into(),
+        initial: PreviewValues::PdfMergeFiles {
+            files: files.clone(),
+        },
+    };
+    // Menos de dos archivos: error claro.
+    let one = PreviewRequest {
+        kind: PreviewKind::PdfMerge,
+        path: a.clone(),
+        title: "Unir PDF".into(),
+        initial: PreviewValues::PdfMergeFiles {
+            files: vec![files[0].clone()],
+        },
+    };
+    let error = PreviewView::new(one, true).err().expect("debe fallar");
+    assert!(error.contains("al menos dos"), "{error}");
+
+    let mut view = PreviewView::new(request, true).expect("unión");
+    let hits = render(&mut view, &theme, SIZE);
+    assert!(find_region(&hits, PDF_ADD, None).is_some());
+    for id in 0..3u64 {
+        assert!(find_region(&hits, PDF_MERGE_ITEM, Some(id)).is_some());
+        assert!(find_region(&hits, PDF_MERGE_REMOVE, Some(id)).is_some());
+    }
+    assert!(find_region(&hits, APPLY_ID, None).is_none());
+    match &view.content {
+        Content::PdfMerge(state) => {
+            assert_eq!(state.files(), files);
+            assert_eq!(state.item_pages(0), Some(2));
+            assert_eq!(state.item_pages(1), Some(3));
+            assert_eq!(state.item_pages(2), Some(1));
+            assert!(!state.is_dragging());
+        }
+        _ => panic!("se esperaba la vista de unión"),
+    }
+    let _ = render(&mut view, &Theme::light(), SIZE);
+
+    // Arrastrar el primer PDF al final de la lista: [a, b, c] → [b, c, a].
+    let row_a = find_region(&hits, PDF_MERGE_ITEM, Some(0))
+        .expect("fila a")
+        .rect;
+    let row_c = find_region(&hits, PDF_MERGE_ITEM, Some(2))
+        .expect("fila c")
+        .rect;
+    let (fx, fy) = (row_a.x + 120.0, row_a.y + row_a.h / 2.0);
+    let (tx, ty) = (row_c.x + 120.0, row_c.y + row_c.h + 14.0);
+    view.handle_panel_event(PanelEvent::Click { x: fx, y: fy });
+    assert!(view.pointer_move(fx, fy + 14.0, true));
+    assert!(view.pointer_move(tx, ty, true));
+    match &view.content {
+        Content::PdfMerge(state) => {
+            assert!(state.is_dragging());
+            assert_eq!(state.insert_slot(), Some(2));
+        }
+        _ => panic!("se esperaba la vista de unión"),
+    }
+    let _ = render(&mut view, &theme, SIZE);
+    assert!(view.pointer_move(tx, ty, false));
+    let expected = vec![files[1].clone(), files[2].clone(), files[0].clone()];
+    match &view.content {
+        Content::PdfMerge(state) => {
+            assert!(!state.is_dragging());
+            assert_eq!(state.files(), expected);
+        }
+        _ => panic!("se esperaba la vista de unión"),
+    }
+    let hits = render(&mut view, &theme, SIZE);
+    assert!(find_region(&hits, APPLY_ID, None).is_some());
+    assert_eq!(
+        click(&mut view, &theme, APPLY_ID, None),
+        vec![PreviewAction::Apply(PreviewValues::PdfMergeFiles {
+            files: expected.clone()
+        })]
+    );
+
+    // Quitar un archivo de la lista con su botón (id estable 1 = b, ahora primero).
+    let _ = click(&mut view, &theme, PDF_MERGE_REMOVE, Some(1));
+    let after_remove = vec![files[2].clone(), files[0].clone()];
+    match &view.content {
+        Content::PdfMerge(state) => assert_eq!(state.files(), after_remove),
+        _ => panic!("se esperaba la vista de unión"),
+    }
+    let hits = render(&mut view, &theme, SIZE);
+    assert!(find_region(&hits, PDF_MERGE_ITEM, Some(1)).is_none());
+    assert!(find_region(&hits, PDF_MERGE_ITEM, Some(2)).is_some());
+    assert!(find_region(&hits, PDF_MERGE_ITEM, Some(0)).is_some());
+
+    // Soltar desde el Explorador: ignora no-PDF, añade al final si se suelta fuera de la
+    // lista y nunca reemplaza la lista existente.
+    let dropped = vec![
+        txt.to_string_lossy().into_owned(),
+        d.to_string_lossy().into_owned(),
+    ];
+    assert!(view.handle_panel_event(PanelEvent::DropFiles {
+        paths: dropped.clone(),
+        x: 10.0,
+        y: 10.0,
+    }));
+    let mut expected_added = after_remove.clone();
+    expected_added.push(d.to_string_lossy().into_owned());
+    match &view.content {
+        Content::PdfMerge(state) => {
+            assert_eq!(state.files(), expected_added);
+            assert_eq!(state.item_pages(0), Some(1)); // c
+            assert_eq!(state.item_pages(1), Some(2)); // a
+            assert_eq!(state.item_pages(2), Some(4)); // d (añadido)
+        }
+        _ => panic!("se esperaba la vista de unión"),
+    }
+    let hits = render(&mut view, &theme, SIZE);
+    // Soltar e.pdf sobre el borde superior de la primera fila: se inserta al principio.
+    let first_row = find_region(&hits, PDF_MERGE_ITEM, Some(2))
+        .expect("primera fila (c)")
+        .rect;
+    assert!(view.handle_panel_event(PanelEvent::DropFiles {
+        paths: vec![e.to_string_lossy().into_owned()],
+        x: first_row.x + 80.0,
+        y: first_row.y + 2.0,
+    }));
+    let mut expected_inserted = vec![e.to_string_lossy().into_owned()];
+    expected_inserted.extend(expected_added.clone());
+    match &view.content {
+        Content::PdfMerge(state) => {
+            assert_eq!(state.files(), expected_inserted);
+            assert_eq!(state.item_pages(0), Some(5));
+            assert_eq!(state.files().len(), 4);
+        }
+        _ => panic!("se esperaba la vista de unión"),
+    }
+    // Soltar solo archivos no-PDF no cambia nada.
+    assert!(!view.handle_panel_event(PanelEvent::DropFiles {
+        paths: vec![txt.to_string_lossy().into_owned()],
+        x: first_row.x + 80.0,
+        y: first_row.y + 2.0,
+    }));
+    let _ = render(&mut view, &theme, SIZE);
+    assert_eq!(
+        click(&mut view, &theme, APPLY_ID, None),
+        vec![PreviewAction::Apply(PreviewValues::PdfMergeFiles {
+            files: expected_inserted.clone()
+        })]
+    );
+
+    // Botón «Añadir PDF»: marca la petición de diálogo (la ventana abre el diálogo).
+    let _ = click(&mut view, &theme, PDF_ADD, None);
+    assert!(view.take_add_dialog_request());
+
+    // Vaciar la lista: aviso, Aplicar deshabilitado y estado vacío coherente.
+    // Ids presentes: e=4, c=2, a=0, d=3 (b=1 se quitó antes).
+    for id in [4u64, 2, 0, 3] {
+        let _ = click(&mut view, &theme, PDF_MERGE_REMOVE, Some(id));
+    }
+    match &view.content {
+        Content::PdfMerge(state) => {
+            assert!(state.files().is_empty());
+            assert!(state.status().1);
+            assert!(state.apply().is_none());
+            assert_eq!(state.apply_state(), Some(false));
+        }
+        _ => panic!("se esperaba la vista de unión"),
+    }
+    let _ = render(&mut view, &theme, SIZE);
+    let _ = render(&mut view, &Theme::light(), SIZE);
 }
 
 #[test]
@@ -1696,7 +1946,7 @@ fn reproductor_audio_play_stop_tick_limite_y_errores() {
         _ => panic!("se esperaba el modo audio"),
     }
     let _ = render(&mut view, &theme, SIZE);
-    assert!(view.tick());
+    wait_for_phase(&mut view, PlayPhase::Playing);
     match &view.content {
         Content::Audio(state) => {
             assert_eq!(state.phase(), PlayPhase::Playing);
@@ -1740,7 +1990,7 @@ fn reproductor_audio_play_stop_tick_limite_y_errores() {
 
     // Cambiar el rango mientras suena detiene la reproducción y limpia el aviso.
     let _ = click(&mut view, &theme, TIME_PLAY, None);
-    assert!(view.tick());
+    wait_for_phase(&mut view, PlayPhase::Playing);
     let stops_before = output_log.lock().unwrap().stops;
     let _ = click(&mut view, &theme, TIME_STEP, Some(3)); // Inicio +1 s
     match &view.content {
@@ -1772,7 +2022,7 @@ fn reproductor_audio_play_stop_tick_limite_y_errores() {
     short_source.pcm = vec![1_i16; 120];
     inject_media(&mut short_view, short_source, Arc::clone(&short_output));
     let _ = click(&mut short_view, &theme, TIME_PLAY, None);
-    assert!(short_view.tick());
+    wait_for_phase(&mut short_view, PlayPhase::Playing);
     assert_eq!(
         short_source_log.lock().unwrap().audio_calls,
         vec![(200, 120, 44_100)]
@@ -1832,7 +2082,7 @@ fn reproductor_audio_play_stop_tick_limite_y_errores() {
         ctrl: false,
         shift: false,
     });
-    assert!(viewer.tick());
+    wait_for_phase(&mut viewer, PlayPhase::Playing);
     let calls = viewer_log.lock().unwrap().audio_calls.clone();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, 0);
@@ -1857,7 +2107,7 @@ fn reproductor_audio_play_stop_tick_limite_y_errores() {
     failing_source.audio_error = Some("fallo simulado de ffmpeg");
     inject_media(&mut viewer, failing_source, Arc::clone(&viewer_output));
     let _ = click(&mut viewer, &theme, TIME_PLAY, None);
-    assert!(viewer.tick());
+    wait_for_phase(&mut viewer, PlayPhase::Idle);
     match &viewer.content {
         Content::Audio(state) => {
             assert_eq!(state.phase(), PlayPhase::Idle);
@@ -1874,7 +2124,7 @@ fn reproductor_audio_play_stop_tick_limite_y_errores() {
     ok_source.pcm = vec![1_i16; 120];
     inject_media(&mut viewer, ok_source, device_output);
     let _ = click(&mut viewer, &theme, TIME_PLAY, None);
-    assert!(viewer.tick());
+    wait_for_phase(&mut viewer, PlayPhase::Idle);
     match &viewer.content {
         Content::Audio(state) => {
             assert_eq!(state.phase(), PlayPhase::Idle);
@@ -1924,7 +2174,7 @@ fn reproductor_video_fotogramas_tick_limite_y_errores() {
         _ => panic!("se esperaba el modo vídeo"),
     }
     assert!(view.wants_ticks());
-    assert!(view.tick());
+    wait_for_phase(&mut view, PlayPhase::Playing);
     assert_eq!(
         source_log.lock().unwrap().frame_calls,
         vec![(0, MAX_VIDEO_PLAY_MS)]
@@ -1942,7 +2192,8 @@ fn reproductor_video_fotogramas_tick_limite_y_errores() {
     // El tramo pedido al doble es el limitado a 10 s.
     assert_eq!(MAX_VIDEO_PLAY_MS, 10_000);
     assert_eq!(MAX_AUDIO_PLAY_MS, 15_000);
-    assert_eq!(VIDEO_PLAY_FPS, 8);
+    assert_eq!(VIDEO_PLAY_FPS, 24);
+    assert!((320..=640).contains(&VIDEO_PLAY_WIDTH));
     std::thread::sleep(Duration::from_millis(80));
     assert!(view.tick());
     let head = match &view.content {
@@ -1990,7 +2241,7 @@ fn reproductor_video_fotogramas_tick_limite_y_errores() {
     short_source.frames = tiny_frames(2);
     inject_media(&mut short, short_source, Arc::clone(&short_output));
     let _ = click(&mut short, &theme, TIME_PLAY, None);
-    assert!(short.tick());
+    wait_for_phase(&mut short, PlayPhase::Playing);
     assert_eq!(short_log.lock().unwrap().frame_calls, vec![(500, 150)]);
     match &short.content {
         Content::Video(state) => {
@@ -2017,7 +2268,7 @@ fn reproductor_video_fotogramas_tick_limite_y_errores() {
     failing.frames_error = Some("fallo simulado de ffmpeg");
     inject_media(&mut short, failing, Arc::clone(&short_output));
     let _ = click(&mut short, &theme, TIME_PLAY, None);
-    assert!(short.tick());
+    wait_for_phase(&mut short, PlayPhase::Idle);
     match &short.content {
         Content::Video(state) => {
             assert_eq!(state.phase(), PlayPhase::Idle);
@@ -2052,7 +2303,7 @@ fn reproductor_video_fotogramas_tick_limite_y_errores() {
         Arc::new(Mutex::new(FakeOutputLog::default())),
     );
     let _ = click(&mut viewer, &theme, TIME_PLAY, None);
-    assert!(viewer.tick());
+    wait_for_phase(&mut viewer, PlayPhase::Playing);
     let calls = viewer_log.lock().unwrap().frame_calls.clone();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, 0);
@@ -2061,6 +2312,157 @@ fn reproductor_video_fotogramas_tick_limite_y_errores() {
         "tramo pedido {}",
         calls[0].1
     );
+}
+
+#[test]
+fn reproductor_primer_tick_no_bloquea_y_avance_fluido() {
+    let Some(ffmpeg) = need_sidecar("ffmpeg") else {
+        return;
+    };
+    if need_sidecar("ffprobe").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temporal");
+    let path = dir.path().join("fluido.mp4");
+    if !make_sample_video(&ffmpeg, &path, 2.0, 320, 180) {
+        return;
+    }
+    let theme = Theme::dark();
+    let request = PreviewRequest {
+        kind: PreviewKind::Video,
+        path: path.clone(),
+        title: "Vídeo fluido".into(),
+        initial: PreviewValues::TimeRange {
+            start_ms: 0,
+            end_ms: 0,
+        },
+    };
+    let mut view = PreviewView::new(request.clone(), true).expect("vídeo");
+    let output_log = Arc::new(Mutex::new(FakeOutputLog::default()));
+    let source_log = Arc::new(Mutex::new(FakeLog::default()));
+    let mut source = FakeSource::new(&source_log);
+    let fps = VIDEO_PLAY_FPS;
+    source.frames = (0..(fps * 2))
+        .map(|index| Frame {
+            png: tiny_png(VIDEO_PLAY_WIDTH, 216, 20 + (index * 4) as u8),
+            w: VIDEO_PLAY_WIDTH,
+            h: 216,
+        })
+        .collect();
+    source.delay = Duration::from_millis(150);
+    inject_media(&mut view, source, Arc::clone(&output_log));
+
+    let _ = click(&mut view, &theme, TIME_PLAY, None);
+    assert_eq!(media_phase(&view), PlayPhase::Preparing);
+    assert!(view.wants_ticks());
+    // El primer tick solo arranca/sondea el hilo: no espera los 150 ms de la fuente.
+    let started = Instant::now();
+    let changed = view.tick();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(60),
+        "el primer tick bloqueó {elapsed:?}"
+    );
+    assert!(!changed, "mientras prepara no hay nada que repintar");
+    assert_eq!(media_phase(&view), PlayPhase::Preparing);
+    // Mientras prepara se puede dibujar el estado «Preparando…» en ambos temas y tamaños.
+    for size in [SIZE, (780.0, 520.0)] {
+        let _ = render(&mut view, &theme, size);
+        let _ = render(&mut view, &Theme::light(), size);
+    }
+    let second = Instant::now();
+    let _ = view.tick();
+    assert!(second.elapsed() < Duration::from_millis(60));
+
+    // Cuando llega el resultado del hilo, el siguiente tick pasa a reproducir sin bloquear.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut became_playing = media_phase(&view) == PlayPhase::Playing;
+    while !became_playing && Instant::now() < deadline {
+        let started = Instant::now();
+        let changed = view.tick();
+        assert!(
+            started.elapsed() < Duration::from_millis(80),
+            "tick bloqueado al recoger el resultado"
+        );
+        if media_phase(&view) == PlayPhase::Playing {
+            became_playing = true;
+            let _ = changed;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert!(became_playing, "no llegó a Playing");
+    assert!(!source_log.lock().unwrap().frame_calls.is_empty());
+
+    // La cabeza avanza con el reloj y el monitor cambia de fotograma a fps de vídeo.
+    let _ = render(&mut view, &theme, SIZE);
+    let first_png = match &view.content {
+        Content::Video(state) => state.monitor_frame_png().expect("fotograma"),
+        _ => panic!("se esperaba el modo vídeo"),
+    };
+    let head0 = match &view.content {
+        Content::Video(state) => state.playhead_ms().expect("cabeza"),
+        _ => panic!("se esperaba el modo vídeo"),
+    };
+    std::thread::sleep(Duration::from_millis(180));
+    // Varios ticks seguidos durante la reproducción: repintado sin pánicos (mismo tamaño
+    // para reutilizar la caché de la filmstrip, como en la ventana real).
+    for _ in 0..4 {
+        assert!(view.tick());
+        let _ = render(&mut view, &theme, SIZE);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let head1 = match &view.content {
+        Content::Video(state) => state.playhead_ms().expect("cabeza"),
+        _ => panic!("se esperaba el modo vídeo"),
+    };
+    assert!(head1 > head0 + 100, "cabeza {head0} → {head1}");
+    let second_png = match &view.content {
+        Content::Video(state) => state.monitor_frame_png().expect("fotograma"),
+        _ => panic!("se esperaba el modo vídeo"),
+    };
+    assert_ne!(
+        first_png, second_png,
+        "el monitor debe avanzar de fotograma"
+    );
+    // También se dibuja en tema claro y a otro tamaño sin pánicos.
+    let _ = render(&mut view, &Theme::light(), (780.0, 520.0));
+    assert!(view.tick());
+    // Los fps efectivos del vídeo son los configurados (24-30).
+    assert_eq!(VIDEO_PLAY_FPS, 24);
+    // Espacio detiene y libera la salida.
+    view.handle_panel_event(PanelEvent::Key {
+        vk: VK_SPACE,
+        ctrl: false,
+        shift: false,
+    });
+    assert_eq!(media_phase(&view), PlayPhase::Idle);
+    assert!(!view.wants_ticks());
+    assert!(output_log.lock().unwrap().stops >= 1);
+
+    // Detener durante la preparación descarta el resultado del hilo sin bloquear.
+    let mut cancel = PreviewView::new(request, true).expect("vídeo para cancelar");
+    let cancel_log = Arc::new(Mutex::new(FakeLog::default()));
+    let mut slow = FakeSource::new(&cancel_log);
+    slow.frames = tiny_frames(4);
+    slow.delay = Duration::from_millis(120);
+    inject_media(
+        &mut cancel,
+        slow,
+        Arc::new(Mutex::new(FakeOutputLog::default())),
+    );
+    let _ = click(&mut cancel, &theme, TIME_PLAY, None);
+    assert!(!cancel.tick());
+    assert_eq!(media_phase(&cancel), PlayPhase::Preparing);
+    cancel.handle_panel_event(PanelEvent::Escape);
+    assert_eq!(media_phase(&cancel), PlayPhase::Idle);
+    assert!(!cancel.wants_ticks());
+    std::thread::sleep(Duration::from_millis(170));
+    assert!(
+        !cancel.tick(),
+        "un resultado tardío no debe reabrir la reproducción"
+    );
+    assert_eq!(media_phase(&cancel), PlayPhase::Idle);
 }
 
 #[test]
@@ -2074,14 +2476,16 @@ fn extraccion_real_de_fotogramas_y_audio_con_sidecars() {
     if !make_sample_video(&ffmpeg, &video, 1.0, 160, 90) {
         return;
     }
-    let mut source = FfmpegSource;
-    // 0.5 s a 8 fps ≈ 4 fotogramas PNG concatenados.
+    let source = FfmpegSource;
+    // 0.5 s a VIDEO_PLAY_FPS ≈ 12 fotogramas PNG concatenados (a 24 fps).
     let frames = source
         .extract_frames(&video, 200, 500)
         .expect("fotogramas reales");
+    let expected_frames = 500 * u64::from(VIDEO_PLAY_FPS) / 1000;
     assert!(
-        (3..=5).contains(&frames.len()),
-        "fotogramas {}",
+        frames.len() as i64 >= expected_frames as i64 - 2
+            && frames.len() as i64 <= expected_frames as i64 + 2,
+        "fotogramas {} (esperados ~{expected_frames})",
         frames.len()
     );
     for frame in &frames {
@@ -2090,7 +2494,7 @@ fn extraccion_real_de_fotogramas_y_audio_con_sidecars() {
             Some((frame.w, frame.h))
         );
         assert!(
-            frame.w > 0 && frame.w <= 480 && frame.h > 0,
+            frame.w > 0 && frame.w <= VIDEO_PLAY_WIDTH && frame.h > 0,
             "{}×{}",
             frame.w,
             frame.h
@@ -2244,7 +2648,7 @@ fn tamanos_pequenos_medios_y_pdf_no_panican() {
     let mut pdf = PreviewView::new(request, true).expect("pdf");
     for size in [(820.0, 560.0), (780.0, 520.0)] {
         let hits = render(&mut pdf, &theme, size);
-        for id in [PDF_ALL, PDF_NONE, PDF_MODE_ORIGINAL, PDF_MODE_RESULT] {
+        for id in [PDF_ALL, PDF_NONE] {
             let region =
                 find_region(&hits, id, None).unwrap_or_else(|| panic!("falta {id} en {size:?}"));
             assert!(
@@ -2255,8 +2659,7 @@ fn tamanos_pequenos_medios_y_pdf_no_panican() {
         }
         let _ = render(&mut pdf, &Theme::light(), size);
     }
-    // En Resultado a 780×520 las tarjetas visibles no se cortan.
-    let _ = click(&mut pdf, &theme, PDF_MODE_RESULT, None);
+    // A 780×520 las tarjetas visibles no se cortan.
     let hits = render(&mut pdf, &theme, (780.0, 520.0));
     let bottom = 520.0 - 64.0 - 12.0;
     for region in hits
@@ -2511,7 +2914,6 @@ fn snapshot_capturas_r16() {
         let theme = Theme::dark();
         let _ = click(&mut pdf, &theme, PDF_PAGE, Some(2)); // excluir página 3
         let _ = click(&mut pdf, &theme, PDF_PAGE, Some(5)); // excluir página 6
-        let _ = click(&mut pdf, &theme, PDF_LEFT, Some(4)); // mover la 5 antes de la 4
         let _ = click(&mut pdf, &theme, PDF_ROTATE, Some(1)); // 90°
         let _ = click(&mut pdf, &theme, PDF_ROTATE, Some(1)); // 180°
         let _ = click(&mut pdf, &theme, PDF_ROTATE, Some(6)); // 90°
@@ -2525,7 +2927,6 @@ fn snapshot_capturas_r16() {
             &Theme::light(),
             &out_dir.join("pdf-original-claro.png"),
         );
-        let _ = click(&mut pdf, &Theme::dark(), PDF_MODE_RESULT, None);
         save_render(
             &mut pdf,
             &Theme::dark(),
@@ -2559,7 +2960,7 @@ fn snapshot_capturas_r16() {
                 _ => panic!("se esperaba vídeo"),
             }
             let _ = click(&mut video, &Theme::dark(), TIME_PLAY, None);
-            assert!(video.tick(), "preparar reproducción");
+            wait_for_phase(&mut video, PlayPhase::Playing);
             std::thread::sleep(Duration::from_millis(260));
             assert!(video.tick());
             save_render(
@@ -2608,7 +3009,7 @@ fn snapshot_capturas_r16() {
             _ => panic!("se esperaba audio"),
         }
         let _ = click(&mut audio, &Theme::dark(), TIME_PLAY, None);
-        assert!(audio.tick(), "preparar reproducción de audio");
+        wait_for_phase(&mut audio, PlayPhase::Playing);
         std::thread::sleep(Duration::from_millis(180));
         assert!(audio.tick());
         save_render(
@@ -2691,11 +3092,9 @@ fn snapshot_capturas_r20() {
         let mut pdf = PreviewView::new(request, true).expect("pdf");
         let _ = click(&mut pdf, &dark, PDF_PAGE, Some(2)); // excluir página 3
         let _ = click(&mut pdf, &dark, PDF_PAGE, Some(5)); // excluir página 6
-        let _ = click(&mut pdf, &dark, PDF_LEFT, Some(4)); // mover la 5 antes de la 4
         let _ = click(&mut pdf, &dark, PDF_ROTATE, Some(1)); // 90°
         let _ = click(&mut pdf, &dark, PDF_ROTATE, Some(1)); // 180°
         let _ = click(&mut pdf, &dark, PDF_ROTATE, Some(6)); // 90°
-        let _ = click(&mut pdf, &dark, PDF_MODE_RESULT, None);
         save_render(&mut pdf, &dark, &out_dir.join("pdf-resultado-oscuro.png"));
         save_render(&mut pdf, &light, &out_dir.join("pdf-resultado-claro.png"));
     }
@@ -2729,7 +3128,7 @@ fn snapshot_capturas_r20() {
                 _ => panic!("se esperaba vídeo"),
             }
             let _ = click(&mut video, &dark, TIME_PLAY, None);
-            assert!(video.tick(), "preparar reproducción");
+            wait_for_phase(&mut video, PlayPhase::Playing);
             std::thread::sleep(Duration::from_millis(260));
             assert!(video.tick());
             save_render(
@@ -2768,5 +3167,351 @@ fn snapshot_capturas_r20() {
         } else {
             eprintln!("[preview] no se pudo generar el vídeo de ejemplo para las capturas");
         }
+    }
+}
+
+/// Benchmark manual del reproductor (ronda 23): `cargo test -p dux-preview bench_reproductor_r23 -- --ignored --nocapture`.
+#[test]
+#[ignore = "benchmark manual del reproductor"]
+fn bench_reproductor_r23() {
+    let Some(ffmpeg) = need_sidecar("ffmpeg") else {
+        return;
+    };
+    if need_sidecar("ffprobe").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temporal");
+    let theme = Theme::dark();
+
+    // 1) Bloqueo del primer tick con una fuente lenta simulada (150 ms de extracción).
+    let path = dir.path().join("clip.mp4");
+    if !make_sample_video(&ffmpeg, &path, 4.0, 960, 540) {
+        return;
+    }
+    let request = PreviewRequest {
+        kind: PreviewKind::Video,
+        path: path.clone(),
+        title: "Recortar vídeo".into(),
+        initial: PreviewValues::TimeRange {
+            start_ms: 600,
+            end_ms: 3_400,
+        },
+    };
+    let mut slow = PreviewView::new(request.clone(), true).expect("vídeo lento");
+    let log = Arc::new(Mutex::new(FakeLog::default()));
+    let mut source = FakeSource::new(&log);
+    source.frames = vec![Frame {
+        png: tiny_png(384, 216, 90),
+        w: 384,
+        h: 216,
+    }];
+    source.delay = Duration::from_millis(150);
+    inject_media(
+        &mut slow,
+        source,
+        Arc::new(Mutex::new(FakeOutputLog::default())),
+    );
+    let _ = click(&mut slow, &theme, TIME_PLAY, None);
+    let started = Instant::now();
+    slow.tick();
+    let block_ms = started.elapsed().as_secs_f64() * 1000.0;
+    // Esperar a que termine la preparación para no dejar el hilo colgado en la medida.
+    let wait_start = Instant::now();
+    while slow.wants_ticks() && wait_start.elapsed() < Duration::from_secs(2) {
+        slow.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    println!("[bench] bloqueo del primer tick con fuente lenta (150 ms): {block_ms:.3} ms");
+
+    // 1b) Preparación real con ffmpeg del mismo tramo (2,8 s a 24 fps y 384 px de ancho).
+    let mut real = PreviewView::new(request.clone(), true).expect("vídeo real");
+    match &mut real.content {
+        Content::Video(state) => {
+            state.inject_playback(Box::new(FfmpegSource), Box::new(SilentOutput { played: 0 }))
+        }
+        _ => panic!("se esperaba vídeo"),
+    }
+    let _ = click(&mut real, &theme, TIME_PLAY, None);
+    let real_started = Instant::now();
+    wait_for_phase(&mut real, PlayPhase::Playing);
+    println!(
+        "[bench] preparación real ffmpeg del tramo (2,8 s, 24 fps, 384 px): {:.0} ms (en hilo)",
+        real_started.elapsed().as_secs_f64() * 1000.0
+    );
+    let _ = real.handle_panel_event(PanelEvent::Escape);
+
+    // 2) Coste de dibujo por frame durante la reproducción y fps efectivos del monitor.
+    let mut view = PreviewView::new(request.clone(), true).expect("vídeo");
+    let log = Arc::new(Mutex::new(FakeLog::default()));
+    let mut source = FakeSource::new(&log);
+    let fps = VIDEO_PLAY_FPS.max(1);
+    let frames = ((MAX_VIDEO_PLAY_MS * u64::from(fps) / 1000) as usize).min(60);
+    source.frames = (0..frames)
+        .map(|index| Frame {
+            png: tiny_png(
+                VIDEO_PLAY_WIDTH,
+                VIDEO_PLAY_WIDTH * 9 / 16,
+                40 + index as u8,
+            ),
+            w: VIDEO_PLAY_WIDTH,
+            h: VIDEO_PLAY_WIDTH * 9 / 16,
+        })
+        .collect();
+    inject_media(
+        &mut view,
+        source,
+        Arc::new(Mutex::new(FakeOutputLog::default())),
+    );
+    let _ = click(&mut view, &theme, TIME_PLAY, None);
+    let wait_start = Instant::now();
+    while view.wants_ticks() && wait_start.elapsed() < Duration::from_secs(2) {
+        if view.tick() {
+            match &view.content {
+                Content::Video(state) if state.phase() == PlayPhase::Playing => break,
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Medir el dibujo real (BitmapTarget 1000×640 con filmstrip y monitor).
+    let mut draw_ms = Vec::new();
+    for _ in 0..8 {
+        let started = Instant::now();
+        let _ = render(&mut view, &theme, SIZE);
+        draw_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    let avg = draw_ms.iter().sum::<f64>() / draw_ms.len() as f64;
+    let max = draw_ms.iter().copied().fold(0.0_f64, f64::max);
+    println!(
+        "[bench] dibujo por frame 1000×640 en reproducción: media {avg:.2} ms, máx {max:.2} ms"
+    );
+
+    // Fps efectivos: contar fotogramas distintos del monitor muestreando cada 4 ms.
+    let mut last = match &view.content {
+        Content::Video(state) => state.monitor_frame_png(),
+        _ => None,
+    };
+    let mut changes = 0usize;
+    let measure_start = Instant::now();
+    let mut ticks = 0usize;
+    while measure_start.elapsed() < Duration::from_millis(700) {
+        if view.tick() {
+            ticks += 1;
+            let current = match &view.content {
+                Content::Video(state) => state.monitor_frame_png(),
+                _ => None,
+            };
+            if current != last {
+                changes += 1;
+                last = current;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    let secs = measure_start.elapsed().as_secs_f64();
+    println!(
+        "[bench] monitor: {changes} cambios de fotograma en {secs:.2} s = {:.1} fps efectivos ({ticks} ticks con cambio)",
+        changes as f64 / secs
+    );
+}
+
+/// Genera las capturas de la ronda 23 en `capturas-preview-r23/`:
+/// `cargo test -p dux-preview snapshot_capturas_r23 -- --ignored --nocapture`.
+#[test]
+#[ignore = "genera capturas manuales en capturas-preview-r23"]
+fn snapshot_capturas_r23() {
+    init_com();
+    let out_dir = Path::new(r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-preview-r23");
+    fs::create_dir_all(out_dir).expect("carpeta de capturas");
+    let dir = tempfile::tempdir().expect("temporal");
+    let dark = Theme::dark();
+    let light = Theme::light();
+
+    // Organizar / extraer / quitar páginas: vista única con excluidas al final, giro y
+    // arrastre en curso con hueco de inserción.
+    if need_sidecar("pdfium.dll").is_some() {
+        let pdf_path = dir.path().join("revista.pdf");
+        let mut pages = Vec::new();
+        for index in 0..8 {
+            pages.push(if index % 2 == 0 {
+                (420.0, 595.0)
+            } else {
+                (595.0, 420.0)
+            });
+        }
+        fs::write(&pdf_path, make_pdf(&pages)).expect("pdf");
+        let request = PreviewRequest {
+            kind: PreviewKind::Pdf,
+            path: pdf_path.clone(),
+            title: "Organizar páginas del PDF".into(),
+            initial: PreviewValues::PdfPages {
+                pages: (0..8).collect(),
+            },
+        };
+        let mut pdf = PreviewView::new(request, true).expect("pdf");
+        let _ = click(&mut pdf, &dark, PDF_PAGE, Some(2)); // excluir página 3
+        let _ = click(&mut pdf, &dark, PDF_PAGE, Some(5)); // excluir página 6
+        let _ = click(&mut pdf, &dark, PDF_ROTATE, Some(1)); // 90°
+        let _ = click(&mut pdf, &dark, PDF_ROTATE, Some(1)); // 180°
+        let _ = click(&mut pdf, &dark, PDF_ROTATE, Some(6)); // 90°
+        save_render(&mut pdf, &dark, &out_dir.join("pdf-organizar-oscuro.png"));
+        save_render(&mut pdf, &light, &out_dir.join("pdf-organizar-claro.png"));
+        // Arrastrar la página 0 y dejarla junto a la página 4 (indicador de inserción).
+        let hits = render(&mut pdf, &dark, SIZE);
+        let from = find_region(&hits, PDF_PAGE, Some(0))
+            .expect("página 0")
+            .rect;
+        let target = find_region(&hits, PDF_PAGE, Some(4))
+            .expect("página 4")
+            .rect;
+        pdf.handle_panel_event(PanelEvent::Click {
+            x: from.x + from.w / 2.0,
+            y: from.y + from.h / 2.0,
+        });
+        let _ = pdf.pointer_move(from.x + 30.0, from.y + 20.0, true);
+        let _ = pdf.pointer_move(
+            target.x + target.w - 8.0,
+            target.y + target.h / 2.0 + 12.0,
+            true,
+        );
+        save_render(
+            &mut pdf,
+            &dark,
+            &out_dir.join("pdf-organizar-arrastre-oscuro.png"),
+        );
+        save_render(
+            &mut pdf,
+            &light,
+            &out_dir.join("pdf-organizar-arrastre-claro.png"),
+        );
+        let _ = pdf.pointer_move(0.0, 0.0, false);
+        let _ = pdf.handle_panel_event(PanelEvent::Escape);
+
+        // Unir PDF: varios archivos con primera página, nombre y nº de páginas, en orden.
+        let names = [
+            "informe.pdf",
+            "anexo.pdf",
+            "presupuesto.pdf",
+            "graficos.pdf",
+        ];
+        let counts = [4usize, 2, 7, 3];
+        let mut files = Vec::new();
+        let mut paths = Vec::new();
+        for (name, count) in names.iter().zip(counts) {
+            let path = dir.path().join(name);
+            let pages = vec![(420.0_f32, 595.0_f32); count];
+            fs::write(&path, make_pdf(&pages)).expect("pdf unión");
+            files.push(path.to_string_lossy().into_owned());
+            paths.push(path);
+        }
+        let request = PreviewRequest {
+            kind: PreviewKind::PdfMerge,
+            path: paths[0].clone(),
+            title: "Unir PDF".into(),
+            initial: PreviewValues::PdfMergeFiles { files },
+        };
+        let mut merge = PreviewView::new(request, true).expect("unión");
+        // Reordenar: arrastrar el primero al final para dejar un orden distinto.
+        let hits = render(&mut merge, &dark, SIZE);
+        let first = find_region(&hits, PDF_MERGE_ITEM, Some(0))
+            .expect("fila 0")
+            .rect;
+        let last = find_region(&hits, PDF_MERGE_ITEM, Some(3))
+            .expect("fila 3")
+            .rect;
+        merge.handle_panel_event(PanelEvent::Click {
+            x: first.x + 140.0,
+            y: first.y + first.h / 2.0,
+        });
+        let _ = merge.pointer_move(first.x + 140.0, first.y + first.h / 2.0 + 16.0, true);
+        let _ = merge.pointer_move(last.x + 140.0, last.y + last.h + 14.0, true);
+        save_render(
+            &mut merge,
+            &dark,
+            &out_dir.join("pdf-unir-arrastre-oscuro.png"),
+        );
+        let _ = merge.pointer_move(last.x + 140.0, last.y + last.h + 14.0, false);
+        save_render(&mut merge, &dark, &out_dir.join("pdf-unir-oscuro.png"));
+        save_render(&mut merge, &light, &out_dir.join("pdf-unir-claro.png"));
+        let _ = merge.handle_panel_event(PanelEvent::Escape);
+    }
+
+    // Vídeo y audio del recortador: rango editable y reproducción en curso.
+    if need_sidecar("ffmpeg").is_some() && need_sidecar("ffprobe").is_some() {
+        let ffmpeg = need_sidecar("ffmpeg").expect("ffmpeg");
+        let video_path = dir.path().join("clip.mp4");
+        if make_sample_video(&ffmpeg, &video_path, 4.0, 960, 540) {
+            let request = PreviewRequest {
+                kind: PreviewKind::Video,
+                path: video_path.clone(),
+                title: "Recortar vídeo".into(),
+                initial: PreviewValues::TimeRange {
+                    start_ms: 600,
+                    end_ms: 3_400,
+                },
+            };
+            let mut video = PreviewView::new(request.clone(), true).expect("vídeo");
+            save_render(&mut video, &dark, &out_dir.join("video-recorte-oscuro.png"));
+            save_render(&mut video, &light, &out_dir.join("video-recorte-claro.png"));
+            match &mut video.content {
+                Content::Video(state) => state
+                    .inject_playback(Box::new(FfmpegSource), Box::new(SilentOutput { played: 0 })),
+                _ => panic!("se esperaba vídeo"),
+            }
+            let _ = click(&mut video, &dark, TIME_PLAY, None);
+            wait_for_phase(&mut video, PlayPhase::Playing);
+            std::thread::sleep(Duration::from_millis(420));
+            assert!(video.tick());
+            save_render(
+                &mut video,
+                &dark,
+                &out_dir.join("video-reproduciendo-oscuro.png"),
+            );
+            save_render(
+                &mut video,
+                &light,
+                &out_dir.join("video-reproduciendo-claro.png"),
+            );
+            let _ = video.handle_panel_event(PanelEvent::Escape);
+        } else {
+            eprintln!("[preview] no se pudo generar el vídeo de ejemplo para las capturas");
+        }
+
+        let audio_path = dir.path().join("melodia.wav");
+        write_sample_wav(&audio_path, 4.0, 16_000);
+        let request = PreviewRequest {
+            kind: PreviewKind::Audio,
+            path: audio_path.clone(),
+            title: "Recortar audio".into(),
+            initial: PreviewValues::TimeRange {
+                start_ms: 400,
+                end_ms: 3_400,
+            },
+        };
+        let mut audio = PreviewView::new(request.clone(), true).expect("audio");
+        save_render(&mut audio, &dark, &out_dir.join("audio-recorte-oscuro.png"));
+        save_render(&mut audio, &light, &out_dir.join("audio-recorte-claro.png"));
+        match &mut audio.content {
+            Content::Audio(state) => {
+                state.inject_playback(Box::new(FfmpegSource), Box::new(SilentOutput { played: 0 }))
+            }
+            _ => panic!("se esperaba audio"),
+        }
+        let _ = click(&mut audio, &dark, TIME_PLAY, None);
+        wait_for_phase(&mut audio, PlayPhase::Playing);
+        std::thread::sleep(Duration::from_millis(520));
+        assert!(audio.tick());
+        save_render(
+            &mut audio,
+            &dark,
+            &out_dir.join("audio-reproduciendo-oscuro.png"),
+        );
+        save_render(
+            &mut audio,
+            &light,
+            &out_dir.join("audio-reproduciendo-claro.png"),
+        );
+        let _ = audio.handle_panel_event(PanelEvent::Escape);
     }
 }

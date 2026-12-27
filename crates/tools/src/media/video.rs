@@ -31,6 +31,19 @@ use super::{
     stem_of, validate_input_file,
 };
 
+/// Filtro de entrada de `video.make_gif`: imágenes y vídeos, con las claves de filtro que
+/// ya usan las herramientas de imagen y vídeo.
+const FILTER_GIF_FILES: &[FileFilter] = &[
+    FileFilter {
+        name_key: "tools.image.filter.images",
+        extensions: &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"],
+    },
+    FileFilter {
+        name_key: "tools.media.filter.video",
+        extensions: &["mp4", "mkv", "webm", "mov", "avi", "m4v"],
+    },
+];
+
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
     vec![
         Box::new(Convert),
@@ -810,11 +823,10 @@ impl Tool for Concat {
             vec![
                 ToolField::new(
                     "files",
-                    FieldKind::Multiline,
+                    FieldKind::Files(FILTER_VIDEO),
                     "tools.video.concat.field.files",
                 )
                 .required()
-                .placeholder("tools.video.concat.field.files.placeholder")
                 .hint("tools.video.concat.field.files.hint"),
                 ToolField::new("copy", FieldKind::Bool, "tools.video.concat.field.copy")
                     .default_value("true")
@@ -830,15 +842,9 @@ impl Tool for Concat {
     }
 
     fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
-        let files = super::collect_input_files(
-            input,
-            "files",
-            "indica al menos dos vídeos (uno por línea)",
-        )?;
+        let files = super::collect_input_files(input, "files", "indica al menos dos vídeos")?;
         if files.len() < 2 {
-            return Err(ToolError::invalid(
-                "indica al menos dos vídeos para unir (uno por línea)",
-            ));
+            return Err(ToolError::invalid("indica al menos dos vídeos para unir"));
         }
         let mut infos = Vec::new();
         for file in &files {
@@ -1615,11 +1621,10 @@ impl Tool for MakeGif {
             vec![
                 ToolField::new(
                     "files",
-                    FieldKind::Multiline,
+                    FieldKind::Files(FILTER_GIF_FILES),
                     "tools.video.make_gif.field.files",
                 )
                 .required()
-                .placeholder("tools.video.make_gif.field.files.placeholder")
                 .hint("tools.video.make_gif.field.files.hint"),
                 ToolField::new(
                     "frame_ms",
@@ -1646,11 +1651,7 @@ impl Tool for MakeGif {
     }
 
     fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
-        let files = super::collect_input_files(
-            input,
-            "files",
-            "indica imágenes o un vídeo (uno por línea)",
-        )?;
+        let files = super::collect_input_files(input, "files", "indica imágenes o un vídeo")?;
         let frame_ms = optional_integer(
             input,
             "frame_ms",

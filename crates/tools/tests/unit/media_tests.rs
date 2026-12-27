@@ -197,6 +197,51 @@ fn catalogo_de_media_respeta_la_nomenclatura() {
 }
 
 #[test]
+fn unir_y_gif_aceptan_varios_archivos_con_filtros() {
+    let registry: Vec<Box<dyn Tool>> = tools();
+    let field = |id: &str, key: &str| {
+        registry
+            .iter()
+            .find(|tool| tool.descriptor().id == id)
+            .and_then(|tool| {
+                tool.descriptor()
+                    .fields
+                    .iter()
+                    .find(|field| field.key == key)
+                    .copied()
+            })
+            .unwrap_or_else(|| panic!("falta {id}.{key}"))
+    };
+    let extensions = |id: &str| match field(id, "files").kind {
+        FieldKind::Files(filters) => filters
+            .iter()
+            .flat_map(|filter| filter.extensions.iter().copied())
+            .collect::<Vec<_>>(),
+        other => panic!("{id}.files debe ser Files, es {other:?}"),
+    };
+    for ext in ["mp4", "mkv", "webm", "mov", "avi", "m4v"] {
+        assert!(
+            extensions("video.concat").contains(&ext),
+            "video.concat sin {ext}"
+        );
+    }
+    for ext in [
+        "mp3", "wav", "flac", "aac", "m4a", "ogg", "opus", "wma", "aif", "aiff",
+    ] {
+        assert!(
+            extensions("audio.concat").contains(&ext),
+            "audio.concat sin {ext}"
+        );
+    }
+    let gif = extensions("video.make_gif");
+    for ext in [
+        "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif", "mp4", "mkv", "webm", "mov",
+    ] {
+        assert!(gif.contains(&ext), "video.make_gif sin {ext}");
+    }
+}
+
+#[test]
 fn claves_i18n_de_media_estan_documentadas() {
     let documented = md_keys();
     let mut required = BTreeSet::new();

@@ -3286,6 +3286,7 @@ impl App {
                     repaint = true;
                 }
                 PanelEvent::ThemeChanged => self.retheme(overlay)?,
+                PanelEvent::DropFiles { .. } => {}
             }
         }
         if repaint {

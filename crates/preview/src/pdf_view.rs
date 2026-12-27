@@ -1,12 +1,12 @@
-//! Modo PDF: miniaturas con PDFium, selección, orden y rotación por página, y vista
-//! «Resultado» con las páginas incluidas en su orden final y con el giro aplicado.
+//! Modo PDF: vista única de organización de páginas con miniaturas, arrastrar y soltar
+//! para reordenar, clic para excluir/incluir, giro por página y contador de selección.
 
 use std::collections::HashSet;
 use std::io::Cursor;
 
 use dux_ui::kit::{self, BannerKind};
 use dux_ui::painter::{Align, Painter, Rect, TextStyle};
-use dux_ui::{Rgba, Theme, widgets};
+use dux_ui::{Rgba, Theme};
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use pdfium_render::prelude::{PdfRenderConfig, Pdfium, PdfiumError};
 
@@ -24,19 +24,18 @@ const GRID_GAP: f32 = 10.0;
 const THUMB_BOX_W: f32 = 146.0;
 const THUMB_BOX_H: f32 = 144.0;
 const SCROLL_GUTTER: f32 = 14.0;
+/// Distancia mínima del puntero para empezar a arrastrar una página.
+const DRAG_THRESHOLD: f32 = 5.0;
+/// Franja junto a los bordes de la rejilla donde el arrastre hace autoscroll.
+const AUTOSCROLL_EDGE: f32 = 26.0;
+const AUTOSCROLL_MAX: f32 = 28.0;
 
 pub const PDF_PAGE: &str = "preview.pdf.page";
 pub const PDF_ROTATE: &str = "preview.pdf.rotate";
-pub const PDF_LEFT: &str = "preview.pdf.left";
-pub const PDF_RIGHT: &str = "preview.pdf.right";
+/// Botón para excluir una página incluida o volver a incluir una excluida.
+pub const PDF_EXCLUDE: &str = "preview.pdf.exclude";
 pub const PDF_ALL: &str = "preview.pdf.all";
 pub const PDF_NONE: &str = "preview.pdf.none";
-/// Pestaña «Original» del segmentado de la cabecera de la tarjeta.
-pub const PDF_MODE_ORIGINAL: &str = "preview.pdf.mode.original";
-/// Pestaña «Resultado» del segmentado de la cabecera de la tarjeta.
-pub const PDF_MODE_RESULT: &str = "preview.pdf.mode.result";
-/// Botón para quitar una página directamente desde la vista «Resultado».
-pub const PDF_EXCLUDE: &str = "preview.pdf.exclude";
 
 /// Miniatura de una página: RGBA original para rotar sin perder calidad y su PNG ya rotado.
 #[derive(Clone, Debug)]
@@ -133,7 +132,7 @@ pub fn sanitize_pages(pages: &[usize], total: usize) -> Vec<usize> {
 
 /// Carga PDFium desde el sidecar del proyecto o reutiliza los bindings globales si otra
 /// parte del proceso (por ejemplo las herramientas PDF) ya lo inicializó.
-fn load_pdfium() -> Result<Pdfium, String> {
+pub(crate) fn load_pdfium() -> Result<Pdfium, String> {
     let library = dux_core::sidecars::resolve("pdfium.dll").ok_or_else(|| {
         tr(
             "preview.error.pdfium_missing",
@@ -182,6 +181,62 @@ pub fn page_count(path: &std::path::Path) -> Result<usize, String> {
     })
 }
 
+/// Renderiza una página de `document` ajustada a `max_w`×`max_h` píxeles y la aplana
+/// sobre blanco.
+pub(crate) fn render_page_thumb(
+    document: &pdfium_render::prelude::PdfDocument<'_>,
+    index: usize,
+    max_w: f32,
+    max_h: f32,
+) -> Result<PageThumb, String> {
+    let number = index + 1;
+    let page = document.pages().get(index as i32).map_err(|_| {
+        tr_args(
+            "preview.error.pdf_page",
+            "No se pudo cargar la página {page} del PDF.",
+            &[("page", &number.to_string())],
+        )
+    })?;
+    let width_pt = f64::from(page.width().value);
+    let height_pt = f64::from(page.height().value);
+    if !(width_pt > 0.0 && height_pt > 0.0 && width_pt.is_finite() && height_pt.is_finite()) {
+        return Err(tr_args(
+            "preview.error.pdf_page",
+            "No se pudo cargar la página {page} del PDF.",
+            &[("page", &number.to_string())],
+        ));
+    }
+    let scale = (f64::from(max_w) / width_pt).min(f64::from(max_h) / height_pt);
+    let width = (width_pt * scale).round().max(1.0) as i32;
+    let height = (height_pt * scale).round().max(1.0) as i32;
+    let config = PdfRenderConfig::new().set_fixed_size(width, height);
+    let bitmap = page.render_with_config(&config).map_err(|_| {
+        tr_args(
+            "preview.error.pdf_render",
+            "No se pudo renderizar la página {page} del PDF.",
+            &[("page", &number.to_string())],
+        )
+    })?;
+    let rendered = bitmap
+        .as_image()
+        .map_err(|_| {
+            tr_args(
+                "preview.error.pdf_render",
+                "No se pudo renderizar la página {page} del PDF.",
+                &[("page", &number.to_string())],
+            )
+        })?
+        .to_rgba8();
+    let rgba = flatten_on_white(&rendered);
+    PageThumb::new(rgba).map_err(|_| {
+        tr_args(
+            "preview.error.pdf_render",
+            "No se pudo renderizar la página {page} del PDF.",
+            &[("page", &number.to_string())],
+        )
+    })
+}
+
 fn load_thumbnails(path: &std::path::Path) -> Result<(Vec<PageThumb>, usize), String> {
     let bytes = std::fs::read(path).map_err(|error| {
         tr_args(
@@ -208,70 +263,52 @@ fn load_thumbnails(path: &std::path::Path) -> Result<(Vec<PageThumb>, usize), St
     let count = total.min(MAX_PDF_PAGES);
     let mut thumbs = Vec::with_capacity(count);
     for index in 0..count {
-        let number = index + 1;
-        let page = document.pages().get(index as i32).map_err(|_| {
-            tr_args(
-                "preview.error.pdf_page",
-                "No se pudo cargar la página {page} del PDF.",
-                &[("page", &number.to_string())],
-            )
-        })?;
-        let width_pt = f64::from(page.width().value);
-        let height_pt = f64::from(page.height().value);
-        if !(width_pt > 0.0 && height_pt > 0.0 && width_pt.is_finite() && height_pt.is_finite()) {
-            return Err(tr_args(
-                "preview.error.pdf_page",
-                "No se pudo cargar la página {page} del PDF.",
-                &[("page", &number.to_string())],
-            ));
-        }
-        let scale = (f64::from(THUMB_MAX_W) / width_pt).min(f64::from(THUMB_MAX_H) / height_pt);
-        let width = (width_pt * scale).round().max(1.0) as i32;
-        let height = (height_pt * scale).round().max(1.0) as i32;
-        let config = PdfRenderConfig::new().set_fixed_size(width, height);
-        let bitmap = page.render_with_config(&config).map_err(|_| {
-            tr_args(
-                "preview.error.pdf_render",
-                "No se pudo renderizar la página {page} del PDF.",
-                &[("page", &number.to_string())],
-            )
-        })?;
-        let rendered = bitmap
-            .as_image()
-            .map_err(|_| {
-                tr_args(
-                    "preview.error.pdf_render",
-                    "No se pudo renderizar la página {page} del PDF.",
-                    &[("page", &number.to_string())],
-                )
-            })?
-            .to_rgba8();
-        let rgba = flatten_on_white(&rendered);
-        let thumb = PageThumb::new(rgba).map_err(|_| {
-            tr_args(
-                "preview.error.pdf_render",
-                "No se pudo renderizar la página {page} del PDF.",
-                &[("page", &number.to_string())],
-            )
-        })?;
-        thumbs.push(thumb);
+        thumbs.push(render_page_thumb(
+            &document,
+            index,
+            THUMB_MAX_W,
+            THUMB_MAX_H,
+        )?);
     }
     Ok((thumbs, total))
 }
 
-/// Estado del modo PDF.
+/// Pulsación sobre una tarjeta: el clic ya se aplicó al pulsar y, si el puntero se mueve
+/// lo suficiente con el botón pulsado, se deshace para arrastrar la página.
+#[derive(Clone, Copy, Debug)]
+struct PagePress {
+    page: usize,
+    was_included: bool,
+    origin_pos: usize,
+    start: (f32, f32),
+}
+
+/// Arrastre de una página incluida en curso.
+#[derive(Clone, Copy, Debug)]
+struct PageDrag {
+    page: usize,
+    /// Posición de la página dentro de las incluidas visibles al empezar.
+    origin: usize,
+    pointer: (f32, f32),
+    /// Hueco de inserción entre las páginas incluidas restantes (0..=restantes).
+    insert: usize,
+}
+
+/// Estado del modo PDF (organizar páginas).
 pub(crate) struct PdfState {
     thumbs: Vec<PageThumb>,
     total_pages: usize,
     /// Páginas incluidas (índices 0-based) en el orden final deseado.
     included: Vec<usize>,
+    /// Páginas excluidas, agrupadas al final de la rejilla atenuadas y tachadas.
+    excluded: Vec<usize>,
     baseline: Option<Vec<usize>>,
     scroll: f32,
     grid_rect: Option<Rect>,
     cols: usize,
     visible_rows: usize,
-    /// `false` = Original, `true` = Resultado.
-    view_result: bool,
+    press: Option<PagePress>,
+    drag: Option<PageDrag>,
 }
 
 impl PdfState {
@@ -284,6 +321,9 @@ impl PdfState {
         let included = baseline
             .clone()
             .unwrap_or_else(|| (0..total_pages).collect());
+        let excluded: Vec<usize> = (0..total_pages)
+            .filter(|page| !included.contains(page))
+            .collect();
         let pages_text = if total_pages == 1 {
             tr("preview.pdf.page_one", "1 página")
         } else {
@@ -302,12 +342,14 @@ impl PdfState {
             thumbs,
             total_pages,
             included,
+            excluded,
             baseline,
             scroll: 0.0,
             grid_rect: None,
             cols: 1,
             visible_rows: 1,
-            view_result: false,
+            press: None,
+            drag: None,
         };
         Ok((state, subtitle))
     }
@@ -318,13 +360,28 @@ impl PdfState {
     }
 
     #[cfg(test)]
+    pub(crate) fn excluded(&self) -> &[usize] {
+        &self.excluded
+    }
+
+    #[cfg(test)]
     pub(crate) fn rotation(&self, page: usize) -> Option<u8> {
         self.thumbs.get(page).map(|thumb| thumb.rotation())
     }
 
     #[cfg(test)]
-    pub(crate) fn view_result(&self) -> bool {
-        self.view_result
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drag_page(&self) -> Option<usize> {
+        self.drag.map(|drag| drag.page)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_slot(&self) -> Option<usize> {
+        self.drag.map(|drag| drag.insert)
     }
 
     /// Dimensiones de la miniatura tal como se ve (intercambiadas si está girada 90°/270°).
@@ -355,7 +412,6 @@ impl PdfState {
     }
 
     pub fn status(&self) -> (String, bool) {
-        // El contador vive solo en la cabecera de la tarjeta; aquí únicamente el aviso.
         if self.baseline.is_some() && self.included.is_empty() {
             return (
                 tr(
@@ -368,36 +424,40 @@ impl PdfState {
         (String::new(), false)
     }
 
-    /// Contador único según la pestaña activa.
+    /// Contador único de la cabecera de la tarjeta.
     pub(crate) fn counter_text(&self) -> String {
         let selected = self.included.len().to_string();
         let total = self.total_pages.to_string();
         let refs: [(&str, &str); 2] = [("selected", selected.as_str()), ("total", total.as_str())];
-        if self.view_result {
-            tr_args(
-                "preview.pdf.left_count",
-                "Quedan {selected} de {total} páginas",
-                &refs,
-            )
-        } else {
-            tr_args(
-                "preview.pdf.selected_count",
-                "{selected} de {total} seleccionadas",
-                &refs,
-            )
-        }
+        tr_args(
+            "preview.pdf.selected_count",
+            "{selected} de {total} seleccionadas",
+            &refs,
+        )
     }
 
-    fn item_count(&self) -> usize {
-        if self.view_result {
-            self.included.len()
-        } else {
-            self.thumbs.len()
-        }
+    /// Páginas con miniatura dibujable dentro de `included`, en orden final.
+    fn included_visible(&self) -> impl Iterator<Item = usize> + '_ {
+        self.included
+            .iter()
+            .copied()
+            .filter(|page| self.thumbs.get(*page).is_some())
     }
 
-    fn row_count(&self, cols: usize) -> usize {
-        self.item_count().div_ceil(cols.max(1)).max(1)
+    fn included_visible_len(&self) -> usize {
+        self.included_visible().count()
+    }
+
+    /// Lista de páginas a dibujar: incluidas en su orden final y luego las excluidas.
+    fn display_pages(&self) -> Vec<usize> {
+        let mut display: Vec<usize> = self.included_visible().collect();
+        display.extend(
+            self.excluded
+                .iter()
+                .copied()
+                .filter(|page| self.thumbs.get(*page).is_some()),
+        );
+        display
     }
 
     fn toggle_page(&mut self, page: usize) -> bool {
@@ -406,107 +466,290 @@ impl PdfState {
         }
         if let Some(position) = self.included.iter().position(|&p| p == page) {
             self.included.remove(position);
+            self.excluded.retain(|&p| p != page);
+            self.excluded.push(page);
         } else {
+            self.excluded.retain(|&p| p != page);
             self.included.push(page);
         }
         true
     }
 
-    fn move_page(&mut self, page: usize, delta: i32) -> bool {
-        let Some(position) = self.included.iter().position(|&p| p == page) else {
-            return false;
-        };
-        let target = position as i32 + delta;
-        if target < 0 || target as usize >= self.included.len() {
+    /// Clic en una tarjeta: alterna excluir/incluir y recuerda la pulsación para poder
+    /// iniciar un arrastre si el ratón se mueve con el botón pulsado.
+    fn click_card(&mut self, page: usize, x: f32, y: f32) -> bool {
+        if page >= self.total_pages {
             return false;
         }
-        self.included.swap(position, target as usize);
+        let origin_pos = self
+            .included
+            .iter()
+            .position(|&p| p == page)
+            .unwrap_or(self.included.len());
+        let was_included = self.included.contains(&page);
+        if !self.toggle_page(page) {
+            return false;
+        }
+        self.drag = None;
+        self.press = Some(PagePress {
+            page,
+            was_included,
+            origin_pos: origin_pos.min(self.included.len()),
+            start: (x, y),
+        });
         true
     }
 
-    pub fn click(&mut self, id: &'static str, extra: u64, _x: f32, _y: f32) -> bool {
+    /// Deshace el giro de estado que hizo el clic para convertirlo en arrastre.
+    fn begin_drag(&mut self, press: PagePress, x: f32, y: f32) {
+        // La página se había excluido al pulsar: se devuelve a su posición original.
+        self.excluded.retain(|&p| p != press.page);
+        if !self.included.contains(&press.page) {
+            let at = press.origin_pos.min(self.included.len());
+            self.included.insert(at, press.page);
+        }
+        let origin = self
+            .included_visible()
+            .position(|p| p == press.page)
+            .unwrap_or(0);
+        self.drag = Some(PageDrag {
+            page: press.page,
+            origin,
+            pointer: (x, y),
+            insert: origin,
+        });
+    }
+
+    /// Límite superior de desplazamiento para la geometría dibujada actualmente.
+    fn max_scroll(&self) -> f32 {
+        let Some(grid) = self.grid_rect else {
+            return 0.0;
+        };
+        let cols = self.cols.max(1);
+        let rows = self.thumbs.len().div_ceil(cols).max(1);
+        let content_h = rows as f32 * CELL_H + rows.saturating_sub(1) as f32 * GRID_GAP;
+        (content_h - grid.h).max(0.0)
+    }
+
+    /// Hueco de inserción (entre las incluidas restantes) para el puntero actual.
+    fn insertion_at(&self, x: f32, y: f32) -> usize {
+        let Some(drag) = self.drag else {
+            return 0;
+        };
+        let Some(grid) = self.grid_rect else {
+            return drag.insert;
+        };
+        let cols = self.cols.max(1);
+        let pitch_x = CELL_W + GRID_GAP;
+        let pitch_y = CELL_H + GRID_GAP;
+        let inc_len = self.included_visible_len();
+        let remaining = inc_len.saturating_sub(1);
+        let rel_x = x - grid.x;
+        let rel_y = y - grid.y + self.scroll;
+        if !rel_x.is_finite() || !rel_y.is_finite() {
+            return drag.insert;
+        }
+        let col = (rel_x / pitch_x).floor().max(0.0) as usize;
+        let row = (rel_y / pitch_y).floor().max(0.0) as usize;
+        let mut slot = row.saturating_mul(cols) + col;
+        // Mitad derecha de la celda: el hueco queda después de esa tarjeta.
+        if rel_x - col as f32 * pitch_x > CELL_W * 0.5 {
+            slot += 1;
+        }
+        let slot = slot.min(inc_len);
+        let insert = if slot > drag.origin { slot - 1 } else { slot };
+        insert.min(remaining)
+    }
+
+    /// Rectángulo de la barra de inserción para el hueco `insert`.
+    fn insertion_indicator(&self, insert: usize) -> Option<Rect> {
+        let drag = self.drag?;
+        let grid = self.grid_rect?;
+        let cols = self.cols.max(1);
+        let pitch_x = CELL_W + GRID_GAP;
+        let pitch_y = CELL_H + GRID_GAP;
+        let inc_len = self.included_visible_len();
+        let remaining = inc_len.saturating_sub(1);
+        let insert = insert.min(remaining);
+        let cell_rect = |full: usize| -> Rect {
+            let row = full / cols;
+            let col = full % cols;
+            Rect::new(
+                grid.x + col as f32 * pitch_x,
+                grid.y + row as f32 * pitch_y - self.scroll,
+                CELL_W,
+                CELL_H,
+            )
+        };
+        let (x, row_y) = if remaining == 0 {
+            (grid.x - GRID_GAP / 2.0, grid.y + 10.0 - self.scroll)
+        } else if insert < remaining {
+            let full = if insert < drag.origin {
+                insert
+            } else {
+                insert + 1
+            };
+            let cell = cell_rect(full);
+            (cell.x - GRID_GAP / 2.0, cell.y + 10.0)
+        } else {
+            let last_full = if drag.origin == inc_len.saturating_sub(1) {
+                inc_len.saturating_sub(2)
+            } else {
+                inc_len.saturating_sub(1)
+            };
+            let cell = cell_rect(last_full);
+            (cell.x + CELL_W + GRID_GAP / 2.0, cell.y + 10.0)
+        };
+        let bar = Rect::new(x - 2.5, row_y, 5.0, CELL_H - 20.0);
+        if bar.y + bar.h < grid.y || bar.y > grid.y + grid.h {
+            return None;
+        }
+        Some(bar)
+    }
+
+    /// Mueve la página `page` al hueco `insert` entre las incluidas restantes.
+    fn move_page_to_slot(&mut self, page: usize, insert: usize) {
+        let Some(position) = self.included.iter().position(|&p| p == page) else {
+            return;
+        };
+        self.included.remove(position);
+        let visible: Vec<usize> = self.included_visible().collect();
+        let target_page = visible.get(insert).copied();
+        let index = match target_page {
+            Some(target) => self
+                .included
+                .iter()
+                .position(|&p| p == target)
+                .unwrap_or(self.included.len()),
+            None => self.included.len(),
+        };
+        self.included.insert(index, page);
+    }
+
+    pub fn click(&mut self, id: &'static str, extra: u64, x: f32, y: f32) -> bool {
+        if self.baseline.is_none() {
+            return false;
+        }
         let page = extra as usize;
         match id {
-            PDF_MODE_ORIGINAL => {
-                if self.baseline.is_none() || !self.view_result {
+            PDF_PAGE => self.click_card(page, x, y),
+            PDF_EXCLUDE => {
+                self.drag = None;
+                self.press = None;
+                self.toggle_page(page)
+            }
+            PDF_ROTATE => {
+                if let Some(thumb) = self.thumbs.get_mut(page) {
+                    thumb.rotate();
+                    true
+                } else {
+                    false
+                }
+            }
+            PDF_ALL => {
+                self.drag = None;
+                self.press = None;
+                let all: Vec<usize> = (0..self.total_pages).collect();
+                if self.included == all && self.excluded.is_empty() {
                     false
                 } else {
-                    self.view_result = false;
+                    self.included = all;
+                    self.excluded.clear();
                     true
                 }
             }
-            PDF_MODE_RESULT => {
-                if self.baseline.is_none() || self.view_result {
+            PDF_NONE => {
+                self.drag = None;
+                self.press = None;
+                if self.included.is_empty() && self.excluded.len() == self.total_pages {
                     false
                 } else {
-                    self.view_result = true;
+                    self.included.clear();
+                    self.excluded = (0..self.total_pages).collect();
                     true
                 }
             }
-            _ => {
-                if self.baseline.is_none() {
-                    return false;
-                }
-                match id {
-                    PDF_PAGE => self.toggle_page(page),
-                    PDF_ROTATE => {
-                        if let Some(thumb) = self.thumbs.get_mut(page) {
-                            thumb.rotate();
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    PDF_LEFT => self.move_page(page, -1),
-                    PDF_RIGHT => self.move_page(page, 1),
-                    PDF_EXCLUDE => {
-                        if self.included.contains(&page) {
-                            self.included.retain(|&p| p != page);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    PDF_ALL => {
-                        let all: Vec<usize> = (0..self.total_pages).collect();
-                        if self.included == all {
-                            false
-                        } else {
-                            self.included = all;
-                            true
-                        }
-                    }
-                    PDF_NONE => {
-                        if self.included.is_empty() {
-                            false
-                        } else {
-                            self.included.clear();
-                            true
-                        }
-                    }
-                    _ => false,
-                }
-            }
+            _ => false,
         }
     }
 
-    pub fn pointer_move(&mut self, _x: f32, _y: f32, _held: bool) -> bool {
-        false
+    pub fn pointer_move(&mut self, x: f32, y: f32, held: bool) -> bool {
+        let mut changed = false;
+        if held {
+            if let Some(press) = self.press {
+                if self.drag.is_none()
+                    && press.was_included
+                    && (x - press.start.0).hypot(y - press.start.1) >= DRAG_THRESHOLD
+                {
+                    self.begin_drag(press, x, y);
+                    changed = true;
+                }
+                if let Some(drag) = self.drag.as_mut() {
+                    drag.pointer = (x, y);
+                    changed = true;
+                }
+            }
+            if self.drag.is_some() {
+                // Autoscroll proporcional a la cercanía del borde superior o inferior.
+                if let Some(grid) = self.grid_rect {
+                    let max_scroll = self.max_scroll();
+                    let mut scroll = self.scroll;
+                    if y < grid.y + AUTOSCROLL_EDGE {
+                        let t = ((grid.y + AUTOSCROLL_EDGE - y) / AUTOSCROLL_EDGE).clamp(0.25, 1.5);
+                        scroll -= AUTOSCROLL_MAX * t;
+                    } else if y > grid.y + grid.h - AUTOSCROLL_EDGE {
+                        let t = ((y - (grid.y + grid.h - AUTOSCROLL_EDGE)) / AUTOSCROLL_EDGE)
+                            .clamp(0.25, 1.5);
+                        scroll += AUTOSCROLL_MAX * t;
+                    }
+                    let scroll = scroll.clamp(0.0, max_scroll);
+                    if (scroll - self.scroll).abs() > 0.01 {
+                        self.scroll = scroll;
+                        changed = true;
+                    }
+                }
+                let insert = self.insertion_at(x, y);
+                if let Some(drag) = self.drag.as_mut()
+                    && drag.insert != insert
+                {
+                    drag.insert = insert;
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+        // Botón soltado: completar el arrastre o confirmar el clic ya aplicado.
+        if let Some(drag) = self.drag.take() {
+            self.press = None;
+            self.move_page_to_slot(drag.page, drag.insert);
+            let pitch = CELL_H + GRID_GAP;
+            let max_scroll = self.max_scroll();
+            self.scroll = ((self.scroll / pitch).round() * pitch).clamp(0.0, max_scroll);
+            return true;
+        }
+        self.press.take().is_some()
     }
 
     pub fn end_drag(&mut self) -> bool {
-        false
+        let was_dragging = self.drag.take().is_some();
+        let had_press = self.press.take().is_some();
+        if was_dragging || had_press {
+            let pitch = CELL_H + GRID_GAP;
+            let max_scroll = self.max_scroll();
+            self.scroll = ((self.scroll / pitch).round() * pitch).clamp(0.0, max_scroll);
+        }
+        was_dragging || had_press
     }
 
     pub fn wheel(&mut self, delta: i32) -> bool {
         if delta == 0 {
             return false;
         }
-        if self.grid_rect.is_none() {
+        if self.grid_rect.is_none() || self.drag.is_some() {
             return false;
         }
         let cols = self.cols.max(1);
-        let rows = self.row_count(cols);
+        let rows = self.thumbs.len().div_ceil(cols).max(1);
         let max_row = rows.saturating_sub(self.visible_rows.max(1));
         if max_row == 0 {
             return false;
@@ -546,22 +789,9 @@ impl PdfState {
         let viewer = self.baseline.is_none();
         let mut y = body.y + 14.0;
 
-        // Cabecera de la tarjeta: segmentado Original | Resultado, contador único y acciones.
+        // Cabecera: contador, pista corta y acciones Todas / Ninguna.
         if !viewer {
             let toolbar_h = 34.0;
-            let original_label = tr("preview.pdf.mode.original", "Original");
-            let result_label = tr("preview.pdf.mode.result", "Resultado");
-            let seg_w = 220.0_f32.min((w * 0.34).max(168.0));
-            let seg_rect = Rect::new(x, y, seg_w, toolbar_h);
-            widgets::segmented(
-                painter,
-                theme,
-                PDF_MODE_ORIGINAL,
-                &[PDF_MODE_ORIGINAL, PDF_MODE_RESULT],
-                seg_rect,
-                &[original_label.as_str(), result_label.as_str()],
-                usize::from(self.view_result),
-            )?;
             let none_label = tr("preview.pdf.select_none", "Ninguna");
             let none_w = painter.measure_text(&none_label, 12.5, 600) + 28.0;
             let none_rect = Rect::new(x + w - none_w, y, none_w, toolbar_h);
@@ -590,21 +820,45 @@ impl PdfState {
                 true,
                 hover == Some((PDF_ALL, 0)),
             )?;
-            let count_x = seg_rect.x + seg_rect.w + 12.0;
+            let count_x = x;
             let count_w = (all_rect.x - 12.0 - count_x).max(0.0);
             if count_w > 24.0 {
-                let empty_warning = self.baseline.is_some() && self.included.is_empty();
+                let empty_warning = self.included.is_empty();
                 let color = if empty_warning {
                     theme.warning()
                 } else {
                     theme.text
                 };
-                let counter = fit_text(painter, &self.counter_text(), count_w, 12.5, 600);
+                let counter = self.counter_text();
+                let counter_w = painter.measure_text(&counter, 12.5, 600);
+                let counter_text = fit_text(painter, &counter, count_w, 12.5, 600);
                 painter.text(
-                    &counter,
+                    &counter_text,
                     Rect::new(count_x, y, count_w, toolbar_h),
                     TextStyle::new(12.5, 600, color, Align::Left),
                 )?;
+                // Pista corta a la derecha del contador si sobra espacio.
+                let hint_x = count_x + counter_w + 14.0;
+                let hint_w = all_rect.x - 12.0 - hint_x;
+                if hint_w > 80.0 {
+                    let hint = fit_text(
+                        painter,
+                        &tr(
+                            "preview.pdf.organize_hint",
+                            "Arrastra para ordenar · clic para excluir o incluir",
+                        ),
+                        hint_w,
+                        11.0,
+                        400,
+                    );
+                    if !hint.is_empty() {
+                        painter.text(
+                            &hint,
+                            Rect::new(hint_x, y, hint_w, toolbar_h),
+                            TextStyle::new(11.0, 400, theme.muted, Align::Left),
+                        )?;
+                    }
+                }
             }
             y += toolbar_h + 8.0;
         }
@@ -632,51 +886,89 @@ impl PdfState {
             self.grid_rect = None;
             return Ok(());
         }
-        if self.view_result && self.included.is_empty() {
-            self.grid_rect = None;
-            self.scroll = 0.0;
-            return self.draw_empty_result(painter, theme, Rect::new(x, y, w, avail_h));
-        }
-
+        let display = self.display_pages();
+        let inc_len = self.included_visible_len();
         let usable_w = (w - SCROLL_GUTTER).max(1.0);
         let cols = (((usable_w + GRID_GAP) / (CELL_W + GRID_GAP)).floor() as usize).max(1);
         self.cols = cols;
-        let items_len = self.item_count();
-        let rows = self.row_count(cols);
+        let items_len = display.len();
+        let rows = items_len.div_ceil(cols).max(1);
         let pitch = CELL_H + GRID_GAP;
-        // Solo se muestran filas completas: la altura visible es un múltiplo entero de filas.
         let fit_rows = (((avail_h + GRID_GAP) / pitch).floor() as usize).max(1);
         let vis_rows = rows.min(fit_rows).max(1);
         let content_h = rows as f32 * CELL_H + rows.saturating_sub(1) as f32 * GRID_GAP;
         let visible_h = (vis_rows as f32 * CELL_H + vis_rows.saturating_sub(1) as f32 * GRID_GAP)
             .min(avail_h.max(1.0));
-        let max_row = rows.saturating_sub(vis_rows);
-        let first_row = if self.scroll.is_finite() {
-            ((self.scroll / pitch).round().max(0.0) as usize).min(max_row)
-        } else {
-            0
-        };
-        self.scroll = first_row as f32 * pitch;
-        self.visible_rows = vis_rows;
         let grid = Rect::new(x, y, w, visible_h);
+        let dragging = self.drag.is_some();
+        let max_scroll = (content_h - visible_h).max(0.0);
+        if dragging {
+            self.scroll = if self.scroll.is_finite() {
+                self.scroll.clamp(0.0, max_scroll)
+            } else {
+                0.0
+            };
+        } else {
+            let max_row = rows.saturating_sub(vis_rows);
+            let first_row = if self.scroll.is_finite() {
+                ((self.scroll / pitch).round().max(0.0) as usize).min(max_row)
+            } else {
+                0
+            };
+            self.scroll = first_row as f32 * pitch;
+        }
         self.grid_rect = Some(grid);
+        self.visible_rows = vis_rows;
         let scroll = self.scroll;
-        let max_scroll = max_row as f32 * pitch;
+
+        let first_row = ((scroll / pitch).floor().max(0.0) as usize).min(rows.saturating_sub(1));
+        let last_row = (((scroll + visible_h) / pitch).ceil().max(1.0) as usize).min(rows);
+        let drag_page = self.drag.map(|drag| drag.page);
+        let insert = self.drag.map(|drag| drag.insert);
+        let pointer = self.drag.map(|drag| drag.pointer);
+        let press_page = self.press.map(|press| press.page);
 
         painter.push_clip(grid);
-        for row in first_row..(first_row + vis_rows).min(rows) {
+        for row in first_row..last_row.max(first_row + 1).min(rows) {
             for col in 0..cols {
                 let position = row * cols + col;
-                if position >= items_len {
+                let Some(&page) = display.get(position) else {
                     break;
-                }
+                };
                 let cell = Rect::new(
                     grid.x + col as f32 * (CELL_W + GRID_GAP),
                     grid.y + row as f32 * pitch - scroll,
                     CELL_W,
                     CELL_H,
                 );
-                self.draw_cell(painter, theme, cell, position, hover, viewer)?;
+                if cell.y + cell.h < grid.y - 1.0 || cell.y > grid.y + grid.h + 1.0 {
+                    continue;
+                }
+                if viewer {
+                    self.draw_viewer_cell(painter, theme, cell, page, position)?;
+                    continue;
+                }
+                let included = position < inc_len;
+                if included && drag_page == Some(page) {
+                    // Hueco de origen mientras la tarjeta sigue al puntero.
+                    painter.rounded_rect(cell, 12.0, theme.load.with_alpha(32))?;
+                    painter.round_rect_stroke(cell, 12.0, 1.5, theme.load.with_alpha(200))?;
+                    continue;
+                }
+                let final_pos = if included {
+                    self.included.iter().position(|&p| p == page)
+                } else {
+                    None
+                };
+                self.draw_editable_cell(
+                    painter,
+                    theme,
+                    cell,
+                    page,
+                    final_pos,
+                    press_page == Some(page),
+                    hover,
+                )?;
             }
         }
         painter.pop_clip();
@@ -688,233 +980,126 @@ impl PdfState {
             max_scroll,
             content_h,
         )?;
+
+        // Tarjeta flotante que sigue al puntero durante el arrastre (desplazada a la
+        // derecha del cursor para dejar libre el hueco de inserción).
+        if let (Some(page), Some(pointer)) = (drag_page, pointer)
+            && let Some(thumb) = self.thumbs.get(page)
+        {
+            let max_x = (body.x + body.w - CELL_W - 20.0).max(body.x + 20.0);
+            let card = Rect::new(
+                (pointer.0 + 16.0).clamp(body.x + 20.0, max_x),
+                (pointer.1 - 24.0).clamp(body.y + 14.0, body.y + body.h - CELL_H - 8.0),
+                CELL_W,
+                CELL_H,
+            );
+            self.draw_floating_card(painter, theme, card, page, thumb)?;
+        }
+        // Indicador de inserción entre tarjetas, siempre por encima de la tarjeta flotante.
+        if let Some(insert) = insert
+            && let Some(bar) = self.insertion_indicator(insert)
+        {
+            painter.push_clip(Rect::new(
+                body.x + 1.0,
+                body.y + 1.0,
+                (body.w - 2.0).max(0.0),
+                (body.h - 2.0).max(0.0),
+            ));
+            let halo = Rect::new(bar.x - 3.0, bar.y, bar.w + 6.0, bar.h);
+            painter.rounded_rect(halo, 5.5, theme.load.with_alpha(64))?;
+            painter.rounded_rect(bar, 2.5, theme.load)?;
+            // Pequeñas puntas redondeadas en los extremos para leerlo como hueco de inserción.
+            painter.rounded_rect(
+                Rect::new(bar.x - 1.5, bar.y - 5.0, 8.0, 8.0),
+                4.0,
+                theme.load,
+            )?;
+            painter.rounded_rect(
+                Rect::new(bar.x - 1.5, bar.y + bar.h - 3.0, 8.0, 8.0),
+                4.0,
+                theme.load,
+            )?;
+            painter.pop_clip();
+        }
         Ok(())
     }
 
-    fn draw_empty_result(
-        &self,
-        painter: &mut Painter<'_>,
-        theme: &Theme,
-        area: Rect,
-    ) -> dux_ui::Result<()> {
-        let cx = area.x + area.w / 2.0;
-        let cy = area.y + area.h / 2.0;
-        let icon_rect = Rect::new(cx - 20.0, cy - 52.0, 40.0, 40.0);
-        painter.icon(
-            "\u{E7C3}",
-            icon_rect,
-            28.0,
-            theme.muted_faint,
-            Align::Center,
-        )?;
-        let title = tr("preview.pdf.result_empty", "Ninguna página incluida");
-        painter.text(
-            &title,
-            Rect::new(area.x, cy - 4.0, area.w, 24.0),
-            TextStyle::new(14.0, 600, theme.text, Align::Center),
-        )?;
-        let hint = tr(
-            "preview.pdf.result_empty_hint",
-            "Activa páginas en «Original».",
-        );
-        painter.text(
-            &hint,
-            Rect::new(area.x, cy + 22.0, area.w, 20.0),
-            TextStyle::new(11.5, 400, theme.muted, Align::Center),
-        )?;
-        Ok(())
-    }
-
-    fn draw_cell(
+    fn draw_viewer_cell(
         &self,
         painter: &mut Painter<'_>,
         theme: &Theme,
         cell: Rect,
+        page: usize,
         position: usize,
-        hover: Option<(&'static str, u64)>,
-        viewer: bool,
     ) -> dux_ui::Result<()> {
-        if viewer {
-            let Some(thumb) = self.thumbs.get(position) else {
-                return Ok(());
-            };
-            painter.rounded_rect(cell, 12.0, theme.track)?;
-            painter.round_rect_stroke(cell, 12.0, 1.0, theme.line)?;
-            let box_rect = Rect::new(
-                cell.x + (CELL_W - THUMB_BOX_W) / 2.0,
-                cell.y + 24.0,
-                THUMB_BOX_W,
-                THUMB_BOX_H,
-            );
-            draw_page_thumb(painter, theme, thumb, box_rect)?;
-            let badge = Rect::new(cell.x + 9.0, cell.y + 9.0, 24.0, 24.0);
-            painter.rounded_rect(badge, 12.0, theme.load)?;
-            painter.text(
-                &(position + 1).to_string(),
-                badge,
-                TextStyle::new(11.0, 700, theme.load.readable_ink(), Align::Center),
-            )?;
-            draw_rotation_badge(painter, theme, cell, thumb)?;
-            return Ok(());
-        }
-
-        if self.view_result {
-            let Some(&orig) = self.included.get(position) else {
-                return Ok(());
-            };
-            let Some(thumb) = self.thumbs.get(orig) else {
-                return Ok(());
-            };
-            let cell_hover = hover.is_some_and(|(id, extra)| {
-                extra == orig as u64
-                    && matches!(id, PDF_ROTATE | PDF_EXCLUDE | PDF_LEFT | PDF_RIGHT)
-            });
-            let fill = if cell_hover {
-                theme.load.with_alpha(20)
-            } else {
-                theme.track
-            };
-            painter.rounded_rect(cell, 12.0, fill)?;
-            painter.round_rect_stroke(
-                cell,
-                12.0,
-                if cell_hover { 2.0 } else { 1.5 },
-                theme.load.with_alpha(if cell_hover { 255 } else { 205 }),
-            )?;
-            // Toda la tarjeta excluye la página (el botón de la papelera gana en el pie).
-            painter.region_with(PDF_EXCLUDE, cell, orig as u64);
-            let box_rect = Rect::new(
-                cell.x + (CELL_W - THUMB_BOX_W) / 2.0,
-                cell.y + 10.0,
-                THUMB_BOX_W,
-                THUMB_BOX_H,
-            );
-            draw_page_thumb(painter, theme, thumb, box_rect)?;
-            let badge = Rect::new(cell.x + 9.0, cell.y + 9.0, 24.0, 24.0);
-            painter.rounded_rect(badge, 12.0, theme.load)?;
-            painter.text(
-                &(position + 1).to_string(),
-                badge,
-                TextStyle::new(11.0, 700, theme.load.readable_ink(), Align::Center),
-            )?;
-            draw_rotation_badge(painter, theme, cell, thumb)?;
-
-            let foot = Rect::new(
-                cell.x + 9.0,
-                cell.y + CELL_H - 38.0,
-                (CELL_W - 18.0).max(0.0),
-                28.0,
-            );
-            let btn = 24.0;
-            let gap = 2.0;
-            let exclude_btn = Rect::new(foot.x + foot.w - btn, foot.y + 2.0, btn, btn);
-            let right_btn = Rect::new(exclude_btn.x - gap - btn, foot.y + 2.0, btn, btn);
-            let left_btn = Rect::new(right_btn.x - gap - btn, foot.y + 2.0, btn, btn);
-            let rot_btn = Rect::new(left_btn.x - gap - btn, foot.y + 2.0, btn, btn);
-            // Pie: etiqueta de página original + girar, mover y excluir.
-            let label_w = (rot_btn.x - 4.0 - foot.x).max(0.0);
-            if label_w > 8.0 {
-                let page_label = fit_text(
-                    painter,
-                    &tr_args(
-                        "preview.pdf.orig_label",
-                        "orig. {n}",
-                        &[("n", &(orig + 1).to_string())],
-                    ),
-                    label_w,
-                    10.5,
-                    500,
-                );
-                painter.text(
-                    &page_label,
-                    Rect::new(foot.x, foot.y, label_w, foot.h),
-                    TextStyle::new(10.5, 500, theme.muted, Align::Left),
-                )?;
-            }
-            draw_mini_button(
-                painter,
-                theme,
-                PDF_ROTATE,
-                orig as u64,
-                rot_btn,
-                "\u{E7AD}",
-                theme.text,
-                hover == Some((PDF_ROTATE, orig as u64)),
-            )?;
-            for (slot, (glyph, id, enabled)) in [
-                ("\u{E76B}", PDF_LEFT, position > 0),
-                ("\u{E76C}", PDF_RIGHT, position + 1 < self.included.len()),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let rect = if slot == 0 { left_btn } else { right_btn };
-                if enabled {
-                    draw_mini_button(
-                        painter,
-                        theme,
-                        id,
-                        orig as u64,
-                        rect,
-                        glyph,
-                        theme.text,
-                        hover == Some((id, orig as u64)),
-                    )?;
-                } else {
-                    painter.icon(glyph, rect, 11.0, theme.muted_faint, Align::Center)?;
-                }
-            }
-            draw_mini_button(
-                painter,
-                theme,
-                PDF_EXCLUDE,
-                orig as u64,
-                exclude_btn,
-                "\u{E711}",
-                theme.danger,
-                hover == Some((PDF_EXCLUDE, orig as u64)),
-            )?;
-            return Ok(());
-        }
-
-        // Vista «Original»: incluidas con su posición final, excluidas tachadas y atenuadas.
-        let orig = position;
-        let Some(thumb) = self.thumbs.get(orig) else {
+        let Some(thumb) = self.thumbs.get(page) else {
             return Ok(());
         };
-        let final_position = self.included.iter().position(|&p| p == orig);
-        let included = final_position.is_some();
-        let radius = 12.0;
+        painter.rounded_rect(cell, 12.0, theme.track)?;
+        painter.round_rect_stroke(cell, 12.0, 1.0, theme.line)?;
+        let box_rect = Rect::new(
+            cell.x + (CELL_W - THUMB_BOX_W) / 2.0,
+            cell.y + 24.0,
+            THUMB_BOX_W,
+            THUMB_BOX_H,
+        );
+        draw_page_thumb(painter, theme, thumb, box_rect)?;
+        let badge = Rect::new(cell.x + 9.0, cell.y + 9.0, 24.0, 24.0);
+        painter.rounded_rect(badge, 12.0, theme.load)?;
+        painter.text(
+            &(position + 1).to_string(),
+            badge,
+            TextStyle::new(11.0, 700, theme.load.readable_ink(), Align::Center),
+        )?;
+        draw_rotation_badge(painter, theme, cell, thumb)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_editable_cell(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        cell: Rect,
+        page: usize,
+        final_pos: Option<usize>,
+        pressed: bool,
+        hover: Option<(&'static str, u64)>,
+    ) -> dux_ui::Result<()> {
+        let Some(thumb) = self.thumbs.get(page) else {
+            return Ok(());
+        };
+        let included = final_pos.is_some();
         let cell_hover = hover.is_some_and(|(id, extra)| {
-            extra == orig as u64
-                && matches!(
-                    id,
-                    PDF_PAGE | PDF_ROTATE | PDF_LEFT | PDF_RIGHT | PDF_EXCLUDE
-                )
+            extra == page as u64 && matches!(id, PDF_PAGE | PDF_ROTATE | PDF_EXCLUDE)
         });
         let fill = if included {
-            if cell_hover {
+            if pressed || cell_hover {
                 theme.load.with_alpha(16)
             } else {
                 theme.track
             }
+        } else if cell_hover {
+            theme.glass_hover
         } else {
             theme.glass
         };
-        painter.rounded_rect(cell, radius, fill)?;
+        painter.rounded_rect(cell, 12.0, fill)?;
         let (border, border_w) = if included {
             (
-                theme.load.with_alpha(if cell_hover { 255 } else { 205 }),
-                1.5,
+                theme
+                    .load
+                    .with_alpha(if pressed || cell_hover { 255 } else { 205 }),
+                if pressed { 2.0 } else { 1.5 },
             )
         } else if cell_hover {
             (theme.danger.with_alpha(165), 1.25)
         } else {
             (theme.line, 1.0)
         };
-        painter.round_rect_stroke(cell, radius, border_w, border)?;
-        // Región de toda la tarjeta: se registra antes que los botones para que estos ganen.
-        painter.region_with(PDF_PAGE, cell, orig as u64);
+        painter.round_rect_stroke(cell, 12.0, border_w, border)?;
+        // Toda la tarjeta alterna incluir/excluir; los botones del pie tienen prioridad.
+        painter.region_with(PDF_PAGE, cell, page as u64);
 
         let box_rect = Rect::new(
             cell.x + (CELL_W - THUMB_BOX_W) / 2.0,
@@ -948,9 +1133,9 @@ impl PdfState {
             )?;
         }
 
-        // Insignia principal: posición final si está incluida; aspa si está excluida.
+        // Insignia: posición final si está incluida; aspa si está excluida.
         let badge = Rect::new(cell.x + 9.0, cell.y + 9.0, 24.0, 24.0);
-        if let Some(pos) = final_position {
+        if let Some(pos) = final_pos {
             painter.rounded_rect(badge, 12.0, theme.load)?;
             painter.text(
                 &(pos + 1).to_string(),
@@ -964,7 +1149,7 @@ impl PdfState {
         }
         draw_rotation_badge(painter, theme, cell, thumb)?;
 
-        // Pie: número original pequeño + girar / mover.
+        // Pie: número original + girar + excluir/volver a incluir.
         let foot = Rect::new(
             cell.x + 9.0,
             cell.y + CELL_H - 38.0,
@@ -973,9 +1158,8 @@ impl PdfState {
         );
         let btn = 24.0;
         let gap = 3.0;
-        let right_btn = Rect::new(foot.x + foot.w - btn, foot.y + 2.0, btn, btn);
-        let left_btn = Rect::new(right_btn.x - gap - btn, foot.y + 2.0, btn, btn);
-        let rot_btn = Rect::new(left_btn.x - gap - btn, foot.y + 2.0, btn, btn);
+        let toggle_btn = Rect::new(foot.x + foot.w - btn, foot.y + 2.0, btn, btn);
+        let rot_btn = Rect::new(toggle_btn.x - gap - btn, foot.y + 2.0, btn, btn);
         let label_w = (rot_btn.x - 4.0 - foot.x).max(0.0);
         if label_w > 8.0 {
             let page_label = fit_text(
@@ -983,7 +1167,7 @@ impl PdfState {
                 &tr_args(
                     "preview.pdf.orig_label",
                     "orig. {n}",
-                    &[("n", &(orig + 1).to_string())],
+                    &[("n", &(page + 1).to_string())],
                 ),
                 label_w,
                 10.5,
@@ -999,50 +1183,101 @@ impl PdfState {
             painter,
             theme,
             PDF_ROTATE,
-            orig as u64,
+            page as u64,
             rot_btn,
             "\u{E7AD}",
             theme.text,
-            hover == Some((PDF_ROTATE, orig as u64)),
+            hover == Some((PDF_ROTATE, page as u64)),
         )?;
-        let mut arrow_states = [false, false];
-        if let Some(pos) = final_position {
-            arrow_states[0] = pos > 0;
-            arrow_states[1] = pos + 1 < self.included.len();
+        let (glyph, color) = if included {
+            ("\u{E711}", theme.danger)
+        } else {
+            ("\u{E710}", theme.load)
+        };
+        draw_mini_button(
+            painter,
+            theme,
+            PDF_EXCLUDE,
+            page as u64,
+            toggle_btn,
+            glyph,
+            color,
+            hover == Some((PDF_EXCLUDE, page as u64)),
+        )?;
+        Ok(())
+    }
+
+    fn draw_floating_card(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        card: Rect,
+        page: usize,
+        thumb: &PageThumb,
+    ) -> dux_ui::Result<()> {
+        // Sombra proyectada para separar la tarjeta arrastrada de la rejilla.
+        let shadow = Rgba(0, 0, 0, if theme.is_light { 46 } else { 110 });
+        painter.rounded_rect(
+            Rect::new(card.x + 2.0, card.y + 8.0, card.w, card.h),
+            14.0,
+            shadow,
+        )?;
+        painter.rounded_rect(card, 12.0, theme.card)?;
+        painter.round_rect_stroke(card, 12.0, 2.0, theme.load)?;
+        let box_rect = Rect::new(
+            card.x + (CELL_W - THUMB_BOX_W) / 2.0,
+            card.y + 10.0,
+            THUMB_BOX_W,
+            THUMB_BOX_H,
+        );
+        draw_page_thumb(painter, theme, thumb, box_rect)?;
+        let badge = Rect::new(card.x + 9.0, card.y + 9.0, 24.0, 24.0);
+        painter.rounded_rect(badge, 12.0, theme.load)?;
+        if let Some(pos) = self.included.iter().position(|&p| p == page) {
+            painter.text(
+                &(pos + 1).to_string(),
+                badge,
+                TextStyle::new(11.0, 700, theme.load.readable_ink(), Align::Center),
+            )?;
         }
-        for (slot, (glyph, id)) in [("\u{E76B}", PDF_LEFT), ("\u{E76C}", PDF_RIGHT)]
-            .into_iter()
-            .enumerate()
-        {
-            let rect = if slot == 0 { left_btn } else { right_btn };
-            if arrow_states[slot] {
-                draw_mini_button(
-                    painter,
-                    theme,
-                    id,
-                    orig as u64,
-                    rect,
-                    glyph,
-                    theme.text,
-                    hover == Some((id, orig as u64)),
-                )?;
-            } else {
-                painter.icon(glyph, rect, 11.0, theme.muted_faint, Align::Center)?;
-            }
-        }
+        draw_rotation_badge(painter, theme, card, thumb)?;
+        let label = fit_text(
+            painter,
+            &tr_args(
+                "preview.pdf.orig_label",
+                "orig. {n}",
+                &[("n", &(page + 1).to_string())],
+            ),
+            CELL_W - 18.0,
+            10.5,
+            500,
+        );
+        painter.text(
+            &label,
+            Rect::new(card.x + 9.0, card.y + CELL_H - 34.0, CELL_W - 18.0, 24.0),
+            TextStyle::new(10.5, 500, theme.muted, Align::Left),
+        )?;
         Ok(())
     }
 }
 
 /// Dibuja la miniatura (ya rotada) ajustada al recuadro y devuelve el rectángulo de la imagen.
-fn draw_page_thumb(
+pub(crate) fn draw_page_thumb(
     painter: &mut Painter<'_>,
     theme: &Theme,
     thumb: &PageThumb,
     box_rect: Rect,
 ) -> dux_ui::Result<Rect> {
-    let pw = thumb.width().max(1) as f32;
-    let ph = thumb.height().max(1) as f32;
+    let pw = if thumb.rotation().is_multiple_of(2) {
+        thumb.width().max(1) as f32
+    } else {
+        thumb.height().max(1) as f32
+    };
+    let ph = if thumb.rotation().is_multiple_of(2) {
+        thumb.height().max(1) as f32
+    } else {
+        thumb.width().max(1) as f32
+    };
     let scale = (box_rect.w / pw).min(box_rect.h / ph);
     let iw = (pw * scale).max(1.0);
     let ih = (ph * scale).max(1.0);
