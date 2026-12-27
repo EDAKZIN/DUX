@@ -16,15 +16,16 @@ use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
 use super::capture::{
-    FrozenOverlay, FrozenScreen, OverlayAction, OverlayEnd, OverlayEvent, draw_contrast_rect,
-    draw_label, draw_line, fill_rect, label_size, place_near, rgb_hex,
+    FrozenOverlay, FrozenScreen, OverlayAction, OverlayEnd, OverlayEvent, choose_position,
+    dim_outside, draw_contrast_line, draw_guides, draw_hint_pill, draw_pill_with_swatch,
+    draw_pixel_cursor, draw_rect, fill_rect, fill_round_rect, grid_color, hint_pill_rect,
+    pill_size_with_swatch, place_below_or_above, rgb_hex, scaled, ui_scale,
 };
 
 const ZOOM: i32 = 8;
 /// Celdas por lado de la lupa (impar para centrar el píxel bajo el cursor).
 const CELLS: i32 = 15;
 const LABEL_PX: i32 = 15;
-const GRID_COLOR: [u8; 3] = [70, 74, 84];
 
 /// Color capturado con la posición local del monitor donde se hizo clic.
 type Picked = Rc<RefCell<Option<([u8; 3], i32, i32)>>>;
@@ -175,60 +176,171 @@ fn paint_picker(hdc: HDC, screen: &FrozenScreen, (hx, hy): (i32, i32)) {
         hy.clamp(0, (screen.height - 1).max(0)),
     );
     let rgb = screen.pixel_clamped(hx, hy);
+    let scale = ui_scale(screen.dpi);
+    let screen_size = (screen.width, screen.height);
+    let margin = scaled(12, scale);
+    let label_px = scaled(LABEL_PX, scale);
+    let gap = scaled(8, scale);
+
+    // Píldora de instrucciones fija arriba; se calcula antes para que la lupa no la tape.
+    let hint_rect = hint_pill_rect(
+        hdc,
+        screen_size,
+        &t("tools.system.color_picker.title"),
+        &t("tools.system.color_picker.description"),
+        label_px,
+        scale,
+    );
+
+    // Atenuado suave con un claro alrededor del píxel que se va a muestrear.
+    let spot = scaled(9, scale);
+    dim_outside(
+        hdc,
+        Some((hx - spot, hy - spot, hx + spot + 1, hy + spot + 1)),
+        screen.width,
+        screen.height,
+        58,
+    );
+    draw_guides(hdc, hx, hy, screen.width, screen.height, scale);
 
     // Píxel exacto que se va a capturar.
-    draw_contrast_rect(hdc, hx - 7, hy - 7, hx + 8, hy + 8);
+    draw_pixel_cursor(hdc, hx, hy, scale);
 
-    // Lupa: rejilla de celdas de ZOOM píxeles, una por píxel de pantalla.
-    let size = CELLS * ZOOM;
-    let (lx, ly) = place_near(
-        (hx, hy),
-        (size, size),
-        (screen.width, screen.height),
-        12,
-        28,
-    );
-    fill_rect(
-        hdc,
-        lx - 2,
-        ly - 2,
-        lx + size + 2,
-        ly + size + 2,
-        [245, 247, 250],
-    );
-    fill_rect(
-        hdc,
-        lx - 1,
-        ly - 1,
-        lx + size + 1,
-        ly + size + 1,
-        [18, 19, 23],
-    );
+    // Lupa: rejilla de celdas de `cell` píxeles, una por píxel de pantalla.
+    let cell = scaled(ZOOM, scale);
     let half = CELLS / 2;
+    let grid_size = CELLS * cell;
+    let frame_border = scaled(3, scale);
+    let frame_size = grid_size + frame_border * 2;
+    let offset = scaled(28, scale);
+    let candidates = [
+        (hx + offset, hy + offset),
+        (hx - offset - frame_size, hy + offset),
+        (hx + offset, hy - offset - frame_size),
+        (hx - offset - frame_size, hy - offset - frame_size),
+        (hx - frame_size / 2, hint_rect.3 + gap),
+    ];
+    let (lx, ly) = choose_position(
+        &candidates,
+        (frame_size, frame_size),
+        screen_size,
+        margin,
+        &[hint_rect],
+    );
+    let gx = lx + frame_border;
+    let gy = ly + frame_border;
+
+    // Sombra y marco redondeado oscuro de la lupa.
+    let radius = scaled(12, scale);
+    let shadow = scaled(2, scale);
+    fill_round_rect(
+        hdc,
+        lx + shadow,
+        ly + shadow,
+        lx + frame_size + shadow,
+        ly + frame_size + shadow,
+        radius,
+        [0, 0, 0],
+    );
+    fill_round_rect(
+        hdc,
+        lx,
+        ly,
+        lx + frame_size,
+        ly + frame_size,
+        radius,
+        [14, 16, 21],
+    );
     for cy in 0..CELLS {
         for cx in 0..CELLS {
             let color = screen.pixel_clamped(hx + cx - half, hy + cy - half);
-            let left = lx + cx * ZOOM;
-            let top = ly + cy * ZOOM;
-            fill_rect(hdc, left, top, left + ZOOM, top + ZOOM, color);
+            let left = gx + cx * cell;
+            let top = gy + cy * cell;
+            fill_rect(hdc, left, top, left + cell, top + cell, color);
         }
     }
-    // Rejilla de la lupa y celda central resaltada.
+    // Rejilla adaptativa: la línea se oscurece sobre celdas claras y se aclara sobre oscuras.
     for index in 1..CELLS {
-        let offset = index * ZOOM;
-        draw_line(hdc, lx + offset, ly, lx + offset, ly + size, GRID_COLOR, 1);
-        draw_line(hdc, lx, ly + offset, lx + size, ly + offset, GRID_COLOR, 1);
+        let line_x = gx + index * cell;
+        for row in 0..CELLS {
+            let base = screen.pixel_clamped(hx + (index - 1) - half, hy + row - half);
+            let line_top = gy + row * cell;
+            fill_rect(
+                hdc,
+                line_x,
+                line_top,
+                line_x + 1,
+                line_top + cell,
+                grid_color(base),
+            );
+        }
+        let line_y = gy + index * cell;
+        for col in 0..CELLS {
+            let base = screen.pixel_clamped(hx + col - half, hy + (index - 1) - half);
+            let line_left = gx + col * cell;
+            fill_rect(
+                hdc,
+                line_left,
+                line_y,
+                line_left + cell,
+                line_y + 1,
+                grid_color(base),
+            );
+        }
     }
-    let center_left = lx + half * ZOOM;
-    let center_top = ly + half * ZOOM;
-    draw_contrast_rect(
+    // Filete claro alrededor de la imagen de la lupa.
+    draw_rect(
+        hdc,
+        gx - 1,
+        gy - 1,
+        gx + grid_size + 1,
+        gy + grid_size + 1,
+        [255, 255, 255],
+        1,
+    );
+    // Celda central resaltada con marco de doble contraste.
+    let center_left = gx + half * cell;
+    let center_top = gy + half * cell;
+    draw_rect(
         hdc,
         center_left,
         center_top,
-        center_left + ZOOM,
-        center_top + ZOOM,
+        center_left + cell,
+        center_top + cell,
+        [0, 0, 0],
+        scaled(2, scale).min((cell / 3).max(1)),
+    );
+    draw_rect(
+        hdc,
+        center_left,
+        center_top,
+        center_left + cell,
+        center_top + cell,
+        [255, 255, 255],
+        1,
+    );
+    // Mira: cuatro brazos de alto contraste desde la celda central hacia fuera del marco.
+    let center_x = center_left + cell / 2;
+    let center_y = center_top + cell / 2;
+    let reticle = scaled(8, scale);
+    draw_contrast_line(hdc, lx - reticle, center_y, lx, center_y);
+    draw_contrast_line(
+        hdc,
+        lx + frame_size,
+        center_y,
+        lx + frame_size + reticle,
+        center_y,
+    );
+    draw_contrast_line(hdc, center_x, ly - reticle, center_x, ly);
+    draw_contrast_line(
+        hdc,
+        center_x,
+        ly + frame_size,
+        center_x,
+        ly + frame_size + reticle,
     );
 
+    // Píldora con muestra de color y valores, debajo o encima de la lupa según el espacio.
     let (hue, saturation, lightness) = rgb_to_hsl(rgb);
     let lines = vec![
         format!(
@@ -257,15 +369,25 @@ fn paint_picker(hdc: HDC, screen: &FrozenScreen, (hx, hy): (i32, i32)) {
             hy
         ),
     ];
-    let (label_w, label_h) = label_size(hdc, &lines, LABEL_PX);
-    let label_x = lx.clamp(12, (screen.width - label_w - 12).max(12));
-    let below = ly + size + 8;
-    let label_y = if below + label_h <= screen.height - 8 {
-        below
-    } else {
-        (ly - label_h - 8).max(8)
-    };
-    draw_label(hdc, label_x, label_y, &lines, LABEL_PX);
+    let label_size = pill_size_with_swatch(hdc, &lines, label_px, scale);
+    let (label_x, label_y) = place_below_or_above(
+        (lx, ly, lx + frame_size, ly + frame_size),
+        label_size,
+        screen_size,
+        margin,
+        gap,
+    );
+    draw_pill_with_swatch(hdc, label_x, label_y, &lines, label_px, scale, rgb);
+
+    // Instrucciones fijas arriba, siempre por encima del resto.
+    draw_hint_pill(
+        hdc,
+        screen_size,
+        &t("tools.system.color_picker.title"),
+        &t("tools.system.color_picker.description"),
+        label_px,
+        scale,
+    );
 }
 
 #[cfg(test)]

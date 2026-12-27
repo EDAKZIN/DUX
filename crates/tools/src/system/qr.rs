@@ -21,8 +21,9 @@ use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
 use super::capture::{
-    FrozenOverlay, FrozenScreen, OverlayAction, OverlayEnd, OverlayEvent, draw_contrast_line,
-    draw_contrast_rect, draw_label, label_size, place_near,
+    FrozenOverlay, FrozenScreen, OverlayAction, OverlayEnd, OverlayEvent, dim_outside, draw_guides,
+    draw_hint_pill, draw_pill, draw_pixel_cursor, draw_selection_frame, pill_size,
+    place_beside_rect, rect_from_points, scaled, ui_scale,
 };
 
 const LABEL_PX: i32 = 15;
@@ -233,7 +234,16 @@ fn decode_from_screen(ctx: &dyn ToolRunContext) -> Result<Vec<String>, ToolError
     Ok(decode_qr(&DynamicImage::ImageRgb8(cropped)))
 }
 
+/// Texto de la píldora de medidas de la región seleccionada.
+fn size_label(width: i32, height: i32) -> String {
+    format!("{width} × {height} px")
+}
+
 fn paint_selection(hdc: HDC, screen: &FrozenScreen, drag: QrDrag) {
+    let scale = ui_scale(screen.dpi);
+    let screen_size = (screen.width, screen.height);
+    let margin = scaled(12, scale);
+    let label_px = scaled(LABEL_PX, scale);
     let (cur_x, cur_y) = (
         drag.current.0.clamp(0, (screen.width - 1).max(0)),
         drag.current.1.clamp(0, (screen.height - 1).max(0)),
@@ -241,34 +251,38 @@ fn paint_selection(hdc: HDC, screen: &FrozenScreen, drag: QrDrag) {
     if let Some((start_x, start_y)) = drag.start {
         let start_x = start_x.clamp(0, (screen.width - 1).max(0));
         let start_y = start_y.clamp(0, (screen.height - 1).max(0));
-        let left = start_x.min(cur_x);
-        let top = start_y.min(cur_y);
-        let right = start_x.max(cur_x);
-        let bottom = start_y.max(cur_y);
-        draw_contrast_rect(hdc, left, top, right, bottom);
-        draw_contrast_line(hdc, start_x, start_y, cur_x, cur_y);
-        let lines = [format!("{} × {} px", right - left, bottom - top)];
-        let (label_w, label_h) = label_size(hdc, &lines, LABEL_PX);
-        let (label_x, label_y) = place_near(
-            (cur_x, cur_y),
-            (label_w, label_h),
-            (screen.width, screen.height),
-            12,
-            22,
-        );
-        draw_label(hdc, label_x, label_y, &lines, LABEL_PX);
+        let (left, top, right, bottom) = rect_from_points((start_x, start_y), (cur_x, cur_y));
+        let rect = (left, top, right, bottom);
+        // El fondo se atenúa fuera de la selección y la región del QR queda nítida.
+        dim_outside(hdc, Some(rect), screen.width, screen.height, 118);
+        draw_guides(hdc, cur_x, cur_y, screen.width, screen.height, scale);
+        draw_selection_frame(hdc, rect, scale);
+        let lines = [size_label(right - left, bottom - top)];
+        let size = pill_size(hdc, &lines, label_px, scale);
+        let (label_x, label_y) =
+            place_beside_rect(rect, size, screen_size, margin, scaled(10, scale));
+        draw_pill(hdc, label_x, label_y, &lines, label_px, scale);
         return;
     }
-    // Sin arrastre: marcador en el cursor y aviso fijo arriba, centrado y fuera del QR.
-    draw_contrast_rect(hdc, cur_x - 6, cur_y - 6, cur_x + 7, cur_y + 7);
-    let lines = [
-        t("tools.system.qr_read.out.hint_title"),
-        t("tools.system.qr_read.out.hint_body"),
-    ];
-    let (label_w, label_h) = label_size(hdc, &lines, LABEL_PX);
-    let label_x = ((screen.width - label_w) / 2).max(12);
-    let label_y = 28.min((screen.height - label_h - 12).max(12));
-    draw_label(hdc, label_x, label_y, &lines, LABEL_PX);
+    // Sin arrastre: foco suave alrededor del cursor, guías, marcador y aviso fijo arriba.
+    let spot = scaled(48, scale);
+    dim_outside(
+        hdc,
+        Some((cur_x - spot, cur_y - spot, cur_x + spot, cur_y + spot)),
+        screen.width,
+        screen.height,
+        46,
+    );
+    draw_guides(hdc, cur_x, cur_y, screen.width, screen.height, scale);
+    draw_pixel_cursor(hdc, cur_x, cur_y, scale);
+    draw_hint_pill(
+        hdc,
+        screen_size,
+        &t("tools.system.qr_read.out.hint_title"),
+        &t("tools.system.qr_read.out.hint_body"),
+        label_px,
+        scale,
+    );
 }
 
 #[cfg(test)]

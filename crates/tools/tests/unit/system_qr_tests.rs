@@ -42,6 +42,12 @@ fn run_file(path: &Path) -> Result<ToolOutput, ToolError> {
 }
 
 #[test]
+fn etiqueta_de_tamano_de_la_seleccion() {
+    assert_eq!(size_label(320, 240), "320 × 240 px");
+    assert_eq!(size_label(0, 0), "0 × 0 px");
+}
+
+#[test]
 fn catalogo_y_descriptor() {
     let tool = tools().remove(0);
     let descriptor = tool.descriptor();

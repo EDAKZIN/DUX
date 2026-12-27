@@ -16,8 +16,9 @@ use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 
 use super::capture::{
-    FrozenOverlay, FrozenScreen, OverlayAction, OverlayEnd, OverlayEvent, draw_contrast_rect,
-    draw_label, draw_line, label_size, place_near, rgb_hex,
+    FrozenOverlay, FrozenScreen, OverlayAction, OverlayEnd, OverlayEvent, choose_position,
+    dim_outside, draw_guides, draw_hint_pill, draw_pill_with_swatch, draw_pixel_cursor,
+    hint_pill_rect, pill_size_with_swatch, rgb_hex, scaled, ui_scale,
 };
 
 const LABEL_PX: i32 = 15;
@@ -119,28 +120,59 @@ fn paint_meter(hdc: HDC, screen: &FrozenScreen, (x, y): (i32, i32)) {
     let x = x.clamp(0, (screen.width - 1).max(0));
     let y = y.clamp(0, (screen.height - 1).max(0));
     let rgb = screen.pixel_clamped(x, y);
+    let scale = ui_scale(screen.dpi);
+    let screen_size = (screen.width, screen.height);
+    let margin = scaled(12, scale);
+    let label_px = scaled(LABEL_PX, scale);
 
-    // Líneas de referencia hasta los bordes del monitor.
-    draw_line(hdc, 0, y, screen.width, y, [0, 0, 0], 3);
-    draw_line(hdc, 0, y, screen.width, y, [255, 255, 255], 1);
-    draw_line(hdc, x, 0, x, screen.height, [0, 0, 0], 3);
-    draw_line(hdc, x, 0, x, screen.height, [255, 255, 255], 1);
-    draw_contrast_rect(hdc, x - 6, y - 6, x + 7, y + 7);
+    // Píldora de instrucciones fija arriba; se calcula antes para no colocarla debajo de la lectura.
+    let hint_rect = hint_pill_rect(
+        hdc,
+        screen_size,
+        &t("tools.system.pixel_meter.title"),
+        &t("tools.system.pixel_meter.description"),
+        label_px,
+        scale,
+    );
+
+    // Atenuado suave con un claro alrededor del píxel medido, guías finas y marcador exacto.
+    let spot = scaled(9, scale);
+    dim_outside(
+        hdc,
+        Some((x - spot, y - spot, x + spot + 1, y + spot + 1)),
+        screen.width,
+        screen.height,
+        54,
+    );
+    draw_guides(hdc, x, y, screen.width, screen.height, scale);
+    draw_pixel_cursor(hdc, x, y, scale);
 
     let lines = vec![
         format!("X: {x}, Y: {y}"),
         rgb_hex(rgb),
         format!("RGB: {}, {}, {}", rgb[0], rgb[1], rgb[2]),
     ];
-    let (label_w, label_h) = label_size(hdc, &lines, LABEL_PX);
-    let (label_x, label_y) = place_near(
-        (x, y),
-        (label_w, label_h),
-        (screen.width, screen.height),
-        12,
-        22,
+    let size = pill_size_with_swatch(hdc, &lines, label_px, scale);
+    let offset = scaled(24, scale);
+    let gap = scaled(8, scale);
+    let candidates = [
+        (x + offset, y + offset),
+        (x - offset - size.0, y + offset),
+        (x + offset, y - offset - size.1),
+        (x - offset - size.0, y - offset - size.1),
+        (x - size.0 / 2, hint_rect.3 + gap),
+    ];
+    let (label_x, label_y) = choose_position(&candidates, size, screen_size, margin, &[hint_rect]);
+    draw_pill_with_swatch(hdc, label_x, label_y, &lines, label_px, scale, rgb);
+
+    draw_hint_pill(
+        hdc,
+        screen_size,
+        &t("tools.system.pixel_meter.title"),
+        &t("tools.system.pixel_meter.description"),
+        label_px,
+        scale,
     );
-    draw_label(hdc, label_x, label_y, &lines, LABEL_PX);
 }
 
 #[cfg(test)]

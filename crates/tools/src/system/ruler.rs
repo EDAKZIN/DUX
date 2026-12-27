@@ -17,8 +17,10 @@ use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
 use super::capture::{
-    FrozenOverlay, FrozenScreen, OverlayAction, OverlayEnd, OverlayEvent, draw_contrast_line,
-    draw_contrast_rect, draw_label, label_size, place_near,
+    FrozenOverlay, FrozenScreen, OverlayAction, OverlayEnd, OverlayEvent, choose_position,
+    dim_outside, draw_contrast_line, draw_endpoint, draw_guides, draw_hint_pill, draw_pill,
+    draw_pixel_cursor, draw_selection_outline, pill_size, place_beside_rect, rect_from_points,
+    scaled, ui_scale,
 };
 
 const LABEL_PX: i32 = 15;
@@ -214,49 +216,141 @@ pub fn tools() -> Vec<Box<dyn Tool>> {
     vec![Box::new(ScreenRuler)]
 }
 
+/// Líneas de la píldora de medidas: tamaño, ancho y alto en DIP, y diagonal con el DPI.
+fn measure_lines(measure: Measure) -> Vec<String> {
+    let width = f64::from(measure.width_px.max(0));
+    let height = f64::from(measure.height_px.max(0));
+    let diagonal = diagonal_px(width, height);
+    let dpi = if measure.dpi == 0 { 96 } else { measure.dpi };
+    vec![
+        format!(
+            "{} × {} px",
+            measure.width_px.max(0),
+            measure.height_px.max(0)
+        ),
+        format!(
+            "{}: {} px ({:.1} DIP) · {}: {} px ({:.1} DIP)",
+            t("tools.system.screen_ruler.out.width"),
+            measure.width_px.max(0),
+            dips(width, dpi),
+            t("tools.system.screen_ruler.out.height"),
+            measure.height_px.max(0),
+            dips(height, dpi)
+        ),
+        format!(
+            "{}: {:.1} px ({:.1} DIP) · {}: {dpi}",
+            t("tools.system.screen_ruler.out.diagonal"),
+            diagonal,
+            dips(diagonal, dpi),
+            t("tools.system.screen_ruler.out.dpi")
+        ),
+    ]
+}
+
 fn paint_ruler(hdc: HDC, screen: &FrozenScreen, drag: Drag) {
+    let scale = ui_scale(screen.dpi);
+    let screen_size = (screen.width, screen.height);
+    let margin = scaled(12, scale);
+    let label_px = scaled(LABEL_PX, scale);
+    let tag_px = scaled(13, scale);
     let (cur_x, cur_y) = (
         drag.current.0.clamp(0, (screen.width - 1).max(0)),
         drag.current.1.clamp(0, (screen.height - 1).max(0)),
     );
-    draw_contrast_rect(hdc, cur_x - 6, cur_y - 6, cur_x + 7, cur_y + 7);
-
-    let lines = if let Some((start_x, start_y)) = drag.start {
+    if let Some((start_x, start_y)) = drag.start {
         let start_x = start_x.clamp(0, (screen.width - 1).max(0));
         let start_y = start_y.clamp(0, (screen.height - 1).max(0));
-        let left = start_x.min(cur_x);
-        let top = start_y.min(cur_y);
-        let right = start_x.max(cur_x);
-        let bottom = start_y.max(cur_y);
-        draw_contrast_rect(hdc, left, top, right, bottom);
-        draw_contrast_line(hdc, start_x, start_y, cur_x, cur_y);
+        let (left, top, right, bottom) = rect_from_points((start_x, start_y), (cur_x, cur_y));
+        let rect = (left, top, right, bottom);
         let width = right - left;
         let height = bottom - top;
-        let diagonal = diagonal_px(f64::from(width), f64::from(height));
-        vec![
-            format!("{width} × {height} px"),
-            format!(
-                "{}: {:.1} px ({:.1} DIP)",
-                t("tools.system.screen_ruler.out.diagonal"),
-                diagonal,
-                dips(diagonal, screen.dpi)
+        let lines = measure_lines(Measure {
+            width_px: width,
+            height_px: height,
+            dpi: screen.dpi,
+        });
+
+        // Fondo atenuado fuera de la selección, guías finas, diagonal y extremos.
+        dim_outside(hdc, Some(rect), screen.width, screen.height, 112);
+        draw_guides(hdc, cur_x, cur_y, screen.width, screen.height, scale);
+        draw_contrast_line(hdc, start_x, start_y, cur_x, cur_y);
+        draw_selection_outline(hdc, rect, scale);
+        draw_endpoint(hdc, start_x, start_y, scale);
+        draw_endpoint(hdc, cur_x, cur_y, scale);
+
+        let gap = scaled(10, scale);
+        // Píldora principal junto a la selección, fuera del rectángulo si hay sitio.
+        let size = pill_size(hdc, &lines, label_px, scale);
+        let (label_x, label_y) = place_beside_rect(rect, size, screen_size, margin, gap);
+        let main_rect = (label_x, label_y, label_x + size.0, label_y + size.1);
+
+        // Etiquetas de ancho y alto pegadas a las aristas, sin salirse ni tapar la principal.
+        let width_lines = [format!("{width} px")];
+        let width_size = pill_size(hdc, &width_lines, tag_px, scale);
+        let width_candidates = [
+            (left + (width - width_size.0) / 2, top - gap - width_size.1),
+            (left + (width - width_size.0) / 2, bottom + gap),
+            (left + gap, top + gap),
+            (left + (width - width_size.0) / 2, top + gap),
+        ];
+        let (width_x, width_y) = choose_position(
+            &width_candidates,
+            width_size,
+            screen_size,
+            margin,
+            &[main_rect],
+        );
+        let width_rect = (
+            width_x,
+            width_y,
+            width_x + width_size.0,
+            width_y + width_size.1,
+        );
+        let height_lines = [format!("{height} px")];
+        let height_size = pill_size(hdc, &height_lines, tag_px, scale);
+        let height_candidates = [
+            (
+                left - gap - height_size.0,
+                top + (height - height_size.1) / 2,
             ),
-        ]
-    } else {
-        vec![
-            t("tools.system.screen_ruler.out.hint_title"),
-            t("tools.system.screen_ruler.out.hint_body"),
-        ]
-    };
-    let (label_w, label_h) = label_size(hdc, &lines, LABEL_PX);
-    let (label_x, label_y) = place_near(
-        (cur_x, cur_y),
-        (label_w, label_h),
-        (screen.width, screen.height),
-        12,
-        22,
+            (right + gap, top + (height - height_size.1) / 2),
+            (left + gap, top + (height - height_size.1) / 2),
+            (
+                right - gap - height_size.0,
+                top + (height - height_size.1) / 2,
+            ),
+        ];
+        let (height_x, height_y) = choose_position(
+            &height_candidates,
+            height_size,
+            screen_size,
+            margin,
+            &[main_rect, width_rect],
+        );
+        draw_pill(hdc, width_x, width_y, &width_lines, tag_px, scale);
+        draw_pill(hdc, height_x, height_y, &height_lines, tag_px, scale);
+        draw_pill(hdc, label_x, label_y, &lines, label_px, scale);
+        return;
+    }
+    // Sin arrastre: foco alrededor del cursor, guías, marcador y aviso fijo arriba.
+    let spot = scaled(48, scale);
+    dim_outside(
+        hdc,
+        Some((cur_x - spot, cur_y - spot, cur_x + spot, cur_y + spot)),
+        screen.width,
+        screen.height,
+        46,
     );
-    draw_label(hdc, label_x, label_y, &lines, LABEL_PX);
+    draw_guides(hdc, cur_x, cur_y, screen.width, screen.height, scale);
+    draw_pixel_cursor(hdc, cur_x, cur_y, scale);
+    draw_hint_pill(
+        hdc,
+        screen_size,
+        &t("tools.system.screen_ruler.out.hint_title"),
+        &t("tools.system.screen_ruler.out.hint_body"),
+        label_px,
+        scale,
+    );
 }
 
 #[cfg(test)]
