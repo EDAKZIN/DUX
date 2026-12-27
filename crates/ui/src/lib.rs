@@ -4,6 +4,7 @@ pub mod form;
 pub mod input;
 pub mod kit;
 pub mod list;
+pub mod motion;
 pub mod painter;
 pub mod pill;
 pub mod theme;

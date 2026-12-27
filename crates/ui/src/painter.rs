@@ -504,6 +504,45 @@ impl<'a> Painter<'a> {
         Ok(())
     }
 
+    /// Dibuja `draw` dentro de una capa con opacidad global `0..=1` y recorte `bounds`.
+    /// Con opacidad casi completa dibuja directamente, sin capa intermedia.
+    pub fn with_opacity<T>(
+        &mut self,
+        bounds: Rect,
+        opacity: f32,
+        draw: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if opacity >= 0.999 || bounds.w <= 0.0 || bounds.h <= 0.0 {
+            return draw(self);
+        }
+        let layer = unsafe { self.target.CreateLayer(None) }?;
+        let parameters = D2D1_LAYER_PARAMETERS {
+            contentBounds: bounds.to_d2d(),
+            geometricMask: core::mem::ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2 {
+                m11: 1.0,
+                m12: 0.0,
+                m21: 0.0,
+                m22: 1.0,
+                m31: 0.0,
+                m32: 0.0,
+            },
+            opacity,
+            opacityBrush: core::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        unsafe { self.target.PushLayer(&parameters, &layer) };
+        let result = draw(self);
+        unsafe { self.target.PopLayer() };
+        result
+    }
+
     /// Dibuja un arco de circunferencia con grosor y extremos redondeados.
     ///
     /// `start_angle` y `sweep_angle` van en grados: 0° apunta a la derecha (las 3 en punto),

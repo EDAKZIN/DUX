@@ -1538,6 +1538,448 @@ fn cabecera_de_inicio_reserva_sitio_para_la_fecha() {
     });
 }
 
+/// Ejecuta `draw` con un `Painter` real sobre un bitmap (Direct2D + DirectWrite).
+fn con_painter<R>(width: u32, height: u32, draw: impl FnOnce(&mut Painter<'_>) -> Result<R>) -> R {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dwrite = dwrite_factory().expect("DirectWrite");
+    let target = BitmapTarget::new(width, height).expect("bitmap");
+    let result = std::cell::RefCell::new(None);
+    target
+        .draw(|rt| {
+            crate::paint_target(rt, &dwrite, 1.0, |painter| {
+                *result.borrow_mut() = Some(draw(painter)?);
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .expect("dibujo");
+    result.into_inner().expect("pintado")
+}
+
+#[test]
+fn slim_muestra_hora_y_fecha_en_es_y_en_12h_y_24h() {
+    let clocks = ["16:37", "00:05", "23:59", "4:37 PM", "12:59 PM", "11:05 AM"];
+    let dates = [
+        "lun 24 dic",
+        "mié 24 sept",
+        "sáb 30 sept",
+        "jue 31 dic",
+        "mar 01 feb",
+        "Mon 24 Dec",
+        "Wed 24 Sep",
+        "Sat 30 Sep",
+        "Thu 31 Dec",
+        "Tue 01 Feb",
+    ];
+    for clock in clocks {
+        for date in dates {
+            let layout = con_painter(96, 24, |painter| {
+                Ok(pair_layout(
+                    painter,
+                    Shape::SLIM.width,
+                    Shape::SLIM.height,
+                    clock,
+                    date,
+                    &slim_pair_spec(),
+                ))
+            });
+            let (Some(c_rect), Some(d_rect)) = (layout.clock, layout.date) else {
+                panic!("{clock} / {date}: falta hora o fecha en Slim");
+            };
+            assert_eq!(layout.date_text, date, "{clock} / {date}: fecha recortada");
+            assert_eq!(layout.clock_text, clock);
+            assert!(c_rect.x >= 4.0, "{clock} / {date}: hora pegada al borde");
+            assert!(c_rect.x + c_rect.w <= d_rect.x, "{clock} / {date}: solape");
+            // El rect de dibujo añade 2 DIP de holgura al ancho medido del texto.
+            assert!(
+                d_rect.x + d_rect.w - 2.0 <= Shape::SLIM.width - 4.0 + 0.01,
+                "{clock} / {date}: fecha fuera de la pill (x={} w={})",
+                d_rect.x,
+                d_rect.w
+            );
+            assert!(layout.clock_size >= 9.5, "{clock} / {date}: hora ilegible");
+            assert!(layout.date_size >= 8.0, "{clock} / {date}: fecha ilegible");
+            // El grupo hora+fecha queda centrado en la pill.
+            let left = c_rect.x;
+            let right = Shape::SLIM.width - (d_rect.x + d_rect.w - 2.0);
+            assert!(
+                (left - right).abs() <= 0.75,
+                "{clock} / {date}: descentrado"
+            );
+        }
+    }
+}
+
+#[test]
+fn slim_pinta_la_fecha_en_es_con_reloj_de_12_horas() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dwrite = dwrite_factory().expect("DirectWrite");
+    let clock = "4:37 PM";
+    let date = "mié 24 sept";
+    let layout = con_painter(96, 24, |painter| {
+        Ok(pair_layout(
+            painter,
+            Shape::SLIM.width,
+            Shape::SLIM.height,
+            clock,
+            date,
+            &slim_pair_spec(),
+        ))
+    });
+    let date_rect = layout.date.expect("fecha");
+    let view = vista(textos(), &[], &[], None, &[], &[], 0.0);
+    let view = View {
+        clock,
+        date,
+        ..view
+    };
+    for theme in [Theme::dark(), Theme::light()] {
+        let target = BitmapTarget::new(96 * 2, 24 * 2).expect("bitmap");
+        target
+            .draw(|rt| {
+                crate::paint_target(rt, &dwrite, 2.0, |painter| {
+                    draw(painter, &theme, Shape::SLIM, Content::Slim, &view)
+                })
+            })
+            .expect("dibujo");
+        let (w, h, pixels) = target.pixels_bgra().expect("pixeles");
+        assert_eq!((w, h), (192, 48));
+        // En la zona de la fecha debe haber glifos: contraste claro dentro del vidrio.
+        let x0 = (date_rect.x * 2.0).floor() as u32;
+        let x1 = ((date_rect.x + date_rect.w) * 2.0).ceil().min(192.0) as u32;
+        let (mut min, mut max) = (255u8, 0u8);
+        for y in 0..h {
+            for x in x0..x1 {
+                let i = ((y * w + x) * 4) as usize;
+                let luma =
+                    ((pixels[i] as u16 + pixels[i + 1] as u16 + pixels[i + 2] as u16) / 3) as u8;
+                min = min.min(luma);
+                max = max.max(luma);
+            }
+        }
+        assert!(
+            max.saturating_sub(min) > 40,
+            "sin texto visible en la fecha ({theme:?}): min={min} max={max}"
+        );
+    }
+}
+
+#[test]
+fn collapsed_larga_mantiene_fecha_y_hora_dentro() {
+    let layout = con_painter(150, 34, |painter| {
+        Ok(pair_layout(
+            painter,
+            150.0,
+            34.0,
+            "12:59 PM",
+            "mié 30 sept",
+            &collapsed_pair_spec(),
+        ))
+    });
+    let clock = layout.clock.expect("hora");
+    let date = layout.date.expect("fecha");
+    assert_eq!(layout.date_text, "mié 30 sept");
+    assert!(clock.x >= 8.0);
+    assert!(clock.x + clock.w <= date.x);
+    assert!(date.x + date.w - 2.0 <= 150.0 - 8.0 + 0.01);
+}
+
+#[test]
+fn anim_interpola_con_ease_out_y_termina_en_sus_extremos() {
+    use crate::motion::{Anim, ease_out_soft};
+    use std::time::{Duration, Instant};
+    let t0 = Instant::now();
+    let anim = Anim::new(t0, 2.0, 6.0, 100);
+    assert_eq!(anim.value(t0), 2.0);
+    assert!(!anim.finished(t0));
+    let mid = anim.value(t0 + Duration::from_millis(50));
+    assert!(mid > 2.0 && mid < 6.0);
+    assert_eq!(anim.value(t0 + Duration::from_millis(100)), 6.0);
+    assert!(anim.finished(t0 + Duration::from_millis(100)));
+    // Reapuntar conserva la continuidad y termina en el nuevo destino.
+    let mut anim = anim;
+    let t1 = t0 + Duration::from_millis(50);
+    let before = anim.value(t1);
+    anim.retarget(t1, 0.0, 100);
+    assert!((anim.value(t1) - before).abs() < 0.001);
+    assert_eq!(anim.value(t1 + Duration::from_millis(100)), 0.0);
+    // Curva suave: sin salto en el arranque ni al final.
+    assert_eq!(ease_out_soft(0.0), 0.0);
+    assert!((ease_out_soft(1.0) - 1.0).abs() < 0.0001);
+    assert!(ease_out_soft(0.05) < 0.05);
+    let mut prev = 0.0;
+    for step in 0..=100 {
+        let value = ease_out_soft(step as f32 / 100.0);
+        assert!(value >= prev);
+        prev = value;
+    }
+}
+
+#[test]
+fn shell_acepta_niveles_de_hover_interpolados() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dwrite = dwrite_factory().expect("DirectWrite");
+    let shape = Shape::for_tab(TabId::Home);
+    let mut shell = ShellView::new(TabId::Home);
+    shell.title = "Inicio";
+    let levels = [0.5_f32; 13];
+    shell.hover_levels = &levels;
+    let target =
+        BitmapTarget::new((shape.width * 2.0) as u32, (shape.height * 2.0) as u32).expect("bitmap");
+    let mut hits = None;
+    target
+        .draw(|rt| {
+            hits = Some(
+                crate::paint_target(rt, &dwrite, 2.0, |painter| {
+                    draw_shell(painter, &Theme::dark(), shape, &shell).map(|_| ())
+                })
+                .expect("shell"),
+            );
+            Ok(())
+        })
+        .expect("dibujo");
+    let hits = hits.expect("hits");
+    assert!(hits.regions().iter().any(|region| region.id == SETTINGS));
+    assert_eq!(
+        hits.regions()
+            .iter()
+            .filter(|region| region.id == TAB)
+            .count(),
+        TABS.len()
+    );
+}
+
+/// Capturas manuales de la pill slim (r23):
+/// `cargo test -p dux-ui capturas_r23_pill -- --ignored`.
+#[test]
+#[ignore = "genera capturas de la pill en capturas-fluidez-r23/"]
+fn capturas_r23_pill() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use std::path::Path;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capturas-fluidez-r23");
+    std::fs::create_dir_all(&dir).expect("crear carpeta de capturas");
+    let dwrite = dwrite_factory().expect("DirectWrite");
+    let scale = 4.0_f32;
+    let shape = Shape::SLIM;
+    let width = (shape.width * scale).round() as u32;
+    let height = (shape.height * scale).round() as u32;
+    let casos = [
+        ("es-24h", "16:37", "mié 24 sept"),
+        ("es-12h", "4:37 PM", "mié 24 sept"),
+        ("en-24h", "16:37", "Wed 24 Sep"),
+        ("en-12h", "4:37 PM", "Wed 24 Sep"),
+    ];
+    for (modo, theme, fondo) in [
+        ("oscuro", Theme::dark(), Rgba(36, 40, 52, 255)),
+        ("claro", Theme::light(), Rgba(196, 202, 214, 255)),
+    ] {
+        for (clave, clock, date) in casos {
+            let base = vista(textos(), &[], &[], None, &[], &[], 0.0);
+            let view = View {
+                clock,
+                date,
+                toast: None,
+                ..base
+            };
+            let target = BitmapTarget::new(width, height).expect("bitmap");
+            target
+                .draw(|rt| {
+                    crate::paint_target(rt, &dwrite, scale, |painter| {
+                        painter.clear(fondo);
+                        draw(painter, &theme, shape, Content::Slim, &view)
+                    })
+                })
+                .expect("dibujo");
+            target
+                .save_png(&dir.join(format!("pill-slim-{clave}-{modo}.png")))
+                .expect("guardar PNG");
+        }
+    }
+}
+
+/// Capturas manuales de la isla en transición (r23):
+/// `cargo test -p dux-ui capturas_r23_isla_motion -- --ignored`.
+#[test]
+#[ignore = "genera capturas de transiciones de la isla en capturas-fluidez-r23/"]
+fn capturas_r23_isla_motion() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use std::path::Path;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capturas-fluidez-r23");
+    std::fs::create_dir_all(&dir).expect("crear carpeta de capturas");
+    let dwrite = dwrite_factory().expect("DirectWrite");
+    let scale = 2.0_f32;
+    let shape = Shape::for_tab(TabId::Home);
+    let width = (shape.width * scale).round() as u32;
+    let height = (shape.height * scale).round() as u32;
+    let tiles = tiles_ejemplo();
+    let clima = clima_ejemplo();
+    let eventos = eventos_ejemplo();
+    let tareas = tareas_ejemplo();
+    let view = vista(textos(), &tareas, &tiles, Some(&clima), &eventos, &[], 0.0);
+    let view = View {
+        clock: "16:37",
+        date: "mié 24 sept",
+        ..view
+    };
+    let guardar = |theme: &Theme, fondo: Rgba, shell: &ShellView<'_>, mix: f32, name: &str| {
+        let target = BitmapTarget::new(width, height).expect("bitmap");
+        target
+            .draw(|rt| {
+                crate::paint_target(rt, &dwrite, scale, |painter| {
+                    painter.clear(fondo);
+                    let area = draw_shell(painter, theme, shape, shell)?;
+                    let dy = (1.0 - mix) * 12.0;
+                    painter.push_clip(area);
+                    let result = painter.with_opacity(area, mix, |painter| {
+                        painter.with_translate(area.x, area.y + dy, |painter| {
+                            draw_home(painter, theme, (area.w, area.h), &view)
+                        })
+                    });
+                    painter.pop_clip();
+                    result.map(|_| ())
+                })
+            })
+            .expect("dibujo");
+        target.save_png(&dir.join(name)).expect("guardar PNG");
+    };
+    for (modo, theme, fondo) in [
+        ("oscuro", Theme::dark(), Rgba(36, 40, 52, 255)),
+        ("claro", Theme::light(), Rgba(196, 202, 214, 255)),
+    ] {
+        // Entrada de contenido al cambiar de pestaña: 0 %, 50 % y 100 %.
+        let shell = ShellView {
+            active: TabId::Home,
+            title: "Inicio",
+            title_anim: 1.0,
+            ..ShellView::new(TabId::Home)
+        };
+        for (pct, mix) in [("00", 0.0_f32), ("50", 0.5), ("100", 1.0)] {
+            guardar(
+                &theme,
+                fondo,
+                &shell,
+                mix,
+                &format!("isla-contenido-{pct}-{modo}.png"),
+            );
+        }
+        // Hover de la pestaña Tareas al 50 % y al 100 % (el título acompaña).
+        let mut levels_half = [0.0_f32; 13];
+        levels_half[1] = 0.5;
+        let shell_hover = ShellView {
+            active: TabId::Home,
+            hover: Some(TabId::Running),
+            title: "Tareas",
+            title_anim: 0.5,
+            hover_levels: &levels_half,
+            ..ShellView::new(TabId::Home)
+        };
+        guardar(
+            &theme,
+            fondo,
+            &shell_hover,
+            1.0,
+            &format!("isla-hover-50-{modo}.png"),
+        );
+        let mut levels_full = [0.0_f32; 13];
+        levels_full[1] = 1.0;
+        let shell_hover = ShellView {
+            title_anim: 1.0,
+            hover_levels: &levels_full,
+            ..shell_hover
+        };
+        guardar(
+            &theme,
+            fondo,
+            &shell_hover,
+            1.0,
+            &format!("isla-hover-100-{modo}.png"),
+        );
+    }
+}
+
+/// Medida manual del coste por fotograma en build debug (BitmapTarget):
+/// `cargo test -p dux-ui coste_de_pintado_r23 -- --ignored --nocapture`.
+#[test]
+#[ignore = "mide milisegundos por fotograma en debug"]
+fn coste_de_pintado_r23() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use std::time::Instant;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dwrite = dwrite_factory().expect("DirectWrite");
+    let scale = 2.0_f32;
+    let theme = Theme::dark();
+    // Pill slim.
+    let slim_view = vista(textos(), &[], &[], None, &[], &[], 0.0);
+    let slim_view = View {
+        clock: "4:37 PM",
+        date: "mié 24 sept",
+        ..slim_view
+    };
+    let slim = BitmapTarget::new(192, 48).expect("bitmap");
+    let frames = 200;
+    let start = Instant::now();
+    for _ in 0..frames {
+        slim.draw(|rt| {
+            crate::paint_target(rt, &dwrite, scale, |painter| {
+                painter.clear(Rgba(36, 40, 52, 255));
+                draw(painter, &theme, Shape::SLIM, Content::Slim, &slim_view)
+            })
+        })
+        .expect("dibujo");
+    }
+    eprintln!(
+        "slim 96x24@2x: {:.3} ms/frame ({frames} frames)",
+        start.elapsed().as_secs_f64() * 1000.0 / frames as f64
+    );
+    // Inicio expandido con shell y contenido.
+    let tiles = tiles_ejemplo();
+    let clima = clima_ejemplo();
+    let eventos = eventos_ejemplo();
+    let tareas = tareas_ejemplo();
+    let home = vista(textos(), &tareas, &tiles, Some(&clima), &eventos, &[], 0.0);
+    let shape = Shape::for_tab(TabId::Home);
+    let target = BitmapTarget::new((shape.width * scale) as u32, (shape.height * scale) as u32)
+        .expect("bitmap");
+    let shell = ShellView {
+        active: TabId::Home,
+        title: "Inicio",
+        ..ShellView::new(TabId::Home)
+    };
+    let frames = 100;
+    let start = Instant::now();
+    for _ in 0..frames {
+        target
+            .draw(|rt| {
+                crate::paint_target(rt, &dwrite, scale, |painter| {
+                    painter.clear(Rgba(36, 40, 52, 255));
+                    let area = draw_shell(painter, &theme, shape, &shell)?;
+                    painter.push_clip(area);
+                    let result = painter.with_translate(area.x, area.y, |painter| {
+                        draw_home(painter, &theme, (area.w, area.h), &home)
+                    });
+                    painter.pop_clip();
+                    result.map(|_| ())
+                })
+            })
+            .expect("dibujo");
+    }
+    eprintln!(
+        "inicio 460x312@2x: {:.3} ms/frame ({frames} frames)",
+        start.elapsed().as_secs_f64() * 1000.0 / frames as f64
+    );
+}
+
 /// Capturas manuales de Inicio (r22): `cargo test -p dux-ui capturas_r22_home -- --ignored`.
 #[test]
 #[ignore = "genera capturas de Inicio en capturas-home-r22/"]

@@ -126,6 +126,26 @@ pub fn switch_hovered(
     on: bool,
     hovered: bool,
 ) -> Result<()> {
+    switch_hover_mix(
+        painter,
+        theme,
+        id,
+        rect,
+        on,
+        if hovered { 1.0 } else { 0.0 },
+    )
+}
+
+/// Igual que [`switch_hovered`] con el hover interpolado 0..=1: el borde marcado
+/// aparece con opacidad progresiva al acercar el ratón.
+pub fn switch_hover_mix(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    id: &'static str,
+    rect: Rect,
+    on: bool,
+    hover: f32,
+) -> Result<()> {
     if rect.w <= 0.0 || rect.h <= 0.0 {
         painter.region(id, rect);
         return Ok(());
@@ -133,10 +153,21 @@ pub fn switch_hovered(
     let radius = rect.h / 2.0;
     let track = if on { theme.accent } else { theme.track };
     painter.rounded_rect(rect, radius, track)?;
-    if hovered {
+    let hover = if hover.is_finite() {
+        hover.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if hover >= 0.999 {
         painter.round_rect_stroke(rect, radius, 1.0, theme.border)?;
-    } else if !on {
-        painter.round_rect_stroke(rect, radius, 1.0, theme.line)?;
+    } else {
+        if !on {
+            painter.round_rect_stroke(rect, radius, 1.0, theme.line)?;
+        }
+        if hover > 0.001 {
+            let alpha = (theme.border.3 as f32 * hover).round().clamp(0.0, 255.0) as u8;
+            painter.round_rect_stroke(rect, radius, 1.0, theme.border.with_alpha(alpha))?;
+        }
     }
     let knob = (rect.h - 6.0).max(2.0).min(rect.w);
     let x = if on {

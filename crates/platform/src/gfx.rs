@@ -36,7 +36,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
     GUID_WICPixelFormat32bppPBGRA, IWICBitmap, IWICBitmapEncoder, IWICBitmapFrameEncode,
-    IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapEncoderNoCache,
+    IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapEncoderNoCache, WICBitmapLockRead,
 };
 use windows::Win32::System::Com::StructuredStorage::IPropertyBag2;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -256,6 +256,28 @@ impl BitmapTarget {
                 let _ = end;
                 Err(err)
             }
+        }
+    }
+
+    /// Copia los píxeles del bitmap como filas BGRA premultiplicado sin relleno,
+    /// para comprobaciones de pintado en tests.
+    pub fn pixels_bgra(&self) -> Result<(u32, u32, Vec<u8>)> {
+        unsafe {
+            let lock = self
+                .bitmap
+                .Lock(std::ptr::null(), WICBitmapLockRead.0 as u32)?;
+            let (mut width, mut height) = (0u32, 0u32);
+            lock.GetSize(&mut width, &mut height)?;
+            let stride = lock.GetStride()? as usize;
+            let mut size = 0u32;
+            let mut data: *mut u8 = std::ptr::null_mut();
+            lock.GetDataPointer(&mut size, &mut data)?;
+            let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+            for row in 0..height as usize {
+                let start = data.add(row * stride);
+                pixels.extend_from_slice(std::slice::from_raw_parts(start, width as usize * 4));
+            }
+            Ok((width, height, pixels))
         }
     }
 

@@ -529,6 +529,9 @@ pub struct ShellView<'a> {
     pub title_anim: f32,
     /// Pestañas visibles en la fila (las activas en Ajustes); por defecto [`TABS`].
     pub tabs: &'a [TabId],
+    /// Nivel de hover 0..=1 por pestaña (índice en [`TABS`]) y, al final, el botón de
+    /// ajustes. Vacío usa el hover binario de `hover` y sin resaltado en el botón.
+    pub hover_levels: &'a [f32],
 }
 
 impl<'a> ShellView<'a> {
@@ -539,6 +542,7 @@ impl<'a> ShellView<'a> {
             title: "",
             title_anim: 1.0,
             tabs: TABS,
+            hover_levels: &[],
         }
     }
 }
@@ -647,7 +651,14 @@ pub fn draw_shell(
     draw_island_glass(painter, theme, shape, is_slim(shape))?;
     draw_title(painter, theme, shape, view)?;
     draw_tab_row(painter, theme, shape, view)?;
-    draw_buttons(painter, theme, shape)?;
+    let settings_hover = view
+        .hover_levels
+        .get(TABS.len())
+        .copied()
+        .filter(|level| level.is_finite())
+        .map(|level| level.clamp(0.0, 1.0))
+        .unwrap_or(0.0);
+    draw_buttons(painter, theme, shape, settings_hover)?;
     Ok(content_area(shape))
 }
 
@@ -695,8 +706,20 @@ fn draw_tab_row(
         let x = start_x + step * slot as f32;
         let cell = Rect::new(x, ROW_Y, step, ROW_H);
         let active = *tab == view.active;
-        let hovered = view.hover == Some(*tab);
         let accent = tab.accent(theme.is_light);
+        // La región lleva el índice de la pestaña en TABS (estable aunque haya ocultas).
+        let index = TABS
+            .iter()
+            .position(|candidate| candidate == tab)
+            .unwrap_or(slot);
+        let hovered = view.hover == Some(*tab);
+        let level = view
+            .hover_levels
+            .get(index)
+            .copied()
+            .filter(|level| level.is_finite())
+            .map(|level| level.clamp(0.0, 1.0))
+            .unwrap_or(if hovered { 1.0 } else { 0.0 });
         let box_w = TAB_BOX_W.min(step);
         let bx = x + (step - box_w) / 2.0;
         let icon_rect = Rect::new(x, TAB_ICON_Y, step, TAB_ICON_H);
@@ -706,7 +729,7 @@ fn draw_tab_row(
                 TAB_BOX_R,
                 accent.with_alpha(TAB_ACTIVE_ALPHA),
             )?;
-            let glyph_color = if hovered { theme.text } else { accent };
+            let glyph_color = accent.lerp(theme.text, level);
             painter.icon(
                 tab.glyph(),
                 icon_rect,
@@ -720,14 +743,17 @@ fn draw_tab_row(
                 accent,
             )?;
         } else {
-            if hovered {
+            if level > 0.001 {
+                let alpha = (theme.glass_hover.3 as f32 * level)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
                 painter.rounded_rect(
                     Rect::new(bx, TAB_BOX_Y, box_w, TAB_BOX_H),
                     TAB_BOX_R,
-                    theme.glass_hover,
+                    theme.glass_hover.with_alpha(alpha),
                 )?;
             }
-            let glyph_color = if hovered { theme.text } else { theme.muted };
+            let glyph_color = theme.muted.lerp(theme.text, level);
             painter.icon(
                 tab.glyph(),
                 icon_rect,
@@ -736,25 +762,32 @@ fn draw_tab_row(
                 Align::Center,
             )?;
         }
-        // La región lleva el índice de la pestaña en TABS (estable aunque haya ocultas).
-        let index = TABS
-            .iter()
-            .position(|candidate| candidate == tab)
-            .unwrap_or(slot);
         painter.region_with(TAB, cell, index as u64);
     }
     Ok(())
 }
 
 /// Solo ajustes: la isla se cierra con clic fuera o Escape (sin botón X).
-fn draw_buttons(painter: &mut Painter<'_>, theme: &Theme, shape: Shape) -> Result<()> {
+fn draw_buttons(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    shape: Shape,
+    settings_hover: f32,
+) -> Result<()> {
     let settings = Rect::new(
         shape.width - BUTTON_RIGHT - BUTTON_SIZE,
         BUTTON_Y,
         BUTTON_SIZE,
         BUTTON_SIZE,
     );
-    draw_icon_button(painter, theme, SETTINGS, settings, ICON_SETTINGS)?;
+    draw_icon_button(
+        painter,
+        theme,
+        SETTINGS,
+        settings,
+        ICON_SETTINGS,
+        settings_hover,
+    )?;
     Ok(())
 }
 
@@ -764,9 +797,17 @@ fn draw_icon_button(
     id: &'static str,
     rect: Rect,
     glyph: &str,
+    hover: f32,
 ) -> Result<()> {
-    painter.rounded_rect(rect, BUTTON_R, theme.glass)?;
-    painter.icon(glyph, rect, 14.0, theme.muted, Align::Center)?;
+    let fill = theme.glass.lerp(theme.glass_hover, hover);
+    painter.rounded_rect(rect, BUTTON_R, fill)?;
+    painter.icon(
+        glyph,
+        rect,
+        14.0,
+        theme.muted.lerp(theme.text, hover),
+        Align::Center,
+    )?;
     painter.region(id, rect);
     Ok(())
 }
@@ -814,6 +855,7 @@ fn draw_expanded(
         title,
         title_anim: 1.0,
         tabs: TABS,
+        hover_levels: &[],
     };
     let area = draw_shell(painter, theme, shape, &shell)?;
     if area.w <= 0.0 || area.h <= 0.0 {
@@ -928,6 +970,142 @@ fn bar(
     Ok(())
 }
 
+/// Medidas de la hora y la fecha cuando comparten una pill cerrada.
+#[derive(Clone, Copy, Debug)]
+struct PairSpec {
+    clock_size: f32,
+    clock_weight: u16,
+    date_size: f32,
+    date_weight: u16,
+    gap: f32,
+    min_clock: f32,
+    min_date: f32,
+    min_gap: f32,
+    pad: f32,
+}
+
+/// Resultado del reparto de ancho entre hora y fecha: tamaños efectivos, textos
+/// (la fecha puede acortarse con puntos suspensivos) y rectángulos de dibujo.
+#[derive(Clone, Debug, PartialEq)]
+struct PairLayout {
+    clock: Option<Rect>,
+    clock_text: String,
+    clock_size: f32,
+    date: Option<Rect>,
+    date_text: String,
+    date_size: f32,
+}
+
+/// Reparte `width` entre la hora y la fecha: primero prueba los tamaños base; si no
+/// caben reduce ambos de forma proporcional hasta los mínimos y, solo como último
+/// recurso, recorta la fecha con elipsis para no esconderla nunca.
+fn pair_layout(
+    painter: &Painter<'_>,
+    width: f32,
+    height: f32,
+    clock: &str,
+    date: &str,
+    spec: &PairSpec,
+) -> PairLayout {
+    let has_clock = !clock.is_empty();
+    let has_date = !date.is_empty();
+    let mut layout = PairLayout {
+        clock: None,
+        clock_text: clock.to_string(),
+        clock_size: spec.clock_size,
+        date: None,
+        date_text: date.to_string(),
+        date_size: spec.date_size,
+    };
+    if !has_clock && !has_date {
+        return layout;
+    }
+    let avail = (width - spec.pad * 2.0).max(0.0);
+    if has_clock && !has_date {
+        let w = painter.measure_text(clock, spec.clock_size, spec.clock_weight);
+        let x = ((width - w) / 2.0).max(spec.pad);
+        layout.clock = Some(Rect::new(x, 0.0, w + 2.0, height));
+        return layout;
+    }
+    if has_date && !has_clock {
+        let w = painter.measure_text(date, spec.date_size, spec.date_weight);
+        let x = ((width - w) / 2.0).max(spec.pad);
+        layout.date = Some(Rect::new(x, 0.0, w + 2.0, height));
+        return layout;
+    }
+    let mut cs = spec.clock_size;
+    let mut ds = spec.date_size;
+    let mut gap = spec.gap;
+    let mut wc = painter.measure_text(clock, cs, spec.clock_weight);
+    let mut wd = painter.measure_text(date, ds, spec.date_weight);
+    if wc + gap + wd > avail {
+        // Dos pasadas de reducción proporcional para absorber el redondeo de glifos.
+        for _ in 0..2 {
+            let room = (avail - gap).max(0.0);
+            let k = (room / (wc + wd).max(0.001)).clamp(0.0, 1.0);
+            cs = (cs * k).max(spec.min_clock);
+            ds = (ds * k).max(spec.min_date);
+            gap = (gap * k).max(spec.min_gap);
+            wc = painter.measure_text(clock, cs, spec.clock_weight);
+            wd = painter.measure_text(date, ds, spec.date_weight);
+            if wc + gap + wd <= avail {
+                break;
+            }
+        }
+        if wc + gap + wd > avail {
+            // La fecha manda: el reloj al mínimo y la fecha se recorta si aún no cabe.
+            cs = spec.min_clock;
+            ds = spec.min_date.max(ds.min(spec.date_size));
+            gap = spec.min_gap;
+            wc = painter.measure_text(clock, cs, spec.clock_weight);
+            let room = (avail - gap - wc).max(0.0);
+            if room > 0.0 {
+                layout.date_text = fit_text(painter, date, ds, spec.date_weight, room);
+            }
+            wd = painter
+                .measure_text(&layout.date_text, ds, spec.date_weight)
+                .min(room);
+        }
+    }
+    let total = wc + gap + wd;
+    let x = ((width - total) / 2.0).max(spec.pad);
+    layout.clock_size = cs;
+    layout.date_size = ds;
+    layout.clock = Some(Rect::new(x, 0.0, wc + 2.0, height));
+    layout.date = Some(Rect::new(x + wc + gap, 0.0, wd + 2.0, height));
+    layout
+}
+
+/// Medidas base de la pill heredada (`Collapsed`).
+fn collapsed_pair_spec() -> PairSpec {
+    PairSpec {
+        clock_size: 14.5,
+        clock_weight: 600,
+        date_size: 11.5,
+        date_weight: 500,
+        gap: 8.0,
+        min_clock: 11.5,
+        min_date: 9.5,
+        min_gap: 4.0,
+        pad: 8.0,
+    }
+}
+
+/// Medidas de la pill compacta (`Slim`): caben hora y fecha en 96 DIP.
+fn slim_pair_spec() -> PairSpec {
+    PairSpec {
+        clock_size: 11.5,
+        clock_weight: 500,
+        date_size: 9.5,
+        date_weight: 500,
+        gap: 4.0,
+        min_clock: 9.5,
+        min_date: 8.0,
+        min_gap: 2.0,
+        pad: 4.0,
+    }
+}
+
 fn draw_collapsed(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -948,39 +1126,56 @@ fn draw_collapsed(
             )?;
         }
         None => {
-            let has_clock = !view.clock.is_empty();
-            let has_date = !view.date.is_empty();
-            if has_clock && has_date {
-                // Hora y fecha centradas como un solo grupo.
-                let clock_size = 14.5;
-                let date_size = 11.5;
-                let w_clock = painter.measure_text(view.clock, clock_size, 600);
-                let w_date = painter.measure_text(view.date, date_size, 500);
-                let gap = 8.0;
-                let total = w_clock + gap + w_date;
-                let x = ((width - total) / 2.0).max(8.0);
-                painter.text(
-                    view.clock,
-                    Rect::new(x, 0.0, w_clock + 2.0, h),
-                    TextStyle::new(clock_size, 600, theme.text, Align::Left),
-                )?;
-                painter.text(
-                    view.date,
-                    Rect::new(x + w_clock + gap, 0.0, w_date + 2.0, h),
-                    TextStyle::new(date_size, 500, theme.muted, Align::Left),
-                )?;
-            } else if has_clock {
-                painter.text(
-                    view.clock,
-                    Rect::new(0.0, 0.0, width, h),
-                    TextStyle::new(14.5, 600, theme.text, Align::Center),
-                )?;
-            } else if has_date {
-                painter.text(
-                    view.date,
-                    Rect::new(0.0, 0.0, width, h),
-                    TextStyle::new(11.5, 500, theme.muted, Align::Center),
-                )?;
+            let spec = collapsed_pair_spec();
+            let layout = pair_layout(painter, width, h, view.clock, view.date, &spec);
+            match (layout.clock, layout.date) {
+                (Some(clock), Some(date)) => {
+                    painter.text(
+                        &layout.clock_text,
+                        clock,
+                        TextStyle::new(
+                            layout.clock_size,
+                            spec.clock_weight,
+                            theme.text,
+                            Align::Left,
+                        ),
+                    )?;
+                    painter.text(
+                        &layout.date_text,
+                        date,
+                        TextStyle::new(
+                            layout.date_size,
+                            spec.date_weight,
+                            theme.muted,
+                            Align::Left,
+                        ),
+                    )?;
+                }
+                (Some(_), None) => {
+                    painter.text(
+                        &layout.clock_text,
+                        Rect::new(0.0, 0.0, width, h),
+                        TextStyle::new(
+                            layout.clock_size,
+                            spec.clock_weight,
+                            theme.text,
+                            Align::Center,
+                        ),
+                    )?;
+                }
+                (None, Some(_)) => {
+                    painter.text(
+                        &layout.date_text,
+                        Rect::new(0.0, 0.0, width, h),
+                        TextStyle::new(
+                            layout.date_size,
+                            spec.date_weight,
+                            theme.muted,
+                            Align::Center,
+                        ),
+                    )?;
+                }
+                (None, None) => {}
             }
         }
     }
@@ -1067,7 +1262,6 @@ fn draw_slim(
 ) -> Result<()> {
     let width = shape.width;
     let h = shape.height;
-    let clock_style = TextStyle::new(11.5, 500, theme.text.with_alpha(220), Align::Center);
     match view.toast.filter(|text| !text.is_empty()) {
         Some(toast) => {
             let layout = Rect::new(4.0, 0.0, (width - 8.0).max(0.0), shape.height);
@@ -1079,43 +1273,56 @@ fn draw_slim(
             )?;
         }
         None => {
-            let has_clock = !view.clock.is_empty();
-            let has_date = !view.date.is_empty();
-            let clock_size = 11.5;
-            let date_size = 9.5;
-            let gap = 4.0;
-            let w_clock = if has_clock {
-                painter.measure_text(view.clock, clock_size, 500)
-            } else {
-                0.0
-            };
-            let w_date = if has_date {
-                painter.measure_text(view.date, date_size, 500)
-            } else {
-                0.0
-            };
-            if has_clock && has_date && w_clock + gap + w_date <= Shape::SLIM.width - 8.0 {
-                // Hora y fecha centradas como un solo grupo.
-                let total = w_clock + gap + w_date;
-                let x = ((width - total) / 2.0).max(4.0);
-                painter.text(
-                    view.clock,
-                    Rect::new(x, 0.0, w_clock + 2.0, h),
-                    TextStyle::new(clock_size, 500, theme.text.with_alpha(220), Align::Left),
-                )?;
-                painter.text(
-                    view.date,
-                    Rect::new(x + w_clock + gap, 0.0, w_date + 2.0, h),
-                    TextStyle::new(date_size, 500, theme.muted, Align::Left),
-                )?;
-            } else if has_clock {
-                painter.text(view.clock, Rect::new(0.0, 0.0, width, h), clock_style)?;
-            } else if has_date {
-                painter.text(
-                    view.date,
-                    Rect::new(0.0, 0.0, width, h),
-                    TextStyle::new(date_size, 500, theme.muted, Align::Center),
-                )?;
+            let spec = slim_pair_spec();
+            let layout = pair_layout(painter, width, h, view.clock, view.date, &spec);
+            match (layout.clock, layout.date) {
+                (Some(clock), Some(date)) => {
+                    painter.text(
+                        &layout.clock_text,
+                        clock,
+                        TextStyle::new(
+                            layout.clock_size,
+                            spec.clock_weight,
+                            theme.text.with_alpha(220),
+                            Align::Left,
+                        ),
+                    )?;
+                    painter.text(
+                        &layout.date_text,
+                        date,
+                        TextStyle::new(
+                            layout.date_size,
+                            spec.date_weight,
+                            theme.muted,
+                            Align::Left,
+                        ),
+                    )?;
+                }
+                (Some(_), None) => {
+                    painter.text(
+                        &layout.clock_text,
+                        Rect::new(0.0, 0.0, width, h),
+                        TextStyle::new(
+                            layout.clock_size,
+                            spec.clock_weight,
+                            theme.text.with_alpha(220),
+                            Align::Center,
+                        ),
+                    )?;
+                }
+                (None, Some(_)) => {
+                    painter.text(
+                        &layout.date_text,
+                        Rect::new(0.0, 0.0, width, h),
+                        TextStyle::new(
+                            layout.date_size,
+                            spec.date_weight,
+                            theme.muted,
+                            Align::Center,
+                        ),
+                    )?;
+                }
+                (None, None) => {}
             }
         }
     }
