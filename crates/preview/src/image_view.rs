@@ -641,6 +641,8 @@ pub(crate) struct ImageState {
     zoom: f32,
     pan: (f32, f32),
     drag: Option<Drag>,
+    hover_handle: Option<Handle8>,
+    hover_move: bool,
     layout: Option<ImageLayout>,
 }
 
@@ -768,6 +770,8 @@ impl ImageState {
             zoom: 1.0,
             pan: (0.0, 0.0),
             drag: None,
+            hover_handle: None,
+            hover_move: false,
             layout: None,
         };
         Ok((state, subtitle))
@@ -942,6 +946,7 @@ impl ImageState {
                 self.zoom = 1.0;
                 self.pan = (0.0, 0.0);
                 self.drag = None;
+                self.clear_crop_hover();
                 true
             }
             IMAGE_MODE_CROP => {
@@ -952,6 +957,7 @@ impl ImageState {
                 self.zoom = 1.0;
                 self.pan = (0.0, 0.0);
                 self.drag = None;
+                self.clear_crop_hover();
                 true
             }
             IMAGE_ZOOM_IN => self.zoom_at(ZOOM_BUTTON_STEP, None),
@@ -1016,6 +1022,34 @@ impl ImageState {
         }
     }
 
+    fn clear_crop_hover(&mut self) -> bool {
+        let changed = self.hover_handle.is_some() || self.hover_move;
+        self.hover_handle = None;
+        self.hover_move = false;
+        changed
+    }
+
+    /// Actualiza el resaltado de tiradores y del interior del recorte (sin arrastre).
+    fn update_crop_hover(&mut self, x: f32, y: f32) -> bool {
+        let (handle, moving) = if self.crop_mode
+            && let Some(layout) = self.layout
+            && layout.clip.contains(x, y)
+        {
+            let crop_screen = self.crop_screen(&layout);
+            if let Some(handle) = hit_handle(crop_screen, x, y) {
+                (Some(handle), false)
+            } else {
+                (None, crop_screen.contains(x, y))
+            }
+        } else {
+            (None, false)
+        };
+        let changed = self.hover_handle != handle || self.hover_move != moving;
+        self.hover_handle = handle;
+        self.hover_move = moving;
+        changed
+    }
+
     fn pointer_down(&mut self, x: f32, y: f32) -> bool {
         let Some(layout) = self.layout else {
             return false;
@@ -1030,6 +1064,8 @@ impl ImageState {
                     handle,
                     start: self.crop,
                 });
+                self.hover_handle = Some(handle);
+                self.hover_move = false;
                 return true;
             }
             if crop_screen.contains(x, y) {
@@ -1037,8 +1073,12 @@ impl ImageState {
                     start: self.crop,
                     start_pointer: screen_to_image(x, y, &layout),
                 });
+                self.hover_handle = None;
+                self.hover_move = true;
                 return true;
             }
+            self.hover_handle = None;
+            self.hover_move = false;
         }
         self.drag = Some(Drag::Pan { last: (x, y) });
         true
@@ -1046,7 +1086,13 @@ impl ImageState {
 
     pub fn pointer_move(&mut self, x: f32, y: f32, held: bool) -> bool {
         if !held {
-            return self.drag.take().is_some();
+            let ended = self.drag.take().is_some();
+            let hovered = if self.crop_mode {
+                self.update_crop_hover(x, y)
+            } else {
+                self.clear_crop_hover()
+            };
+            return ended || hovered;
         }
         let Some(drag) = self.drag else {
             return false;
@@ -1315,9 +1361,15 @@ impl ImageState {
                 painter.rounded_rect(Rect::new(right_x, mid_y, right_w, mid_h), 0.0, scrim)?;
             }
         }
-        // Marco: halo oscuro para contraste + línea de acento.
-        painter.round_rect_stroke(cs, 0.0, 4.0, Rgba(0, 0, 0, 120))?;
-        painter.round_rect_stroke(cs, 0.0, 2.0, theme.load)?;
+        // Marco: halo oscuro para contraste + línea de acento y esquinas suaves.
+        let radius = 3.0;
+        painter.round_rect_stroke(cs, radius, 4.0, Rgba(0, 0, 0, 130))?;
+        painter.round_rect_stroke(
+            cs,
+            radius,
+            if self.hover_move { 2.5 } else { 2.0 },
+            theme.load,
+        )?;
         if cs.w > 60.0 && cs.h > 60.0 {
             let thirds = Rgba(255, 255, 255, 70);
             for i in 1..=2 {
@@ -1327,19 +1379,82 @@ impl ImageState {
                 painter.rounded_rect(Rect::new(cs.x, fy - 0.5, cs.w, 1.0), 0.0, thirds)?;
             }
         }
-        for (_, (hx, hy), corner) in handle_positions(cs) {
-            let size = if corner { 10.0 } else { 8.0 };
-            let halo = Rect::new(
-                hx - size / 2.0 - 1.0,
-                hy - size / 2.0 - 1.0,
-                size + 2.0,
-                size + 2.0,
+        // Tiradores: esquinas cuadradas y bordes en píldora; el activo o bajo el puntero se
+        // rellena con el color de acento.
+        let active = match self.drag {
+            Some(Drag::Handle { handle, .. }) => Some(handle),
+            _ => None,
+        };
+        for (handle, (hx, hy), corner) in handle_positions(cs) {
+            let dragging = active == Some(handle);
+            let hovered = self.hover_handle == Some(handle) && !dragging;
+            let (w, h) = if corner {
+                (12.0, 12.0)
+            } else {
+                match handle {
+                    Handle8::N | Handle8::S => (22.0, 6.0),
+                    _ => (6.0, 22.0),
+                }
+            };
+            let grow = if hovered { 2.0 } else { 0.0 };
+            let rect = Rect::new(
+                hx - (w + grow) / 2.0,
+                hy - (h + grow) / 2.0,
+                w + grow,
+                h + grow,
             );
-            painter.rounded_rect(halo, 3.5, Rgba(0, 0, 0, 150))?;
-            let r = Rect::new(hx - size / 2.0, hy - size / 2.0, size, size);
-            painter.rounded_rect(r, 2.5, theme.load)?;
-            painter.round_rect_stroke(r, 2.5, 1.0, Rgba(255, 255, 255, 220))?;
+            let rad = if corner { 3.0 } else { 2.5 };
+            let halo = Rect::new(rect.x - 1.5, rect.y - 1.5, rect.w + 3.0, rect.h + 3.0);
+            painter.rounded_rect(
+                halo,
+                rad + 1.5,
+                Rgba(0, 0, 0, if dragging { 170 } else { 120 }),
+            )?;
+            let (fill, stroke) = if dragging || hovered {
+                (theme.load, theme.load.readable_ink())
+            } else {
+                (Rgba(255, 255, 255, 246), theme.load)
+            };
+            painter.rounded_rect(rect, rad, fill)?;
+            painter.round_rect_stroke(rect, rad, 1.5, stroke)?;
         }
+        // Etiqueta flotante con el tamaño resultante (se actualiza al arrastrar).
+        let max_w = (clip.w - 12.0).max(40.0);
+        let label = fit_text(
+            painter,
+            &format!("{} × {} px", self.crop.w, self.crop.h),
+            max_w - 16.0,
+            11.0,
+            700,
+        );
+        let pill_w = (painter.measure_text(&label, 11.0, 700) + 16.0).clamp(28.0, max_w);
+        let above = cs.y - 26.0 >= clip.y + 2.0;
+        let pill_y = if above {
+            cs.y - 26.0
+        } else {
+            (cs.y + 4.0).clamp(clip.y + 2.0, (clip.y + clip.h - 22.0).max(clip.y + 2.0))
+        };
+        let pill_x = cs.x.clamp(
+            clip.x + 4.0,
+            (clip.x + clip.w - pill_w - 4.0).max(clip.x + 4.0),
+        );
+        let pill = Rect::new(pill_x, pill_y, pill_w, 20.0);
+        let halo = if theme.is_light {
+            Rgba(255, 255, 255, 190)
+        } else {
+            Rgba(0, 0, 0, 145)
+        };
+        painter.rounded_rect(
+            Rect::new(pill.x - 1.0, pill.y - 1.0, pill.w + 2.0, pill.h + 2.0),
+            11.0,
+            halo,
+        )?;
+        painter.rounded_rect(pill, 10.0, theme.accent)?;
+        painter.text(
+            &label,
+            pill,
+            TextStyle::new(11.0, 700, theme.on_accent, Align::Center),
+        )?;
         Ok(())
     }
 
@@ -1356,25 +1471,30 @@ impl ImageState {
         painter.push_clip(side);
         let sx = side.x;
         let sw = side.w;
+        let compact = side.h < 400.0;
+        let mut y = side.y;
+        let section_gap = if compact { 4.0 } else { 8.0 };
         painter.text(
             &tr("preview.image.crop_title", "Recorte").to_uppercase(),
-            Rect::new(sx, side.y, sw, 14.0),
+            Rect::new(sx, y, sw, 14.0),
             TextStyle::new(10.5, 700, theme.muted, Align::Left),
         )?;
+        y += 14.0 + section_gap;
         painter.text(
             &tr("preview.image.aspect", "Relación").to_uppercase(),
-            Rect::new(sx, side.y + 20.0, sw, 14.0),
+            Rect::new(sx, y, sw, 12.0),
             TextStyle::new(10.5, 700, theme.muted, Align::Left),
         )?;
+        y += 12.0 + if compact { 2.0 } else { 6.0 };
         let gap = 6.0;
         let chip_w = ((sw - gap * 2.0) / 3.0).max(20.0);
-        let chip_h = 28.0;
+        let chip_h = if compact { 24.0 } else { 28.0 };
         for (index, preset) in RatioPreset::ALL.iter().enumerate() {
             let row = index / 3;
             let col = index % 3;
             let rect = Rect::new(
                 sx + col as f32 * (chip_w + gap),
-                side.y + 40.0 + row as f32 * (chip_h + 4.0),
+                y + row as f32 * (chip_h + 4.0),
                 chip_w,
                 chip_h,
             );
@@ -1389,11 +1509,13 @@ impl ImageState {
                 hover == Some((IMAGE_RATIO, preset.index())),
             )?;
         }
+        y += chip_h * 2.0 + 4.0 + section_gap;
         painter.text(
             &tr("preview.image.measures", "Medidas").to_uppercase(),
-            Rect::new(sx, side.y + 110.0, sw, 14.0),
+            Rect::new(sx, y, sw, 12.0),
             TextStyle::new(10.5, 700, theme.muted, Align::Left),
         )?;
+        y += 12.0 + if compact { 2.0 } else { 6.0 };
         let fields = [
             (CropField::X, tr("preview.image.x", "X"), self.crop.x),
             (CropField::Y, tr("preview.image.y", "Y"), self.crop.y),
@@ -1408,22 +1530,24 @@ impl ImageState {
                 self.crop.h,
             ),
         ];
-        // Botones ± de 28×28, a 8 DIP o más del campo numérico.
-        let step_btn = 28.0;
+        // Botones ± de 28×28 (24×24 en modo compacto), a 8 DIP o más del campo numérico.
+        let step_btn = if compact { 24.0 } else { 28.0 };
+        let row_h = if compact { 26.0 } else { 34.0 };
         let gap_btn = 6.0;
         let gap_field = 8.0;
         for (index, (field, label, value)) in fields.iter().enumerate() {
-            let ry = side.y + 128.0 + index as f32 * 34.0;
+            let ry = y + index as f32 * row_h;
+            let btn_y = ry + (row_h - step_btn) / 2.0;
             painter.text(
                 label,
-                Rect::new(sx, ry, 46.0, 32.0),
+                Rect::new(sx, ry, 44.0, row_h),
                 TextStyle::new(11.5, 500, theme.muted, Align::Left),
             )?;
-            let plus = Rect::new(sx + sw - step_btn, ry + 2.0, step_btn, step_btn);
-            let minus = Rect::new(plus.x - gap_btn - step_btn, ry + 2.0, step_btn, step_btn);
+            let plus = Rect::new(sx + sw - step_btn, btn_y, step_btn, step_btn);
+            let minus = Rect::new(plus.x - gap_btn - step_btn, btn_y, step_btn, step_btn);
             let value_rect = Rect::new(
                 sx + 44.0,
-                ry + 2.0,
+                btn_y,
                 (minus.x - gap_field - (sx + 44.0)).max(0.0),
                 step_btn,
             );
@@ -1455,8 +1579,9 @@ impl ImageState {
                 hover == Some((IMAGE_STEP, base + 1)),
             )?;
         }
+        y += row_h * 4.0 + if compact { 2.0 } else { 8.0 };
         let half_w = ((sw - 8.0) / 2.0).max(20.0);
-        let by = side.y + 272.0;
+        let action_h = if compact { 26.0 } else { 32.0 };
         let center_label = tr("preview.image.center", "Centrar");
         let reset_label = tr("preview.image.reset", "Restablecer");
         draw_button(
@@ -1464,7 +1589,7 @@ impl ImageState {
             theme,
             IMAGE_CENTER,
             0,
-            Rect::new(sx, by, half_w, 32.0),
+            Rect::new(sx, y, half_w, action_h),
             &center_label,
             false,
             true,
@@ -1475,23 +1600,27 @@ impl ImageState {
             theme,
             IMAGE_RESET,
             0,
-            Rect::new(sx + half_w + 8.0, by, half_w, 32.0),
+            Rect::new(sx + half_w + 8.0, y, half_w, action_h),
             &reset_label,
             false,
             true,
             hover == Some((IMAGE_RESET, 0)),
         )?;
-        let ry = side.y + 316.0;
+        y += action_h + if compact { 4.0 } else { 10.0 };
         painter.text(
             &tr("preview.image.result", "Resultado").to_uppercase(),
-            Rect::new(sx, ry, sw, 14.0),
+            Rect::new(sx, y, sw, 12.0),
             TextStyle::new(10.5, 700, theme.muted, Align::Left),
         )?;
+        y += 12.0 + if compact { 0.0 } else { 4.0 };
+        let dims_size = if compact { 15.0 } else { 17.0 };
+        let dims_h = if compact { 20.0 } else { 26.0 };
         painter.text(
             &format!("{} × {} px", self.crop.w, self.crop.h),
-            Rect::new(sx, ry + 16.0, sw, 26.0),
-            TextStyle::new(17.0, 700, theme.text, Align::Left),
+            Rect::new(sx, y, sw, dims_h),
+            TextStyle::new(dims_size, 700, theme.text, Align::Left),
         )?;
+        y += dims_h;
         let ratio_text = tr_args(
             "preview.image.ratio_value",
             "Relación {ratio}",
@@ -1499,22 +1628,25 @@ impl ImageState {
         );
         painter.text(
             &ratio_text,
-            Rect::new(sx, ry + 46.0, sw, 18.0),
+            Rect::new(sx, y, sw, 16.0),
             TextStyle::new(11.5, 500, theme.muted, Align::Left),
         )?;
-        let origin_text = tr_args(
-            "preview.image.origin",
-            "Origen ({x}, {y})",
-            &[
-                ("x", &self.crop.x.to_string()),
-                ("y", &self.crop.y.to_string()),
-            ],
-        );
-        painter.text(
-            &origin_text,
-            Rect::new(sx, ry + 64.0, sw, 18.0),
-            TextStyle::new(11.5, 500, theme.muted, Align::Left),
-        )?;
+        y += 16.0;
+        if y + 14.0 <= side.y + side.h + 0.5 {
+            let origin_text = tr_args(
+                "preview.image.origin",
+                "Origen ({x}, {y})",
+                &[
+                    ("x", &self.crop.x.to_string()),
+                    ("y", &self.crop.y.to_string()),
+                ],
+            );
+            painter.text(
+                &fit_text(painter, &origin_text, sw, 11.5, 500),
+                Rect::new(sx, y, sw, 14.0),
+                TextStyle::new(11.5, 500, theme.muted, Align::Left),
+            )?;
+        }
         painter.pop_clip();
         Ok(())
     }

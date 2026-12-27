@@ -18,7 +18,7 @@ use crate::playback::{
     AUDIO_PLAY_RATE, AudioOutput, FfmpegSource, MAX_AUDIO_PLAY_MS, MAX_VIDEO_PLAY_MS, MediaSource,
     VIDEO_PLAY_FPS, WaveOut,
 };
-use crate::timeline::{Handle, TIMELINE_ID, TimeRangeState, draw_timeline, track_rect};
+use crate::timeline::{Handle, TIMELINE_ID, TimeRangeState, draw_timeline, scrub_rect, track_rect};
 use crate::{PreviewKind, PreviewRequest, PreviewValues};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -455,6 +455,10 @@ pub(crate) struct MediaState {
     applicable: bool,
     warning: Option<String>,
     track_rect: Option<Rect>,
+    timeline_card: Option<Rect>,
+    /// Posición explorada con la regla (fotograma mostrado en el monitor sin reproducir).
+    scrub_ms: Option<u64>,
+    scrub_drag: bool,
     // Reproductor.
     source: Box<dyn MediaSource>,
     output: Box<dyn AudioOutput>,
@@ -519,6 +523,9 @@ impl MediaState {
                     applicable,
                     warning: None,
                     track_rect: None,
+                    timeline_card: None,
+                    scrub_ms: None,
+                    scrub_drag: false,
                     source: Box::new(FfmpegSource),
                     output: Box::new(WaveOut::new()),
                     phase: PlayPhase::Idle,
@@ -566,6 +573,9 @@ impl MediaState {
                     applicable,
                     warning,
                     track_rect: None,
+                    timeline_card: None,
+                    scrub_ms: None,
+                    scrub_drag: false,
                     source: Box::new(FfmpegSource),
                     output: Box::new(WaveOut::new()),
                     phase: PlayPhase::Idle,
@@ -607,6 +617,30 @@ impl MediaState {
     #[cfg(test)]
     pub(crate) fn playhead_ms(&self) -> Option<u64> {
         self.playhead_ms
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scrub_ms(&self) -> Option<u64> {
+        self.scrub_ms
+    }
+
+    #[cfg(test)]
+    pub(crate) fn effective_playhead(&self) -> Option<u64> {
+        if self.phase == PlayPhase::Playing {
+            self.playhead_ms.or(self.scrub_ms)
+        } else {
+            self.scrub_ms
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_scrub_drag(&self) -> bool {
+        self.scrub_drag
+    }
+
+    #[cfg(test)]
+    pub(crate) fn monitor_frame_png(&self) -> Option<Vec<u8>> {
+        self.monitor_frame().map(|frame| frame.png.clone())
     }
 
     #[cfg(test)]
@@ -681,10 +715,41 @@ impl MediaState {
             }
             PlayPhase::Idle => {
                 self.notice = None;
+                // La reproducción arranca desde el inicio de la selección, no del scrub.
+                self.scrub_ms = None;
+                self.scrub_drag = false;
                 self.phase = PlayPhase::Preparing;
                 true
             }
         }
+    }
+
+    /// Cabeza visible: la de reproducción mientras suena o la del scrub en reposo.
+    fn visible_playhead(&self) -> Option<u64> {
+        if self.phase == PlayPhase::Playing {
+            self.playhead_ms.or(self.scrub_ms)
+        } else {
+            self.scrub_ms
+        }
+    }
+
+    /// Ajusta la vista previa al tirador que se arrastra o edita (fotograma del corte).
+    fn sync_scrub_to_drag(&mut self) {
+        if let Some(handle) = self.range.drag {
+            self.scrub_ms = Some(match handle {
+                Handle::Start => self.range.start_ms,
+                Handle::End => self.range.end_ms,
+            });
+        } else if self.range.range_drag.is_some() {
+            self.scrub_ms = Some(self.range.start_ms);
+        }
+    }
+
+    fn sync_scrub_to_active(&mut self) {
+        self.scrub_ms = Some(match self.range.active {
+            Handle::Start => self.range.start_ms,
+            Handle::End => self.range.end_ms,
+        });
     }
 
     /// Si el usuario cambia el rango mientras suena, se detiene y libera el dispositivo.
@@ -859,7 +924,8 @@ impl MediaState {
         self.notice = (!notices.is_empty()).then(|| notices.join(" · "));
     }
 
-    /// Fotograma visible en el recuadro de vídeo: el de reproducción o el póster del tramo.
+    /// Fotograma visible en el recuadro de vídeo: el de reproducción, el de la posición
+    /// explorada con la regla (`scrub_ms`) o el póster del inicio del tramo.
     fn monitor_frame(&self) -> Option<&Frame> {
         if !self.video {
             return None;
@@ -877,16 +943,18 @@ impl MediaState {
         if frames.is_empty() {
             return None;
         }
-        let fraction = if self.range.duration_ms == 0 {
-            0.0
-        } else {
-            self.range.start_ms as f64 / self.range.duration_ms as f64
-        };
+        let time = self.scrub_ms.unwrap_or(self.range.start_ms);
+        if self.range.duration_ms == 0 {
+            return frames.first();
+        }
+        // Cada fotograma de la tira representa el centro de su tramo: se elige el tramo
+        // que contiene el tiempo pedido (el último si cae en el borde final).
+        let fraction = (time as f64 / self.range.duration_ms as f64).clamp(0.0, 0.999_999);
         let index = ((fraction * frames.len() as f64).floor() as usize).min(frames.len() - 1);
         frames.get(index)
     }
 
-    pub fn click(&mut self, id: &'static str, extra: u64, x: f32, _y: f32) -> bool {
+    pub fn click(&mut self, id: &'static str, extra: u64, x: f32, y: f32) -> bool {
         if id == TIME_PLAY {
             return self.toggle_playback();
         }
@@ -895,9 +963,23 @@ impl MediaState {
         }
         let before = (self.range.start_ms, self.range.end_ms);
         let changed = match id {
-            TIMELINE_ID => match self.track_rect {
-                Some(track) => self.range.press(x, track),
-                None => false,
+            TIMELINE_ID => match (self.timeline_card, self.track_rect) {
+                (Some(card), Some(track)) if scrub_rect(card).contains(x, y) => {
+                    self.range.release();
+                    self.scrub_drag = true;
+                    if self.phase != PlayPhase::Idle {
+                        self.stop_playback();
+                    }
+                    self.scrub_ms = Some(self.range.ms_at_x(x, track));
+                    true
+                }
+                (_, Some(track)) => {
+                    self.scrub_drag = false;
+                    let pressed = self.range.press(x, track);
+                    self.sync_scrub_to_drag();
+                    pressed
+                }
+                _ => false,
             },
             TIME_ACTIVE_START => {
                 let changed = self.range.active != Handle::Start;
@@ -913,37 +995,77 @@ impl MediaState {
                 let Some(&delta) = STEP_DELTAS_MS.get(extra as usize) else {
                     return false;
                 };
-                self.range.nudge(self.range.active, delta)
+                let changed = self.range.nudge(self.range.active, delta);
+                if changed {
+                    self.sync_scrub_to_active();
+                }
+                changed
             }
-            TIME_ALL => self.range.set_full(),
+            TIME_ALL => {
+                let changed = self.range.set_full();
+                if changed {
+                    self.scrub_ms = None;
+                }
+                changed
+            }
             _ => false,
         };
-        if changed {
+        if changed && before != (self.range.start_ms, self.range.end_ms) {
             self.range_changed(before);
         }
         changed
     }
 
-    pub fn pointer_move(&mut self, x: f32, _y: f32, held: bool) -> bool {
+    pub fn pointer_move(&mut self, x: f32, y: f32, held: bool) -> bool {
+        if self.scrub_drag {
+            if !held {
+                self.scrub_drag = false;
+                return true;
+            }
+            let Some(track) = self.track_rect else {
+                return false;
+            };
+            let ms = self.range.ms_at_x(x, track);
+            let changed = self.scrub_ms != Some(ms);
+            self.scrub_ms = Some(ms);
+            return changed;
+        }
         if !self.applicable {
             return false;
         }
         let before = (self.range.start_ms, self.range.end_ms);
-        let changed = match self.track_rect {
-            Some(track) => self.range.drag_to(x, held, track),
-            None => false,
-        };
-        if changed {
+        let dragging = self.range.drag.is_some() || self.range.range_drag.is_some();
+        let mut changed = false;
+        if (dragging || held)
+            && let Some(track) = self.track_rect
+        {
+            changed = self.range.drag_to(x, held, track);
+            if changed {
+                self.sync_scrub_to_drag();
+            }
+        }
+        if !held {
+            // Al soltar (o sin arrastre) se actualiza el resaltado por hover.
+            let hovered = match (self.timeline_card, self.track_rect) {
+                (Some(card), Some(track)) if card.contains(x, y) => {
+                    self.range.update_hover(x, track)
+                }
+                _ => self.range.clear_hover(),
+            };
+            changed |= hovered;
+        }
+        if before != (self.range.start_ms, self.range.end_ms) {
             self.range_changed(before);
         }
         changed
     }
 
     pub fn end_drag(&mut self) -> bool {
+        let was_scrub = std::mem::take(&mut self.scrub_drag);
         if !self.applicable {
-            return false;
+            return was_scrub;
         }
-        self.range.release()
+        self.range.release() || was_scrub
     }
 
     pub fn wheel(&mut self, _delta: i32, _pointer: (f32, f32)) -> bool {
@@ -960,6 +1082,7 @@ impl MediaState {
         let before = (self.range.start_ms, self.range.end_ms);
         let changed = self.range.key(vk, shift);
         if changed {
+            self.sync_scrub_to_active();
             self.range_changed(before);
         }
         changed
@@ -980,9 +1103,11 @@ impl MediaState {
         );
         if inner.w < 80.0 || inner.h < 80.0 {
             self.track_rect = None;
+            self.timeline_card = None;
             return Ok(());
         }
         let editable = self.applicable;
+        let playhead = self.visible_playhead();
         let mut top = inner.y;
         if let Some(warning) = &self.warning {
             let height = kit::draw_banner(
@@ -1003,12 +1128,13 @@ impl MediaState {
         let keys_h = if editable { 22.0 } else { 0.0 };
         let fixed = labels_h + gap_labels + gap_card + controls_h + notice_h + keys_h;
         let (monitor_h, card_h, total_h) = if self.video {
-            let spare = (avail - fixed - 118.0 - 10.0).clamp(0.0, 240.0);
+            let card = 150.0_f32.min((avail - fixed - 8.0).max(96.0));
+            let spare = (avail - fixed - card - 10.0).clamp(0.0, 280.0);
             let monitor = if spare >= 60.0 { spare } else { 0.0 };
             let extra_gap = if monitor > 0.0 { 10.0 } else { 0.0 };
-            (monitor, 118.0, monitor + extra_gap + fixed + 118.0)
+            (monitor, card, monitor + extra_gap + fixed + card)
         } else {
-            let card = (avail - fixed).clamp(110.0, 320.0);
+            let card = (avail - fixed).clamp(110.0, 340.0);
             (0.0, card, fixed + card)
         };
         let block_top = top + ((avail - total_h) / 2.0).max(0.0);
@@ -1024,7 +1150,7 @@ impl MediaState {
 
         // 1) Etiquetas: Inicio · duración/posición actual · Fin.
         let col_w = inner.w / 3.0;
-        let center = match self.playhead_ms {
+        let center = match playhead {
             Some(position) => (
                 tr("preview.play.position", "Posición").to_uppercase(),
                 format!(
@@ -1033,7 +1159,7 @@ impl MediaState {
                     format_time_ms(self.range.selected_ms())
                 ),
                 Align::Center,
-                14.0,
+                13.5,
                 700,
             ),
             None => (
@@ -1079,6 +1205,7 @@ impl MediaState {
 
         // 2) Tarjeta de línea de tiempo con la tira de fotogramas o la forma de onda.
         let card = Rect::new(inner.x, y, inner.w, card_h);
+        self.timeline_card = Some(card);
         self.track_rect = editable.then(|| track_rect(card));
         {
             let range = &self.range;
@@ -1089,8 +1216,8 @@ impl MediaState {
                 card,
                 range,
                 editable,
-                self.playhead_ms,
-                false,
+                playhead,
+                hover == Some((TIMELINE_ID, 0)),
                 |painter, rect| draw_background(painter, theme, rect, background),
             )?;
         }
@@ -1113,7 +1240,7 @@ impl MediaState {
                 true,
             ),
         };
-        let play_w = (painter.measure_text(&play_label, 12.5, 600) + 13.0 + 6.0 + 32.0).max(112.0);
+        let play_w = (painter.measure_text(&play_label, 12.5, 600) + 13.0 + 6.0 + 34.0).max(128.0);
         let play_rect = Rect::new(inner.x, ctrl_y, play_w, controls_h);
         common::draw_button_icon(
             painter,
@@ -1129,7 +1256,7 @@ impl MediaState {
         )?;
         let mut x = play_rect.x + play_rect.w + 12.0;
         if editable {
-            let seg_w = 164.0_f32.min((inner.w * 0.25).max(96.0));
+            let seg_w = 164.0_f32.min((inner.w * 0.24).max(112.0));
             let start_label = tr("preview.time.start", "Inicio");
             let end_label = tr("preview.time.end", "Fin");
             widgets::segmented(
@@ -1152,9 +1279,14 @@ impl MediaState {
                 .iter()
                 .map(|label| painter.measure_text(label, 12.0, 600))
                 .fold(0.0_f32, f32::max);
-            let step_w = widest + 22.0;
+            let step_w = widest + 20.0;
+            let all_label = tr("preview.time.full", "Todo");
+            let all_w = painter.measure_text(&all_label, 12.5, 600) + 28.0;
+            let all_x = inner.x + inner.w - all_w;
+            // Los pasos nunca pisan el botón «Todo»: si no caben todos, se omiten los últimos.
+            let step_limit = (all_x - 6.0).max(x);
             for (index, label) in step_labels.iter().enumerate() {
-                if x + step_w > inner.x + inner.w + 0.5 {
+                if x + step_w > step_limit + 0.5 {
                     break;
                 }
                 draw_button(
@@ -1170,10 +1302,7 @@ impl MediaState {
                 )?;
                 x += step_w + 6.0;
             }
-            let all_label = tr("preview.time.full", "Todo");
-            let all_w = painter.measure_text(&all_label, 12.5, 600) + 26.0;
-            let all_x = inner.x + inner.w - all_w;
-            if all_x >= x + 6.0 {
+            if all_x >= inner.x + 0.5 {
                 draw_button(
                     painter,
                     theme,
@@ -1208,7 +1337,7 @@ impl MediaState {
                 painter,
                 &tr(
                     "preview.time.keys",
-                    "Espacio: reproducir · ←/→: 0,1 s · Mayús: 1 s",
+                    "Espacio: reproducir · ←/→: 0,1 s · Mayús: 1 s · Arrastra el centro: mover · Regla: ver fotograma",
                 ),
                 inner.w,
                 11.0,

@@ -765,8 +765,24 @@ impl PdfState {
             let Some(thumb) = self.thumbs.get(orig) else {
                 return Ok(());
             };
-            painter.rounded_rect(cell, 12.0, theme.track)?;
-            painter.round_rect_stroke(cell, 12.0, 1.5, theme.load)?;
+            let cell_hover = hover.is_some_and(|(id, extra)| {
+                extra == orig as u64
+                    && matches!(id, PDF_ROTATE | PDF_EXCLUDE | PDF_LEFT | PDF_RIGHT)
+            });
+            let fill = if cell_hover {
+                theme.load.with_alpha(20)
+            } else {
+                theme.track
+            };
+            painter.rounded_rect(cell, 12.0, fill)?;
+            painter.round_rect_stroke(
+                cell,
+                12.0,
+                if cell_hover { 2.0 } else { 1.5 },
+                theme.load.with_alpha(if cell_hover { 255 } else { 205 }),
+            )?;
+            // Toda la tarjeta excluye la página (el botón de la papelera gana en el pie).
+            painter.region_with(PDF_EXCLUDE, cell, orig as u64);
             let box_rect = Rect::new(
                 cell.x + (CELL_W - THUMB_BOX_W) / 2.0,
                 cell.y + 10.0,
@@ -790,9 +806,12 @@ impl PdfState {
                 28.0,
             );
             let btn = 24.0;
-            let gap = 3.0;
+            let gap = 2.0;
             let exclude_btn = Rect::new(foot.x + foot.w - btn, foot.y + 2.0, btn, btn);
-            let rot_btn = Rect::new(exclude_btn.x - gap - btn, foot.y + 2.0, btn, btn);
+            let right_btn = Rect::new(exclude_btn.x - gap - btn, foot.y + 2.0, btn, btn);
+            let left_btn = Rect::new(right_btn.x - gap - btn, foot.y + 2.0, btn, btn);
+            let rot_btn = Rect::new(left_btn.x - gap - btn, foot.y + 2.0, btn, btn);
+            // Pie: etiqueta de página original + girar, mover y excluir.
             let label_w = (rot_btn.x - 4.0 - foot.x).max(0.0);
             if label_w > 8.0 {
                 let page_label = fit_text(
@@ -822,6 +841,29 @@ impl PdfState {
                 theme.text,
                 hover == Some((PDF_ROTATE, orig as u64)),
             )?;
+            for (slot, (glyph, id, enabled)) in [
+                ("\u{E76B}", PDF_LEFT, position > 0),
+                ("\u{E76C}", PDF_RIGHT, position + 1 < self.included.len()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rect = if slot == 0 { left_btn } else { right_btn };
+                if enabled {
+                    draw_mini_button(
+                        painter,
+                        theme,
+                        id,
+                        orig as u64,
+                        rect,
+                        glyph,
+                        theme.text,
+                        hover == Some((id, orig as u64)),
+                    )?;
+                } else {
+                    painter.icon(glyph, rect, 11.0, theme.muted_faint, Align::Center)?;
+                }
+            }
             draw_mini_button(
                 painter,
                 theme,
@@ -843,8 +885,6 @@ impl PdfState {
         let final_position = self.included.iter().position(|&p| p == orig);
         let included = final_position.is_some();
         let radius = 12.0;
-        let fill = if included { theme.track } else { theme.glass };
-        painter.rounded_rect(cell, radius, fill)?;
         let cell_hover = hover.is_some_and(|(id, extra)| {
             extra == orig as u64
                 && matches!(
@@ -852,14 +892,27 @@ impl PdfState {
                     PDF_PAGE | PDF_ROTATE | PDF_LEFT | PDF_RIGHT | PDF_EXCLUDE
                 )
         });
-        let border = if included {
-            theme.load
-        } else if cell_hover {
-            theme.border
+        let fill = if included {
+            if cell_hover {
+                theme.load.with_alpha(16)
+            } else {
+                theme.track
+            }
         } else {
-            theme.line
+            theme.glass
         };
-        painter.round_rect_stroke(cell, radius, if included { 1.5 } else { 1.0 }, border)?;
+        painter.rounded_rect(cell, radius, fill)?;
+        let (border, border_w) = if included {
+            (
+                theme.load.with_alpha(if cell_hover { 255 } else { 205 }),
+                1.5,
+            )
+        } else if cell_hover {
+            (theme.danger.with_alpha(165), 1.25)
+        } else {
+            (theme.line, 1.0)
+        };
+        painter.round_rect_stroke(cell, radius, border_w, border)?;
         // Región de toda la tarjeta: se registra antes que los botones para que estos ganen.
         painter.region_with(PDF_PAGE, cell, orig as u64);
 
@@ -905,8 +958,8 @@ impl PdfState {
                 TextStyle::new(11.0, 700, theme.load.readable_ink(), Align::Center),
             )?;
         } else {
-            painter.rounded_rect(badge, 12.0, theme.card)?;
-            painter.round_rect_stroke(badge, 12.0, 1.0, theme.border)?;
+            painter.rounded_rect(badge, 12.0, theme.danger.with_alpha(26))?;
+            painter.round_rect_stroke(badge, 12.0, 1.0, theme.danger.with_alpha(170))?;
             painter.icon("\u{E711}", badge, 10.0, theme.danger, Align::Center)?;
         }
         draw_rotation_badge(painter, theme, cell, thumb)?;
