@@ -4981,7 +4981,9 @@ fn cached_pdf_page_count(cache: &mut PageCountCache, path: &Path) -> Option<usiz
 
 /// Petición de vista previa para la herramienta abierta, si tiene un archivo elegido y
 /// admite vista previa visual. Las herramientas de recorte/organización llevan sus
-/// valores actuales como `initial`; el resto abre solo como visor (`PreviewValues::None`).
+/// valores actuales como `initial` y siempre se abren editables (sin campos, el rango es
+/// el archivo completo o el recorte es la imagen entera); el resto abre solo como visor
+/// (`PreviewValues::None`).
 fn preview_request_for(
     descriptor: &ToolDescriptor,
     form: &FormState,
@@ -5007,7 +5009,16 @@ fn preview_request_for(
                             height,
                         }
                     }
-                    _ => PreviewValues::None,
+                    // Sin medidas completas se abre igualmente editable sobre la imagen
+                    // entera, para que el recorte visual no dependa de rellenar el formulario.
+                    _ => dux_preview::image_dimensions(&path)
+                        .map(|(width, height)| PreviewValues::ImageCrop {
+                            x: 0,
+                            y: 0,
+                            width,
+                            height,
+                        })
+                        .unwrap_or(PreviewValues::None),
                 }
             } else {
                 PreviewValues::None
@@ -5015,16 +5026,11 @@ fn preview_request_for(
         }
         PreviewKind::Video | PreviewKind::Audio => match descriptor.id {
             "video.trim" | "video.to_gif" | "audio.trim" => {
-                let start = form.value("start").and_then(parse_preview_ms);
-                let end = form.value("end").and_then(parse_preview_ms);
-                if start.is_none() && end.is_none() {
-                    PreviewValues::None
-                } else {
-                    PreviewValues::TimeRange {
-                        start_ms: start.unwrap_or(0),
-                        end_ms: end.unwrap_or(0),
-                    }
-                }
+                // Siempre editable: con los campos vacíos el rango es el archivo completo
+                // (`end_ms = 0` equivale a la duración en la ventana).
+                let start_ms = form.value("start").and_then(parse_preview_ms).unwrap_or(0);
+                let end_ms = form.value("end").and_then(parse_preview_ms).unwrap_or(0);
+                PreviewValues::TimeRange { start_ms, end_ms }
             }
             _ => PreviewValues::None,
         },

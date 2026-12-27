@@ -697,6 +697,27 @@ fn decode_image_rgba(path: &std::path::Path) -> Result<(RgbaImage, ImageFormat),
     Ok((decoded.to_rgba8(), format))
 }
 
+/// Dimensiones originales de una imagen (ya con la orientación EXIF aplicada) leyendo
+/// solo la cabecera, sin decodificarla entera. `None` si no se puede leer.
+pub fn image_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let (w, h) = decoder.dimensions();
+    let swapped = matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    );
+    let (w, h) = if swapped { (h, w) } else { (w, h) };
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 impl ImageState {
     pub fn load(request: &PreviewRequest) -> Result<(Self, String), String> {
         let path = &request.path;

@@ -34,6 +34,7 @@ use crate::image_view::ImageState;
 use crate::media::MediaState;
 use crate::pdf_view::PdfState;
 
+pub use crate::image_view::image_dimensions;
 pub use crate::pdf_view::page_count as pdf_page_count;
 pub use crate::playback::{MAX_AUDIO_PLAY_MS, MAX_VIDEO_PLAY_MS, PLAYBACK_TICK_MS, VIDEO_PLAY_FPS};
 

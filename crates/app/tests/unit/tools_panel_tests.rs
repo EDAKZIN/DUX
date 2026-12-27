@@ -2698,7 +2698,14 @@ fn vista_previa_de_video_y_audio_aplica_el_rango() {
     let _ = click_region(&mut audio, PREVIEW_ID);
     let request = audio.take_preview_request().expect("peticion de audio");
     assert_eq!(request.kind, PreviewKind::Audio);
-    assert_eq!(request.initial, PreviewValues::None);
+    assert_eq!(
+        request.initial,
+        PreviewValues::TimeRange {
+            start_ms: 0,
+            end_ms: 0
+        },
+        "sin campos, el audio se abre igualmente editable (todo el archivo)"
+    );
     assert!(audio.apply_preview_values(PreviewValues::TimeRange {
         start_ms: 0,
         end_ms: 3000
@@ -2707,6 +2714,76 @@ fn vista_previa_de_video_y_audio_aplica_el_rango() {
         audio.form.as_ref().expect("formulario").value("end"),
         Some("00:00:03.000")
     );
+
+    // Video sin rango en el formulario: la ventana recibe el rango completo y es editable.
+    let mut vacio = panel("preview-video-vacio");
+    assert!(vacio.select_tool("video.trim"));
+    set_field(&mut vacio, "file", r"C:\videos\clip.mp4");
+    assert!(render_panel(&mut vacio, &theme, 648.0, 324.0));
+    let _ = click_region(&mut vacio, PREVIEW_ID);
+    let request = vacio.take_preview_request().expect("peticion editable");
+    assert_eq!(
+        request.initial,
+        PreviewValues::TimeRange {
+            start_ms: 0,
+            end_ms: 0
+        }
+    );
+    // Solo start: el fin vacio (0) significa hasta el final del archivo.
+    let mut solo_inicio = panel("preview-gif-inicio");
+    assert!(solo_inicio.select_tool("video.to_gif"));
+    set_field(&mut solo_inicio, "file", r"C:\videos\clip.mp4");
+    set_field(&mut solo_inicio, "start", "00:00:02");
+    assert!(render_panel(&mut solo_inicio, &theme, 648.0, 324.0));
+    let _ = click_region(&mut solo_inicio, PREVIEW_ID);
+    let request = solo_inicio.take_preview_request().expect("peticion gif");
+    assert_eq!(
+        request.initial,
+        PreviewValues::TimeRange {
+            start_ms: 2000,
+            end_ms: 0
+        }
+    );
+}
+
+#[test]
+fn vista_previa_de_recorte_de_imagen_abre_editable_sin_medidas() {
+    // PNG 3x2 minimo: sin campos x/y/ancho/alto el recorte se abre sobre la imagen entera.
+    const PNG_3X2: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00, 0x00, 0x9D,
+        0x74, 0x66, 0x1A, 0x00, 0x00, 0x00, 0x01, 0x73, 0x52, 0x47, 0x42, 0x00, 0xAE, 0xCE, 0x1C,
+        0xE9, 0x00, 0x00, 0x00, 0x04, 0x67, 0x41, 0x4D, 0x41, 0x00, 0x00, 0xB1, 0x8F, 0x0B, 0xFC,
+        0x61, 0x05, 0x00, 0x00, 0x00, 0x09, 0x70, 0x48, 0x59, 0x73, 0x00, 0x00, 0x0E, 0xC3, 0x00,
+        0x00, 0x0E, 0xC3, 0x01, 0xC7, 0x6F, 0xA8, 0x64, 0x00, 0x00, 0x00, 0x0B, 0x49, 0x44, 0x41,
+        0x54, 0x18, 0x57, 0x63, 0x60, 0xC0, 0x05, 0x00, 0x00, 0x1A, 0x00, 0x01, 0x6C, 0xB7, 0x83,
+        0x2F, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let dir = std::env::temp_dir().join(format!("dux-preview-img-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("muestra.png");
+    std::fs::write(&path, PNG_3X2).unwrap();
+
+    let mut imagen = panel("preview-image-sin-medidas");
+    let theme = Theme::dark();
+    assert!(imagen.select_tool("image.crop"));
+    set_field(&mut imagen, "file", path.to_str().unwrap());
+    assert!(render_panel(&mut imagen, &theme, 648.0, 324.0));
+    assert!(region_for(&imagen, PREVIEW_ID).is_some());
+    let _ = click_region(&mut imagen, PREVIEW_ID);
+    let request = imagen.take_preview_request().expect("peticion editable");
+    assert_eq!(request.kind, PreviewKind::Image);
+    assert_eq!(
+        request.initial,
+        PreviewValues::ImageCrop {
+            x: 0,
+            y: 0,
+            width: 3,
+            height: 2
+        },
+        "sin medidas el recorte se abre sobre la imagen entera"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
