@@ -3,11 +3,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use dux_contracts::result::{KeyValueGroup, KeyValueRow, KeyValuesView, ResultView};
-use dux_contracts::tool::{
-    Choice, FieldKind, RunMode, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
-    ToolRunContext,
+use dux_contracts::result::{
+    KeyValueGroup, KeyValueRow, KeyValuesView, ResultView, StatItem, StatsView,
 };
+use dux_contracts::tool::{
+    Choice, FieldKind, FileFilter, RunMode, Tool, ToolDescriptor, ToolError, ToolField, ToolInput,
+    ToolOutput, ToolRunContext,
+};
+use dux_core::format::human_bytes;
 use dux_core::i18n::t;
 
 use super::audio::resolve_audio_target;
@@ -21,10 +24,11 @@ use super::ffmpeg::{
     setpts_filter, split_ranges, temp_path, write_temp_file,
 };
 use super::{
-    FILTER_AUDIO_OUT, FILTER_GIF, FILTER_VIDEO, VIDEO_CATEGORIES, bool_default, descriptor,
-    file_detail, files_view, optional_integer, optional_number, parse_range, part_label, path_text,
-    required_path, resolution_label, resolve_output, resolve_output_folder,
-    resolve_video_container, single_file_view, speed_label, stem_of, validate_input_file,
+    FILTER_AUDIO, FILTER_AUDIO_OUT, FILTER_GIF, FILTER_VIDEO, VIDEO_CATEGORIES, bool_default,
+    descriptor, file_detail, files_view, format_label, optional_integer, optional_number,
+    parse_range, part_label, path_text, required_path, resolution_label, resolve_output,
+    resolve_output_folder, resolve_video_container, short_duration, single_file_view, speed_label,
+    stem_of, validate_input_file,
 };
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
@@ -250,6 +254,18 @@ const ADD_AUDIO_CODECS: &[Choice] = &[
     },
 ];
 
+/// Filtros del sondeo: vídeos y audio, porque ffprobe lee ambos.
+const PROBE_FILTERS: &[FileFilter] = &[FILTER_VIDEO[0], FILTER_AUDIO[0]];
+
+/// Etiqueta reutilizada de Compress para el tamaño del archivo generado.
+const SIZE_LABEL_KEY: &str = "tools.image.compress.out.after";
+/// Etiqueta reutilizada de EXIF para el formato del archivo generado.
+const FORMAT_LABEL_KEY: &str = "tools.image.exif_view.out.format";
+/// Etiqueta reutilizada del unidor de archivos para el recuento de pistas.
+const JOINED_FILES_LABEL_KEY: &str = "tools.files.join.out.files";
+/// Etiqueta reutilizada del conversor de audio para el bitrate.
+const BITRATE_LABEL_KEY: &str = "tools.audio.convert.field.bitrate";
+
 // ---------------------------------------------------------------------------
 // Helpers de vídeo
 // ---------------------------------------------------------------------------
@@ -307,6 +323,182 @@ fn resolve_video_target(
 
 /// Filtro que ajusta dimensiones a pares y formato yuv420p para los códecs de salida.
 const EVEN_FILTER: &str = "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p";
+
+/// Etiqueta legible de un códec informado por ffprobe.
+fn codec_label(codec: &str) -> String {
+    match codec.to_ascii_lowercase().as_str() {
+        "h264" | "avc1" => "H.264".to_string(),
+        "hevc" | "h265" => "H.265".to_string(),
+        "vp9" => "VP9".to_string(),
+        "vp8" => "VP8".to_string(),
+        "av1" => "AV1".to_string(),
+        "mpeg4" => "MPEG-4".to_string(),
+        "aac" => "AAC".to_string(),
+        "mp3" => "MP3".to_string(),
+        "opus" => "Opus".to_string(),
+        "vorbis" => "Vorbis".to_string(),
+        "flac" => "FLAC".to_string(),
+        "pcm_s16le" | "pcm_s16be" | "pcm_u8" => "PCM".to_string(),
+        "gif" => "GIF".to_string(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+/// Tamaño en bytes de un archivo existente.
+fn file_size(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.len())
+}
+
+/// Detalle de la vista Files: tamaño, formato, duración y nota opcional.
+fn video_detail(path: &Path, duration: Option<f64>, note: Option<&str>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(size) = file_size(path) {
+        parts.push(human_bytes(size));
+    }
+    let format = format_label(path);
+    if !format.is_empty() {
+        parts.push(format);
+    }
+    if let Some(duration) = duration.filter(|value| value.is_finite() && *value >= 0.0) {
+        parts.push(short_duration(duration));
+    }
+    if let Some(note) = note.filter(|text| !text.is_empty()) {
+        parts.push(note.to_string());
+    }
+    parts.join(" · ")
+}
+
+/// Duración breve para tarjetas KPI; guion si no se conoce.
+fn hero_duration_text(duration: Option<f64>) -> String {
+    duration
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(short_duration)
+        .unwrap_or_else(|| "—".to_string())
+}
+
+/// Bitrate medio aproximado (kb/s) a partir del tamaño y la duración.
+fn average_bitrate_kbps(path: &Path, duration: Option<f64>) -> Option<u64> {
+    let seconds = duration.filter(|value| value.is_finite() && *value > 0.0)?;
+    let size = file_size(path)?;
+    let kbps = (size as f64 * 8.0 / seconds / 1000.0).round();
+    (kbps.is_finite() && kbps > 0.0).then_some(kbps as u64)
+}
+
+/// Ficha del archivo de salida; `None` si ffprobe no puede leerlo.
+fn inspect_output(path: &Path) -> Option<MediaInfo> {
+    probe(path).ok()
+}
+
+/// Resolución de la ficha sondeada: «160x120».
+fn resolution_of(info: Option<&MediaInfo>) -> Option<String> {
+    let video = info?.video.as_ref()?;
+    Some(resolution_label(video.width, video.height))
+}
+
+/// Códec de vídeo legible de la ficha sondeada.
+fn video_codec_of(info: Option<&MediaInfo>) -> Option<String> {
+    let video = info?.video.as_ref()?;
+    Some(codec_label(&video.codec))
+}
+
+/// Códec de audio legible de la ficha sondeada.
+fn audio_codec_of(info: Option<&MediaInfo>) -> Option<String> {
+    let audio = info?.audio.as_ref()?;
+    Some(codec_label(&audio.codec))
+}
+
+/// Códecs de la ficha como «H.264/AAC» o «H.264» si no hay audio.
+fn codecs_of(info: Option<&MediaInfo>) -> Option<String> {
+    let mut codecs = video_codec_of(info)?;
+    if let Some(audio) = audio_codec_of(info) {
+        codecs.push('/');
+        codecs.push_str(&audio);
+    }
+    Some(codecs)
+}
+
+/// Duración sondeada de la salida o, si falta, la duración conocida.
+fn output_duration(info: Option<&MediaInfo>, fallback: Option<f64>) -> Option<f64> {
+    info.and_then(|info| info.duration).or(fallback)
+}
+
+/// Tarjeta de duración con la clave del sondeo.
+fn duration_stat(duration: Option<f64>) -> StatItem {
+    StatItem::new(
+        t("tools.video.probe.out.duration"),
+        hero_duration_text(duration),
+    )
+}
+
+/// Tarjeta de resolución con la clave del sondeo.
+fn resolution_stat(resolution: Option<String>) -> Option<StatItem> {
+    let value = resolution?;
+    Some(StatItem::new(t("tools.video.probe.out.resolution"), value))
+}
+
+/// Tarjeta de tamaño legible del archivo.
+fn size_stat(path: &Path) -> Option<StatItem> {
+    file_size(path).map(|size| StatItem::new(t(SIZE_LABEL_KEY), human_bytes(size)))
+}
+
+/// Tarjeta de formato en mayúsculas, con detalle opcional (códecs).
+fn format_stat(path: &Path, detail: Option<String>) -> Option<StatItem> {
+    let format = format_label(path);
+    if format.is_empty() {
+        return None;
+    }
+    let mut item = StatItem::new(t(FORMAT_LABEL_KEY), format);
+    if let Some(detail) = detail.filter(|text| !text.is_empty()) {
+        item = item.detail(detail);
+    }
+    Some(item)
+}
+
+/// Tarjeta de bitrate en kb/s.
+fn bitrate_stat(kbps: u64) -> StatItem {
+    StatItem::new(t(BITRATE_LABEL_KEY), kbps.to_string()).unit("kb/s")
+}
+
+/// Vista Stats con un héroe y sus tarjetas secundarias.
+fn stats_view(hero: StatItem, cards: Vec<StatItem>) -> ResultView {
+    let mut items = Vec::with_capacity(cards.len() + 1);
+    items.push(hero.hero());
+    items.extend(cards);
+    ResultView::Stats(StatsView { items })
+}
+
+/// Vista de un GIF generado: duración de héroe, resolución, tamaño y formato.
+fn gif_stats_view(path: &Path, fallback_duration: Option<f64>) -> ResultView {
+    let info = inspect_output(path);
+    let duration = output_duration(info.as_ref(), fallback_duration);
+    let mut cards = Vec::new();
+    if let Some(item) = resolution_stat(resolution_of(info.as_ref())) {
+        cards.push(item);
+    }
+    if let Some(item) = size_stat(path) {
+        cards.push(item);
+    }
+    if let Some(item) = format_stat(path, None) {
+        cards.push(item);
+    }
+    stats_view(duration_stat(duration), cards)
+}
+
+/// Rango de una parte: «0–0.8 s» o, a partir de un minuto, «00:00:00.000–00:01:05.000».
+fn range_label(start: f64, end: f64) -> String {
+    if end >= 60.0 {
+        format!("{}–{}", format_time(start), format_time(end))
+    } else {
+        format!(
+            "{}–{} s",
+            compact_number((start * 1000.0).round() / 1000.0),
+            compact_number((end * 1000.0).round() / 1000.0)
+        )
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Convertir
@@ -401,7 +593,19 @@ impl Tool for Convert {
             &t("tools.video.convert.progress"),
             ctx,
         )?;
-        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        let out_info = inspect_output(&output);
+        let duration = output_duration(out_info.as_ref(), info.duration);
+        let mut cards = Vec::new();
+        if let Some(item) = resolution_stat(resolution_of(out_info.as_ref())) {
+            cards.push(item);
+        }
+        if let Some(item) = size_stat(&output) {
+            cards.push(item);
+        }
+        if let Some(item) = format_stat(&output, codecs_of(out_info.as_ref())) {
+            cards.push(item);
+        }
+        let view = stats_view(duration_stat(duration), cards);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -505,6 +709,7 @@ impl Tool for Split {
                     FieldKind::Text,
                     "tools.video.split.field.part_duration",
                 )
+                .default_value("00:00:10.000")
                 .placeholder("tools.video.split.field.part_duration.placeholder")
                 .hint("tools.video.split.field.part_duration.hint"),
                 ToolField::new("cuts", FieldKind::Multiline, "tools.video.split.field.cuts")
@@ -583,7 +788,8 @@ impl Tool for Split {
             .enumerate()
             .map(|(index, part)| {
                 let (start, end) = ranges[index];
-                file_detail(part, Some(end - start), Some(&part_label(index + 1)))
+                let note = format!("{} · {}", part_label(index + 1), range_label(start, end));
+                video_detail(part, None, Some(&note))
             })
             .collect();
         let view = files_view(&files, details);
@@ -639,8 +845,30 @@ impl Tool for Concat {
             infos.push(load_video(file)?);
         }
         let total: f64 = infos.iter().filter_map(|info| info.duration).sum();
+        let total_duration = infos
+            .iter()
+            .any(|info| info.duration.is_some())
+            .then_some(total);
         let (output, container) =
             resolve_video_target(&files[0], input.text("output"), "-unido", None)?;
+        let result_view = |output: &Path| {
+            let out_info = inspect_output(output);
+            let duration = output_duration(out_info.as_ref(), total_duration);
+            let mut cards = vec![StatItem::new(
+                t(JOINED_FILES_LABEL_KEY),
+                files.len().to_string(),
+            )];
+            if let Some(item) = resolution_stat(resolution_of(out_info.as_ref())) {
+                cards.push(item);
+            }
+            if let Some(item) = size_stat(output) {
+                cards.push(item);
+            }
+            if let Some(item) = format_stat(output, codecs_of(out_info.as_ref())) {
+                cards.push(item);
+            }
+            stats_view(duration_stat(duration), cards)
+        };
         let copy = bool_default(input, "copy", true);
         let first = &infos[0];
         let same_streams = infos.iter().all(|info| streams_compatible(first, info));
@@ -664,12 +892,12 @@ impl Tool for Concat {
             let result = run_ffmpeg(&args, Some(total), &t("tools.video.concat.progress"), ctx);
             let _ = fs::remove_file(&list);
             result?;
-            let view = single_file_view(&output, file_detail(&output, Some(total), None));
+            let view = result_view(&output);
             return Ok(ToolOutput::files(vec![output]).with_view(view));
         }
         let args = concat_filter_args(&files, &infos, container, &output)?;
         run_ffmpeg(&args, Some(total), &t("tools.video.concat.progress"), ctx)?;
-        let view = single_file_view(&output, file_detail(&output, Some(total), None));
+        let view = result_view(&output);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -851,7 +1079,24 @@ impl Tool for ExtractAudio {
             &t("tools.video.extract_audio.progress"),
             ctx,
         )?;
-        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        let out_info = inspect_output(&output);
+        let duration = output_duration(out_info.as_ref(), info.duration);
+        let mut cards = Vec::new();
+        let kbps = if format.codec().is_lossy() {
+            Some(u64::from(bitrate))
+        } else {
+            average_bitrate_kbps(&output, duration)
+        };
+        if let Some(kbps) = kbps {
+            cards.push(bitrate_stat(kbps));
+        }
+        if let Some(item) = size_stat(&output) {
+            cards.push(item);
+        }
+        if let Some(item) = format_stat(&output, None) {
+            cards.push(item);
+        }
+        let view = stats_view(duration_stat(duration), cards);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -945,7 +1190,18 @@ impl Tool for Resize {
         push_passthrough_audio(&mut args, container, DEFAULT_AUDIO_KBPS, &info)?;
         args.push(path_text(&output));
         run_ffmpeg(&args, info.duration, &t("tools.video.resize.progress"), ctx)?;
-        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        let out_info = inspect_output(&output);
+        let duration = output_duration(out_info.as_ref(), info.duration);
+        let resolution = resolution_of(out_info.as_ref()).unwrap_or_else(|| "—".to_string());
+        let hero = StatItem::new(t("tools.video.probe.out.resolution"), resolution);
+        let mut cards = vec![duration_stat(duration)];
+        if let Some(item) = size_stat(&output) {
+            cards.push(item);
+        }
+        if let Some(item) = format_stat(&output, codecs_of(out_info.as_ref())) {
+            cards.push(item);
+        }
+        let view = stats_view(hero, cards);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -999,7 +1255,8 @@ impl Tool for Rotate {
     fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let source = required_path(input, "file", "selecciona un vídeo")?;
         let info = load_video(&source)?;
-        let filter = match input.choice("angle").unwrap_or("90") {
+        let angle = input.choice("angle").unwrap_or("90");
+        let filter = match angle {
             "90" => "transpose=1,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
             "180" => "hflip,vflip,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
             "270" => "transpose=2,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
@@ -1027,7 +1284,21 @@ impl Tool for Rotate {
         push_passthrough_audio(&mut args, container, DEFAULT_AUDIO_KBPS, &info)?;
         args.push(path_text(&output));
         run_ffmpeg(&args, info.duration, &t("tools.video.rotate.progress"), ctx)?;
-        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        let out_info = inspect_output(&output);
+        let duration = output_duration(out_info.as_ref(), info.duration);
+        let hero = StatItem::new(t("tools.video.rotate.field.angle"), format!("{angle}°"));
+        let mut cards = Vec::new();
+        if let Some(item) = resolution_stat(resolution_of(out_info.as_ref())) {
+            cards.push(item);
+        }
+        cards.push(duration_stat(duration));
+        if let Some(item) = size_stat(&output) {
+            cards.push(item);
+        }
+        if let Some(item) = format_stat(&output, codecs_of(out_info.as_ref())) {
+            cards.push(item);
+        }
+        let view = stats_view(hero, cards);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -1067,7 +1338,8 @@ impl Tool for Flip {
     fn run(&self, input: &ToolInput, ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let source = required_path(input, "file", "selecciona un vídeo")?;
         let info = load_video(&source)?;
-        let filter = match input.choice("direction").unwrap_or("horizontal") {
+        let direction = input.choice("direction").unwrap_or("horizontal");
+        let filter = match direction {
             "horizontal" => "hflip,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
             "vertical" => "vflip,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
             other => {
@@ -1094,7 +1366,26 @@ impl Tool for Flip {
         push_passthrough_audio(&mut args, container, DEFAULT_AUDIO_KBPS, &info)?;
         args.push(path_text(&output));
         run_ffmpeg(&args, info.duration, &t("tools.video.flip.progress"), ctx)?;
-        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        let direction_label = if direction == "vertical" {
+            t("tools.video.flip.opt.vertical")
+        } else {
+            t("tools.video.flip.opt.horizontal")
+        };
+        let out_info = inspect_output(&output);
+        let duration = output_duration(out_info.as_ref(), info.duration);
+        let hero = StatItem::new(t("tools.video.flip.field.direction"), direction_label);
+        let mut cards = Vec::new();
+        if let Some(item) = resolution_stat(resolution_of(out_info.as_ref())) {
+            cards.push(item);
+        }
+        cards.push(duration_stat(duration));
+        if let Some(item) = size_stat(&output) {
+            cards.push(item);
+        }
+        if let Some(item) = format_stat(&output, codecs_of(out_info.as_ref())) {
+            cards.push(item);
+        }
+        let view = stats_view(hero, cards);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -1173,7 +1464,19 @@ impl Tool for GifToVideo {
             &t("tools.video.gif_to_video.progress"),
             ctx,
         )?;
-        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        let out_info = inspect_output(&output);
+        let duration = output_duration(out_info.as_ref(), info.duration);
+        let mut cards = Vec::new();
+        if let Some(item) = resolution_stat(resolution_of(out_info.as_ref())) {
+            cards.push(item);
+        }
+        if let Some(item) = size_stat(&output) {
+            cards.push(item);
+        }
+        if let Some(item) = format_stat(&output, codecs_of(out_info.as_ref())) {
+            cards.push(item);
+        }
+        let view = stats_view(duration_stat(duration), cards);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -1394,7 +1697,7 @@ impl Tool for MakeGif {
                 &t("tools.video.make_gif.progress"),
                 ctx,
             )?;
-            let view = single_file_view(&output, file_detail(&output, info.duration, None));
+            let view = gif_stats_view(&output, info.duration);
             return Ok(ToolOutput::files(vec![output]).with_view(view));
         }
         let mut content = String::new();
@@ -1423,7 +1726,7 @@ impl Tool for MakeGif {
         let result = run_ffmpeg(&args, duration, &t("tools.video.make_gif.progress"), ctx);
         let _ = fs::remove_file(&list);
         result?;
-        let view = single_file_view(&output, file_detail(&output, duration, None));
+        let view = gif_stats_view(&output, duration);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -1511,8 +1814,20 @@ impl Tool for Scale {
         push_passthrough_audio(&mut args, container, DEFAULT_AUDIO_KBPS, &info)?;
         args.push(path_text(&output));
         run_ffmpeg(&args, info.duration, &t("tools.video.scale.progress"), ctx)?;
-        let extra = resolution_label(width, height);
-        let view = single_file_view(&output, file_detail(&output, info.duration, Some(&extra)));
+        let out_info = inspect_output(&output);
+        let duration = output_duration(out_info.as_ref(), info.duration);
+        let resolution =
+            resolution_of(out_info.as_ref()).unwrap_or_else(|| resolution_label(width, height));
+        let hero = StatItem::new(t("tools.video.probe.out.resolution"), resolution)
+            .detail(format!("{} %", compact_number(percent)));
+        let mut cards = vec![duration_stat(duration)];
+        if let Some(item) = size_stat(&output) {
+            cards.push(item);
+        }
+        if let Some(item) = format_stat(&output, codecs_of(out_info.as_ref())) {
+            cards.push(item);
+        }
+        let view = stats_view(hero, cards);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -1569,7 +1884,20 @@ impl Tool for RemoveAudio {
             &t("tools.video.remove_audio.progress"),
             ctx,
         )?;
-        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        let out_info = inspect_output(&output);
+        let duration = output_duration(out_info.as_ref(), info.duration);
+        let hero = duration_stat(duration).detail(t("tools.video.probe.out.no_audio"));
+        let mut cards = Vec::new();
+        if let Some(item) = resolution_stat(resolution_of(out_info.as_ref())) {
+            cards.push(item);
+        }
+        if let Some(item) = size_stat(&output) {
+            cards.push(item);
+        }
+        if let Some(item) = format_stat(&output, video_codec_of(out_info.as_ref())) {
+            cards.push(item);
+        }
+        let view = stats_view(hero, cards);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -1628,7 +1956,9 @@ impl Tool for StripMetadata {
             let _ = fs::remove_file(&output);
             return Err(error);
         }
-        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        let out_info = inspect_output(&output);
+        let duration = output_duration(out_info.as_ref(), info.duration);
+        let view = single_file_view(&output, video_detail(&output, duration, None));
         let text = format!(
             "{}: {}",
             t("tools.video.strip_metadata.out.saved"),
@@ -1786,7 +2116,22 @@ impl Tool for AddAudio {
             &t("tools.video.add_audio.progress"),
             ctx,
         )?;
-        let view = single_file_view(&output, file_detail(&output, video_info.duration, None));
+        let out_info = inspect_output(&output);
+        let duration = output_duration(out_info.as_ref(), video_info.duration);
+        let mut cards = Vec::new();
+        if let Some(item) = resolution_stat(resolution_of(out_info.as_ref())) {
+            cards.push(item);
+        }
+        if let Some(codec) = audio_codec_of(out_info.as_ref()) {
+            cards.push(StatItem::new(t("tools.video.probe.out.audio_codec"), codec));
+        }
+        if let Some(item) = size_stat(&output) {
+            cards.push(item);
+        }
+        if let Some(item) = format_stat(&output, video_codec_of(out_info.as_ref())) {
+            cards.push(item);
+        }
+        let view = stats_view(duration_stat(duration), cards);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -1859,8 +2204,19 @@ impl Tool for Speed {
         args.push(path_text(&output));
         let duration = info.duration.map(|value| value / speed);
         run_ffmpeg(&args, duration, &t("tools.video.speed.progress"), ctx)?;
-        let extra = speed_label(speed);
-        let view = single_file_view(&output, file_detail(&output, duration, Some(&extra)));
+        let out_info = inspect_output(&output);
+        let hero = StatItem::new(t("tools.video.speed.field.speed"), speed_label(speed));
+        let mut cards = vec![duration_stat(duration)];
+        if let Some(item) = resolution_stat(resolution_of(out_info.as_ref())) {
+            cards.push(item);
+        }
+        if let Some(item) = size_stat(&output) {
+            cards.push(item);
+        }
+        if let Some(item) = format_stat(&output, codecs_of(out_info.as_ref())) {
+            cards.push(item);
+        }
+        let view = stats_view(hero, cards);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -1880,7 +2236,7 @@ impl Tool for Probe {
                 vec![
                     ToolField::new(
                         "file",
-                        FieldKind::File(FILTER_VIDEO),
+                        FieldKind::File(PROBE_FILTERS),
                         "tools.video.probe.field.file",
                     )
                     .required(),

@@ -8,6 +8,7 @@ use dux_contracts::tool::{
     Choice, FieldKind, Tool, ToolDescriptor, ToolError, ToolField, ToolInput, ToolOutput,
     ToolRunContext,
 };
+use dux_core::format::human_bytes;
 use dux_core::i18n::t;
 
 use super::codec::{AudioFormat, DEFAULT_AUDIO_KBPS, push_audio_format};
@@ -18,10 +19,15 @@ use super::ffmpeg::{
 };
 use super::{
     AUDIO_CATEGORIES, FILTER_AUDIO, FILTER_AUDIO_OUT, bool_default, channels_label,
-    collect_input_files, descriptor, file_detail, files_view, parse_range, part_label, path_text,
-    required_path, resolve_output, resolve_output_folder, single_file_view, speed_label, stem_of,
-    validate_input_file, volume_label,
+    collect_input_files, descriptor, file_detail, files_view, format_label, parse_range,
+    part_label, path_text, required_path, resolve_output, resolve_output_folder, short_duration,
+    single_file_view, speed_label, stem_of, validate_input_file, volume_label,
 };
+
+/// Etiqueta reutilizada de Compress para el tamaño del archivo generado.
+const SIZE_LABEL_KEY: &str = "tools.image.compress.out.after";
+/// Etiqueta reutilizada del unidor de archivos para el recuento de pistas.
+const JOINED_FILES_LABEL_KEY: &str = "tools.files.join.out.files";
 
 pub(crate) fn tools() -> Vec<Box<dyn Tool>> {
     vec![
@@ -56,16 +62,16 @@ const CONVERT_FORMATS: &[Choice] = &[
         label_key: "tools.audio.convert.opt.flac",
     },
     Choice {
-        value: "aac",
-        label_key: "tools.audio.convert.opt.aac",
-    },
-    Choice {
         value: "m4a",
         label_key: "tools.audio.convert.opt.m4a",
     },
     Choice {
         value: "ogg",
         label_key: "tools.audio.convert.opt.ogg",
+    },
+    Choice {
+        value: "aac",
+        label_key: "tools.audio.convert.opt.aac",
     },
 ];
 
@@ -216,6 +222,98 @@ fn audio_input_args(source: &Path) -> Vec<String> {
     ]
 }
 
+/// Tamaño en bytes de un archivo existente.
+fn file_size(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.len())
+}
+
+/// Detalle de la vista Files: tamaño, formato, duración y nota opcional.
+fn audio_detail(path: &Path, duration: Option<f64>, note: Option<&str>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(size) = file_size(path) {
+        parts.push(human_bytes(size));
+    }
+    let format = format_label(path);
+    if !format.is_empty() {
+        parts.push(format);
+    }
+    if let Some(duration) = duration.filter(|value| value.is_finite() && *value >= 0.0) {
+        parts.push(short_duration(duration));
+    }
+    if let Some(note) = note.filter(|text| !text.is_empty()) {
+        parts.push(note.to_string());
+    }
+    parts.join(" · ")
+}
+
+/// Duración breve para tarjetas KPI; guion si no se conoce.
+fn duration_text(duration: Option<f64>) -> String {
+    duration
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(short_duration)
+        .unwrap_or_else(|| "—".to_string())
+}
+
+/// Bitrate medio aproximado (kb/s) a partir del tamaño y la duración.
+fn average_bitrate_kbps(path: &Path, duration: Option<f64>) -> Option<u64> {
+    let seconds = duration.filter(|value| value.is_finite() && *value > 0.0)?;
+    let size = file_size(path)?;
+    let kbps = (size as f64 * 8.0 / seconds / 1000.0).round();
+    (kbps.is_finite() && kbps > 0.0).then_some(kbps as u64)
+}
+
+/// Tarjeta secundaria con el tamaño legible del archivo.
+fn size_stat(path: &Path) -> Option<StatItem> {
+    file_size(path).map(|size| StatItem::new(t(SIZE_LABEL_KEY), human_bytes(size)))
+}
+
+/// Tarjeta secundaria con el formato en mayúsculas.
+fn format_stat(path: &Path) -> Option<StatItem> {
+    let format = format_label(path);
+    (!format.is_empty()).then(|| StatItem::new(t("tools.audio.convert.field.format"), format))
+}
+
+/// Tarjeta secundaria con el bitrate en kb/s.
+fn bitrate_stat(kbps: u64) -> StatItem {
+    StatItem::new(t("tools.audio.convert.field.bitrate"), kbps.to_string()).unit("kb/s")
+}
+
+/// Vista Stats con un héroe y sus tarjetas secundarias.
+fn stats_view(hero: StatItem, items: Vec<StatItem>) -> ResultView {
+    let mut all = Vec::with_capacity(items.len() + 1);
+    all.push(hero.hero());
+    all.extend(items);
+    ResultView::Stats(StatsView { items: all })
+}
+
+/// Clave de la opción legible del modo de enrutado de canales.
+fn channel_mode_label_key(mode: &str) -> &'static str {
+    match mode {
+        "left" => "tools.audio.convert_channels.opt.left",
+        "right" => "tools.audio.convert_channels.opt.right",
+        _ => "tools.audio.convert_channels.opt.swap",
+    }
+}
+
+/// Vista de la unión de audios: duración total, número de pistas, tamaño y formato.
+fn concat_result_view(output: &Path, duration: Option<f64>, file_count: usize) -> ResultView {
+    let hero = StatItem::new(t("tools.video.probe.out.duration"), duration_text(duration));
+    let mut cards = vec![StatItem::new(
+        t(JOINED_FILES_LABEL_KEY),
+        file_count.to_string(),
+    )];
+    if let Some(item) = size_stat(output) {
+        cards.push(item);
+    }
+    if let Some(item) = format_stat(output) {
+        cards.push(item);
+    }
+    stats_view(hero, cards)
+}
+
 // ---------------------------------------------------------------------------
 // Convertir
 // ---------------------------------------------------------------------------
@@ -281,11 +379,26 @@ impl Tool for Convert {
             &t("tools.audio.convert.progress"),
             ctx,
         )?;
-        let extra = format.codec().is_lossy().then(|| format!("{bitrate} kb/s"));
-        let view = single_file_view(
-            &output,
-            file_detail(&output, info.duration, extra.as_deref()),
+        let mut cards = Vec::new();
+        if let Some(item) = size_stat(&output) {
+            cards.push(item);
+        }
+        let kbps = if format.codec().is_lossy() {
+            Some(u64::from(bitrate))
+        } else {
+            average_bitrate_kbps(&output, info.duration)
+        };
+        if let Some(kbps) = kbps {
+            cards.push(bitrate_stat(kbps));
+        }
+        if let Some(item) = format_stat(&output) {
+            cards.push(item);
+        }
+        let hero = StatItem::new(
+            t("tools.video.probe.out.duration"),
+            duration_text(info.duration),
         );
+        let view = stats_view(hero, cards);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -399,6 +512,10 @@ impl Tool for Concat {
             infos.push(load_audio(file)?);
         }
         let total: f64 = infos.iter().filter_map(|info| info.duration).sum();
+        let total_duration = infos
+            .iter()
+            .any(|info| info.duration.is_some())
+            .then_some(total);
         let (output, format) =
             resolve_audio_target(&files[0], input.text("output"), "-unido", None)?;
         let first = infos[0]
@@ -445,7 +562,7 @@ impl Tool for Concat {
             let result = run_ffmpeg(&args, Some(total), &t("tools.audio.concat.progress"), ctx);
             let _ = fs::remove_file(&list);
             result?;
-            let view = single_file_view(&output, file_detail(&output, Some(total), None));
+            let view = concat_result_view(&output, total_duration, files.len());
             return Ok(ToolOutput::files(vec![output]).with_view(view));
         }
         let mut args: Vec<String> = Vec::new();
@@ -471,7 +588,7 @@ impl Tool for Concat {
         push_audio_format(&mut args, format, DEFAULT_AUDIO_KBPS);
         args.push(path_text(&output));
         run_ffmpeg(&args, Some(total), &t("tools.audio.concat.progress"), ctx)?;
-        let view = single_file_view(&output, file_detail(&output, Some(total), None));
+        let view = concat_result_view(&output, total_duration, files.len());
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -585,7 +702,7 @@ impl Tool for Split {
             .enumerate()
             .map(|(index, part)| {
                 let (start, end) = ranges[index];
-                file_detail(part, Some(end - start), Some(&part_label(index + 1)))
+                audio_detail(part, Some(end - start), Some(&part_label(index + 1)))
             })
             .collect();
         let view = files_view(&files, details);
@@ -650,8 +767,22 @@ impl Tool for Channels {
             &t("tools.audio.channels.progress"),
             ctx,
         )?;
-        let extra = channels_label(channels);
-        let view = single_file_view(&output, file_detail(&output, info.duration, Some(&extra)));
+        let hero = StatItem::new(
+            t("tools.video.probe.out.duration"),
+            duration_text(info.duration),
+        )
+        .detail(channels_label(channels));
+        let mut cards = Vec::new();
+        if let Some(item) = size_stat(&output) {
+            cards.push(item);
+        }
+        if let Some(kbps) = average_bitrate_kbps(&output, info.duration) {
+            cards.push(bitrate_stat(kbps));
+        }
+        if let Some(item) = format_stat(&output) {
+            cards.push(item);
+        }
+        let view = stats_view(hero, cards);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -709,8 +840,21 @@ impl Tool for Volume {
         push_audio_format(&mut args, format, DEFAULT_AUDIO_KBPS);
         args.push(path_text(&output));
         run_ffmpeg(&args, info.duration, &t("tools.audio.volume.progress"), ctx)?;
-        let extra = volume_label(amount, unit);
-        let view = single_file_view(&output, file_detail(&output, info.duration, Some(&extra)));
+        let hero = StatItem::new(
+            t("tools.audio.volume.field.amount"),
+            volume_label(amount, unit),
+        );
+        let mut cards = vec![StatItem::new(
+            t("tools.video.probe.out.duration"),
+            duration_text(info.duration),
+        )];
+        if let Some(item) = size_stat(&output) {
+            cards.push(item);
+        }
+        if let Some(item) = format_stat(&output) {
+            cards.push(item);
+        }
+        let view = stats_view(hero, cards);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -805,7 +949,7 @@ impl Tool for Normalize {
             ctx,
         )?;
         let view = analysis_view.unwrap_or_else(|| {
-            single_file_view(&output, file_detail(&output, info.duration, None))
+            single_file_view(&output, audio_detail(&output, info.duration, None))
         });
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
@@ -899,8 +1043,18 @@ impl Tool for Speed {
         args.push(path_text(&output));
         let duration = info.duration.map(|value| value / speed);
         run_ffmpeg(&args, duration, &t("tools.audio.speed.progress"), ctx)?;
-        let extra = speed_label(speed);
-        let view = single_file_view(&output, file_detail(&output, duration, Some(&extra)));
+        let hero = StatItem::new(t("tools.audio.speed.field.speed"), speed_label(speed));
+        let mut cards = vec![StatItem::new(
+            t("tools.video.probe.out.duration"),
+            duration_text(duration),
+        )];
+        if let Some(item) = size_stat(&output) {
+            cards.push(item);
+        }
+        if let Some(item) = format_stat(&output) {
+            cards.push(item);
+        }
+        let view = stats_view(hero, cards);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -980,8 +1134,22 @@ impl Tool for ConvertChannels {
             ctx,
         )?;
         let result_channels = if mode == "swap" { 2 } else { 1 };
-        let extra = channels_label(result_channels);
-        let view = single_file_view(&output, file_detail(&output, info.duration, Some(&extra)));
+        let hero = StatItem::new(
+            t("tools.audio.channels.field.channels"),
+            result_channels.to_string(),
+        )
+        .detail(t(channel_mode_label_key(mode)));
+        let mut cards = vec![StatItem::new(
+            t("tools.video.probe.out.duration"),
+            duration_text(info.duration),
+        )];
+        if let Some(item) = size_stat(&output) {
+            cards.push(item);
+        }
+        if let Some(item) = format_stat(&output) {
+            cards.push(item);
+        }
+        let view = stats_view(hero, cards);
         Ok(ToolOutput::files(vec![output]).with_view(view))
     }
 }
@@ -1063,7 +1231,7 @@ impl Tool for StripMetadata {
             let _ = fs::remove_file(&output);
             return Err(error);
         }
-        let view = single_file_view(&output, file_detail(&output, info.duration, None));
+        let view = single_file_view(&output, audio_detail(&output, info.duration, None));
         let text = format!(
             "{}: {}",
             t("tools.audio.strip_metadata.out.saved"),
