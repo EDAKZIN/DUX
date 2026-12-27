@@ -496,6 +496,94 @@ fn playlist_count(root: &Value) -> Option<usize> {
     Some(count)
 }
 
+/// Número de elementos si el texto es un JSON de yt-dlp que describe una lista.
+fn json_playlist_count(json: &str) -> Option<usize> {
+    serde_json::from_str::<Value>(json)
+        .ok()
+        .and_then(|root| playlist_count(&root))
+}
+
+/// Opción única de lista completa (`Lista (N)`) para descargar todos los elementos.
+fn playlist_format(count: usize) -> DownloadFormat {
+    DownloadFormat::new(
+        PLAYLIST_FORMAT_ID,
+        format!("Lista ({count})"),
+        "mp4",
+        DownloadKind::Playlist,
+    )
+}
+
+/// Verdadero si la URL trae el parámetro de consulta `name` con un valor no vacío.
+fn url_has_query_param(url: &str, name: &str) -> bool {
+    let Some((_, rest)) = url.split_once('?') else {
+        return false;
+    };
+    let query = rest.split('#').next().unwrap_or(rest);
+    query.split('&').any(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        key.eq_ignore_ascii_case(name) && !value.trim().is_empty()
+    })
+}
+
+/// Verdadero si la URL apunta a un vídeo concreto (no a una lista suelta): `watch?v=`,
+/// `youtu.be/ID`, `/shorts/`, `/live/` o `/embed/`.
+fn url_looks_like_video(url: &str) -> bool {
+    if url_has_query_param(url, "v") {
+        return true;
+    }
+    let lower = url.to_ascii_lowercase();
+    let after_scheme = lower
+        .split_once("://")
+        .map_or(lower.as_str(), |(_, rest)| rest);
+    let (authority, path) = after_scheme.split_once('/').unwrap_or((after_scheme, ""));
+    let host = authority.split(':').next().unwrap_or(authority);
+    if host == "youtu.be" {
+        return !path.is_empty() && !path.starts_with("playlist");
+    }
+    (host == "youtube.com" || host.ends_with(".youtube.com"))
+        && (path.starts_with("shorts/") || path.starts_with("live/") || path.starts_with("embed/"))
+}
+
+/// Ejecuta `yt-dlp -J --flat-playlist` sobre `url` con la opción de lista indicada
+/// (`--yes-playlist` o `--no-playlist`) y devuelve su salida JSON.
+fn fetch_json(
+    program: &Path,
+    url: &str,
+    list_flag: Option<&str>,
+    ctx: &dyn Progress,
+) -> Result<String, DownloadError> {
+    let mut spec = CommandSpec::new(program.to_path_buf())
+        .arg("-J")
+        .arg("--flat-playlist")
+        .arg("--no-warnings")
+        .arg("--color")
+        .arg("no_color");
+    if let Some(flag) = list_flag {
+        spec = spec.arg(flag);
+    }
+    let spec = spec.arg(url);
+    let result = process::run(&spec, &ctx.cancel_token(), &mut |_, _| {});
+    match result {
+        Ok(output) if output.success => Ok(output.stdout),
+        Ok(output) => Err(DownloadError::new(format!(
+            "yt-dlp no pudo analizar la URL: {}",
+            last_error_summary(&output.stderr)
+        ))),
+        Err(ProcessError::Cancelled) => Err(cancelled()),
+        Err(error) => Err(DownloadError::new(format!(
+            "no se pudo ejecutar yt-dlp: {error}"
+        ))),
+    }
+}
+
+/// Consulta la lista con `--yes-playlist` y devuelve su opción `Lista (N)` si la URL es una
+/// lista; los fallos o las listas vacías simplemente no ofrecen la lista.
+fn fetch_playlist_format(program: &Path, url: &str, ctx: &dyn Progress) -> Option<DownloadFormat> {
+    let json = fetch_json(program, url, Some("--yes-playlist"), ctx).ok()?;
+    let count = json_playlist_count(&json)?;
+    (count > 0).then(|| playlist_format(count))
+}
+
 /// Primer archivo de una lista descargada (para `file_path` de la entrada): las rutas impresas en
 /// orden de aparición o, si no sirven, el primer archivo nuevo de la carpeta ordenado por nombre.
 fn resolve_playlist_path(
@@ -735,12 +823,7 @@ pub fn parse_formats(json: &str) -> Result<Vec<DownloadFormat>, DownloadError> {
         if count == 0 {
             return Err(DownloadError::new("la lista de reproducción está vacía"));
         }
-        return Ok(vec![DownloadFormat::new(
-            PLAYLIST_FORMAT_ID,
-            format!("Lista ({count})"),
-            "mp4",
-            DownloadKind::Playlist,
-        )]);
+        return Ok(vec![playlist_format(count)]);
     }
     let candidates = candidates_from_json(&root)?;
     let video: Vec<&Candidate> = candidates.iter().filter(|c| c.has_video).collect();
@@ -915,25 +998,29 @@ impl DownloadBackend for YtDlpBackend {
         if ctx.is_cancelled() {
             return Err(cancelled());
         }
-        let spec = CommandSpec::new(program)
-            .arg("-J")
-            .arg("--flat-playlist")
-            .arg("--no-warnings")
-            .arg("--color")
-            .arg("no_color")
-            .arg(url);
-        let result = process::run(&spec, &ctx.cancel_token(), &mut |_, _| {});
-        match result {
-            Ok(output) if output.success => parse_formats(&output.stdout),
-            Ok(output) => Err(DownloadError::new(format!(
-                "yt-dlp no pudo analizar la URL: {}",
-                last_error_summary(&output.stderr)
-            ))),
-            Err(ProcessError::Cancelled) => Err(cancelled()),
-            Err(error) => Err(DownloadError::new(format!(
-                "no se pudo ejecutar yt-dlp: {error}"
-            ))),
+        let base_json = fetch_json(&program, url, None, ctx)?;
+        let mut formats = parse_formats(&base_json)?;
+        // Vídeo abierto dentro de una lista (`watch?v=…&list=…`): además de los formatos del
+        // vídeo se ofrece la lista completa para poder elegir qué descargar.
+        if url_has_query_param(url, "list") {
+            if json_playlist_count(&base_json).is_some() {
+                // yt-dlp devolvió la lista: se añaden los formatos del vídeo si la URL lo tiene.
+                if url_looks_like_video(url)
+                    && let Ok(video_json) = fetch_json(&program, url, Some("--no-playlist"), ctx)
+                    && let Ok(video_formats) = parse_formats(&video_json)
+                    && !video_formats
+                        .iter()
+                        .any(|f| f.kind == DownloadKind::Playlist)
+                {
+                    let mut combined = video_formats;
+                    combined.extend(formats);
+                    formats = combined;
+                }
+            } else if let Some(list_format) = fetch_playlist_format(&program, url, ctx) {
+                formats.push(list_format);
+            }
         }
+        Ok(formats)
     }
 
     fn run(

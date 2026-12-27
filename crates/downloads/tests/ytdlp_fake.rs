@@ -257,6 +257,111 @@ fn ytdlp_falso_marca_completada_y_localiza_el_archivo() {
         "no debe quedar el temporal de ruta"
     );
 
+    // 10b. Vídeo abierto dentro de una lista (watch?v=…&list=…): se ofrecen los formatos del
+    // vídeo y, al final, la lista completa; se puede elegir solo el vídeo o toda la lista.
+    let watch_url = "https://fake.test/watchlist?v=abc&list=PL1";
+    let formats = panel
+        .engine()
+        .probe(watch_url)
+        .expect("formatos de video con lista");
+    assert!(formats.iter().any(|f| f.kind == DownloadKind::Video));
+    assert!(formats.iter().any(|f| f.kind == DownloadKind::Audio));
+    let list = formats
+        .iter()
+        .find(|f| f.kind == DownloadKind::Playlist)
+        .expect("opcion de lista")
+        .clone();
+    assert_eq!(list.id, "playlist");
+    assert_eq!(list.label, "Lista (2)");
+    assert_eq!(
+        formats.last().map(|f| f.id.as_str()),
+        Some("playlist"),
+        "la lista va al final de las opciones"
+    );
+    // (a) Solo el vídeo abierto: `--no-playlist` y `-f <formato>`.
+    let video = formats
+        .iter()
+        .find(|f| f.kind == DownloadKind::Video)
+        .cloned()
+        .expect("formato de video");
+    let video_dir = root.join("out").join("watchlist-video");
+    let video_id = panel
+        .engine()
+        .enqueue(watch_url, video, Some(video_dir.clone()));
+    assert!(panel.engine().wait_idle(WAIT));
+    let entry = panel.engine().entry(video_id).expect("entrada de video");
+    assert_eq!(
+        entry.state,
+        DownloadState::Completed,
+        "error={:?}",
+        entry.error
+    );
+    assert_eq!(entry.kind, DownloadKind::Video);
+    assert_eq!(
+        entry.file_path.as_deref(),
+        Some(video_dir.join("Video abierto.mp4").as_path())
+    );
+    assert!(video_dir.join("Video abierto.mp4").is_file());
+    assert!(!video_dir.join("1 - Uno.mp4").exists());
+    // (b) Toda la lista: `--yes-playlist` y descarga de todos los elementos.
+    let list_dir = root.join("out").join("watchlist-list");
+    let list_id = panel
+        .engine()
+        .enqueue(watch_url, list, Some(list_dir.clone()));
+    assert!(panel.engine().wait_idle(WAIT));
+    let entry = panel.engine().entry(list_id).expect("entrada de lista");
+    assert_eq!(
+        entry.state,
+        DownloadState::Completed,
+        "error={:?}",
+        entry.error
+    );
+    assert_eq!(entry.kind, DownloadKind::Playlist);
+    assert_eq!(
+        entry.file_path.as_deref(),
+        Some(list_dir.join("1 - Uno.mp4").as_path())
+    );
+    assert!(list_dir.join("2 - Dos.mp4").is_file());
+
+    // 10c. Radio/mix de YouTube: el análisis base ya es la lista y se añaden los formatos del
+    // vídeo abierto pidiéndolos con `--no-playlist`.
+    let mix_url = "https://fake.test/watchmix?v=abc&list=RDabc&start_radio=1";
+    let formats = panel
+        .engine()
+        .probe(mix_url)
+        .expect("formatos de radio con video");
+    assert!(formats.iter().any(|f| f.kind == DownloadKind::Video));
+    assert!(formats.iter().any(|f| f.kind == DownloadKind::Audio));
+    let list = formats
+        .iter()
+        .find(|f| f.kind == DownloadKind::Playlist)
+        .expect("lista de la radio")
+        .clone();
+    assert_eq!(list.label, "Lista (2)");
+    assert_eq!(formats.last().map(|f| f.id.as_str()), Some("playlist"));
+    let video = formats
+        .iter()
+        .find(|f| f.kind == DownloadKind::Video)
+        .cloned()
+        .expect("formato de video de la radio");
+    let mix_dir = root.join("out").join("watchmix-video");
+    let mix_id = panel
+        .engine()
+        .enqueue(mix_url, video, Some(mix_dir.clone()));
+    assert!(panel.engine().wait_idle(WAIT));
+    let entry = panel.engine().entry(mix_id).expect("entrada de radio");
+    assert_eq!(
+        entry.state,
+        DownloadState::Completed,
+        "error={:?}",
+        entry.error
+    );
+    assert_eq!(
+        entry.file_path.as_deref(),
+        Some(mix_dir.join("Video abierto.mp4").as_path())
+    );
+    assert!(!mix_dir.join("1 - Uno.mp4").exists());
+
     // 11. MP3: el backend pasa -x/--audio-format mp3 y localiza el .mp3 resultante.
     let mp3_format = DownloadFormat::new("mp3:best", "MP3", "mp3", DownloadKind::Audio);
     let mp3_id = panel.engine().enqueue(

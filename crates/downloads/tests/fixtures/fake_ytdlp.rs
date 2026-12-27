@@ -12,6 +12,9 @@
 //! - `fail`: termina con error sin crear nada.
 //! - `playlist*`: con `-J` devuelve una lista plana de 2 elementos; al descargar exige
 //!   `--yes-playlist` y plantilla con `playlist_index` y crea `1 - Uno.mp4` y `2 - Dos.mp4`.
+//! - `watchlist` con `list=` en la URL (vídeo dentro de una lista): con `-J` devuelve la
+//!   lista si se pasa `--yes-playlist` y el vídeo si no; al descargar la lista exige
+//!   `--yes-playlist` y al vídeo abierto `--no-playlist` y `-f` (crea `Video abierto.mp4`).
 //! - `mp3`: exige `-f bestaudio/best -x --audio-format mp3 --audio-quality 0` y crea `Tema.mp3`.
 
 use std::env;
@@ -19,6 +22,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+const VIDEO_JSON: &str = r#"{"title":"Simulado","formats":[{"format_id":"137+140","ext":"mp4","vcodec":"avc1","acodec":"mp4a","height":1080,"tbr":4000},{"format_id":"140","ext":"m4a","vcodec":"none","acodec":"mp4a","abr":129}]}"#;
+const PLAYLIST_JSON: &str = r#"{"_type":"playlist","id":"PL1","title":"Lista simulada","playlist_count":2,"entries":[{"_type":"url","id":"a","url":"https://fake.test/uno","title":"Uno","duration":10},{"_type":"url","id":"b","url":"https://fake.test/dos","title":"Dos","duration":20}]}"#;
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
     args.iter()
@@ -40,10 +46,23 @@ fn print_to_file(args: &[String]) -> Option<String> {
 }
 
 fn url_mode(url: &str) -> &str {
-    url.trim_end_matches('/')
+    let clean = url.split(['?', '#']).next().unwrap_or(url);
+    clean
+        .trim_end_matches('/')
         .rsplit('/')
         .next()
         .unwrap_or("missing-after-move")
+}
+
+/// Verdadero si la URL lleva `list=` con valor (vídeo o lista dentro de una lista).
+fn has_list_query(url: &str) -> bool {
+    url.split_once('?')
+        .map(|(_, rest)| rest.split('#').next().unwrap_or(rest))
+        .is_some_and(|query| {
+            query
+                .split('&')
+                .any(|pair| pair.starts_with("list=") && pair.len() > "list=".len())
+        })
 }
 
 fn write_file(dir: &Path, relative: &str, bytes: usize) -> io::Result<PathBuf> {
@@ -69,19 +88,22 @@ fn main() -> ExitCode {
             .find(|arg| arg.starts_with("http"))
             .cloned()
             .unwrap_or_default();
-        if url_mode(&url).starts_with("playlist") {
+        let mode = url_mode(&url);
+        // Lista pura, o vídeo dentro de una lista cuando se pide la lista con `--yes-playlist`.
+        // `watchmix` imita las radios/mixes de YouTube: el análisis base ya devuelve la lista.
+        let as_playlist = mode.starts_with("playlist")
+            || (has_list_query(&url)
+                && (has_flag(&args, "--yes-playlist")
+                    || (mode == "watchmix" && !has_flag(&args, "--no-playlist"))));
+        if as_playlist {
             if has_flag(&args, "--no-playlist") {
                 eprintln!("ERROR: el análisis de listas no debe usar --no-playlist");
                 return ExitCode::from(3);
             }
-            println!(
-                r#"{{"_type":"playlist","id":"PL1","title":"Lista simulada","playlist_count":2,"entries":[{{"_type":"url","id":"a","url":"https://fake.test/uno","title":"Uno","duration":10}},{{"_type":"url","id":"b","url":"https://fake.test/dos","title":"Dos","duration":20}}]}}"#
-            );
+            println!("{PLAYLIST_JSON}");
             return ExitCode::SUCCESS;
         }
-        println!(
-            r#"{{"title":"Simulado","formats":[{{"format_id":"137+140","ext":"mp4","vcodec":"avc1","acodec":"mp4a","height":1080,"tbr":4000}},{{"format_id":"140","ext":"m4a","vcodec":"none","acodec":"mp4a","abr":129}}]}}"#
-        );
+        println!("{VIDEO_JSON}");
         return ExitCode::SUCCESS;
     }
     let Some(dir) = arg_value(&args, "-P").map(PathBuf::from) else {
@@ -207,7 +229,9 @@ fn main() -> ExitCode {
                 }
             }
         }
-        mode if mode.starts_with("playlist") => {
+        mode if mode.starts_with("playlist")
+            || (has_list_query(&url) && has_flag(&args, "--yes-playlist")) =>
+        {
             let template = arg_value(&args, "-o").unwrap_or_default();
             if !has_flag(&args, "--yes-playlist")
                 || has_flag(&args, "--no-playlist")
@@ -235,6 +259,31 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 (Err(error), _) | (_, Err(error)) => {
+                    eprintln!("ERROR: {error}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "watchlist" | "watchmix" => {
+            // Vídeo abierto de una lista: solo ese vídeo, con `--no-playlist` y `-f`.
+            let format = arg_value(&args, "-f").unwrap_or_default();
+            if !has_flag(&args, "--no-playlist")
+                || has_flag(&args, "--yes-playlist")
+                || format.is_empty()
+            {
+                eprintln!("ERROR: argumentos de video en lista incorrectos: {args:?}");
+                return ExitCode::from(3);
+            }
+            match write_file(&dir, "Video abierto.mp4", 1000) {
+                Ok(path) => {
+                    progress_lines();
+                    println!("{}", path.display());
+                    if let Some(print_file) = print_to_file(&args) {
+                        let _ = fs::write(print_file, format!("{}\n", path.display()));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
                     eprintln!("ERROR: {error}");
                     ExitCode::from(1)
                 }

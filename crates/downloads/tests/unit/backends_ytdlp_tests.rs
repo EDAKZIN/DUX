@@ -324,6 +324,57 @@ fn parsea_rutas_de_posprocesado_y_impresas() {
     );
 }
 
+#[test]
+fn reconoce_listas_y_videos_en_la_url() {
+    // `list=` con valor en la consulta (watch, youtu.be, radio/mix...).
+    assert!(url_has_query_param(
+        "https://www.youtube.com/watch?v=zPSrV2uUJwQ&list=RDzPSrV2uUJwQ&start_radio=1",
+        "list"
+    ));
+    assert!(url_has_query_param("https://youtu.be/abc?list=PL1", "list"));
+    assert!(url_has_query_param("https://x.test/v?LIST=PL1", "list"));
+    assert!(!url_has_query_param(
+        "https://www.youtube.com/watch?v=abc",
+        "list"
+    ));
+    assert!(!url_has_query_param(
+        "https://www.youtube.com/watch?v=abc&list=",
+        "list"
+    ));
+    assert!(!url_has_query_param(
+        "https://x.test/v?start_radio=1",
+        "list"
+    ));
+    assert!(!url_has_query_param(
+        "https://x.test/pagina#list=PL1",
+        "list"
+    ));
+    assert!(!url_has_query_param(
+        "https://x.test/pagina?xlist=PL1",
+        "list"
+    ));
+    // Vídeos concretos (pueden llevar lista) frente a listas sueltas.
+    assert!(url_looks_like_video(
+        "https://www.youtube.com/watch?v=zPSrV2uUJwQ&list=RDzPSrV2uUJwQ&start_radio=1"
+    ));
+    assert!(url_looks_like_video("https://youtu.be/abc?list=PL1"));
+    assert!(url_looks_like_video(
+        "https://www.youtube.com/shorts/abc?list=PL1"
+    ));
+    assert!(url_looks_like_video("https://www.youtube.com/live/abc"));
+    assert!(url_looks_like_video("https://www.youtube.com/embed/abc"));
+    assert!(url_looks_like_video(
+        "https://video.test/watch?v=abc&list=PL1"
+    ));
+    assert!(!url_looks_like_video(
+        "https://www.youtube.com/playlist?list=PL1"
+    ));
+    assert!(!url_looks_like_video(
+        "https://www.youtube.com/@canal/videos"
+    ));
+    assert!(!url_looks_like_video("https://video.test/video?list=PL1"));
+}
+
 fn temp_out(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
