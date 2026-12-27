@@ -1,32 +1,42 @@
 use super::*;
 use crate::sampler::Sample;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct FakeSampler {
     app: Arc<Mutex<Option<String>>>,
     background: Arc<Mutex<Vec<String>>>,
     idle_secs: Arc<AtomicU64>,
+    display_required: Arc<AtomicBool>,
 }
 
 type SharedApp = Arc<Mutex<Option<String>>>;
 type SharedBackground = Arc<Mutex<Vec<String>>>;
 type SharedIdle = Arc<AtomicU64>;
+type SharedDisplay = Arc<AtomicBool>;
 
 impl FakeSampler {
     fn new(app: &str) -> (Self, SharedApp, SharedBackground, SharedIdle) {
+        let (sampler, app, background, idle, _display) = Self::new_full(app);
+        (sampler, app, background, idle)
+    }
+
+    fn new_full(app: &str) -> (Self, SharedApp, SharedBackground, SharedIdle, SharedDisplay) {
         let app = Arc::new(Mutex::new(Some(app.to_string())));
         let background = Arc::new(Mutex::new(Vec::new()));
         let idle_secs = Arc::new(AtomicU64::new(0));
+        let display_required = Arc::new(AtomicBool::new(false));
         (
             Self {
                 app: Arc::clone(&app),
                 background: Arc::clone(&background),
                 idle_secs: Arc::clone(&idle_secs),
+                display_required: Arc::clone(&display_required),
             },
             app,
             background,
             idle_secs,
+            display_required,
         )
     }
 }
@@ -45,6 +55,7 @@ impl Sampler for FakeSampler {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone(),
+            display_required: self.display_required.load(Ordering::SeqCst),
         }
     }
 }
@@ -117,6 +128,61 @@ fn muestrea_con_sampler_falso_y_persiste_al_parar() {
     let summary = saved.summary(today).expect("resumen de hoy");
     assert!(summary.usage.get("chrome").copied().unwrap_or(0) >= 1);
     assert!(summary.idle_secs >= 1);
+    drop(service);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn pantalla_encendida_no_cuenta_como_inactivo() {
+    let dir = temp_dir("pantalla-encendida");
+    let path = dir.join("screentime.json");
+    let (sampler, _app, _background, idle, display) = FakeSampler::new_full("Chrome.exe");
+    let service = ScreenTimeService::with_sampler(
+        &path,
+        true,
+        Box::new(sampler),
+        Duration::from_millis(20),
+        Duration::from_millis(50),
+    );
+    // Sin teclado ni raton (120 s), pero algo mantiene la pantalla encendida (video,
+    // juego o llamada): sigue sumando a la app y no a inactivo.
+    idle.store(120, Ordering::SeqCst);
+    display.store(true, Ordering::SeqCst);
+    service.start();
+    let counted = wait_for(
+        || service.today().usage.get("chrome").copied().unwrap_or(0) >= 1,
+        Duration::from_secs(4),
+    );
+    assert!(
+        counted,
+        "con la pantalla en uso debe seguir sumando a la app"
+    );
+    assert_eq!(
+        service.today().idle_secs,
+        0,
+        "no debe marcar inactivo mientras se ve algo"
+    );
+
+    // Al dejar de haber algo que mantenga la pantalla, el mismo idle pasa a inactivo y
+    // deja de sumar a la app.
+    display.store(false, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(80));
+    let idle_start = service.today();
+    let went_idle = wait_for(
+        || service.today().idle_secs > idle_start.idle_secs,
+        Duration::from_secs(4),
+    );
+    assert!(
+        went_idle,
+        "sin pantalla encendida debe volver a contar inactivo"
+    );
+    let after = service.today();
+    assert_eq!(
+        after.usage.get("chrome"),
+        idle_start.usage.get("chrome"),
+        "una vez inactivo no debe sumar a la app"
+    );
+    service.stop();
     drop(service);
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -14,6 +14,7 @@ impl Sampler for IdleSampler {
             app: None,
             idle_secs: 0,
             background: Vec::new(),
+            display_required: false,
         }
     }
 }
@@ -351,6 +352,20 @@ fn fechas_etiquetas_y_nombres() {
         display_app_name("microsoft.zunemusic"),
         tr("screentime.app.media_player", "Reproductor multimedia")
     );
+    // Apps de la Tienda (UWP): nombre visible a partir del proceso real.
+    assert_eq!(
+        display_app_name("calculatorapp"),
+        tr("screentime.app.calculator", "Calculadora")
+    );
+    assert_eq!(
+        display_app_name("systemsettings"),
+        tr("screentime.app.settings", "Configuración")
+    );
+    assert_eq!(
+        display_app_name("photos"),
+        tr("screentime.app.photos", "Fotos")
+    );
+    assert_eq!(display_app_name("winstore.app"), "Microsoft Store");
     assert_eq!(
         display_app_name("  "),
         tr("screentime.unknown_app", "Desconocida")

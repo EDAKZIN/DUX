@@ -172,6 +172,8 @@ const ALIAS_GROUPS: &[&[&str]] = &[
         "windowsstore",
         "microsoft.windowsstore",
         "winstore",
+        "winstore app",
+        "winstoreapp",
     ],
     &[
         "snippingtool",

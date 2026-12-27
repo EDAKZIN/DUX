@@ -45,6 +45,120 @@ fn fondo_filtra_primer_plano_y_duplicados() {
 }
 
 #[test]
+fn superficies_del_sistema_y_carpetas() {
+    for name in [
+        "LockApp.exe",
+        "LogonUI",
+        "SearchHost.exe",
+        "SearchApp",
+        "StartMenuExperienceHost.EXE",
+        "ShellExperienceHost",
+        "TextInputHost.exe",
+        "ScreenClippingHost",
+        r"C:\Windows\SystemApps\Microsoft.Windows.Search\SearchHost.exe",
+    ] {
+        assert!(
+            is_system_surface(name),
+            "{name} es una superficie del sistema"
+        );
+    }
+    for name in [
+        "chrome",
+        "explorer.exe",
+        "applicationframehost.exe",
+        "CalculatorApp.exe",
+        "SystemSettings.exe",
+        "Photos.exe",
+        "Lock",
+        "",
+    ] {
+        assert!(!is_system_surface(name), "{name} no es una superficie");
+    }
+    assert!(is_folder_class("CabinetWClass"));
+    assert!(is_folder_class("ExploreWClass"));
+    assert!(is_folder_class("cabinetwclass"));
+    for class in [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "ApplicationFrameWindow",
+        "",
+    ] {
+        assert!(!is_folder_class(class), "{class} no es una carpeta");
+    }
+}
+
+#[test]
+fn marco_uwp_se_reconoce_por_el_ejecutable() {
+    assert!(is_application_frame_host(
+        r"C:\Windows\System32\ApplicationFrameHost.exe"
+    ));
+    assert!(is_application_frame_host("applicationframehost.EXE"));
+    assert!(!is_application_frame_host(
+        r"C:\Program Files\WindowsApps\CalculatorApp.exe"
+    ));
+    assert!(!is_application_frame_host(""));
+}
+
+#[test]
+fn hijo_encontrado_por_clase_devuelve_su_proceso() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_CHILD, WS_POPUP,
+    };
+    // Ventana sonda propia y sin mostrar: no molesta ni es una app del usuario.
+    let Ok(parent) = (unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("dux screentime probe"),
+            WS_POPUP,
+            0,
+            0,
+            40,
+            40,
+            None,
+            None,
+            None,
+            None,
+        )
+    }) else {
+        return;
+    };
+    unsafe {
+        if let Ok(child) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("dux core probe"),
+            WS_CHILD,
+            0,
+            0,
+            20,
+            20,
+            Some(parent),
+            None,
+            None,
+            None,
+        ) {
+            // El hijo se localiza por su clase y su proceso es el que lo creo.
+            assert_eq!(
+                child_window_pid(parent, w!("STATIC")),
+                Some(std::process::id())
+            );
+            assert_eq!(child_window_pid(parent, w!("DuxNoExisteClase")), None);
+            let _ = DestroyWindow(child);
+        }
+        let _ = DestroyWindow(parent);
+    }
+}
+
+#[test]
+fn pantalla_encendida_responde() {
+    // Depende de lo que se este reproduciendo en el equipo; solo se comprueba que la
+    // consulta no falla.
+    let _ = display_required();
+}
+
+#[test]
 fn el_sampler_real_no_falla() {
     let started = Instant::now();
     let sample = SystemSampler.sample();
@@ -55,6 +169,14 @@ fn el_sampler_real_no_falla() {
         elapsed.as_millis() < 500,
         "el muestreo real tardo demasiado: {elapsed:?}"
     );
+    if let Some((name, pid)) = foreground_app() {
+        assert!(!name.is_empty());
+        assert_ne!(pid, std::process::id(), "DUX no debe contarse a si misma");
+        assert!(
+            !is_system_surface(&name),
+            "el primer plano no puede ser una superficie del sistema: {name}"
+        );
+    }
     if let Some(app) = &sample.app {
         assert!(!app.is_empty());
         assert!(!app.to_lowercase().ends_with(".exe"));
@@ -77,4 +199,5 @@ fn el_sampler_real_no_falla() {
     let _ = foreground_app();
     let _ = user_idle_seconds();
     let _ = active_audio_apps();
+    let _ = display_required();
 }

@@ -1,8 +1,9 @@
-//! Muestreo real de Windows: aplicación en primer plano, inactividad del usuario y
-//! aplicaciones que reproducen audio o medios en segundo plano.
+//! Muestreo real de Windows: aplicación en primer plano, inactividad del usuario,
+//! superficies del sistema, apps UWP, pantalla mantenida encendida y aplicaciones que
+//! reproducen audio o medios en segundo plano.
 
 use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
-use windows::Win32::Foundation::{CloseHandle, S_OK};
+use windows::Win32::Foundation::{CloseHandle, HWND, S_OK};
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2,
     IMMDevice, IMMDeviceEnumerator, eConsole, eRender,
@@ -10,13 +11,19 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
+use windows::Win32::System::Power::{
+    CallNtPowerInformation, ES_DISPLAY_REQUIRED, SystemExecutionState,
+};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-use windows::core::{GUID, Interface, PWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GA_ROOTOWNER, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetWindowThreadProcessId,
+};
+use windows::core::{GUID, Interface, PCWSTR, PWSTR, w};
 
 use crate::tracker::app_key;
 
@@ -24,6 +31,19 @@ use crate::tracker::app_key;
 const CLSID_MMDEVICE_ENUMERATOR: GUID = GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
 /// Código bruto de `GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing`.
 const GSMTC_PLAYING: i32 = 4;
+
+/// Procesos de Windows que son superficies del sistema (pantalla de bloqueo, menús,
+/// búsqueda, teclado táctil…): no son aplicaciones del usuario y no se cuentan.
+const SYSTEM_SURFACES: &[&str] = &[
+    "lockapp",
+    "logonui",
+    "searchhost",
+    "searchapp",
+    "startmenuexperiencehost",
+    "shellexperiencehost",
+    "textinputhost",
+    "screenclippinghost",
+];
 
 /// Muestra de un instante del sistema.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +55,9 @@ pub struct Sample {
     /// Aplicaciones con audio o medios en reproducción activa además del primer plano,
     /// sin ruta ni `.exe` y sin repetir `app`.
     pub background: Vec<String>,
+    /// Algo mantiene la pantalla encendida (`ES_DISPLAY_REQUIRED`): un vídeo, un juego a
+    /// pantalla completa o una llamada. El intervalo no se trata como inactivo.
+    pub display_required: bool,
 }
 
 /// Fuente de muestras; se inyecta en `ScreenTimeService` para pruebas sin Windows real.
@@ -58,6 +81,7 @@ impl Sampler for SystemSampler {
             app,
             idle_secs,
             background,
+            display_required: display_required(),
         }
     }
 }
@@ -131,20 +155,119 @@ pub(crate) fn process_image_info(pid: u32) -> Option<(String, String)> {
     }
 }
 
-/// Devuelve `(nombre_exe, pid)` de la ventana en primer plano. El nombre no incluye ruta
-/// ni la extensión `.exe` (por ejemplo `"Code"` o `"chrome"`).
+/// Verdadero si una app pide a Windows mantener la pantalla encendida: un vídeo, un
+/// juego a pantalla completa o una llamada (`ES_DISPLAY_REQUIRED`). No pide administrador.
+pub fn display_required() -> bool {
+    let mut state = 0u32;
+    let out = Some((&mut state as *mut u32).cast());
+    // SAFETY: el búfer de salida es un u32 y se pasa su tamaño; no hay entrada.
+    let read = unsafe {
+        CallNtPowerInformation(
+            SystemExecutionState,
+            None,
+            0,
+            out,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    read.is_ok() && state & ES_DISPLAY_REQUIRED.0 != 0
+}
+
+/// Verdadero para procesos que son superficies de Windows y no aplicaciones del usuario.
+pub fn is_system_surface(name: &str) -> bool {
+    let key = app_key(name);
+    SYSTEM_SURFACES.contains(&key.as_str())
+}
+
+/// Clase de ventana del Explorador que es una carpeta abierta; el escritorio y la barra de
+/// tareas no cuentan como app.
+pub fn is_folder_class(class_name: &str) -> bool {
+    class_name.eq_ignore_ascii_case("CabinetWClass")
+        || class_name.eq_ignore_ascii_case("ExploreWClass")
+}
+
+/// Nombre de clase de una ventana (vacío si Windows no lo devuelve).
+fn window_class(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 256];
+    // SAFETY: búfer local del tamaño máximo que escribe GetClassNameW.
+    let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    if len <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buffer[..(len as usize).min(buffer.len())])
+    }
+}
+
+/// Pid del proceso dueño de la primera ventana hija de clase `class` dentro de `frame`.
+fn child_window_pid(frame: HWND, class: PCWSTR) -> Option<u32> {
+    // SAFETY: llamadas Win32 con el handle recibido; sin búferes propios.
+    unsafe {
+        let child = FindWindowExW(Some(frame), None, class, None).ok()?;
+        let mut pid = 0u32;
+        if GetWindowThreadProcessId(child, Some(&mut pid)) == 0 || pid == 0 {
+            return None;
+        }
+        Some(pid)
+    }
+}
+
+/// Ejecutable del marco común de las apps UWP (`ApplicationFrameHost.exe`).
+fn is_application_frame_host(exe_path: &str) -> bool {
+    exe_path
+        .rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|file| file.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+}
+
+/// Proceso real de una app de la Tienda (UWP): si la ventana pertenece al marco
+/// `ApplicationFrameHost.exe`, la app corre en el `Windows.UI.Core.CoreWindow` hijo y su
+/// proceso es el que da nombre e icono a la app.
+fn uwp_app(frame: HWND, frame_pid: u32, exe_path: &str) -> Option<(String, u32)> {
+    if !is_application_frame_host(exe_path) {
+        return None;
+    }
+    let app_pid = child_window_pid(frame, w!("Windows.UI.Core.CoreWindow"))?;
+    if app_pid == frame_pid || app_pid == std::process::id() {
+        return None;
+    }
+    process_image_info(app_pid).map(|(name, _)| (name, app_pid))
+}
+
+/// Devuelve `(nombre_exe, pid)` de la app en primer plano. El nombre no incluye ruta ni
+/// `.exe` (por ejemplo `"Code"` o `"chrome"`).
+///
+/// - Un diálogo pertenece a la ventana de su app (`GA_ROOTOWNER`).
+/// - Una app UWP se atribuye al proceso real dentro del marco de `ApplicationFrameHost`.
+/// - Las superficies de Windows (bloqueo, menús, búsqueda…), el propio DUX y el escritorio
+///   o la barra de tareas de `explorer` devuelven `None`; `explorer` solo cuenta cuando
+///   hay una ventana de carpeta.
 pub fn foreground_app() -> Option<(String, u32)> {
     // SAFETY: llamadas Win32 con búferes y handles liberados en la misma función.
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
+        let front = GetForegroundWindow();
+        if front.0.is_null() {
             return None;
         }
+        // Un diálogo u otra ventana con dueño pertenece a la ventana de su app.
+        let owner = GetAncestor(front, GA_ROOTOWNER);
+        let hwnd = if owner.0.is_null() { front } else { owner };
         let mut pid = 0u32;
-        if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0 || pid == 0 {
+        if GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0
+            || pid == 0
+            || pid == std::process::id()
+        {
             return None;
         }
-        process_image_info(pid).map(|(name, _)| (name, pid))
+        let (name, path) = process_image_info(pid)?;
+        // Apps UWP: el marco es ApplicationFrameHost; cuenta el proceso del CoreWindow.
+        let (name, pid) = uwp_app(hwnd, pid, &path).unwrap_or((name, pid));
+        if pid == std::process::id() || is_system_surface(&name) {
+            return None;
+        }
+        if app_key(&name) == "explorer" && !is_folder_class(&window_class(hwnd)) {
+            return None;
+        }
+        Some((name, pid))
     }
 }
 

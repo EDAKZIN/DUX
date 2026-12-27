@@ -122,12 +122,19 @@ fn worker(
             state.pending_ms %= 1000;
             if whole_secs > 0 {
                 let local_now = Local::now().naive_local();
+                // Si algo mantiene la pantalla encendida (vídeo, juego, llamada), el
+                // intervalo cuenta como presencia aunque no haya entrada reciente.
+                let idle_secs = if sample.display_required {
+                    0
+                } else {
+                    sample.idle_secs
+                };
                 state.tracker.record(
                     local_now,
                     sample.app.as_deref(),
                     &sample.background,
                     whole_secs,
-                    sample.idle_secs,
+                    idle_secs,
                     idle_threshold,
                 );
             }

@@ -352,11 +352,17 @@ fn known_app_name(key: &str) -> Option<String> {
         "windowsterminal" | "wt" => "Windows Terminal",
         "explorer" => return Some(tr("screentime.app.explorer", "Explorador de archivos")),
         "notepad" => return Some(tr("screentime.app.notepad", "Bloc de notas")),
-        "calculator" | "calc" => {
+        "calculator" | "calc" | "calculatorapp" => {
             return Some(tr("screentime.app.calculator", "Calculadora"));
         }
         "systemsettings" | "settings" => {
             return Some(tr("screentime.app.settings", "Configuración"));
+        }
+        "photos" | "microsoft.photos" | "photosapp" | "microsoft.windows.photos" => {
+            return Some(tr("screentime.app.photos", "Fotos"));
+        }
+        "winstore.app" | "winstore" | "microsoft.windowsstore" => {
+            return Some("Microsoft Store".to_string());
         }
         "cmd" => return Some(tr("screentime.app.cmd", "Símbolo del sistema")),
         "taskmgr" => {

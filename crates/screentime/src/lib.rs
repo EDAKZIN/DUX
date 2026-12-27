@@ -8,6 +8,8 @@ pub mod service;
 pub mod tracker;
 
 pub use panel::{DayView, PanelAction, ScreenTimePanel};
-pub use sampler::{Sample, Sampler, SystemSampler, foreground_app, user_idle_seconds};
+pub use sampler::{
+    Sample, Sampler, SystemSampler, display_required, foreground_app, user_idle_seconds,
+};
 pub use service::{DEFAULT_SAMPLE_INTERVAL, DEFAULT_SAVE_INTERVAL, ScreenTimeService};
 pub use tracker::{AppUsage, DayUsage, HISTORY_DAYS, Tracker, app_key, normalize_hidden_apps};
