@@ -17,13 +17,6 @@ fn labeled(label_key: &str, value: impl std::fmt::Display) -> String {
     format!("{}: {value}", t(label_key))
 }
 
-/// Vista de una sola tarjeta héroe con la etiqueta ya traducida y la cifra.
-fn single_stat(label: String, value: usize) -> ResultView {
-    ResultView::Stats(StatsView {
-        items: vec![StatItem::new(label, value.to_string()).hero()],
-    })
-}
-
 /// Vista de texto monoespaciado con título opcional.
 fn code_view(title: Option<String>, source: &str) -> ResultView {
     ResultView::Code(CodeView {
@@ -38,6 +31,114 @@ fn non_empty<'a>(input: &'a ToolInput, key: &str, message: &str) -> Result<&'a s
         return Err(ToolError::invalid(message));
     }
     Ok(input.text(key))
+}
+
+/// Métricas que resumen un texto; cada contador destaca la suya como héroe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Metric {
+    Words,
+    CharsWithSpaces,
+    CharsWithoutSpaces,
+    Lines,
+    Paragraphs,
+}
+
+impl Metric {
+    /// Orden fijo de presentación en el resumen y en las tarjetas secundarias.
+    const ALL: [Metric; 5] = [
+        Metric::Words,
+        Metric::CharsWithSpaces,
+        Metric::CharsWithoutSpaces,
+        Metric::Lines,
+        Metric::Paragraphs,
+    ];
+
+    /// Clave i18n de la etiqueta; reutiliza las salidas ya existentes de los contadores.
+    fn label_key(self) -> &'static str {
+        match self {
+            Metric::Words => "tools.text.word_count.out.words",
+            Metric::CharsWithSpaces => "tools.text.char_count.out.with_spaces",
+            Metric::CharsWithoutSpaces => "tools.text.char_count.out.without_spaces",
+            Metric::Lines => "tools.text.line_count.out.lines",
+            Metric::Paragraphs => "tools.text.paragraph_count.out.paragraphs",
+        }
+    }
+}
+
+/// Recuento de las métricas básicas de un texto.
+struct TextMetrics {
+    words: usize,
+    chars_with_spaces: usize,
+    chars_without_spaces: usize,
+    lines: usize,
+    paragraphs: usize,
+}
+
+impl TextMetrics {
+    /// Mide el texto con los mismos criterios que usaba cada contador por separado.
+    fn measure(text: &str) -> Self {
+        Self {
+            words: text.split_whitespace().count(),
+            chars_with_spaces: text.chars().count(),
+            chars_without_spaces: text.chars().filter(|ch| !ch.is_whitespace()).count(),
+            lines: text.lines().count(),
+            paragraphs: count_paragraphs(text),
+        }
+    }
+
+    fn value(&self, metric: Metric) -> usize {
+        match metric {
+            Metric::Words => self.words,
+            Metric::CharsWithSpaces => self.chars_with_spaces,
+            Metric::CharsWithoutSpaces => self.chars_without_spaces,
+            Metric::Lines => self.lines,
+            Metric::Paragraphs => self.paragraphs,
+        }
+    }
+}
+
+/// Cuenta bloques de líneas con contenido separados por al menos una línea en blanco.
+fn count_paragraphs(text: &str) -> usize {
+    let mut paragraphs = 0usize;
+    let mut inside = false;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            inside = false;
+        } else if !inside {
+            inside = true;
+            paragraphs += 1;
+        }
+    }
+    paragraphs
+}
+
+/// Resultado común de los contadores: resumen en texto con las cinco métricas y tablero
+/// `Stats` con la métrica propia como héroe y el resto en tarjetas compactas.
+fn metrics_result(text: &str, hero: Metric) -> ToolOutput {
+    let metrics = TextMetrics::measure(text);
+    let summary = Metric::ALL
+        .into_iter()
+        .map(|metric| labeled(metric.label_key(), metrics.value(metric)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let order =
+        std::iter::once(hero).chain(Metric::ALL.into_iter().filter(|metric| *metric != hero));
+    let items = order
+        .map(|metric| {
+            let item = StatItem::new(t(metric.label_key()), metrics.value(metric).to_string());
+            if metric == hero { item.hero() } else { item }
+        })
+        .collect();
+    ToolOutput::text(&summary).with_view(ResultView::Stats(StatsView { items }))
+}
+
+/// Cabecera de una transformación de texto: palabras y caracteres con espacios.
+fn transform_title(text: &str) -> String {
+    format!(
+        "{} · {}",
+        labeled(Metric::Words.label_key(), text.split_whitespace().count()),
+        labeled(Metric::CharsWithSpaces.label_key(), text.chars().count())
+    )
 }
 
 pub fn tools() -> Vec<Box<dyn Tool>> {
@@ -81,10 +182,7 @@ impl Tool for WordCount {
     }
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
-        let count = input.text("text").split_whitespace().count();
-        let label = t("tools.text.word_count.out.words");
-        let text = format!("{label}: {count}");
-        Ok(ToolOutput::text(&text).with_view(single_stat(label, count)))
+        Ok(metrics_result(input.text("text"), Metric::Words))
     }
 }
 
@@ -114,19 +212,7 @@ impl Tool for CharCount {
     }
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
-        let text = input.text("text");
-        let with_spaces = text.chars().count();
-        let without_spaces = text.chars().filter(|ch| !ch.is_whitespace()).count();
-        let with_label = t("tools.text.char_count.out.with_spaces");
-        let without_label = t("tools.text.char_count.out.without_spaces");
-        let output = format!("{with_label}: {with_spaces}\n{without_label}: {without_spaces}");
-        let view = ResultView::Stats(StatsView {
-            items: vec![
-                StatItem::new(with_label, with_spaces.to_string()).hero(),
-                StatItem::new(without_label, without_spaces.to_string()),
-            ],
-        });
-        Ok(ToolOutput::text(&output).with_view(view))
+        Ok(metrics_result(input.text("text"), Metric::CharsWithSpaces))
     }
 }
 
@@ -156,10 +242,7 @@ impl Tool for LineCount {
     }
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
-        let count = input.text("text").lines().count();
-        let label = t("tools.text.line_count.out.lines");
-        let text = format!("{label}: {count}");
-        Ok(ToolOutput::text(&text).with_view(single_stat(label, count)))
+        Ok(metrics_result(input.text("text"), Metric::Lines))
     }
 }
 
@@ -189,20 +272,7 @@ impl Tool for ParagraphCount {
     }
 
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
-        let text = input.text("text");
-        let mut paragraphs = 0usize;
-        let mut inside = false;
-        for line in text.lines() {
-            if line.trim().is_empty() {
-                inside = false;
-            } else if !inside {
-                inside = true;
-                paragraphs += 1;
-            }
-        }
-        let label = t("tools.text.paragraph_count.out.paragraphs");
-        let text = format!("{label}: {paragraphs}");
-        Ok(ToolOutput::text(&text).with_view(single_stat(label, paragraphs)))
+        Ok(metrics_result(input.text("text"), Metric::Paragraphs))
     }
 }
 
@@ -235,7 +305,8 @@ impl Tool for Uppercase {
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let text = non_empty(input, "text", "el texto está vacío")?;
         let converted = text.to_uppercase();
-        Ok(ToolOutput::text(&converted).with_view(code_view(None, &converted)))
+        let title = transform_title(&converted);
+        Ok(ToolOutput::text(&converted).with_view(code_view(Some(title), &converted)))
     }
 }
 
@@ -268,7 +339,8 @@ impl Tool for Lowercase {
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let text = non_empty(input, "text", "el texto está vacío")?;
         let converted = text.to_lowercase();
-        Ok(ToolOutput::text(&converted).with_view(code_view(None, &converted)))
+        let title = transform_title(&converted);
+        Ok(ToolOutput::text(&converted).with_view(code_view(Some(title), &converted)))
     }
 }
 
@@ -421,11 +493,11 @@ impl Tool for Diff {
             categories: CATEGORIES,
             fields: FIELDS.get_or_init(|| {
                 vec![
+                    // Ningún lado es obligatorio por separado: basta con rellenar uno y
+                    // el error de «ambos vacíos» lo valida `run`.
                     ToolField::new("left", FieldKind::Multiline, "tools.text.diff.field.left")
-                        .required()
                         .placeholder("tools.text.diff.field.left.placeholder"),
                     ToolField::new("right", FieldKind::Multiline, "tools.text.diff.field.right")
-                        .required()
                         .placeholder("tools.text.diff.field.right.placeholder"),
                 ]
             }),
@@ -447,7 +519,12 @@ impl Tool for Diff {
         }
         let rendered = diff_lines(&left_lines, &right_lines);
         let view = ResultView::Diff(DiffView {
-            title: None,
+            // Cabecera con la dirección de la comparación: original → modificado.
+            title: Some(format!(
+                "{} → {}",
+                t("tools.text.diff.field.left"),
+                t("tools.text.diff.field.right")
+            )),
             unified: rendered.clone(),
         });
         Ok(ToolOutput::text(&rendered).with_view(view))
@@ -540,7 +617,12 @@ impl Tool for LoremIpsum {
             ));
         }
         let lorem = lorem_paragraphs(count as usize);
-        Ok(ToolOutput::text(&lorem).with_view(code_view(None, &lorem)))
+        let title = format!(
+            "{} · {}",
+            labeled("tools.text.lorem_ipsum.field.paragraphs", count),
+            labeled(Metric::Words.label_key(), lorem.split_whitespace().count())
+        );
+        Ok(ToolOutput::text(&lorem).with_view(code_view(Some(title), &lorem)))
     }
 }
 

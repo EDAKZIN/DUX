@@ -15,51 +15,62 @@ fn es(key: &str) -> String {
     translate("es", key)
 }
 
+/// Claves de las cinco métricas en el orden fijo del resumen de texto.
+const METRIC_KEYS: [&str; 5] = [
+    "tools.text.word_count.out.words",
+    "tools.text.char_count.out.with_spaces",
+    "tools.text.char_count.out.without_spaces",
+    "tools.text.line_count.out.lines",
+    "tools.text.paragraph_count.out.paragraphs",
+];
+
+/// Resumen de texto de los contadores: las cinco métricas en orden fijo.
+fn summary(values: [usize; 5]) -> String {
+    METRIC_KEYS
+        .iter()
+        .enumerate()
+        .map(|(index, key)| format!("{}: {}", es(key), values[index]))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Vista de los contadores: héroe en `hero` (índice de `METRIC_KEYS`) primero y el
+/// resto de métricas en orden fijo.
+fn metrics_view(hero: usize, values: [&str; 5]) -> StatsView {
+    let order = std::iter::once(hero).chain((0..METRIC_KEYS.len()).filter(|index| *index != hero));
+    let items = order
+        .map(|index| {
+            let item = StatItem::new(es(METRIC_KEYS[index]), values[index]);
+            if index == hero { item.hero() } else { item }
+        })
+        .collect();
+    StatsView { items }
+}
+
 #[test]
 fn contador_de_palabras() {
     let out = text_of(
         &WordCount,
         ToolInput::new().with("text", "Hola mundo, esto es DUX"),
     );
-    assert_eq!(out, format!("{}: 5", es("tools.text.word_count.out.words")));
+    assert_eq!(out, summary([5, 23, 19, 1, 1]));
     let out = text_of(
         &WordCount,
         ToolInput::new().with("text", "  uno \n dos\t tres  "),
     );
-    assert_eq!(out, format!("{}: 3", es("tools.text.word_count.out.words")));
+    assert_eq!(out, summary([3, 19, 10, 2, 1]));
     let out = text_of(&WordCount, ToolInput::new());
-    assert_eq!(out, format!("{}: 0", es("tools.text.word_count.out.words")));
+    assert_eq!(out, summary([0, 0, 0, 0, 0]));
 }
 
 #[test]
 fn contador_de_caracteres_con_y_sin_espacios() {
     let out = text_of(&CharCount, ToolInput::new().with("text", "a b\nc"));
-    assert_eq!(
-        out,
-        format!(
-            "{}: 5\n{}: 3",
-            es("tools.text.char_count.out.with_spaces"),
-            es("tools.text.char_count.out.without_spaces")
-        )
-    );
+    assert_eq!(out, summary([3, 5, 3, 2, 1]));
     let out = text_of(&CharCount, ToolInput::new().with("text", "áé"));
-    assert_eq!(
-        out,
-        format!(
-            "{}: 2\n{}: 2",
-            es("tools.text.char_count.out.with_spaces"),
-            es("tools.text.char_count.out.without_spaces")
-        )
-    );
+    assert_eq!(out, summary([1, 2, 2, 1, 1]));
     let out = text_of(&CharCount, ToolInput::new());
-    assert_eq!(
-        out,
-        format!(
-            "{}: 0\n{}: 0",
-            es("tools.text.char_count.out.with_spaces"),
-            es("tools.text.char_count.out.without_spaces")
-        )
-    );
+    assert_eq!(out, summary([0, 0, 0, 0, 0]));
 }
 
 #[test]
@@ -68,29 +79,17 @@ fn contador_de_lineas_y_parrafos() {
         &LineCount,
         ToolInput::new().with("text", "uno\r\ndos\ntres\n"),
     );
-    assert_eq!(
-        lines,
-        format!("{}: 3", es("tools.text.line_count.out.lines"))
-    );
+    assert_eq!(lines, summary([3, 14, 10, 3, 1]));
     let empty = text_of(&LineCount, ToolInput::new());
-    assert_eq!(
-        empty,
-        format!("{}: 0", es("tools.text.line_count.out.lines"))
-    );
+    assert_eq!(empty, summary([0, 0, 0, 0, 0]));
 
     let paragraphs = text_of(
         &ParagraphCount,
         ToolInput::new().with("text", "p1\np2\n\np3\n   \n\np4\n"),
     );
-    assert_eq!(
-        paragraphs,
-        format!("{}: 3", es("tools.text.paragraph_count.out.paragraphs"))
-    );
+    assert_eq!(paragraphs, summary([4, 18, 8, 7, 3]));
     let empty = text_of(&ParagraphCount, ToolInput::new().with("text", "  \n\n "));
-    assert_eq!(
-        empty,
-        format!("{}: 0", es("tools.text.paragraph_count.out.paragraphs"))
-    );
+    assert_eq!(empty, summary([0, 5, 0, 3, 0]));
 }
 
 #[test]
@@ -111,12 +110,20 @@ fn mayusculas_y_minusculas() {
 
 #[test]
 fn transformaciones_exportan_vista_de_codigo() {
+    let transform_title = |words: usize, chars: usize| {
+        format!(
+            "{}: {words} · {}: {chars}",
+            es("tools.text.word_count.out.words"),
+            es("tools.text.char_count.out.with_spaces")
+        )
+    };
+
     let out = run(&Uppercase, ToolInput::new().with("text", "Hola ñandú 123")).unwrap();
     assert_eq!(out.text.as_deref(), Some("HOLA ÑANDÚ 123"));
     assert_eq!(
         out.view,
         Some(ResultView::Code(CodeView {
-            title: None,
+            title: Some(transform_title(3, 14)),
             source: "HOLA ÑANDÚ 123".to_string(),
         }))
     );
@@ -126,7 +133,7 @@ fn transformaciones_exportan_vista_de_codigo() {
     assert_eq!(
         out.view,
         Some(ResultView::Code(CodeView {
-            title: None,
+            title: Some(transform_title(3, 14)),
             source: "hola ñandú 123".to_string(),
         }))
     );
@@ -155,10 +162,16 @@ fn transformaciones_exportan_vista_de_codigo() {
     let out = run(&LoremIpsum, ToolInput::new().with("paragraphs", "2")).unwrap();
     let lorem = out.text.clone().unwrap();
     assert_eq!(lorem.split("\n\n").count(), 2);
+    let lorem_title = format!(
+        "{}: 2 · {}: {}",
+        es("tools.text.lorem_ipsum.field.paragraphs"),
+        es("tools.text.word_count.out.words"),
+        lorem.split_whitespace().count()
+    );
     assert_eq!(
         out.view,
         Some(ResultView::Code(CodeView {
-            title: None,
+            title: Some(lorem_title),
             source: lorem,
         }))
     );
@@ -308,30 +321,27 @@ fn contadores_y_diff_exportan_vista_tipada() {
     .unwrap();
     assert_eq!(
         out.view,
-        Some(ResultView::Stats(StatsView {
-            items: vec![StatItem::new(es("tools.text.word_count.out.words"), "5").hero()],
-        }))
+        Some(ResultView::Stats(metrics_view(
+            0,
+            ["5", "23", "19", "1", "1"]
+        )))
     );
 
     let out = run(&CharCount, ToolInput::new().with("text", "a b\nc")).unwrap();
     assert_eq!(
         out.view,
-        Some(ResultView::Stats(StatsView {
-            items: vec![
-                StatItem::new(es("tools.text.char_count.out.with_spaces"), "5").hero(),
-                StatItem::new(es("tools.text.char_count.out.without_spaces"), "3"),
-            ],
-        }))
+        Some(ResultView::Stats(metrics_view(
+            1,
+            ["3", "5", "3", "2", "1"]
+        )))
     );
     let out = run(&CharCount, ToolInput::new()).unwrap();
     assert_eq!(
         out.view,
-        Some(ResultView::Stats(StatsView {
-            items: vec![
-                StatItem::new(es("tools.text.char_count.out.with_spaces"), "0").hero(),
-                StatItem::new(es("tools.text.char_count.out.without_spaces"), "0"),
-            ],
-        }))
+        Some(ResultView::Stats(metrics_view(
+            1,
+            ["0", "0", "0", "0", "0"]
+        )))
     );
 
     let out = run(
@@ -341,9 +351,10 @@ fn contadores_y_diff_exportan_vista_tipada() {
     .unwrap();
     assert_eq!(
         out.view,
-        Some(ResultView::Stats(StatsView {
-            items: vec![StatItem::new(es("tools.text.line_count.out.lines"), "3").hero()],
-        }))
+        Some(ResultView::Stats(metrics_view(
+            3,
+            ["3", "14", "10", "3", "1"]
+        )))
     );
 
     let out = run(
@@ -353,9 +364,10 @@ fn contadores_y_diff_exportan_vista_tipada() {
     .unwrap();
     assert_eq!(
         out.view,
-        Some(ResultView::Stats(StatsView {
-            items: vec![StatItem::new(es("tools.text.paragraph_count.out.paragraphs"), "3").hero()],
-        }))
+        Some(ResultView::Stats(metrics_view(
+            4,
+            ["4", "18", "8", "7", "3"]
+        )))
     );
 
     let out = run(
@@ -370,7 +382,11 @@ fn contadores_y_diff_exportan_vista_tipada() {
     assert_eq!(
         out.view,
         Some(ResultView::Diff(DiffView {
-            title: None,
+            title: Some(format!(
+                "{} → {}",
+                es("tools.text.diff.field.left"),
+                es("tools.text.diff.field.right")
+            )),
             unified: rendered.to_string(),
         }))
     );
@@ -415,4 +431,71 @@ fn lorem_ipsum_parrafos_y_frases() {
         run(&tool, ToolInput::new().with("paragraphs", "dos")),
         Err(ToolError::Invalid(_))
     ));
+}
+
+#[test]
+fn comparador_permite_un_lado_vacio() {
+    // Ningún lado es obligatorio por separado: con uno relleno ya se compara.
+    let descriptor = Diff.descriptor();
+    let required: Vec<&str> = descriptor
+        .fields
+        .iter()
+        .filter(|field| field.required)
+        .map(|field| field.key)
+        .collect();
+    assert!(required.is_empty(), "campos obligatorios: {required:?}");
+
+    let out = run(&Diff, ToolInput::new().with("right", "nueva")).unwrap();
+    assert_eq!(out.text.as_deref(), Some("+ nueva"));
+    assert_eq!(
+        out.view,
+        Some(ResultView::Diff(DiffView {
+            title: Some(format!(
+                "{} → {}",
+                es("tools.text.diff.field.left"),
+                es("tools.text.diff.field.right")
+            )),
+            unified: "+ nueva".to_string(),
+        }))
+    );
+}
+
+#[test]
+fn claves_i18n_de_texto_estan_documentadas() {
+    use std::collections::BTreeSet;
+
+    let documented = crate::locale_keys();
+    let mut required = BTreeSet::new();
+    for tool in tools() {
+        let descriptor = tool.descriptor();
+        required.insert(descriptor.name_key.to_string());
+        required.insert(descriptor.description_key.to_string());
+        for field in descriptor.fields {
+            required.insert(field.label_key.to_string());
+            if let Some(hint) = field.hint_key {
+                required.insert(hint.to_string());
+            }
+            if let Some(placeholder) = field.placeholder_key {
+                required.insert(placeholder.to_string());
+            }
+            if let FieldKind::Choice(choices) = field.kind {
+                for choice in choices {
+                    required.insert(choice.label_key.to_string());
+                }
+            }
+        }
+    }
+    // Etiquetas que usan las vistas y las cabeceras de los resultados.
+    required.extend(METRIC_KEYS.iter().map(|key| (*key).to_string()));
+    for key in [
+        "tools.text.find_replace.out.replacements",
+        "tools.text.diff.out.no_diff",
+        "tools.text.diff.field.left",
+        "tools.text.diff.field.right",
+        "tools.text.lorem_ipsum.field.paragraphs",
+    ] {
+        required.insert(key.to_string());
+    }
+    let missing: Vec<&String> = required.difference(&documented).collect();
+    assert!(missing.is_empty(), "claves sin traducir: {missing:?}");
 }
