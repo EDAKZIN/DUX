@@ -23,9 +23,14 @@ fn rutado_por_url_y_formato() {
         ("https://x.test/pagina".to_string(), BackendKind::GalleryDl)
     );
     assert_eq!(
+        resolve_route("https://x.test/pagina", "list:https://x.test/pagina"),
+        ("https://x.test/pagina".to_string(), BackendKind::List)
+    );
+    assert_eq!(
         resolve_route("https://x.test/pagina", "137+140"),
         ("https://x.test/pagina".to_string(), BackendKind::YtDlp)
     );
+    assert_eq!(BackendKind::parse("page-list"), Some(BackendKind::List));
 }
 
 #[test]
@@ -46,6 +51,11 @@ fn normaliza_formatos_de_recursos() {
     assert_eq!(url, "https://x.test/pagina");
     assert_eq!(backend, BackendKind::YtDlp);
     assert_eq!(id, "137+140");
+
+    let (url, backend, id) = normalize_route("https://x.test/pagina", "list:https://x.test/pagina");
+    assert_eq!(url, "https://x.test/pagina");
+    assert_eq!(backend, BackendKind::List);
+    assert_eq!(id, "list");
 }
 
 #[test]

@@ -5,6 +5,7 @@ pub mod discover;
 pub mod engine;
 pub mod gallerydl;
 pub mod hls;
+pub mod pagelist;
 pub mod ytdlp;
 
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ pub use direct::DirectBackend;
 pub use engine::{Engine, GALLERY_FORMAT_ID, probe};
 pub use gallerydl::GalleryDlBackend;
 pub use hls::HlsBackend;
+pub use pagelist::PageListBackend;
 pub use ytdlp::YtDlpBackend;
 
 /// User-Agent propio para todas las peticiones HTTP de los backends.

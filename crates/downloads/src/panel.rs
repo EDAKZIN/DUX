@@ -26,6 +26,8 @@ use crate::model::{DownloadEntry, DownloadEvent, DownloadId, DownloadState};
 
 /// Ids de región del panel. Las acciones por descarga llevan `extra = id.0`.
 pub const URL: &str = "downloads.url";
+/// Botón X para borrar rápido el campo de URL cuando tiene texto.
+pub const CLEAR_URL: &str = "downloads.clear_url";
 pub const ANALYZE: &str = "downloads.analyze";
 /// `extra` es el índice en la lista de formatos.
 pub const FORMAT: &str = "downloads.format";
@@ -62,6 +64,7 @@ const GLYPH_PLAYLIST: &str = "\u{E8FD}";
 const GLYPH_FOLDER: &str = "\u{E8B7}";
 const GLYPH_TRASH: &str = "\u{E74D}";
 const GLYPH_ERROR: &str = "\u{E783}";
+const GLYPH_CLEAR: &str = "\u{E711}";
 
 // Medidas del modo embebido (área de 628x304 DIP dentro de la isla de 660x378).
 const EMBED_PAD: f32 = 6.0;
@@ -72,6 +75,10 @@ const EMBED_GROUP_H: f32 = 20.0;
 const EMBED_CARD_HEADER: f32 = 30.0;
 const EMBED_CHIP_H: f32 = 24.0;
 const EMBED_FORMAT_HEADER: f32 = 26.0;
+const EMBED_FORMAT_CAT_H: f32 = 14.0;
+const EMBED_FORMAT_CAT_GAP: f32 = 1.0;
+const EMBED_FORMAT_SECTION_GAP: f32 = 4.0;
+const EMBED_FORMAT_VIEW_H: f32 = 100.0;
 // Medidas del modo ventana (760x480 DIP).
 const WIN_HEADER_BOTTOM: f32 = 72.0;
 const WIN_URL_H: f32 = 38.0;
@@ -81,6 +88,10 @@ const WIN_GROUP_H: f32 = 24.0;
 const WIN_CARD_HEADER: f32 = 38.0;
 const WIN_CHIP_H: f32 = 28.0;
 const WIN_FORMAT_HEADER: f32 = 32.0;
+const WIN_FORMAT_CAT_H: f32 = 16.0;
+const WIN_FORMAT_CAT_GAP: f32 = 2.0;
+const WIN_FORMAT_SECTION_GAP: f32 = 6.0;
+const WIN_FORMAT_VIEW_H: f32 = 132.0;
 
 const SECTION_GAP: f32 = 8.0;
 const CHIP_GAP: f32 = 5.0;
@@ -526,7 +537,22 @@ pub fn actions_for(entry: &DownloadEntry) -> Vec<RowAction> {
 }
 
 /// Etiqueta visible de un formato (su etiqueta o, si viene vacía, su identificador).
+/// Las listas y el MP3 sintético usan textos traducibles aunque el backend use claves estables.
 pub fn format_label(format: &DownloadFormat) -> String {
+    if format.kind == DownloadKind::Playlist {
+        if let Some((count, rest)) = playlist_label_parts(&format.label) {
+            let base = tr("downloads.format.playlist", "Lista ({n})").replace("{n}", count);
+            return format!("{base}{rest}");
+        }
+        let label = format.label.trim();
+        if label.is_empty() {
+            return tr("downloads.kind.playlist", "Lista");
+        }
+        return label.to_string();
+    }
+    if format.id == crate::MP3_FORMAT_ID {
+        return tr("downloads.format.mp3", "MP3");
+    }
     let label = format.label.trim();
     if label.is_empty() {
         format.id.clone()
@@ -535,11 +561,22 @@ pub fn format_label(format: &DownloadFormat) -> String {
     }
 }
 
+/// Separa `(count, resto)` de una etiqueta de lista tipo `"Lista (3)"` o `"Lista (3) · MP3"`.
+fn playlist_label_parts(label: &str) -> Option<(&str, &str)> {
+    let open = label.find('(')?;
+    let close = label[open + 1..].find(')')? + open + 1;
+    let count = &label[open + 1..close];
+    (!count.is_empty() && count.chars().all(|c| c.is_ascii_digit()))
+        .then_some((count, &label[close + 1..]))
+}
+
 /// Información secundaria de un formato: extensión, bitrate y tamaño si se conocen.
 pub fn format_meta(format: &DownloadFormat) -> String {
     let mut parts: Vec<String> = Vec::new();
     let extension = format.extension.trim();
-    if !extension.is_empty() {
+    let label = format_label(format);
+    // Evita repetir la extensión cuando la etiqueta ya es el propio formato (p. ej. "MP3").
+    if !extension.is_empty() && !extension.eq_ignore_ascii_case(&label) {
         parts.push(extension.to_uppercase());
     }
     if let Some(bitrate) = format.bitrate_kbps {
@@ -549,6 +586,85 @@ pub fn format_meta(format: &DownloadFormat) -> String {
         parts.push(human_bytes(size));
     }
     parts.join(" · ")
+}
+
+/// Categoría visible de un formato en el selector (derivada de `DownloadFormat.kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FormatCategory {
+    Video,
+    Audio,
+    Images,
+    Files,
+    Playlist,
+}
+
+impl FormatCategory {
+    fn of(kind: DownloadKind) -> Self {
+        match kind {
+            DownloadKind::Video => Self::Video,
+            DownloadKind::Audio => Self::Audio,
+            DownloadKind::Images => Self::Images,
+            DownloadKind::File => Self::Files,
+            DownloadKind::Playlist => Self::Playlist,
+        }
+    }
+
+    /// Orden de las secciones: Vídeo, Solo audio, Imágenes, Archivos y Lista.
+    fn order(self) -> u8 {
+        match self {
+            Self::Video => 0,
+            Self::Audio => 1,
+            Self::Images => 2,
+            Self::Files => 3,
+            Self::Playlist => 4,
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Video => tr("downloads.format.category.video", "Vídeo"),
+            Self::Audio => tr("downloads.format.category.audio", "Solo audio"),
+            Self::Images => tr("downloads.format.category.images", "Imágenes"),
+            Self::Files => tr("downloads.format.category.files", "Archivos"),
+            Self::Playlist => tr("downloads.format.category.playlist", "Lista"),
+        }
+    }
+}
+
+/// Agrupa los formatos por categoría (orden fijo) y por calidad descendente dentro de vídeo y
+/// audio. El orden es estable para el resto, por lo que los índices seleccionables coinciden
+/// con el orden visual.
+fn sort_formats(formats: &mut [DownloadFormat]) {
+    use std::cmp::Reverse;
+    formats.sort_by_key(|format| {
+        let category = FormatCategory::of(format.kind);
+        let primary = match category {
+            FormatCategory::Video => Reverse(format.height.unwrap_or(0)),
+            FormatCategory::Audio => Reverse(format.bitrate_kbps.unwrap_or(0)),
+            _ => Reverse(0),
+        };
+        let secondary = match category {
+            FormatCategory::Video => Reverse(format.bitrate_kbps.unwrap_or(0)),
+            _ => Reverse(0),
+        };
+        (category.order(), primary, secondary)
+    });
+}
+
+/// Selección inicial: la mejor opción de vídeo; si no hay, la lista; si tampoco, la primera.
+fn default_selection(formats: &[DownloadFormat]) -> Option<usize> {
+    if formats.is_empty() {
+        return None;
+    }
+    formats
+        .iter()
+        .position(|format| format.kind == DownloadKind::Video)
+        .or_else(|| {
+            formats
+                .iter()
+                .position(|format| format.kind == DownloadKind::Playlist)
+        })
+        .or(Some(0))
 }
 
 fn percent_text(fraction: Option<f32>) -> Option<String> {
@@ -676,12 +792,15 @@ fn ghost_text_button(
     )
 }
 
-struct ChipLayout {
-    rects: Vec<Rect>,
-    rows: usize,
+struct CategorizedLayout {
+    /// Rectángulo de cada chip respecto al contenido de la lista (mismo índice que `formats`).
+    rects: Vec<Option<Rect>>,
+    /// Cabeceras de categoría: texto visible y posición vertical respecto al contenido.
+    headers: Vec<(String, f32)>,
     height: f32,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_format_chips(
     painter: &Painter<'_>,
     formats: &[DownloadFormat],
@@ -690,41 +809,52 @@ fn layout_format_chips(
     gap: f32,
     label_size: f32,
     meta_size: f32,
-) -> ChipLayout {
-    let mut rects = Vec::with_capacity(formats.len());
-    let mut x = 0.0_f32;
+    header_h: f32,
+    header_gap: f32,
+    section_gap: f32,
+) -> CategorizedLayout {
+    let mut rects: Vec<Option<Rect>> = vec![None; formats.len()];
+    let mut headers: Vec<(String, f32)> = Vec::new();
     let mut y = 0.0_f32;
-    let mut rows = 0usize;
-    for format in formats {
-        let label = format_label(format);
-        let meta = format_meta(format);
-        let mut width = 20.0 + painter.measure_text(&label, label_size, 600);
-        if !meta.is_empty() {
-            width += 6.0 + painter.measure_text(&meta, meta_size, 500);
+    let mut index = 0usize;
+    let mut first_section = true;
+    while index < formats.len() {
+        let category = FormatCategory::of(formats[index].kind);
+        let start = index;
+        while index < formats.len() && FormatCategory::of(formats[index].kind) == category {
+            index += 1;
         }
-        let width = width.min(max_w).max(1.0);
-        if x > 0.0 && x + width > max_w + 0.01 {
-            x = 0.0;
-            y += chip_h + gap;
+        if !first_section {
+            y += section_gap;
         }
-        if rects
-            .last()
-            .is_none_or(|last: &Rect| (last.y - y).abs() > 0.01)
-        {
-            rows += 1;
+        first_section = false;
+        let caption = format!("{} · {}", category.label().to_uppercase(), index - start);
+        headers.push((caption, y));
+        y += header_h + header_gap;
+
+        let mut x = 0.0_f32;
+        for slot in start..index {
+            let format = &formats[slot];
+            let label = format_label(format);
+            let meta = format_meta(format);
+            let mut width = 20.0 + painter.measure_text(&label, label_size, 600);
+            if !meta.is_empty() {
+                width += 6.0 + painter.measure_text(&meta, meta_size, 500);
+            }
+            let width = width.min(max_w).max(1.0);
+            if x > 0.0 && x + width > max_w + 0.01 {
+                x = 0.0;
+                y += chip_h + gap;
+            }
+            rects[slot] = Some(Rect::new(x, y, width, chip_h));
+            x += width + gap;
         }
-        rects.push(Rect::new(x, y, width, chip_h));
-        x += width + gap;
+        y += chip_h;
     }
-    let height = if rows == 0 {
-        0.0
-    } else {
-        rows as f32 * chip_h + (rows - 1) as f32 * gap
-    };
-    ChipLayout {
+    CategorizedLayout {
         rects,
-        rows,
-        height,
+        headers,
+        height: y,
     }
 }
 
@@ -1167,6 +1297,32 @@ impl DownloadsPanel {
         self.probing
     }
 
+    /// Verdadero si el análisis en curso debe mostrarse (no está cancelado esperando descarte).
+    fn analyzing(&self) -> bool {
+        self.probing && !self.probe_ignore
+    }
+
+    /// Borra rápido el campo de URL: texto, formatos, error y estado de análisis. Si hay una
+    /// sonda en vuelo, su resultado tardío se descarta; el campo queda listo para pegar.
+    pub fn clear_url(&mut self) -> bool {
+        let had_content = !self.url.edit.text().is_empty()
+            || !self.formats.is_empty()
+            || self.error.is_some()
+            || self.probing
+            || self.pending_probe.is_some()
+            || self.probe_url.is_some();
+        let _ = self.url.edit.clear();
+        self.url.scroll = 0.0;
+        self.url.blink_on = true;
+        self.reset_formats();
+        self.error = None;
+        self.probe_retry_after_discard = false;
+        self.wheel_focus = WheelTarget::Downloads;
+        self.cancel_probe_request();
+        self.hover = None;
+        had_content
+    }
+
     /// Formatos devueltos por el último análisis correcto.
     pub fn formats(&self) -> &[DownloadFormat] {
         &self.formats
@@ -1205,9 +1361,10 @@ impl DownloadsPanel {
         }
         self.probe_retry_after_discard = false;
         match result {
-            Ok(formats) if !formats.is_empty() => {
+            Ok(mut formats) if !formats.is_empty() => {
+                sort_formats(&mut formats);
+                self.selected_format = default_selection(&formats);
                 self.formats = formats;
-                self.selected_format = Some(0);
                 self.formats_scroll = 0.0;
                 self.error = None;
                 self.wheel_focus = WheelTarget::Formats;
@@ -1261,6 +1418,10 @@ impl DownloadsPanel {
 
     fn start_probe(&mut self) -> bool {
         if self.probing {
+            // Si la sonda en vuelo está cancelada, este análisis se lanza al descartar su resultado.
+            if self.probe_ignore {
+                self.probe_retry_after_discard = true;
+            }
             return false;
         }
         let url = self.url.edit.text().trim().to_string();
@@ -1422,6 +1583,9 @@ impl DownloadsPanel {
         };
         match hit.id {
             URL => {}
+            CLEAR_URL => {
+                self.clear_url();
+            }
             ANALYZE | RETRY_PROBE => {
                 self.start_probe();
             }
@@ -1682,10 +1846,19 @@ impl DownloadsPanel {
             return Ok(());
         }
 
-        // Fila superior: campo de URL y botón "Analizar" discreto (fantasma con borde).
+        // Fila superior: campo de URL (con X discreta para borrar cuando hay texto) y "Analizar".
         let analyze_w = if embedded { 88.0 } else { 104.0 };
         let row_gap = if embedded { 6.0 } else { 8.0 };
-        let url_w = (inner_w - analyze_w - row_gap).max(80.0);
+        let has_url_text = !self.url.edit.text().is_empty();
+        let clear_w = if embedded { 26.0 } else { 30.0 };
+        let clear_h = if embedded { 24.0 } else { 28.0 };
+        let clear_gap = if embedded { 4.0 } else { 6.0 };
+        let clear_slot = if has_url_text {
+            clear_w + clear_gap
+        } else {
+            0.0
+        };
+        let url_w = (inner_w - analyze_w - row_gap - clear_slot).max(80.0);
         let url_rect = Rect::new(margin, url_y, url_w, url_h);
         let placeholder = tr("downloads.url_placeholder", "Pega o escribe un enlace");
         let mut field_theme = *theme;
@@ -1702,6 +1875,37 @@ impl DownloadsPanel {
         )?;
         self.hits.add(URL, url_rect, 0);
 
+        if has_url_text {
+            let clear_rect = Rect::new(
+                margin + url_w + clear_gap,
+                url_y + (url_h - clear_h) / 2.0,
+                clear_w,
+                clear_h,
+            );
+            let clear_hovered =
+                hover.is_some_and(|region| region.id == CLEAR_URL && region.extra == 0);
+            if clear_hovered {
+                let fill = if embedded {
+                    theme.glass_hover
+                } else {
+                    theme.track
+                };
+                painter.rounded_rect(clear_rect, clear_h / 2.0, fill)?;
+            }
+            painter.icon(
+                GLYPH_CLEAR,
+                clear_rect,
+                if embedded { 10.0 } else { 11.0 },
+                if clear_hovered {
+                    theme.text
+                } else {
+                    theme.muted
+                },
+                Align::Center,
+            )?;
+            self.hits.add_painted(painter, CLEAR_URL, clear_rect, 0);
+        }
+
         let analyze_h = if embedded { 32.0 } else { 36.0 };
         let analyze_rect = Rect::new(
             margin + inner_w - analyze_w,
@@ -1710,12 +1914,13 @@ impl DownloadsPanel {
             analyze_h,
         );
         let analyze_hovered = hover.is_some_and(|region| region.id == ANALYZE && region.extra == 0);
-        let analyze_label = if self.probing {
+        let analyzing = self.analyzing();
+        let analyze_label = if analyzing {
             tr("downloads.probing_short", "Analizando…")
         } else {
             tr("downloads.analyze", "Analizar")
         };
-        let (analyze_fill, analyze_color) = if self.probing {
+        let (analyze_fill, analyze_color) = if analyzing {
             (theme.track, theme.muted)
         } else if analyze_hovered {
             (theme.glass_hover, theme.text)
@@ -1788,7 +1993,7 @@ impl DownloadsPanel {
                 )?;
                 self.hits.add_painted(painter, RETRY_PROBE, retry_rect, 0);
             }
-        } else if self.probing {
+        } else if analyzing {
             let angle = (now_ms() % 900) as f32 / 900.0 * 360.0;
             let center = (status_rect.x + 7.0, status_y + status_h / 2.0);
             painter.arc(center, 5.0, angle, 270.0, 1.7, theme.load)?;
@@ -1824,6 +2029,26 @@ impl DownloadsPanel {
             let chips_w = (inner_w - inner_pad * 2.0).max(0.0);
             let label_size = if embedded { 11.0 } else { 12.0 };
             let meta_size = if embedded { 10.0 } else { 11.0 };
+            let cat_h = if embedded {
+                EMBED_FORMAT_CAT_H
+            } else {
+                WIN_FORMAT_CAT_H
+            };
+            let cat_gap = if embedded {
+                EMBED_FORMAT_CAT_GAP
+            } else {
+                WIN_FORMAT_CAT_GAP
+            };
+            let section_gap = if embedded {
+                EMBED_FORMAT_SECTION_GAP
+            } else {
+                WIN_FORMAT_SECTION_GAP
+            };
+            let max_view_h = if embedded {
+                EMBED_FORMAT_VIEW_H
+            } else {
+                WIN_FORMAT_VIEW_H
+            };
             let layout = layout_format_chips(
                 painter,
                 &self.formats,
@@ -1832,17 +2057,17 @@ impl DownloadsPanel {
                 CHIP_GAP,
                 label_size,
                 meta_size,
+                cat_h,
+                cat_gap,
+                section_gap,
             );
-            let max_rows = if embedded { 2 } else { 3 };
-            let visible_rows = layout.rows.min(max_rows).max(1);
-            let view_h =
-                visible_rows as f32 * chip_h + (visible_rows.saturating_sub(1)) as f32 * CHIP_GAP;
+            let view_h = layout.height.min(max_view_h).max(1.0);
             self.formats_view_h = view_h;
             self.formats_content_h = layout.height;
             self.format_chip_tops = layout
                 .rects
                 .iter()
-                .map(|rect| (rect.y, rect.y + rect.h))
+                .map(|rect| rect.map_or((0.0, 0.0), |rect| (rect.y, rect.y + rect.h)))
                 .collect();
             let max_scroll = (layout.height - view_h).max(0.0);
             self.formats_scroll = if self.formats_scroll.is_finite() {
@@ -1927,8 +2152,20 @@ impl DownloadsPanel {
                 view_h,
             );
             painter.push_clip(list_rect);
+            let cat_size = if embedded { 9.0 } else { 9.5 };
+            for (caption, header_top) in &layout.headers {
+                let y = list_rect.y + *header_top - self.formats_scroll;
+                if y + cat_h <= list_rect.y || y >= list_rect.y + list_rect.h {
+                    continue;
+                }
+                painter.text(
+                    caption,
+                    Rect::new(list_rect.x, y, list_rect.w, cat_h),
+                    TextStyle::new(cat_size, 700, theme.muted_faint, Align::Left),
+                )?;
+            }
             for (index, format) in self.formats.iter().enumerate() {
-                let Some(rel) = layout.rects.get(index) else {
+                let Some(rel) = layout.rects.get(index).copied().flatten() else {
                     continue;
                 };
                 let chip = Rect::new(

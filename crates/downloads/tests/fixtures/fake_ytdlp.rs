@@ -10,6 +10,9 @@
 //! - `partonly`: solo deja un `.part` (no debe considerarse descarga completada).
 //! - `nofile`: termina con éxito sin crear nada.
 //! - `fail`: termina con error sin crear nada.
+//! - `playlist*`: con `-J` devuelve una lista plana de 2 elementos; al descargar exige
+//!   `--yes-playlist` y plantilla con `playlist_index` y crea `1 - Uno.mp4` y `2 - Dos.mp4`.
+//! - `mp3`: exige `-f bestaudio/best -x --audio-format mp3 --audio-quality 0` y crea `Tema.mp3`.
 
 use std::env;
 use std::fs;
@@ -22,6 +25,10 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
         .position(|arg| arg == flag)
         .and_then(|index| args.get(index + 1))
         .cloned()
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|arg| arg == flag)
 }
 
 /// Valor de `--print-to-file <plantilla> <archivo>` (el archivo es el argumento siguiente).
@@ -56,6 +63,22 @@ fn progress_lines() {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|arg| arg == "-J") {
+        let url = args
+            .iter()
+            .rev()
+            .find(|arg| arg.starts_with("http"))
+            .cloned()
+            .unwrap_or_default();
+        if url_mode(&url).starts_with("playlist") {
+            if has_flag(&args, "--no-playlist") {
+                eprintln!("ERROR: el análisis de listas no debe usar --no-playlist");
+                return ExitCode::from(3);
+            }
+            println!(
+                r#"{{"_type":"playlist","id":"PL1","title":"Lista simulada","playlist_count":2,"entries":[{{"_type":"url","id":"a","url":"https://fake.test/uno","title":"Uno","duration":10}},{{"_type":"url","id":"b","url":"https://fake.test/dos","title":"Dos","duration":20}}]}}"#
+            );
+            return ExitCode::SUCCESS;
+        }
         println!(
             r#"{{"title":"Simulado","formats":[{{"format_id":"137+140","ext":"mp4","vcodec":"avc1","acodec":"mp4a","height":1080,"tbr":4000}},{{"format_id":"140","ext":"m4a","vcodec":"none","acodec":"mp4a","abr":129}}]}}"#
         );
@@ -158,6 +181,64 @@ fn main() -> ExitCode {
         "fail" => {
             eprintln!("ERROR: Unsupported URL: {url}");
             ExitCode::from(1)
+        }
+        "mp3" => {
+            let format = arg_value(&args, "-f").unwrap_or_default();
+            if !has_flag(&args, "-x")
+                || arg_value(&args, "--audio-format").as_deref() != Some("mp3")
+                || arg_value(&args, "--audio-quality").as_deref() != Some("0")
+                || format != "bestaudio/best"
+            {
+                eprintln!("ERROR: argumentos MP3 incorrectos: {args:?}");
+                return ExitCode::from(3);
+            }
+            match write_file(&dir, "Tema.mp3", 1500) {
+                Ok(path) => {
+                    progress_lines();
+                    println!("{}", path.display());
+                    if let Some(print_file) = print_to_file(&args) {
+                        let _ = fs::write(print_file, format!("{}\n", path.display()));
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("ERROR: {error}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        mode if mode.starts_with("playlist") => {
+            let template = arg_value(&args, "-o").unwrap_or_default();
+            if !has_flag(&args, "--yes-playlist")
+                || has_flag(&args, "--no-playlist")
+                || !template.contains("playlist_index")
+                || has_flag(&args, "-f")
+            {
+                eprintln!("ERROR: argumentos de lista incorrectos: {args:?}");
+                return ExitCode::from(3);
+            }
+            let mut paths = Vec::new();
+            match (
+                write_file(&dir, "1 - Uno.mp4", 1024),
+                write_file(&dir, "2 - Dos.mp4", 2048),
+            ) {
+                (Ok(first), Ok(second)) => {
+                    for (index, path) in [first, second].iter().enumerate() {
+                        println!("[download] Downloading item {} of 2", index + 1);
+                        println!("[download] 100% of  1.00MiB at  1.00MiB/s ETA 00:00");
+                        println!("{}", path.display());
+                        paths.push(path.display().to_string());
+                    }
+                    if let Some(print_file) = print_to_file(&args) {
+                        let _ = fs::write(print_file, format!("{}\n", paths.join("\n")));
+                    }
+                    ExitCode::SUCCESS
+                }
+                (Err(error), _) | (_, Err(error)) => {
+                    eprintln!("ERROR: {error}");
+                    ExitCode::from(1)
+                }
+            }
         }
         _ => match write_file(&dir, "Video de prueba.mp4", 1024) {
             Ok(_) => {

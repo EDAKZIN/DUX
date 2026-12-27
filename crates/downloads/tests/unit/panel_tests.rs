@@ -48,6 +48,68 @@ fn sample_formats() -> Vec<DownloadFormat> {
     ]
 }
 
+fn categorized_formats() -> Vec<DownloadFormat> {
+    vec![
+        DownloadFormat::new("137+251", "1080p60", "mp4", DownloadKind::Video)
+            .with_height(1080)
+            .with_bitrate_kbps(4000)
+            .with_size_bytes(48_200_000),
+        DownloadFormat::new("22", "720p", "mp4", DownloadKind::Video)
+            .with_height(720)
+            .with_bitrate_kbps(2000)
+            .with_size_bytes(21_000_000),
+        DownloadFormat::new("18", "360p", "mp4", DownloadKind::Video)
+            .with_height(360)
+            .with_bitrate_kbps(500)
+            .with_size_bytes(6_400_000),
+        DownloadFormat::new("251", "160 kbps (webm)", "webm", DownloadKind::Audio)
+            .with_bitrate_kbps(160)
+            .with_size_bytes(3_100_000),
+        DownloadFormat::new("140", "130 kbps (m4a)", "m4a", DownloadKind::Audio)
+            .with_bitrate_kbps(130)
+            .with_size_bytes(2_400_000),
+        DownloadFormat::new("mp3:best", "MP3", "mp3", DownloadKind::Audio),
+    ]
+}
+
+fn playlist_formats() -> Vec<DownloadFormat> {
+    vec![DownloadFormat::new(
+        "playlist",
+        "Lista (12)",
+        "mp4",
+        DownloadKind::Playlist,
+    )]
+}
+
+fn resource_formats() -> Vec<DownloadFormat> {
+    vec![
+        DownloadFormat::new(
+            "res:https://stream.ejemplo.test/videos/000167/episodios/000001/926c/g1/index.m3u8",
+            "index.m3u8",
+            "m3u8",
+            DownloadKind::Video,
+        ),
+        DownloadFormat::new(
+            "res:https://stream.ejemplo.test/videos-img/000167/portada/929ac.webp",
+            "929ac.webp",
+            "webp",
+            DownloadKind::Images,
+        ),
+        DownloadFormat::new(
+            "res:https://stream.ejemplo.test/codearc_portada.webp",
+            "codearc_portada.webp",
+            "webp",
+            DownloadKind::Images,
+        ),
+        DownloadFormat::new(
+            "list:https://videos.ejemplo.test/000167/001",
+            "Lista (3)",
+            "",
+            DownloadKind::Playlist,
+        ),
+    ]
+}
+
 fn idle_panel(name: &str) -> (DownloadsPanel, PathBuf) {
     let dir = temp_dir(name);
     let (engine, events) = Engine::new(dir.join("downloads.json"), dir.join("salida"), 2);
@@ -400,6 +462,237 @@ fn etiquetas_y_meta_de_formato() {
         .with_size_bytes(120_000_000);
     assert_eq!(format_label(&full), "1080p MP4");
     assert_eq!(format_meta(&full), "MP4 · 4500 kbps · 114.4 MB");
+
+    // MP3 sintético: la etiqueta ya es el formato y no se repite en la meta.
+    let mp3 = DownloadFormat::new("mp3:best", "MP3", "mp3", DownloadKind::Audio);
+    assert_eq!(format_label(&mp3), "MP3");
+    assert_eq!(format_meta(&mp3), "");
+
+    // Listas: etiqueta traducible con contador entre paréntesis y sufijo opcional.
+    let lista = DownloadFormat::new("playlist", "Lista (12)", "mp4", DownloadKind::Playlist);
+    assert_eq!(format_label(&lista), "Lista (12)");
+    assert_eq!(format_meta(&lista), "MP4");
+    let lista_mp3 = DownloadFormat::new(
+        "playlist:mp3",
+        "Lista (3) · MP3",
+        "mp3",
+        DownloadKind::Playlist,
+    );
+    assert_eq!(format_label(&lista_mp3), "Lista (3) · MP3");
+    let lista_sin_contador = DownloadFormat::new("list", "", "", DownloadKind::Playlist);
+    assert_eq!(format_label(&lista_sin_contador), "Lista");
+}
+
+#[test]
+fn formato_categorizado_mp3_y_lista() {
+    // Orden por categoría (Vídeo, Solo audio, Imágenes, Archivos, Lista) y calidad descendente.
+    let mut formats = vec![
+        DownloadFormat::new("mp3:best", "MP3", "mp3", DownloadKind::Audio),
+        DownloadFormat::new("251", "160 kbps (webm)", "webm", DownloadKind::Audio)
+            .with_bitrate_kbps(160),
+        DownloadFormat::new("22", "720p", "mp4", DownloadKind::Video)
+            .with_height(720)
+            .with_bitrate_kbps(2000),
+        DownloadFormat::new("list:x", "Lista (3)", "", DownloadKind::Playlist),
+        DownloadFormat::new("137+251", "1080p60", "mp4", DownloadKind::Video)
+            .with_height(1080)
+            .with_bitrate_kbps(4000),
+        DownloadFormat::new("res:foto.webp", "foto.webp", "webp", DownloadKind::Images),
+        DownloadFormat::new("file", "Archivo", "zip", DownloadKind::File),
+    ];
+    sort_formats(&mut formats);
+    let kinds: Vec<DownloadKind> = formats.iter().map(|format| format.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            DownloadKind::Video,
+            DownloadKind::Video,
+            DownloadKind::Audio,
+            DownloadKind::Audio,
+            DownloadKind::Images,
+            DownloadKind::File,
+            DownloadKind::Playlist,
+        ]
+    );
+    assert_eq!(formats[0].label, "1080p60");
+    assert_eq!(formats[1].label, "720p");
+    assert_eq!(formats[2].label, "160 kbps (webm)");
+    assert_eq!(formats[3].id, "mp3:best");
+    assert_eq!(default_selection(&formats), Some(0));
+    assert_eq!(default_selection(&playlist_formats()), Some(0));
+    assert_eq!(
+        default_selection(&[DownloadFormat::new("a", "A", "mp3", DownloadKind::Audio)]),
+        Some(0)
+    );
+
+    // La mejor opción de vídeo queda preseleccionada aunque el backend las mezcle.
+    let (mut panel, dir) = idle_panel("categorias");
+    let theme = Theme::dark();
+    assert!(panel.paste("https://ejemplo.test/video"));
+    let _ = panel.pending_probe();
+    panel.set_probe_result(Ok(formats));
+    assert_eq!(panel.selected_format(), Some(0));
+    assert_eq!(panel.formats()[0].id, "137+251");
+    let mp3_index = panel
+        .formats()
+        .iter()
+        .position(|format| format.id == "mp3:best")
+        .expect("MP3 ofrecido");
+    assert_eq!(mp3_index, 3);
+    render_bitmap(&mut panel, &theme, true, 1.0, None);
+    // Vídeo y Solo audio (con MP3) caben en la vista inicial; el resto se alcanza con la rueda.
+    find_region(&panel, FORMAT, 0);
+    find_region(&panel, FORMAT, mp3_index as u64);
+    let _ = click_region(&mut panel, FORMAT, mp3_index as u64);
+    assert_eq!(panel.selected_format(), Some(mp3_index));
+    for _ in 0..6 {
+        panel.wheel(-120);
+    }
+    render_bitmap(&mut panel, &theme, true, 1.0, None);
+    find_region(&panel, FORMAT, 6);
+    // Con el MP3 seleccionado, Descargar encola el formato sintético como audio de yt-dlp.
+    let _ = click_region(&mut panel, DOWNLOAD, 0);
+    let entries = panel.engine().list();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].format_id, "mp3:best");
+    assert_eq!(entries[0].kind, DownloadKind::Audio);
+    assert_eq!(entries[0].extension, "mp3");
+    assert_eq!(entries[0].backend, "yt-dlp");
+    drop(panel);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // Lista de reproducción: opción única en la categoría Lista y preseleccionada.
+    let (mut panel, dir) = idle_panel("lista");
+    assert!(panel.paste("https://ejemplo.test/playlist"));
+    let _ = panel.pending_probe();
+    panel.set_probe_result(Ok(playlist_formats()));
+    assert_eq!(panel.formats().len(), 1);
+    assert_eq!(panel.selected_format(), Some(0));
+    assert_eq!(format_label(&panel.formats()[0]), "Lista (12)");
+    render_bitmap(&mut panel, &theme, true, 1.0, None);
+    find_region(&panel, FORMAT, 0);
+    find_region(&panel, DOWNLOAD, 0);
+    drop(panel);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn boton_x_borra_rapido_y_descarta_sonda_obsoleta() {
+    let (mut panel, dir) = idle_panel("boton-x");
+    let theme = Theme::dark();
+    if !render_bitmap(&mut panel, &theme, true, 1.0, None) {
+        drop(panel);
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
+    // Vacío: sin botón X y nada que borrar.
+    assert!(
+        !panel
+            .hits
+            .regions
+            .iter()
+            .any(|region| region.id == CLEAR_URL)
+    );
+    assert!(!panel.clear_url());
+
+    // Con texto aparece la X a la derecha del campo sin taparlo.
+    for ch in "hola".chars() {
+        assert!(panel.char_input(ch));
+    }
+    render_bitmap(&mut panel, &theme, true, 1.0, None);
+    let clear = find_region(&panel, CLEAR_URL, 0);
+    let url = find_region(&panel, URL, 0);
+    assert!(
+        url.rect.x + url.rect.w <= clear.rect.x + 0.01,
+        "la X no debe solaparse con el texto del campo"
+    );
+    let (cx, cy) = region_center(&clear);
+    assert!(panel.mouse_move(cx, cy));
+    assert_eq!(
+        panel
+            .hovered_region()
+            .map(|region| (region.id, region.extra)),
+        Some((CLEAR_URL, 0))
+    );
+    assert_eq!(panel.click(cx, cy), None);
+    assert_eq!(panel.copy(), None);
+    assert!(panel.is_typing(), "el campo queda listo para pegar");
+    assert!(!panel.wants_ticks());
+    render_bitmap(&mut panel, &theme, true, 1.0, None);
+    assert!(
+        !panel
+            .hits
+            .regions
+            .iter()
+            .any(|region| region.id == CLEAR_URL)
+    );
+    // Pegar justo después funciona y analiza la nueva URL.
+    assert!(panel.paste("https://ejemplo.test/uno"));
+    assert!(panel.is_probing());
+    assert_eq!(
+        panel.pending_probe().as_deref(),
+        Some("https://ejemplo.test/uno")
+    );
+
+    // Sonda en vuelo: la X quita el estado de análisis y el resultado tardío se ignora.
+    render_bitmap(&mut panel, &theme, true, 1.0, None);
+    let _ = click_region(&mut panel, CLEAR_URL, 0);
+    assert!(
+        !panel.analyzing(),
+        "no debe quedar visible el estado Analizando"
+    );
+    panel.set_probe_result(Ok(sample_formats()));
+    assert!(panel.formats().is_empty());
+    assert!(!panel.is_probing());
+    assert!(panel.error().is_none());
+    assert_eq!(panel.pending_probe(), None);
+
+    // Formatos visibles: la X los descarta y cierra el selector.
+    assert!(panel.paste("https://ejemplo.test/dos"));
+    let _ = panel.pending_probe();
+    panel.set_probe_result(Ok(sample_formats()));
+    assert_eq!(panel.formats().len(), 4);
+    render_bitmap(&mut panel, &theme, true, 1.0, None);
+    let _ = click_region(&mut panel, CLEAR_URL, 0);
+    assert!(panel.formats().is_empty());
+    assert_eq!(panel.selected_format(), None);
+    assert!(!panel.enqueue_selected());
+    assert_eq!(panel.copy(), None);
+
+    // Error de análisis con texto: la X también borra el error.
+    assert!(panel.paste("https://ejemplo.test/error"));
+    let _ = panel.pending_probe();
+    panel.set_probe_result(Err("solo se admiten URLs http o https".into()));
+    assert!(panel.error().is_some());
+    render_bitmap(&mut panel, &theme, true, 1.0, None);
+    let _ = click_region(&mut panel, CLEAR_URL, 0);
+    assert!(panel.error().is_none());
+    assert_eq!(panel.copy(), None);
+
+    // X con sonda en vuelo y luego pegar otra URL: la nueva se lanza al descartar la vieja.
+    assert!(panel.paste("https://ejemplo.test/vieja"));
+    let _ = panel.pending_probe();
+    render_bitmap(&mut panel, &theme, true, 1.0, None);
+    let _ = click_region(&mut panel, CLEAR_URL, 0);
+    assert!(panel.paste("https://ejemplo.test/nueva"));
+    assert!(panel.is_probing());
+    assert!(
+        panel.pending_probe().is_none(),
+        "espera a descartar la sonda anterior"
+    );
+    panel.set_probe_result(Ok(sample_formats()));
+    assert_eq!(
+        panel.pending_probe().as_deref(),
+        Some("https://ejemplo.test/nueva")
+    );
+    panel.set_probe_result(Ok(sample_formats()));
+    assert_eq!(panel.formats().len(), 4);
+
+    // Escape sigue descartando los formatos.
+    assert!(panel.key(0x1B, false, false));
+    assert!(panel.formats().is_empty());
+    drop(panel);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -1048,18 +1341,64 @@ fn capturas_de_estados_oscuras_y_claras() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // Formatos disponibles (mejor opción preseleccionada).
+    // Formatos disponibles categorizados (mejor opción preseleccionada + MP3 en Solo audio).
     for (suffix, theme) in &themes {
         let (mut panel, dir) = idle_panel(&format!("shot-formatos-{suffix}"));
         assert!(panel.paste("https://www.tiktok.com/@usuario/video/2136814757755621618"));
         let _ = panel.pending_probe();
-        panel.set_probe_result(Ok(sample_formats()));
+        panel.set_probe_result(Ok(categorized_formats()));
         render_bitmap(
             &mut panel,
             theme,
             true,
             2.0,
             Some(&out_dir.join(format!("formatos-{suffix}.png"))),
+        );
+        drop(panel);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Lista de reproducción (opción única en la categoría Lista).
+    for (suffix, theme) in &themes {
+        let (mut panel, dir) = idle_panel(&format!("shot-lista-{suffix}"));
+        assert!(panel.paste("https://www.youtube.com/playlist?list=PLejemplo"));
+        let _ = panel.pending_probe();
+        panel.set_probe_result(Ok(playlist_formats()));
+        render_bitmap(
+            &mut panel,
+            theme,
+            true,
+            2.0,
+            Some(&out_dir.join(format!("lista-{suffix}.png"))),
+        );
+        drop(panel);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Recursos de una página (vídeo HLS, imágenes y opción Lista) junto a una descarga activa.
+    for (suffix, theme) in &themes {
+        let (mut panel, dir) = idle_panel(&format!("shot-recursos-{suffix}"));
+        panel.engine().insert_test_entries(vec![running_entry(79)]);
+        assert!(panel.paste("https://videos.ejemplo.test/000167/001"));
+        let _ = panel.pending_probe();
+        panel.set_probe_result(Ok(resource_formats()));
+        render_bitmap(
+            &mut panel,
+            theme,
+            true,
+            2.0,
+            Some(&out_dir.join(format!("recursos-{suffix}.png"))),
+        );
+        // Desplazado al final: se ven las categorías inferiores y la opción Lista.
+        for _ in 0..8 {
+            panel.wheel(-120);
+        }
+        render_bitmap(
+            &mut panel,
+            theme,
+            true,
+            2.0,
+            Some(&out_dir.join(format!("recursos-lista-{suffix}.png"))),
         );
         drop(panel);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1158,12 +1497,12 @@ fn capturas_de_estados_oscuras_y_claras() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // Ventana opcional 760x480 con formatos (oscuro) y con historial mixto (claro).
+    // Ventana opcional 760x480 con formatos categorizados (oscuro) y con historial mixto (claro).
     {
         let (mut panel, dir) = idle_panel("shot-ventana-formatos");
         assert!(panel.paste("https://www.tiktok.com/@usuario/video/2136814757755621618"));
         let _ = panel.pending_probe();
-        panel.set_probe_result(Ok(sample_formats()));
+        panel.set_probe_result(Ok(categorized_formats()));
         render_bitmap(
             &mut panel,
             &Theme::dark(),

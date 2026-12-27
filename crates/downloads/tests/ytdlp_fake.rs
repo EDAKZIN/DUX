@@ -217,5 +217,65 @@ fn ytdlp_falso_marca_completada_y_localiza_el_archivo() {
     // El motor del panel conserva el archivo como ruta de la entrada.
     let entry = panel.engine().entry(id).expect("entrada en el panel");
     assert_eq!(entry.file_path.as_deref(), Some(expected_file.as_path()));
+
+    // 10. Análisis de playlist con el sidecar simulado y descarga de todos los elementos.
+    let playlist_url = "https://fake.test/playlist";
+    let formats = panel
+        .engine()
+        .probe(playlist_url)
+        .expect("formatos de playlist");
+    assert_eq!(formats.len(), 1);
+    assert_eq!(formats[0].kind, DownloadKind::Playlist);
+    assert_eq!(formats[0].label, "Lista (2)");
+    assert_eq!(formats[0].id, "playlist");
+    let playlist_id = panel.engine().enqueue(
+        playlist_url,
+        formats[0].clone(),
+        Some(root.join("out").join("playlist")),
+    );
+    assert!(panel.engine().wait_idle(WAIT));
+    let entry = panel.engine().entry(playlist_id).expect("entrada de lista");
+    assert_eq!(
+        entry.state,
+        DownloadState::Completed,
+        "error={:?}",
+        entry.error
+    );
+    assert_eq!(entry.kind, DownloadKind::Playlist);
+    let playlist_dir = root.join("out").join("playlist");
+    let first = entry.file_path.expect("primer archivo de la lista");
+    assert_eq!(first, playlist_dir.join("1 - Uno.mp4"));
+    assert!(playlist_dir.join("2 - Dos.mp4").is_file());
+    assert!(
+        fs::read_dir(&playlist_dir).unwrap().all(|item| {
+            !item
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".dux-ytdlp-")
+        }),
+        "no debe quedar el temporal de ruta"
+    );
+
+    // 11. MP3: el backend pasa -x/--audio-format mp3 y localiza el .mp3 resultante.
+    let mp3_format = DownloadFormat::new("mp3:best", "MP3", "mp3", DownloadKind::Audio);
+    let mp3_id = panel.engine().enqueue(
+        "https://fake.test/mp3",
+        mp3_format,
+        Some(root.join("out").join("mp3")),
+    );
+    assert!(panel.engine().wait_idle(WAIT));
+    let entry = panel.engine().entry(mp3_id).expect("entrada mp3");
+    assert_eq!(
+        entry.state,
+        DownloadState::Completed,
+        "error={:?}",
+        entry.error
+    );
+    assert_eq!(entry.kind, DownloadKind::Audio);
+    let mp3_path = entry.file_path.expect("ruta mp3");
+    assert_eq!(mp3_path, root.join("out").join("mp3").join("Tema.mp3"));
+    assert!(mp3_path.is_file());
+
     drop(panel);
 }

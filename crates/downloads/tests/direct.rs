@@ -170,24 +170,29 @@ fn descubre_recursos_de_una_pagina_html_servida() {
         _ => Response::status(404, "no existe"),
     });
     let ctx = TestCtx::new();
-    let links = detect_resources(&server.url("/pagina/index.html"), &ctx).unwrap();
+    let page_url = server.url("/pagina/index.html");
+    let links = detect_resources(&page_url, &ctx).unwrap();
     let urls: Vec<String> = links.iter().map(|link| link.url.clone()).collect();
+    // Página con vídeo real: la portada y la imagen suelta son decoración y no se ofrecen;
+    // quedan el archivo, los dos vídeos y la opción de lista.
     assert_eq!(
         urls,
         vec![
-            server.url("/img/portada.jpg"),
             server.url("/docs/manual.pdf"),
-            server.url("/pagina/fotos/equipo.png"),
             server.url("/media/clip.mp4"),
             server.url("/stream/master.m3u8"),
+            page_url.clone(),
         ]
     );
-    assert_eq!(links[0].kind, DownloadKind::Images);
-    assert_eq!(links[1].kind, DownloadKind::File);
-    assert_eq!(links[2].kind, DownloadKind::Images);
-    assert_eq!(links[3].kind, DownloadKind::Video);
-    assert_eq!(links[4].kind, DownloadKind::Video);
-    assert_eq!(links[4].extension.as_deref(), Some("m3u8"));
+    assert_eq!(links[0].kind, DownloadKind::File);
+    assert_eq!(links[1].kind, DownloadKind::Video);
+    assert_eq!(links[2].kind, DownloadKind::Video);
+    assert_eq!(links[2].extension.as_deref(), Some("m3u8"));
+    // Con varios recursos se añade la opción de lista al final.
+    assert_eq!(links[3].kind, DownloadKind::Playlist);
+    assert_eq!(links[3].label, "Lista (3)");
+    assert_eq!(links[3].extension, None);
+    assert!(links.iter().all(|link| !link.preview));
 
     // Un recurso binario no se analiza como HTML.
     let error = detect_resources(&server.url("/archivo.bin"), &ctx).unwrap_err();

@@ -6,12 +6,15 @@
 //! 2. Lista HLS (`.m3u8`/`.m3u`) -> backend HLS.
 //! 3. Si está el sidecar `yt-dlp`, se prueban sus formatos; si responde, se usan.
 //! 4. Si está el sidecar `gallery-dl` y la URL es de galería -> formato «Galería de imágenes».
-//! 5. Página HTML -> recursos descargables con identificador `res:<url>` (backend directo u HLS).
+//! 5. Página HTML -> recursos descargables con identificador `res:<url>` (backend directo u HLS),
+//!    medios incrustados en scripts/JSON y, si hay varios, una lista `list:<url>` que los descarga
+//!    todos.
 //! 6. Cualquier otra URL -> backend directo como archivo genérico.
 //!
 //! Al enrutar un formato para `enqueue`, el prefijo `res:` se quita de la URL real y el backend
-//! queda fijado en la entrada. Los formatos sin prefijo se enrutan por URL/extensión: `.m3u8` ->
-//! HLS, `gallery` -> gallery-dl, `direct` o extensión conocida -> directo, resto -> yt-dlp.
+//! queda fijado en la entrada; el prefijo `list:` fija el backend de lista de página (`page-list`)
+//! conservando la URL de la página. Los formatos sin prefijo se enrutan por URL/extensión: `.m3u8`
+//! -> HLS, `gallery` -> gallery-dl, `direct` o extensión conocida -> directo, resto -> yt-dlp.
 //!
 //! Pausa/reanudación: el backend directo conserva `.part` y el motor recuerda su ruta
 //! (`part_path`) para reanudar con `Range`; HLS descarta los segmentos temporales y vuelve a
@@ -40,6 +43,7 @@ use super::discover;
 pub use super::gallerydl::GALLERY_FORMAT_ID;
 use super::gallerydl::GalleryDlBackend;
 use super::hls::HlsBackend;
+use super::pagelist::PageListBackend;
 use super::ytdlp::YtDlpBackend;
 use super::{has_direct_extension, is_hls_url, is_http_url};
 
@@ -56,6 +60,8 @@ enum BackendKind {
     Hls,
     YtDlp,
     GalleryDl,
+    /// Lista de recursos de una página (`PageListBackend`).
+    List,
 }
 
 impl BackendKind {
@@ -65,6 +71,7 @@ impl BackendKind {
             BackendKind::Hls => "hls",
             BackendKind::YtDlp => "yt-dlp",
             BackendKind::GalleryDl => "gallery-dl",
+            BackendKind::List => "page-list",
         }
     }
 
@@ -74,6 +81,7 @@ impl BackendKind {
             "hls" => Some(BackendKind::Hls),
             "yt-dlp" => Some(BackendKind::YtDlp),
             "gallery-dl" => Some(BackendKind::GalleryDl),
+            "page-list" => Some(BackendKind::List),
             _ => None,
         }
     }
@@ -88,6 +96,9 @@ fn resolve_route(url: &str, format_id: &str) -> (String, BackendKind) {
             BackendKind::Direct
         };
         return (actual.to_string(), kind);
+    }
+    if let Some(actual) = format_id.strip_prefix("list:") {
+        return (actual.to_string(), BackendKind::List);
     }
     if is_hls_url(url) {
         return (url.to_string(), BackendKind::Hls);
@@ -104,7 +115,8 @@ fn resolve_route(url: &str, format_id: &str) -> (String, BackendKind) {
     (url.to_string(), BackendKind::YtDlp)
 }
 
-/// Normaliza el id de formato cuando viene de un recurso descubierto (`res:<url>`).
+/// Normaliza el id de formato cuando viene de un recurso descubierto (`res:<url>`) o de la lista
+/// de una página (`list:<url>`).
 fn normalize_route(url: &str, format_id: &str) -> (String, BackendKind, String) {
     let (actual, kind) = resolve_route(url, format_id);
     let normalized_id = if format_id.starts_with("res:") {
@@ -112,6 +124,8 @@ fn normalize_route(url: &str, format_id: &str) -> (String, BackendKind, String) 
             BackendKind::Hls => "source".to_string(),
             _ => "direct".to_string(),
         }
+    } else if format_id.starts_with("list:") {
+        "list".to_string()
     } else {
         format_id.to_string()
     };
@@ -185,14 +199,21 @@ fn probe_inner(url: &str, ctx: &dyn Progress) -> Result<Vec<DownloadFormat>, Dow
         Ok(links) if !links.is_empty() => {
             let formats = links
                 .into_iter()
-                .map(|link| DownloadFormat {
-                    id: format!("res:{}", link.url),
-                    label: link.label,
-                    extension: link.extension.unwrap_or_default(),
-                    kind: link.kind,
-                    height: None,
-                    bitrate_kbps: None,
-                    size_bytes: None,
+                .map(|link| {
+                    let id = if link.kind == dux_contracts::download::DownloadKind::Playlist {
+                        format!("list:{}", link.url)
+                    } else {
+                        format!("res:{}", link.url)
+                    };
+                    DownloadFormat {
+                        id,
+                        label: link.label,
+                        extension: link.extension.unwrap_or_default(),
+                        kind: link.kind,
+                        height: None,
+                        bitrate_kbps: None,
+                        size_bytes: None,
+                    }
                 })
                 .collect();
             return Ok(formats);
@@ -453,6 +474,7 @@ impl EngineInner {
             BackendKind::Hls => Box::new(HlsBackend::new()),
             BackendKind::YtDlp => Box::new(YtDlpBackend::new()),
             BackendKind::GalleryDl => Box::new(GalleryDlBackend::new()),
+            BackendKind::List => Box::new(PageListBackend::new()),
         };
         let ctx = TaskProgress {
             token: token.clone(),

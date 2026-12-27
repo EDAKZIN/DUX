@@ -148,6 +148,11 @@ fn clean_path_text(text: &str) -> Option<PathBuf> {
     (!cleaned.is_empty()).then(|| PathBuf::from(cleaned))
 }
 
+/// Identificador reservado del formato sintético MP3 (solo audio) ofrecido al analizar con yt-dlp.
+pub const MP3_FORMAT_ID: &str = "mp3:best";
+/// Identificador del formato de lista completa devuelto cuando yt-dlp reconoce una playlist.
+const PLAYLIST_FORMAT_ID: &str = "playlist";
+
 /// Interpretación de una línea de salida de yt-dlp.
 #[derive(Clone, Debug, PartialEq)]
 pub enum YtDlpLine {
@@ -156,6 +161,11 @@ pub enum YtDlpLine {
     Merged(PathBuf),
     /// Ruta final impresa por `--print after_move:filepath`.
     FinalPath(PathBuf),
+    /// Inicio de un elemento de lista: `[download] Downloading item 1 of 3`.
+    PlaylistItem {
+        index: u64,
+        total: u64,
+    },
     Other,
 }
 
@@ -167,6 +177,13 @@ pub fn parse_output_line(line: &str) -> YtDlpLine {
     }
     if let Some(rest) = trimmed.strip_prefix("[download] ") {
         let rest = rest.trim_start();
+        if let Some(item) = rest.strip_prefix("Downloading item ")
+            && let Some((index, total)) = item.trim().split_once(" of ")
+            && let (Ok(index), Ok(total)) =
+                (index.trim().parse::<u64>(), total.trim().parse::<u64>())
+        {
+            return YtDlpLine::PlaylistItem { index, total };
+        }
         if let Some(path) = rest.strip_prefix("Destination: ").and_then(clean_path_text) {
             return YtDlpLine::Destination(path);
         }
@@ -220,7 +237,7 @@ impl PrintedPaths {
             YtDlpLine::FinalPath(path) => self.finals.push(path),
             YtDlpLine::Merged(path) => self.merged.push(path),
             YtDlpLine::Destination(path) => self.destinations.push(path),
-            YtDlpLine::Progress(_) | YtDlpLine::Other => {}
+            YtDlpLine::Progress(_) | YtDlpLine::PlaylistItem { .. } | YtDlpLine::Other => {}
         }
     }
 
@@ -457,6 +474,86 @@ fn resolve_download_path(
     best.map(|(_, _, _, _, _, path)| path)
 }
 
+/// Número de elementos si el JSON de yt-dlp describe una lista de reproducción.
+fn playlist_count(root: &Value) -> Option<usize> {
+    let is_playlist = root.get("_type").and_then(Value::as_str) == Some("playlist")
+        || (root.get("formats").is_none()
+            && root.get("entries").is_some()
+            && root.get("playlist_count").is_some());
+    if !is_playlist {
+        return None;
+    }
+    let count = root
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(|entries| entries.iter().filter(|entry| !entry.is_null()).count())
+        .or_else(|| {
+            root.get("playlist_count")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize)
+        })
+        .unwrap_or(0);
+    Some(count)
+}
+
+/// Primer archivo de una lista descargada (para `file_path` de la entrada): las rutas impresas en
+/// orden de aparición o, si no sirven, el primer archivo nuevo de la carpeta ordenado por nombre.
+fn resolve_playlist_path(
+    output_dir: &Path,
+    before: &Snapshot,
+    started: SystemTime,
+    printed: &PrintedPaths,
+) -> Option<PathBuf> {
+    for path in printed
+        .finals
+        .iter()
+        .chain(printed.merged.iter())
+        .chain(printed.destinations.iter())
+    {
+        if usable_file(path).is_some() {
+            return Some(path.clone());
+        }
+        if let Some(name) = path.file_name() {
+            let candidate = output_dir.join(name);
+            if usable_file(&candidate).is_some() {
+                return Some(candidate);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect_files(output_dir, 0, &mut files);
+    let started_limit = started.checked_sub(RECENT_SLACK).unwrap_or(started);
+    let future_limit = SystemTime::now() + FUTURE_SLACK;
+    let mut fresh: Vec<PathBuf> = files
+        .into_iter()
+        .filter(|path| {
+            let Some(name) = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+            else {
+                return false;
+            };
+            if !is_media_output_name(&name) || usable_file(path).is_none() {
+                return false;
+            }
+            let Ok(meta) = fs::metadata(path) else {
+                return false;
+            };
+            let modified = meta.modified().ok();
+            let changed = match before.get(path) {
+                None => true,
+                Some((old_len, old_modified)) => {
+                    *old_len != meta.len() || *old_modified != modified
+                }
+            };
+            let recent = modified.is_none_or(|time| time >= started_limit && time <= future_limit);
+            changed || recent
+        })
+        .collect();
+    fresh.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    fresh.into_iter().next()
+}
+
 #[derive(Debug, Clone)]
 struct Candidate {
     id: String,
@@ -492,13 +589,10 @@ fn size_field(value: &Value) -> Option<u64> {
         .or_else(|| value.get("filesize_approx").and_then(Value::as_u64))
 }
 
-fn candidates_from_json(json: &str) -> Result<Vec<Candidate>, DownloadError> {
-    let root: Value = serde_json::from_str(json).map_err(|error| {
-        DownloadError::new(format!("la respuesta JSON de yt-dlp no es válida: {error}"))
-    })?;
+fn candidates_from_json(root: &Value) -> Result<Vec<Candidate>, DownloadError> {
     // Si la URL resultara ser una lista, se usa la primera entrada con formatos.
     let info = if root.get("formats").is_some() {
-        &root
+        root
     } else if let Some(entries) = root.get("entries").and_then(Value::as_array) {
         entries
             .iter()
@@ -631,9 +725,24 @@ fn audio_format(candidate: &Candidate) -> DownloadFormat {
 }
 
 /// Convierte el JSON de `yt-dlp -J` en una lista acotada de formatos:
-/// mejores calidades de vídeo por altura (progresivas o vídeo + mejor audio) y mejores audios.
+/// una única opción de lista si es una playlist; si no, mejores calidades de vídeo por altura
+/// (progresivas o vídeo + mejor audio), mejores audios y un MP3 sintético si hay pista de audio.
 pub fn parse_formats(json: &str) -> Result<Vec<DownloadFormat>, DownloadError> {
-    let candidates = candidates_from_json(json)?;
+    let root: Value = serde_json::from_str(json).map_err(|error| {
+        DownloadError::new(format!("la respuesta JSON de yt-dlp no es válida: {error}"))
+    })?;
+    if let Some(count) = playlist_count(&root) {
+        if count == 0 {
+            return Err(DownloadError::new("la lista de reproducción está vacía"));
+        }
+        return Ok(vec![DownloadFormat::new(
+            PLAYLIST_FORMAT_ID,
+            format!("Lista ({count})"),
+            "mp4",
+            DownloadKind::Playlist,
+        )]);
+    }
+    let candidates = candidates_from_json(&root)?;
     let video: Vec<&Candidate> = candidates.iter().filter(|c| c.has_video).collect();
     let audio_only: Vec<&Candidate> = candidates
         .iter()
@@ -714,6 +823,16 @@ pub fn parse_formats(json: &str) -> Result<Vec<DownloadFormat>, DownloadError> {
         if audio_seen.len() >= MAX_AUDIO_FORMATS {
             break;
         }
+    }
+
+    // MP3 sintético (solo audio) aunque yt-dlp no liste un formato mp3 nativo.
+    if candidates.iter().any(|candidate| candidate.has_audio) {
+        formats.push(DownloadFormat::new(
+            MP3_FORMAT_ID,
+            "MP3",
+            "mp3",
+            DownloadKind::Audio,
+        ));
     }
 
     if formats.is_empty() {
@@ -798,8 +917,8 @@ impl DownloadBackend for YtDlpBackend {
         }
         let spec = CommandSpec::new(program)
             .arg("-J")
+            .arg("--flat-playlist")
             .arg("--no-warnings")
-            .arg("--no-playlist")
             .arg("--color")
             .arg("no_color")
             .arg(url);
@@ -844,12 +963,25 @@ impl DownloadBackend for YtDlpBackend {
         } else {
             request.format.id.trim()
         };
-        let output_template = "%(title)s.%(ext)s";
+        let is_playlist = request.format.kind == DownloadKind::Playlist
+            || format_id == PLAYLIST_FORMAT_ID
+            || format_id.starts_with("playlist:");
+        let is_mp3 = format_id == MP3_FORMAT_ID || format_id == "playlist:mp3";
+        let output_template = if is_playlist {
+            "%(playlist_index)s - %(title)s.%(ext)s"
+        } else {
+            "%(title)s.%(ext)s"
+        };
         // La copia en archivo de la ruta final evita perderla si la consola de Windows la
         // entrega en otra codificación (cp1252) o mezclada con el progreso.
         let print_file = print_file_path(&request.output_dir);
-        let spec = CommandSpec::new(program)
-            .arg("--no-playlist")
+        let mut spec = CommandSpec::new(program);
+        if is_playlist {
+            spec = spec.arg("--yes-playlist");
+        } else {
+            spec = spec.arg("--no-playlist");
+        }
+        spec = spec
             .arg("--newline")
             .arg("--color")
             .arg("no_color")
@@ -862,22 +994,61 @@ impl DownloadBackend for YtDlpBackend {
             .arg("-P")
             .arg(request.output_dir.to_string_lossy().into_owned())
             .arg("-o")
-            .arg(output_template)
-            .arg("-f")
-            .arg(format_id)
-            .arg(request.url.trim());
+            .arg(output_template);
+        if is_mp3 {
+            // Solo audio convertido a MP3 con el ffmpeg propio del proyecto.
+            spec = spec
+                .arg("-f")
+                .arg("bestaudio/best")
+                .arg("-x")
+                .arg("--audio-format")
+                .arg("mp3")
+                .arg("--audio-quality")
+                .arg("0");
+            if let Some(ffmpeg) = dux_core::sidecars::resolve("ffmpeg") {
+                spec = spec
+                    .arg("--ffmpeg-location")
+                    .arg(ffmpeg.to_string_lossy().into_owned());
+            }
+        } else if !is_playlist {
+            spec = spec.arg("-f").arg(format_id);
+        }
+        let spec = spec.arg(request.url.trim());
 
         // La ruta impresa por yt-dlp puede llegar corrupta (otra codificación en Windows),
         // antes de tiempo o no llegar; se guarda una foto de la carpeta para localizarlo.
         let before = snapshot_dir(&request.output_dir);
         let started = SystemTime::now();
         let mut printed = PrintedPaths::default();
+        let mut playlist_pos: Option<(u64, u64)> = None;
         let result =
             process::run(
                 &spec,
                 &ctx.cancel_token(),
                 &mut |_stream, line| match parse_output_line(line) {
-                    YtDlpLine::Progress(progress) => on_progress(progress),
+                    YtDlpLine::PlaylistItem { index, total } if total > 0 => {
+                        playlist_pos = Some((index, total));
+                        let fraction = index.saturating_sub(1) as f32 / total as f32;
+                        on_progress(DownloadProgress {
+                            fraction: Some(fraction.clamp(0.0, 1.0)),
+                            ..DownloadProgress::default()
+                        });
+                    }
+                    YtDlpLine::Progress(progress) => {
+                        if let Some((index, total)) = playlist_pos {
+                            // Progreso total de la lista: elementos completos + avance del actual.
+                            let base = index.saturating_sub(1) as f32;
+                            let fraction = progress
+                                .fraction
+                                .map(|value| (base + value.clamp(0.0, 1.0)) / total as f32);
+                            on_progress(DownloadProgress {
+                                fraction,
+                                ..progress
+                            });
+                        } else {
+                            on_progress(progress);
+                        }
+                    }
                     other => printed.record(other),
                 },
             );
@@ -897,14 +1068,19 @@ impl DownloadBackend for YtDlpBackend {
             Ok(output) => {
                 printed.parse_text(&output.stdout);
                 printed.parse_text(&output.stderr);
-                let Some(path) = resolve_download_path(
-                    &request.output_dir,
-                    &request.url,
-                    &request.format.extension,
-                    &before,
-                    started,
-                    &printed,
-                ) else {
+                let found = if is_playlist {
+                    resolve_playlist_path(&request.output_dir, &before, started, &printed)
+                } else {
+                    resolve_download_path(
+                        &request.output_dir,
+                        &request.url,
+                        &request.format.extension,
+                        &before,
+                        started,
+                        &printed,
+                    )
+                };
+                let Some(path) = found else {
                     dux_core::logging::warn(&format!(
                         "yt-dlp: no se localizó el archivo final en {} tras terminar con éxito",
                         request.output_dir.display()

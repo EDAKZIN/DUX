@@ -37,7 +37,12 @@ fn genera_formatos_de_video_y_audio_acotados() {
         .filter(|f| f.kind == DownloadKind::Audio)
         .collect();
     assert_eq!(videos.len(), 3);
-    assert_eq!(audios.len(), 3);
+    // 3 audios nativos + el MP3 sintético de solo audio.
+    assert_eq!(audios.len(), 4);
+    assert_eq!(audios[3].id, MP3_FORMAT_ID);
+    assert_eq!(audios[3].label, "MP3");
+    assert_eq!(audios[3].extension, "mp3");
+    assert_eq!(audios[3].kind, DownloadKind::Audio);
 
     // 1080p: solo vídeo (137) + mejor audio (251).
     assert_eq!(videos[0].id, "137+251");
@@ -87,8 +92,91 @@ fn respuestas_invalidas_o_vacias_fallan() {
     assert!(parse_formats("{\"formats\":[]}").is_err());
     let with_entries = r#"{"entries":[{"formats":[{"format_id":"1","ext":"mp4","vcodec":"avc1","acodec":"mp4a","height":480}]}]}"#;
     let formats = parse_formats(with_entries).unwrap();
-    assert_eq!(formats.len(), 1);
+    assert_eq!(formats.len(), 2);
     assert_eq!(formats[0].height, Some(480));
+    assert_eq!(formats[1].id, MP3_FORMAT_ID);
+}
+
+#[test]
+fn agrega_mp3_solo_si_hay_pista_de_audio() {
+    let sin_audio = r#"{"formats":[{"format_id":"137","ext":"mp4","vcodec":"avc1","acodec":"none","height":1080}]}"#;
+    let formats = parse_formats(sin_audio).unwrap();
+    assert!(formats.iter().all(|format| format.id != MP3_FORMAT_ID));
+    assert_eq!(formats.len(), 1);
+
+    let solo_audio = r#"{"formats":[{"format_id":"251","ext":"webm","vcodec":"none","acodec":"opus","abr":160}]}"#;
+    let formats = parse_formats(solo_audio).unwrap();
+    let mp3 = formats.last().unwrap();
+    assert_eq!(mp3.id, MP3_FORMAT_ID);
+    assert_eq!(mp3.label, "MP3");
+    assert_eq!(mp3.extension, "mp3");
+    assert_eq!(mp3.kind, DownloadKind::Audio);
+}
+
+#[test]
+fn playlist_se_ofrece_como_lista_unica() {
+    let flat = r#"{"_type":"playlist","id":"PL","title":"Mi lista","entries":[
+        {"_type":"url","id":"a","url":"https://x.test/a","title":"A"},
+        {"_type":"url","id":"b","url":"https://x.test/b","title":"B"},
+        null
+    ]}"#;
+    let formats = parse_formats(flat).unwrap();
+    assert_eq!(formats.len(), 1);
+    assert_eq!(formats[0].id, "playlist");
+    assert_eq!(formats[0].label, "Lista (2)");
+    assert_eq!(formats[0].kind, DownloadKind::Playlist);
+    assert_eq!(formats[0].extension, "mp4");
+
+    // Con entradas completas (no planas) también es una lista y no se mezclan sus formatos.
+    let full = r#"{"_type":"playlist","title":"Otra","entries":[
+        {"formats":[{"format_id":"1","ext":"mp4","vcodec":"avc1","acodec":"mp4a","height":720}]},
+        {"formats":[]}
+    ]}"#;
+    let formats = parse_formats(full).unwrap();
+    assert_eq!(formats.len(), 1);
+    assert_eq!(formats[0].label, "Lista (2)");
+
+    // Lista vacía: error legible.
+    let error = parse_formats(r#"{"_type":"playlist","entries":[]}"#).unwrap_err();
+    assert!(error.0.contains("vacía"), "error inesperado: {}", error.0);
+}
+
+#[test]
+fn interpreta_inicio_de_elemento_de_lista() {
+    assert_eq!(
+        parse_output_line("[download] Downloading item 2 of 5"),
+        YtDlpLine::PlaylistItem { index: 2, total: 5 }
+    );
+    let mut printed = PrintedPaths::default();
+    printed.record(YtDlpLine::PlaylistItem { index: 1, total: 2 });
+    assert!(printed.ordered().is_empty());
+}
+
+#[test]
+fn resuelve_primer_archivo_de_lista() {
+    let dir = temp_out("lista");
+    let before = snapshot_dir(&dir);
+    let started = SystemTime::now();
+    let uno = dir.join("1 - Uno.mp4");
+    let dos = dir.join("2 - Dos.mp4");
+    fs::write(&dos, vec![b'b'; 80]).unwrap();
+    fs::write(&uno, vec![b'a'; 40]).unwrap();
+
+    // Las rutas impresas en orden de aparición tienen prioridad (primer elemento).
+    let mut printed = PrintedPaths::default();
+    printed.record(YtDlpLine::FinalPath(dos.clone()));
+    printed.record(YtDlpLine::FinalPath(uno.clone()));
+    assert_eq!(
+        resolve_playlist_path(&dir, &before, started, &printed),
+        Some(dos.clone())
+    );
+
+    // Sin rutas impresas: primer archivo nuevo ordenado por nombre.
+    assert_eq!(
+        resolve_playlist_path(&dir, &before, started, &PrintedPaths::default()),
+        Some(uno)
+    );
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
