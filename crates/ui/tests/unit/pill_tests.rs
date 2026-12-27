@@ -104,8 +104,8 @@ fn fila_de_pestanas_cabe_entre_margenes_y_botones() {
         // Con 12 pestañas la isla mínima de 460 DIP deja ~27,3 DIP por celda: la caja
         // de 24 cabe con margen sin tocar la siguiente.
         assert!(step >= TAB_BOX_W + 1.0, "{tab:?}: paso {step}");
-        // Las cajas de 24 de cada celda no pisan el botón de ajustes.
-        let settings_x = shape.width - 14.0 - 32.0 - 8.0 - 32.0;
+        // Las cajas de 24 de cada celda no pisan el botón de ajustes (único a la derecha).
+        let settings_x = shape.width - 14.0 - 32.0;
         let last = start + step * (count - 1.0);
         let box_right = last + (step - step.min(TAB_BOX_W)) / 2.0 + step.min(TAB_BOX_W);
         assert!(
@@ -169,11 +169,13 @@ fn hit_test_de_pestanas_y_botones() {
         let center = left + step / 2.0;
         assert!(center >= SIDE_LEFT && center <= shape.width - SIDE_RIGHT);
     }
-    let close = Rect::new(shape.width - 14.0 - 32.0, 24.0, 32.0, 32.0);
-    let settings = Rect::new(close.x - 8.0 - 32.0, 24.0, 32.0, 32.0);
+    // Un solo botón a la derecha (Ajustes): la isla se cierra con clic fuera o Escape.
+    let settings = Rect::new(shape.width - 14.0 - 32.0, 24.0, 32.0, 32.0);
     assert!(settings.x >= 0.0);
-    assert!(close.x + close.w <= shape.width - 14.0 + 0.001);
-    assert!(!settings.contains(close.x, 34.0));
+    assert!(settings.x + settings.w <= shape.width - 14.0 + 0.001);
+    let last = start + step * (TABS.len() - 1) as f32;
+    let box_right = last + (step - step.min(TAB_BOX_W)) / 2.0 + step.min(TAB_BOX_W);
+    assert!(box_right <= settings.x);
 }
 
 #[test]

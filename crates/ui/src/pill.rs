@@ -22,8 +22,6 @@ pub const TOGGLE: &str = "toggle";
 pub const TAB: &str = "tab";
 /// Botón de ajustes de la cabecera de la isla.
 pub const SETTINGS: &str = "settings";
-/// Botón de cerrar (volver a la pill) de la isla.
-pub const COLLAPSE: &str = "collapse";
 /// Botón "Ver tareas" de la tarjeta activa de Inicio.
 pub const VIEW_TASKS: &str = "home.tasks";
 /// Botón de cancelar una tarea; su región lleva el id de la tarea en `extra`.
@@ -64,8 +62,8 @@ const TITLE_SLIDE: f32 = 3.0;
 const ROW_Y: f32 = 24.0;
 const ROW_H: f32 = 34.0;
 const SIDE_LEFT: f32 = 44.0;
-/// Margen reservado a la derecha: botones de ajustes y cerrar (86) más 2 de holgura.
-const SIDE_RIGHT: f32 = 88.0;
+/// Margen reservado a la derecha: botón de ajustes (46) más 2 de holgura.
+const SIDE_RIGHT: f32 = 48.0;
 const TAB_STEP_MAX: f32 = 32.0;
 const TAB_BOX_W: f32 = 24.0;
 const TAB_BOX_H: f32 = 24.0;
@@ -81,7 +79,6 @@ const BUTTON_SIZE: f32 = 32.0;
 const BUTTON_Y: f32 = 24.0;
 const BUTTON_R: f32 = 10.0;
 const BUTTON_RIGHT: f32 = 14.0;
-const BUTTON_GAP: f32 = 8.0;
 
 // Contenido local de Inicio: cabecera, resumen del sistema, clima/eventos y tarea.
 const HOME_HEADER_H: f32 = 18.0;
@@ -730,21 +727,15 @@ fn draw_tab_row(
     Ok(())
 }
 
+/// Solo ajustes: la isla se cierra con clic fuera o Escape (sin botón X).
 fn draw_buttons(painter: &mut Painter<'_>, theme: &Theme, shape: Shape) -> Result<()> {
-    let close = Rect::new(
+    let settings = Rect::new(
         shape.width - BUTTON_RIGHT - BUTTON_SIZE,
         BUTTON_Y,
         BUTTON_SIZE,
         BUTTON_SIZE,
     );
-    let settings = Rect::new(
-        close.x - BUTTON_GAP - BUTTON_SIZE,
-        BUTTON_Y,
-        BUTTON_SIZE,
-        BUTTON_SIZE,
-    );
     draw_icon_button(painter, theme, SETTINGS, settings, ICON_SETTINGS)?;
-    draw_icon_button(painter, theme, COLLAPSE, close, ICON_CLOSE)?;
     Ok(())
 }
 

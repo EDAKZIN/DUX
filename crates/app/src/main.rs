@@ -1918,7 +1918,6 @@ impl App {
                 }
             }
             pill::SETTINGS => self.open_settings(overlay)?,
-            pill::COLLAPSE => self.collapse(overlay)?,
             pill::VIEW_TASKS => self.select_tab(overlay, TabId::Running)?,
             pill::HOME_GO_SEARCH => self.select_tab(overlay, TabId::Search)?,
             pill::HOME_GO_TOOLS => self.select_tab(overlay, TabId::Tools)?,
