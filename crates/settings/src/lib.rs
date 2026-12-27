@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use dux_core::clock::ClockFormat;
 use dux_core::config::{
@@ -12,6 +13,7 @@ use dux_core::config::{
 };
 use dux_core::i18n;
 use dux_ui::input::{Key as EditKey, TextField};
+use dux_ui::motion::{self, Anim, CONTENT_MS, HOVER_MS, SLIDE_DIP};
 use dux_ui::painter::{Align, Painter, Rect, TextStyle};
 use dux_ui::widgets;
 use dux_ui::{Result, Rgba, Theme};
@@ -306,6 +308,23 @@ pub struct SettingsView {
     name_focused: bool,
     /// Campo de texto de «Tu nombre» (scroll y parpadeo incluidos); se dibuja con `&self`.
     name_field: RefCell<TextField>,
+    /// La app activa las animaciones; sin ellas todo cambio se aplica asentado.
+    motion: bool,
+    /// Nivel 0..=1 del hover vigente y del que se está desvaneciendo.
+    hover_level: f32,
+    hover_anim: Anim,
+    hover_out: Option<(&'static str, u64)>,
+    hover_out_anim: Anim,
+    hover_out_level: f32,
+    /// Sección saliente mientras dura el cruce hacia `section`, con su progreso 0..=1.
+    section_from: Option<Section>,
+    section_anim: Anim,
+    section_mix: f32,
+    /// Objetivos del scroll suave de cada lista (la rueda los mueve; el tick aproxima).
+    scroll_activity_target: f32,
+    scroll_hidden_target: f32,
+    /// Instante del último tick de animación para integrar el tiempo transcurrido.
+    last_tick: Option<Instant>,
 }
 
 impl SettingsView {
@@ -322,7 +341,104 @@ impl SettingsView {
             capture_shortcut: false,
             name_focused: false,
             name_field: RefCell::new(TextField::with_text(true, &config.home.name)),
+            motion: false,
+            hover_level: 0.0,
+            hover_anim: Anim::settled(0.0),
+            hover_out: None,
+            hover_out_anim: Anim::settled(0.0),
+            hover_out_level: 0.0,
+            section_from: None,
+            section_anim: Anim::settled(1.0),
+            section_mix: 1.0,
+            scroll_activity_target: 0.0,
+            scroll_hidden_target: 0.0,
+            last_tick: None,
         }
+    }
+
+    /// Activa o desactiva las animaciones de hover, sección y scroll suave.
+    /// Desactivadas (por defecto) la vista pinta siempre el estado final.
+    pub fn set_motion(&mut self, on: bool) {
+        if self.motion == on {
+            return;
+        }
+        self.motion = on;
+        if !on {
+            self.settle_motion();
+        }
+    }
+
+    /// `true` si las animaciones están activas.
+    pub fn motion_enabled(&self) -> bool {
+        self.motion
+    }
+
+    /// Fija todos los valores animados en su estado final y olvida el reloj.
+    fn settle_motion(&mut self) {
+        self.hover_out = None;
+        self.hover_out_level = 0.0;
+        self.hover_level = if self.hover.is_some() { 1.0 } else { 0.0 };
+        self.hover_anim = Anim::settled(self.hover_level);
+        self.section_from = None;
+        self.section_mix = 1.0;
+        self.section_anim = Anim::settled(1.0);
+        self.scroll_activity_target = self.scroll_activity;
+        self.scroll_hidden_target = self.scroll_hidden;
+        self.last_tick = None;
+    }
+
+    /// Avanza las animaciones hasta `now` y devuelve `true` mientras quede alguna
+    /// en curso (la app solo mantiene armado su tick en ese caso).
+    pub fn tick(&mut self, now: Instant) -> bool {
+        if !self.motion {
+            return false;
+        }
+        let dt_ms = self
+            .last_tick
+            .map(|last| now.saturating_duration_since(last).as_secs_f32() * 1000.0)
+            .unwrap_or(0.0);
+        self.last_tick = Some(now);
+        let mut active = false;
+        if self.hover.is_some() {
+            self.hover_level = self.hover_anim.value(now);
+            active |= !self.hover_anim.finished(now);
+        } else {
+            self.hover_level = 0.0;
+        }
+        if self.hover_out.is_some() {
+            if self.hover_out_anim.finished(now) {
+                self.hover_out = None;
+                self.hover_out_level = 0.0;
+            } else {
+                self.hover_out_level = self.hover_out_anim.value(now);
+                active = true;
+            }
+        }
+        if self.section_from.is_some() {
+            if self.section_anim.finished(now) {
+                self.section_from = None;
+                self.section_mix = 1.0;
+            } else {
+                self.section_mix = self.section_anim.value(now);
+                active = true;
+            }
+        } else {
+            self.section_mix = 1.0;
+        }
+        let activity_max = list_max_scroll(self.activity_rows().len());
+        let hidden_max = list_max_scroll(self.config.screentime.hidden_apps.len());
+        self.scroll_activity_target = clamp_scroll(self.scroll_activity_target, activity_max);
+        self.scroll_hidden_target = clamp_scroll(self.scroll_hidden_target, hidden_max);
+        active |= smooth_scroll_step(
+            &mut self.scroll_activity,
+            self.scroll_activity_target,
+            dt_ms,
+        );
+        active |= smooth_scroll_step(&mut self.scroll_hidden, self.scroll_hidden_target, dt_ms);
+        if !active {
+            self.last_tick = None;
+        }
+        active
     }
 
     /// Sincroniza la vista con la configuración vigente (por ejemplo tras recargar el archivo).
@@ -558,18 +674,89 @@ impl SettingsView {
 
     /// Fija la región bajo el ratón; `None` limpia el hover.
     pub fn set_hover(&mut self, hit: Option<&'static str>) {
-        self.hover = hit;
-        self.hover_extra = 0;
+        self.set_hover_region_at(hit.map(|id| (id, 0)), Instant::now());
     }
 
     /// Fija a la vez el id y el `extra` de la región bajo el ratón. Devuelve `true` si cambió.
     pub fn set_hover_region(&mut self, hit: Option<(&'static str, u64)>) -> bool {
+        self.set_hover_region_at(hit, Instant::now())
+    }
+
+    /// Como [`Self::set_hover_region`] con reloj explícito para animar el cambio desde `now`.
+    pub fn set_hover_region_at(&mut self, hit: Option<(&'static str, u64)>, now: Instant) -> bool {
         let id = hit.map(|(id, _)| id);
         let extra = hit.map(|(_, extra)| extra).unwrap_or(0);
-        let changed = self.hover != id || self.hover_extra != extra;
+        if self.hover == id && self.hover_extra == extra {
+            return false;
+        }
+        if !self.motion {
+            self.hover = id;
+            self.hover_extra = extra;
+            self.hover_level = if id.is_some() { 1.0 } else { 0.0 };
+            self.hover_anim = Anim::settled(self.hover_level);
+            self.hover_out = None;
+            self.hover_out_level = 0.0;
+            return true;
+        }
+        let previous = self
+            .hover
+            .map(|prev| (prev, self.hover_extra, self.hover_level));
+        let mut from = 0.0;
+        if let Some((prev_id, prev_extra, prev_level)) = previous
+            && prev_level > 0.001
+        {
+            self.hover_out = Some((prev_id, prev_extra));
+            self.hover_out_anim = Anim::new(now, prev_level, 0.0, HOVER_MS);
+            self.hover_out_level = prev_level;
+        }
+        // Volver a la región que se desvanecía continúa desde su nivel actual.
+        if let Some((out_id, out_extra)) = self.hover_out
+            && Some(out_id) == id
+            && out_extra == extra
+        {
+            from = self.hover_out_level;
+            self.hover_out = None;
+            self.hover_out_level = 0.0;
+        }
         self.hover = id;
         self.hover_extra = extra;
-        changed
+        let to = if id.is_some() { 1.0 } else { 0.0 };
+        self.hover_anim = Anim::new(now, from, to, HOVER_MS);
+        self.hover_level = self.hover_anim.value(now);
+        if self.last_tick.is_none() {
+            self.last_tick = Some(now);
+        }
+        true
+    }
+
+    /// Nivel de hover 0..=1 de una región: sube al entrar y baja al salir.
+    fn hover_level_of(&self, id: &str, extra: u64) -> f32 {
+        let mut level = 0.0_f32;
+        if self.hover_is(id, extra) {
+            level = self.hover_level;
+        }
+        if let Some((out_id, out_extra)) = self.hover_out
+            && out_id == id
+            && out_extra == extra
+        {
+            level = level.max(self.hover_out_level);
+        }
+        level.clamp(0.0, 1.0)
+    }
+
+    /// Nivel de hover máximo de un grupo de regiones (por ejemplo las opciones de un
+    /// selector segmentado).
+    fn hover_level_any(&self, ids: &[&str]) -> f32 {
+        if !self.hovered(ids) && !self.hover_out.is_some_and(|(id, _)| ids.contains(&id)) {
+            return 0.0;
+        }
+        ids.iter()
+            .map(|id| self.hover_level_of(id, 0))
+            .fold(0.0_f32, f32::max)
+    }
+
+    fn hovered(&self, ids: &[&str]) -> bool {
+        self.hover.is_some_and(|hit| ids.contains(&hit))
     }
 
     /// Historial vigente de tiempo por app: (clave normalizada, segundos totales).
@@ -618,6 +805,12 @@ impl SettingsView {
     /// cursor no está en la de ocultas). Convención Win32: `delta` positivo (rueda arriba)
     /// reduce el scroll. Devuelve `true` si el desplazamiento cambió.
     pub fn wheel(&mut self, delta: i32) -> bool {
+        self.wheel_at(delta, Instant::now())
+    }
+
+    /// Como [`Self::wheel`] con reloj explícito. Con animaciones activas la rueda mueve
+    /// el objetivo suave y el tick acerca el desplazamiento dibujado; sin ellas salta.
+    pub fn wheel_at(&mut self, delta: i32, now: Instant) -> bool {
         if self.section != Section::ScreenTime || delta == 0 {
             return false;
         }
@@ -630,35 +823,68 @@ impl SettingsView {
         } else {
             list_max_scroll(self.activity_rows().len())
         };
-        let field = if over_hidden {
-            &mut self.scroll_hidden
-        } else {
-            &mut self.scroll_activity
-        };
-        let before = *field;
         let step = delta as f32 / 120.0 * LIST_ROW_H * LIST_ROWS_PER_NOTCH;
-        let next = if before.is_finite() {
-            before - step
+        if !step.is_finite() || step == 0.0 {
+            return false;
+        }
+        let (field, target) = if over_hidden {
+            (&mut self.scroll_hidden, &mut self.scroll_hidden_target)
+        } else {
+            (&mut self.scroll_activity, &mut self.scroll_activity_target)
+        };
+        let before = if self.motion {
+            if target.is_finite() { *target } else { 0.0 }
+        } else if field.is_finite() {
+            *field
         } else {
             0.0
         };
-        *field = if next.is_finite() {
-            next.clamp(0.0, max)
+        let next = (before - step).clamp(0.0, max);
+        if self.motion {
+            *target = next;
+            if self.last_tick.is_none() {
+                self.last_tick = Some(now);
+            }
         } else {
-            0.0
-        };
-        (*field - before).abs() > f32::EPSILON
+            *field = next;
+            *target = next;
+        }
+        (next - before).abs() > f32::EPSILON
     }
 
     fn clamp_scrolls(&mut self) {
         let activity_max = list_max_scroll(self.activity_rows().len());
         self.scroll_activity = clamp_scroll(self.scroll_activity, activity_max);
+        self.scroll_activity_target = clamp_scroll(self.scroll_activity_target, activity_max);
         let hidden_max = list_max_scroll(self.config.screentime.hidden_apps.len());
         self.scroll_hidden = clamp_scroll(self.scroll_hidden, hidden_max);
+        self.scroll_hidden_target = clamp_scroll(self.scroll_hidden_target, hidden_max);
     }
 
     fn hover_is(&self, id: &str, extra: u64) -> bool {
         self.hover == Some(id) && self.hover_extra == extra
+    }
+
+    /// Cambia de sección; con animaciones activas la anterior se desvanece mientras
+    /// la nueva entra con un leve deslizamiento desde abajo.
+    fn navigate(&mut self, section: Section, now: Instant) {
+        if self.section == section {
+            return;
+        }
+        let previous = self.section;
+        self.section = section;
+        if self.motion {
+            self.section_from = Some(previous);
+            self.section_mix = 0.0;
+            self.section_anim = Anim::new(now, 0.0, 1.0, CONTENT_MS);
+            if self.last_tick.is_none() {
+                self.last_tick = Some(now);
+            }
+        } else {
+            self.section_from = None;
+            self.section_mix = 1.0;
+            self.section_anim = Anim::settled(1.0);
+        }
     }
 
     /// Aplica un clic por id de región (sin `extra`; los botones de fila usan el índice 0).
@@ -668,9 +894,19 @@ impl SettingsView {
         self.click_region(hit, 0)
     }
 
+    /// Como [`Self::click`] con reloj explícito para animar la transición desde `now`.
+    pub fn click_at(&mut self, hit: &str, now: Instant) -> Option<AppConfig> {
+        self.click_region_at(hit, 0, now)
+    }
+
     /// Igual que [`Self::click`], con el `extra` de la región pulsada: índice de la fila
     /// en los botones Ocultar (`SCREENTIME_HIDE`) y Mostrar (`SCREENTIME_SHOW`).
     pub fn click_region(&mut self, hit: &str, extra: u64) -> Option<AppConfig> {
+        self.click_region_at(hit, extra, Instant::now())
+    }
+
+    /// Como [`Self::click_region`] con reloj explícito para las transiciones.
+    pub fn click_region_at(&mut self, hit: &str, extra: u64, now: Instant) -> Option<AppConfig> {
         // Cualquier clic fuera del campo de nombre o del botón de captura cierra esos modos.
         if hit != HOME_NAME_FIELD {
             self.blur_name();
@@ -680,35 +916,35 @@ impl SettingsView {
         }
         match hit {
             NAV_GENERAL => {
-                self.section = Section::General;
+                self.navigate(Section::General, now);
                 None
             }
             NAV_ISLAND => {
-                self.section = Section::Island;
+                self.navigate(Section::Island, now);
                 None
             }
             NAV_HOME => {
-                self.section = Section::Home;
+                self.navigate(Section::Home, now);
                 None
             }
             NAV_HOTKEYS => {
-                self.section = Section::Hotkeys;
+                self.navigate(Section::Hotkeys, now);
                 None
             }
             NAV_TABS => {
-                self.section = Section::Tabs;
+                self.navigate(Section::Tabs, now);
                 None
             }
             NAV_EXTRAS => {
-                self.section = Section::Extras;
+                self.navigate(Section::Extras, now);
                 None
             }
             NAV_SCREENTIME => {
-                self.section = Section::ScreenTime;
+                self.navigate(Section::ScreenTime, now);
                 None
             }
             NAV_ABOUT => {
-                self.section = Section::About;
+                self.navigate(Section::About, now);
                 None
             }
             LANG_ES => self.set_language("es"),
@@ -811,8 +1047,7 @@ impl SettingsView {
                 hidden.push(key);
                 self.config.screentime.hidden_apps = normalize_hidden_apps(hidden);
                 // La lista cambia: se limpia el hover para no resaltar otra fila por error.
-                self.hover = None;
-                self.hover_extra = 0;
+                self.set_hover_region_at(None, now);
                 self.clamp_scrolls();
                 Some(self.config.clone())
             }
@@ -828,8 +1063,7 @@ impl SettingsView {
                     .cloned()
                     .collect::<Vec<_>>();
                 self.config.screentime.hidden_apps = normalize_hidden_apps(hidden);
-                self.hover = None;
-                self.hover_extra = 0;
+                self.set_hover_region_at(None, now);
                 self.clamp_scrolls();
                 Some(self.config.clone())
             }
@@ -867,10 +1101,6 @@ impl SettingsView {
         Some(self.config.clone())
     }
 
-    fn hovered(&self, ids: &[&str]) -> bool {
-        self.hover.is_some_and(|hit| ids.contains(&hit))
-    }
-
     /// Dibuja la vista completa en `size` DIPs (el tamaño del área cliente).
     pub fn draw(&self, painter: &mut Painter<'_>, theme: &Theme, size: (f32, f32)) -> Result<()> {
         let (width, height) = size;
@@ -890,37 +1120,77 @@ impl SettingsView {
         if content_w < 100.0 {
             return Ok(());
         }
-        let (title_key, desc_key) = match self.section {
-            Section::General => ("settings.general", "settings.general.hint"),
-            Section::Island => ("settings.island", "settings.island.hint"),
-            Section::Home => ("settings.home", "settings.home.hint"),
-            Section::Hotkeys => ("settings.hotkeys", "settings.hotkeys.hint"),
-            Section::Tabs => ("settings.tabs", "settings.tabs.hint"),
-            Section::Extras => ("settings.extras", "settings.extras.hint"),
-            Section::ScreenTime => ("settings.screentime", "settings.screentime.desc"),
-            Section::About => ("settings.about", "settings.about.hint"),
-        };
-        painter.text(
-            &settings_text(title_key),
-            Rect::new(content_x, HEADER_Y, content_w, 32.0),
-            TextStyle::new(24.0, 700, theme.text, Align::Left),
-        )?;
-        painter.text(
-            &settings_text(desc_key),
-            Rect::new(content_x, HEADER_Y + 34.0, content_w, 18.0),
-            TextStyle::new(12.5, 400, theme.muted, Align::Left),
-        )?;
-
         // El contenido se recorta al área útil para que no invada la barra lateral.
-        painter.push_clip(Rect::new(
+        let clip = Rect::new(
             sidebar_w,
             0.0,
             (width - sidebar_w).max(0.0),
             height.max(0.0),
-        ));
-        let result = self.draw_content(painter, theme, content_x, content_w);
+        );
+        // Al cambiar de sección la nueva entra con opacidad y un leve deslizamiento
+        // desde abajo; así no se solapan textos de dos secciones a mitad del cruce.
+        if self.section_from.is_some() && self.section_mix < 0.999 {
+            let mix = self.section_mix.clamp(0.0, 1.0);
+            if mix > 0.001 {
+                let dy = (1.0 - mix) * SLIDE_DIP;
+                self.draw_section_header(
+                    painter,
+                    theme,
+                    content_x,
+                    content_w,
+                    self.section,
+                    mix,
+                    dy,
+                )?;
+                painter.push_clip(clip);
+                let result = painter.with_opacity(clip, mix, |painter| {
+                    painter.with_translate(0.0, dy, |painter| {
+                        self.draw_content_for(painter, theme, self.section, content_x, content_w)
+                    })
+                });
+                painter.pop_clip();
+                result?;
+            }
+            return Ok(());
+        }
+        self.draw_section_header(painter, theme, content_x, content_w, self.section, 1.0, 0.0)?;
+        painter.push_clip(clip);
+        let result = self.draw_content_for(painter, theme, self.section, content_x, content_w);
         painter.pop_clip();
         result
+    }
+
+    /// Título y descripción de una sección, opcionalmente atenuados y desplazados.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_section_header(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        content_x: f32,
+        content_w: f32,
+        section: Section,
+        alpha: f32,
+        dy: f32,
+    ) -> Result<()> {
+        let (title_key, desc_key) = section_texts(section);
+        let bounds = Rect::new(content_x, 0.0, content_w.max(1.0), HEADER_Y + 58.0);
+        let paint = |painter: &mut Painter<'_>| -> Result<()> {
+            painter.text(
+                &settings_text(title_key),
+                Rect::new(content_x, HEADER_Y + dy, content_w, 32.0),
+                TextStyle::new(24.0, 700, theme.text, Align::Left),
+            )?;
+            painter.text(
+                &settings_text(desc_key),
+                Rect::new(content_x, HEADER_Y + 34.0 + dy, content_w, 18.0),
+                TextStyle::new(12.5, 400, theme.muted, Align::Left),
+            )
+        };
+        if alpha >= 0.999 {
+            paint(painter)
+        } else {
+            painter.with_opacity(bounds, alpha, paint)
+        }
     }
 
     fn draw_sidebar(&self, painter: &mut Painter<'_>, theme: &Theme, sidebar_w: f32) -> Result<()> {
@@ -1015,20 +1285,21 @@ impl SettingsView {
                 &settings_text(label_key),
                 &settings_text(hint_key),
                 self.section == section,
-                self.hover == Some(id),
+                self.hover_level_of(id, 0),
             )?;
         }
         Ok(())
     }
 
-    fn draw_content(
+    fn draw_content_for(
         &self,
         painter: &mut Painter<'_>,
         theme: &Theme,
+        section: Section,
         x: f32,
         width: f32,
     ) -> Result<()> {
-        match self.section {
+        match section {
             Section::General => self.draw_general(painter, theme, x, width),
             Section::Island => self.draw_island(painter, theme, x, width),
             Section::Home => self.draw_home_section(painter, theme, x, width),
@@ -1178,9 +1449,9 @@ impl SettingsView {
                 draw_separator(painter, theme, cx, y, col_w)?;
             }
             let on = !self.config.tabs.disabled.iter().any(|item| item == key);
-            let hovered = self.hover_is(TOGGLE_TAB, index as u64);
-            if hovered {
-                draw_row_hover(painter, theme, cx, y, col_w)?;
+            let hover = self.hover_level_of(TOGGLE_TAB, index as u64);
+            if hover > 0.001 {
+                draw_row_hover(painter, theme, cx, y, col_w, hover)?;
             }
             draw_row(
                 painter,
@@ -1193,13 +1464,13 @@ impl SettingsView {
                 SWITCH_W,
             )?;
             if col_w >= 120.0 {
-                widgets::switch_hovered(
+                widgets::switch_hover_mix(
                     painter,
                     theme,
                     TOGGLE_TAB,
                     switch_rect(cx, y, col_w),
                     on,
-                    hovered,
+                    hover,
                 )?;
                 painter.region_with(
                     TOGGLE_TAB,
@@ -1576,9 +1847,9 @@ impl SettingsView {
                 .replace("{shortcut}", &shortcut)
         };
         let y = card.y;
-        let hovered = self.hover == Some(CHANGE_SHORTCUT);
-        if hovered {
-            draw_row_hover(painter, theme, x, y, width)?;
+        let hovered = self.hover_level_of(CHANGE_SHORTCUT, 0);
+        if hovered > 0.001 {
+            draw_row_hover(painter, theme, x, y, width, hovered)?;
         }
         draw_row(
             painter,
@@ -1611,9 +1882,13 @@ impl SettingsView {
             .max(116.0)
             .min((width - 40.0).max(0.0));
         let reset_enabled = self.config.hotkeys.global_open_shortcut.is_some();
-        let hovered = reset_enabled && self.hover == Some(RESET_SHORTCUT);
-        if hovered {
-            draw_row_hover(painter, theme, x, y, width)?;
+        let hovered = if reset_enabled {
+            self.hover_level_of(RESET_SHORTCUT, 0)
+        } else {
+            0.0
+        };
+        if hovered > 0.001 {
+            draw_row_hover(painter, theme, x, y, width, hovered)?;
         }
         draw_row_colors(
             painter,
@@ -1742,10 +2017,12 @@ impl SettingsView {
                 (row_w - 12.0).max(0.0),
                 LIST_ROW_H - 4.0,
             );
-            if self.hover_is(SCREENTIME_ACTIVITY_ROW, index as u64)
-                || self.hover_is(SCREENTIME_HIDE, index as u64)
-            {
-                painter.rounded_rect(row, 9.0, theme.glass)?;
+            let hover = self
+                .hover_level_of(SCREENTIME_ACTIVITY_ROW, index as u64)
+                .max(self.hover_level_of(SCREENTIME_HIDE, index as u64));
+            if hover > 0.001 {
+                let alpha = (theme.glass.3 as f32 * hover).round().clamp(0.0, 255.0) as u8;
+                painter.rounded_rect(row, 9.0, theme.glass.with_alpha(alpha))?;
             }
             register_row(
                 painter,
@@ -1782,7 +2059,7 @@ impl SettingsView {
                 Rect::new(btn.x - 10.0 - time_w, row_y, time_w, LIST_ROW_H),
                 TextStyle::new(11.5, 500, theme.muted, Align::Right),
             )?;
-            let hovered = self.hover_is(SCREENTIME_HIDE, index as u64);
+            let hovered = self.hover_level_of(SCREENTIME_HIDE, index as u64);
             draw_list_button(
                 painter,
                 theme,
@@ -1837,10 +2114,12 @@ impl SettingsView {
                 (row_w - 12.0).max(0.0),
                 LIST_ROW_H - 4.0,
             );
-            if self.hover_is(SCREENTIME_HIDDEN_ROW, index as u64)
-                || self.hover_is(SCREENTIME_SHOW, index as u64)
-            {
-                painter.rounded_rect(row, 9.0, theme.glass)?;
+            let hover = self
+                .hover_level_of(SCREENTIME_HIDDEN_ROW, index as u64)
+                .max(self.hover_level_of(SCREENTIME_SHOW, index as u64));
+            if hover > 0.001 {
+                let alpha = (theme.glass.3 as f32 * hover).round().clamp(0.0, 255.0) as u8;
+                painter.rounded_rect(row, 9.0, theme.glass.with_alpha(alpha))?;
             }
             register_row(
                 painter,
@@ -1870,7 +2149,7 @@ impl SettingsView {
                 Rect::new(name_x, row_y, name_w, LIST_ROW_H),
                 TextStyle::new(13.0, 500, theme.text, Align::Left),
             )?;
-            let hovered = self.hover_is(SCREENTIME_SHOW, index as u64);
+            let hovered = self.hover_level_of(SCREENTIME_SHOW, index as u64);
             draw_list_button(
                 painter,
                 theme,
@@ -2091,9 +2370,13 @@ impl SettingsView {
         on: bool,
         enabled: bool,
     ) -> Result<()> {
-        let hovered = enabled && self.hover == Some(id);
-        if hovered {
-            draw_row_hover(painter, theme, x, y, width)?;
+        let hovered = if enabled {
+            self.hover_level_of(id, 0)
+        } else {
+            0.0
+        };
+        if hovered > 0.001 {
+            draw_row_hover(painter, theme, x, y, width, hovered)?;
         }
         draw_row_styled(painter, theme, x, y, width, title, hint, SWITCH_W, enabled)?;
         if width < 120.0 {
@@ -2101,7 +2384,7 @@ impl SettingsView {
         }
         let switch = switch_rect(x, y, width);
         if enabled {
-            widgets::switch_hovered(painter, theme, id, switch, on, hovered)?;
+            widgets::switch_hover_mix(painter, theme, id, switch, on, hovered)?;
             // Toda la fila comparte el id del interruptor para ampliar la zona clicable.
             painter.region(
                 id,
@@ -2128,9 +2411,9 @@ impl SettingsView {
         labels: &[&str],
         selected: usize,
     ) -> Result<()> {
-        let hovered = self.hovered(ids);
-        if hovered {
-            draw_row_hover(painter, theme, x, y, width)?;
+        let hovered = self.hover_level_any(ids);
+        if hovered > 0.001 {
+            draw_row_hover(painter, theme, x, y, width, hovered)?;
         }
         draw_row(painter, theme, x, y, width, title, hint, SEGMENTED_W)?;
         if width >= 240.0 {
@@ -2199,9 +2482,22 @@ fn draw_row_hover(
     x: f32,
     y: f32,
     width: f32,
+    level: f32,
 ) -> Result<()> {
+    let level = if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if level <= 0.001 {
+        return Ok(());
+    }
     let rect = Rect::new(x + 6.0, y + 4.0, (width - 12.0).max(0.0), ROW_H - 8.0);
-    painter.rounded_rect(rect, 10.0, theme.glass)
+    let alpha = (theme.glass.3 as f32 * level).round().clamp(0.0, 255.0) as u8;
+    if alpha == 0 {
+        return Ok(());
+    }
+    painter.rounded_rect(rect, 10.0, theme.glass.with_alpha(alpha))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2214,20 +2510,23 @@ fn draw_nav(
     label: &str,
     hint: &str,
     active: bool,
-    hovered: bool,
+    hover: f32,
 ) -> Result<()> {
+    let hover = if hover.is_finite() {
+        hover.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if active {
         painter.rounded_rect(rect, 12.0, theme.glass_strong)?;
         let bar = Rect::new(rect.x + 1.0, rect.y + 13.0, 3.0, (rect.h - 26.0).max(0.0));
         painter.rounded_rect(bar, 1.5, theme.accent)?;
-    } else if hovered {
-        painter.rounded_rect(rect, 12.0, theme.glass)?;
+    } else if hover > 0.001 {
+        let alpha = (theme.glass.3 as f32 * hover).round().clamp(0.0, 255.0) as u8;
+        painter.rounded_rect(rect, 12.0, theme.glass.with_alpha(alpha))?;
     }
-    let icon_color = if active || hovered {
-        theme.text
-    } else {
-        theme.muted
-    };
+    let emphasis = if active { 1.0 } else { hover };
+    let icon_color = theme.muted.lerp(theme.text, emphasis);
     let badge = Rect::new(rect.x + 12.0, rect.y + (rect.h - 30.0) / 2.0, 30.0, 30.0);
     widgets::icon_badge(painter, badge, glyph, icon_color, 15.0)?;
     let text_x = rect.x + 52.0;
@@ -2238,11 +2537,7 @@ fn draw_nav(
         TextStyle::new(
             13.0,
             600,
-            if active || hovered {
-                theme.text
-            } else {
-                theme.muted
-            },
+            theme.muted.lerp(theme.text, emphasis),
             Align::Left,
         ),
     )?;
@@ -2489,19 +2784,22 @@ fn draw_action_button(
     id: &'static str,
     rect: Rect,
     label: &str,
-    hovered: bool,
+    hover: f32,
     enabled: bool,
 ) -> Result<()> {
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return Ok(());
     }
     let radius = rect.h / 2.0;
+    let hover = if hover.is_finite() {
+        hover.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let fill = if !enabled {
         theme.glass.with_alpha(90)
-    } else if hovered {
-        theme.glass_hover
     } else {
-        theme.glass_strong
+        theme.glass_strong.lerp(theme.glass_hover, hover)
     };
     painter.rounded_rect(rect, radius, fill)?;
     painter.round_rect_stroke(
@@ -2835,6 +3133,48 @@ fn clamp_scroll(scroll: f32, max: f32) -> f32 {
     }
 }
 
+/// Margen en DIPs por debajo del cual el scroll suave se considera llegado.
+const SCROLL_EPS: f32 = 0.25;
+
+/// Acerca `current` a `target` con suavizado exponencial; devuelve `true` si aún
+/// queda recorrido para el siguiente tick.
+fn smooth_scroll_step(current: &mut f32, target: f32, dt_ms: f32) -> bool {
+    if !target.is_finite() {
+        return false;
+    }
+    if !current.is_finite() {
+        *current = target;
+        return false;
+    }
+    if (target - *current).abs() <= SCROLL_EPS {
+        *current = target;
+        return false;
+    }
+    if dt_ms.is_finite() && dt_ms > 0.0 {
+        let next = motion::approach(*current, target, dt_ms, motion::SCROLL_TAU_MS);
+        if (target - next).abs() <= SCROLL_EPS {
+            *current = target;
+            return false;
+        }
+        *current = next;
+    }
+    true
+}
+
+/// Claves i18n del título y la descripción de cada sección de Ajustes.
+fn section_texts(section: Section) -> (&'static str, &'static str) {
+    match section {
+        Section::General => ("settings.general", "settings.general.hint"),
+        Section::Island => ("settings.island", "settings.island.hint"),
+        Section::Home => ("settings.home", "settings.home.hint"),
+        Section::Hotkeys => ("settings.hotkeys", "settings.hotkeys.hint"),
+        Section::Tabs => ("settings.tabs", "settings.tabs.hint"),
+        Section::Extras => ("settings.extras", "settings.extras.hint"),
+        Section::ScreenTime => ("settings.screentime", "settings.screentime.desc"),
+        Section::About => ("settings.about", "settings.about.hint"),
+    }
+}
+
 /// Rango `[primera, última)` de filas que tocan el alto visible para un `scroll` dado.
 fn visible_rows(scroll: f32, count: usize, viewport_h: f32) -> (usize, usize) {
     if count == 0 || viewport_h <= 0.0 || !scroll.is_finite() || !viewport_h.is_finite() {
@@ -2885,7 +3225,7 @@ fn draw_list_button(
     id: &'static str,
     rect: Rect,
     label: &str,
-    hovered: bool,
+    hover: f32,
     extra: u64,
     clip: Rect,
 ) -> Result<()> {
@@ -2893,11 +3233,12 @@ fn draw_list_button(
         return Ok(());
     }
     let radius = rect.h / 2.0;
-    let fill = if hovered {
-        theme.glass_hover
+    let hover = if hover.is_finite() {
+        hover.clamp(0.0, 1.0)
     } else {
-        theme.glass_strong
+        0.0
     };
+    let fill = theme.glass_strong.lerp(theme.glass_hover, hover);
     painter.rounded_rect(rect, radius, fill)?;
     painter.round_rect_stroke(rect, radius, 1.0, theme.border)?;
     painter.text(

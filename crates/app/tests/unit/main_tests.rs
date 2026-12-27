@@ -144,8 +144,8 @@ fn morph_centra_el_contenido_en_pixeles_enteros() {
     let content_w = even_px(quantize_shape(Shape::for_tab(TabId::Home), 1.5).width, 1.5);
     let content_x = center_in_view_px(view_w, content_w);
     let mut prev = None;
-    for step in 0..=240 {
-        let t = ease_out_cubic(step as f32 / 240.0);
+    for step in 0..=MORPH_MS {
+        let t = morph_progress(step);
         let shape = Shape::lerp(Shape::SLIM, Shape::for_tab(TabId::Home), t);
         let win_w = even_px(quantize_shape(shape, 1.5).width, 1.5);
         let region_x = center_in_view_px(view_w, win_w);
@@ -170,8 +170,8 @@ fn morph_centra_el_contenido_en_pixeles_enteros() {
     // Cierre: mismo viewport; la región se recoge simétrica sobre el contenido fijo (pill).
     let content_w_px = even_px(quantize_shape(Shape::SLIM, 1.5).width, 1.5);
     let content_x = center_in_view_px(view_w, content_w_px);
-    for step in 0..=240 {
-        let t = ease_out_cubic(step as f32 / 240.0);
+    for step in 0..=MORPH_MS {
+        let t = morph_progress(step);
         let shape = Shape::lerp(Shape::for_tab(TabId::Home), Shape::SLIM, t);
         let win_w = even_px(quantize_shape(shape, 1.5).width, 1.5);
         let region_x = center_in_view_px(view_w, win_w);
@@ -245,6 +245,63 @@ fn ease_out_cubico_es_monotono_y_termina_en_uno() {
         assert!((0.0..=1.0).contains(&value));
         prev = value;
     }
+}
+
+#[test]
+fn morph_usa_curva_suave_sin_salto_al_arrancar_ni_al_terminar() {
+    assert_eq!(morph_progress(0), 0.0);
+    assert!((morph_progress(MORPH_MS) - 1.0).abs() < 0.0001);
+    assert_eq!(morph_progress(MORPH_MS + 500), morph_progress(MORPH_MS));
+    let mut prev = 0.0;
+    for step in 0..=MORPH_MS {
+        let value = morph_progress(step);
+        assert!(value >= prev, "no monótona en {step}");
+        prev = value;
+    }
+    // Arranque y frenada progresivos: el primer y el último paso avanzan poco.
+    assert!(morph_progress(1) < 0.001, "arranque brusco");
+    assert!(1.0 - morph_progress(MORPH_MS - 1) < 0.01, "frenada brusca");
+    let mid = morph_progress(MORPH_MS / 2);
+    assert!(mid > 0.5 && mid < 1.0);
+}
+
+#[test]
+fn animaciones_de_isla_apagan_el_tick_al_terminar() {
+    use std::time::Duration;
+    let t0 = Instant::now();
+    let content = Anim::new(t0, 0.0, 1.0, CONTENT_ANIM_MS);
+    let scroll = Anim::new(t0, 0.0, 120.0, SCROLL_ANIM_MS);
+    let hovers: [Anim; HOVER_SLOTS] = std::array::from_fn(|_| Anim::settled(0.0));
+    let mut hovers = hovers;
+    hovers[0] = Anim::new(t0, 0.0, 1.0, HOVER_MS);
+    assert!(island_motion_active(
+        t0, false, false, &content, &scroll, &hovers
+    ));
+    assert!(scroll.value(t0 + Duration::from_millis(60)) > 0.0);
+    assert!(!scroll.finished(t0 + Duration::from_millis(90)));
+    let end = t0 + Duration::from_millis(CONTENT_ANIM_MS.max(SCROLL_ANIM_MS).max(HOVER_MS) as u64);
+    assert_eq!(content.value(end), 1.0);
+    assert_eq!(scroll.value(end), 120.0);
+    assert!(
+        !island_motion_active(end, false, false, &content, &scroll, &hovers),
+        "sin animaciones en curso el tick debe apagarse"
+    );
+    assert!(island_motion_active(
+        end, true, false, &content, &scroll, &hovers
+    ));
+    assert!(island_motion_active(
+        end, false, true, &content, &scroll, &hovers
+    ));
+    // El hover sale con continuidad y termina en su destino.
+    let t1 = t0 + Duration::from_millis(70);
+    let mid = hovers[0].value(t1);
+    assert!(mid > 0.0 && mid < 1.0);
+    hovers[0].retarget(t1, 0.0, HOVER_MS);
+    assert!((hovers[0].value(t1) - mid).abs() < 0.001);
+    assert_eq!(
+        hovers[0].value(t1 + Duration::from_millis(HOVER_MS as u64)),
+        0.0
+    );
 }
 
 #[test]

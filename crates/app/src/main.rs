@@ -59,6 +59,7 @@ use dux_sensors::{FpsBackend, WindowsSensors};
 use dux_settings::{KeyMods, KeyResult, SettingsView, TOGGLE_START_WITH_WINDOWS, format_shortcut};
 use dux_taskmanager::TaskManagerPanel;
 use dux_tools::ToolRegistry;
+use dux_ui::motion::Anim;
 use dux_ui::pill::{
     self, Content, EventItem, RecentItem, RecentStatus, Shape, ShellView, SummaryTile, TABS, Tab,
     TabId, TaskItem, Texts, TileValue, View, WeatherItem, visible_tabs,
@@ -78,7 +79,6 @@ const TIMER_MODULE: usize = 7;
 // 8 estaba libre: se reutiliza para el morph de forma y margen.
 const TIMER_ANIM: usize = 8;
 const TIMER_HUD: usize = 9;
-const TIMER_TITLE: usize = 10;
 const TIMER_BLINK: usize = 11;
 const TIMER_REMIND: usize = 12;
 /// Vigila clics fuera de la isla abierta para colapsarla.
@@ -91,6 +91,8 @@ const TIMER_EXTRAS: usize = 16;
 const TIMER_PREVIEW: usize = 17;
 /// Refresco del resumen del sistema de Inicio mientras la isla está abierta en Inicio.
 const TIMER_HOME: usize = 18;
+/// Tick de las animaciones de la ventana de Ajustes mientras haya alguna en curso.
+const TIMER_SETTINGS: usize = 19;
 /// Cadencia del resumen del sistema de Inicio.
 const HOME_REFRESH_MS: u32 = 1000;
 /// Cada cuánto se relee el calendario para los próximos eventos de Inicio.
@@ -122,12 +124,20 @@ const PULSE_PERIOD_MS: u64 = 1600;
 const TOAST_MS: u64 = 4000;
 const DEMO_STEPS: u32 = 24;
 const SETTINGS_SIZE: (f32, f32) = dux_settings::SIZE;
-/// Duracion y paso de la animacion del titulo del apartado activo.
+/// Duracion de la animacion del titulo del apartado activo.
 const TITLE_ANIM_MS: u64 = 170;
-const TITLE_TICK_MS: u32 = 16;
 /// Duracion y paso de la animacion de forma y margen entre modos de la isla.
 const MORPH_MS: u64 = 240;
-const MORPH_TICK_MS: u32 = 16;
+/// Tick comun de las animaciones de la isla (morph, titulo, hover, contenido y scroll).
+const UI_TICK_MS: u32 = dux_ui::motion::TICK_MS;
+const HOVER_MS: u32 = dux_ui::motion::HOVER_MS;
+const CONTENT_ANIM_MS: u32 = dux_ui::motion::CONTENT_MS;
+/// Duracion del desplazamiento suave de la lista de Tareas con la rueda.
+const SCROLL_ANIM_MS: u32 = 180;
+const CONTENT_SLIDE_DIP: f32 = dux_ui::motion::SLIDE_DIP;
+/// Niveles de hover animados: una pestaña por indice de `TABS` y el boton de ajustes.
+const HOVER_SLOTS: usize = TABS.len() + 1;
+const SETTINGS_HOVER: usize = TABS.len();
 /// Margen superior normal de la isla en DIPs; la muesca va pegada al borde.
 const TOP_MARGIN_DIP: f32 = 8.0;
 /// Periodo del parpadeo del caret.
@@ -424,10 +434,33 @@ fn title_progress(elapsed_ms: u64) -> f32 {
     ease_out_cubic(elapsed_ms as f32 / TITLE_ANIM_MS as f32)
 }
 
+/// Progreso 0..=1 del morph de forma con un resorte critico suave (arranca y frena
+/// sin salto en los extremos).
+fn morph_progress(elapsed_ms: u64) -> f32 {
+    dux_ui::motion::ease_out_soft(elapsed_ms as f32 / MORPH_MS as f32)
+}
+
 /// Curva ease-out cubica para animaciones con progreso 0..=1.
 fn ease_out_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
+}
+
+/// `true` si alguna animación de la isla sigue viva en `now`: morph, título, contenido,
+/// scroll de Tareas o algún nivel de hover. Decide si `TIMER_ANIM` queda armado.
+fn island_motion_active(
+    now: Instant,
+    morph: bool,
+    title: bool,
+    content: &Anim,
+    scroll: &Anim,
+    hovers: &[Anim],
+) -> bool {
+    morph
+        || title
+        || !content.finished(now)
+        || !scroll.finished(now)
+        || hovers.iter().any(|anim| !anim.finished(now))
 }
 
 /// Forma en reposo (isla cerrada) según la presencia.
@@ -1003,6 +1036,17 @@ struct App {
     expanded: bool,
     active: TabId,
     hover_tab: Option<TabId>,
+    /// El puntero está sobre el botón de ajustes de la cabecera.
+    hover_settings: bool,
+    /// Nivel de hover 0..=1 de cada pestaña y del botón de ajustes; se anima con el
+    /// tick común de UI y se apaga cuando todos los niveles llegan a su destino.
+    hover_anims: [Anim; HOVER_SLOTS],
+    /// Progreso 0..=1 de entrada del contenido al abrir o cambiar de pestaña.
+    content_anim: Anim,
+    /// `TIMER_ANIM` está armado ahora mismo; evita rearmarlo en cada repintado.
+    motion_armed: bool,
+    /// `TIMER_SETTINGS` está armado ahora mismo.
+    settings_timer_armed: bool,
     pointer: Option<(f32, f32)>,
     clock: String,
     hits: HitMap,
@@ -1050,8 +1094,12 @@ struct App {
     home_events: Vec<UpcomingEvent>,
     /// Instante de la última lectura del calendario para Inicio.
     home_events_at: Option<Instant>,
-    /// Desplazamiento vertical de la lista de Tareas en DIPs.
+    /// Desplazamiento vertical dibujado de la lista de Tareas en DIPs.
     running_scroll: f32,
+    /// Destino del scroll suave de la rueda en la lista de Tareas.
+    running_scroll_target: f32,
+    /// Aproxima `running_scroll` al objetivo; al terminar queda asentada y sin timer.
+    running_scroll_anim: Anim,
     /// Trabajos terminados en esta sesión (el más nuevo primero), con tope `RECENT_MAX`.
     recent: VecDeque<RecentItem>,
     paths: Paths,
@@ -1110,6 +1158,11 @@ impl App {
             expanded: false,
             active: TabId::Home,
             hover_tab: None,
+            hover_settings: false,
+            hover_anims: std::array::from_fn(|_| Anim::settled(0.0)),
+            content_anim: Anim::settled(1.0),
+            motion_armed: false,
+            settings_timer_armed: false,
             pointer: None,
             clock: String::new(),
             hits: HitMap::default(),
@@ -1143,6 +1196,8 @@ impl App {
             home_events: Vec::new(),
             home_events_at: None,
             running_scroll: 0.0,
+            running_scroll_target: 0.0,
+            running_scroll_anim: Anim::settled(0.0),
             recent: VecDeque::new(),
             paths,
             tools_registry,
@@ -1200,7 +1255,6 @@ impl App {
         self.margin = to_margin;
         if self.shape == to {
             self.morph = None;
-            overlay.clear_timer(TIMER_ANIM);
             return self.render(overlay);
         }
         self.morph = Some(Morph {
@@ -1209,27 +1263,109 @@ impl App {
             start: Instant::now(),
             content_expanded,
         });
-        overlay.clear_timer(TIMER_ANIM);
-        overlay.set_timer(TIMER_ANIM, MORPH_TICK_MS);
         self.render(overlay)
     }
 
-    /// Avanza el morph en curso; al terminar fija el destino y limpia el timer.
-    fn step_morph(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
-        let Some(morph) = self.morph else {
-            overlay.clear_timer(TIMER_ANIM);
-            return Ok(());
-        };
-        let elapsed = morph.start.elapsed().as_millis() as u64;
-        let t = (elapsed as f32 / MORPH_MS as f32).clamp(0.0, 1.0);
-        let eased = ease_out_cubic(t);
-        self.shape = Shape::lerp(morph.from, morph.to, eased);
-        if t >= 1.0 {
-            self.shape = morph.to;
-            self.morph = None;
-            overlay.clear_timer(TIMER_ANIM);
+    /// Reajusta los niveles de hover animados hacia la pestaña o botón bajo el puntero.
+    /// Cada nivel conserva su valor actual como origen, también al salir del hover.
+    fn retarget_hovers(&mut self, now: Instant) {
+        for (slot, anim) in self.hover_anims.iter_mut().enumerate() {
+            let target = if !self.expanded {
+                0.0
+            } else if slot == SETTINGS_HOVER {
+                if self.hover_settings { 1.0 } else { 0.0 }
+            } else if self
+                .hover_tab
+                .and_then(tab_index)
+                .is_some_and(|index| index == slot)
+            {
+                1.0
+            } else {
+                0.0
+            };
+            anim.retarget(now, target, HOVER_MS);
+        }
+    }
+
+    /// Niveles de hover 0..=1 del fotograma actual, listos para `ShellView`.
+    fn hover_levels(&self, now: Instant) -> [f32; HOVER_SLOTS] {
+        std::array::from_fn(|slot| self.hover_anims[slot].value(now))
+    }
+
+    /// `true` mientras alguna animación de la isla siga avanzando.
+    fn motion_active(&self, now: Instant) -> bool {
+        island_motion_active(
+            now,
+            self.morph.is_some(),
+            self.title_anim_start.is_some(),
+            &self.content_anim,
+            &self.running_scroll_anim,
+            &self.hover_anims,
+        )
+    }
+
+    /// Arma el tick común de UI solo si hay algo animándose y aún no estaba armado;
+    /// cuando todo termina lo apaga. No reinicia un tick ya en marcha.
+    fn arm_motion_timer(&mut self, overlay: &Overlay) {
+        if self.motion_active(Instant::now()) {
+            if !self.motion_armed {
+                self.motion_armed = true;
+                overlay.set_timer(TIMER_ANIM, UI_TICK_MS);
+            }
         } else {
-            overlay.set_timer(TIMER_ANIM, MORPH_TICK_MS);
+            self.stop_motion_timer(overlay);
+        }
+    }
+
+    /// Desarma el tick común de UI si estaba activo.
+    fn stop_motion_timer(&mut self, overlay: &Overlay) {
+        if self.motion_armed {
+            self.motion_armed = false;
+            overlay.clear_timer(TIMER_ANIM);
+        }
+    }
+
+    /// Desarma el tick de animaciones de Ajustes si estaba activo.
+    fn stop_settings_timer(&mut self, overlay: &Overlay) {
+        if self.settings_timer_armed {
+            self.settings_timer_armed = false;
+            overlay.clear_timer(TIMER_SETTINGS);
+        }
+    }
+
+    /// Arranca la entrada del contenido (opacidad y deslizamiento vertical leve).
+    fn start_content_anim(&mut self, now: Instant) {
+        self.content_anim = Anim::new(now, 0.0, 1.0, CONTENT_ANIM_MS);
+    }
+
+    /// Avanza todas las animaciones de la isla con un solo tick y repinta; el render
+    /// vuelve a armar el timer solo si aún queda movimiento.
+    fn step_motion(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
+        let now = Instant::now();
+        if let Some(morph) = self.morph {
+            let elapsed = now.saturating_duration_since(morph.start).as_millis() as u64;
+            if elapsed >= MORPH_MS {
+                self.shape = morph.to;
+                self.morph = None;
+            } else {
+                let eased = morph_progress(elapsed);
+                self.shape = Shape::lerp(morph.from, morph.to, eased);
+            }
+        }
+        if let Some(start) = self.title_anim_start {
+            let elapsed = now.saturating_duration_since(start).as_millis() as u64;
+            self.title_anim = title_progress(elapsed);
+            if self.title_anim >= 1.0 {
+                self.title_anim = 1.0;
+                self.title_anim_start = None;
+            }
+        }
+        if !self.running_scroll_anim.finished(now) {
+            self.running_scroll = self.running_scroll_anim.value(now);
+            if self.running_scroll_anim.finished(now) {
+                self.running_scroll = self.running_scroll_target;
+                self.running_scroll_anim = Anim::settled(self.running_scroll_target);
+            }
         }
         self.render(overlay)
     }
@@ -1283,14 +1419,22 @@ impl App {
                 overlay.set_timer(TIMER_CLOCK, ms_to_next_minute());
             }
             Event::Timer(TIMER_ANIM) => {
+                self.motion_armed = false;
                 overlay.clear_timer(TIMER_ANIM);
-                self.step_morph(overlay)?;
+                self.step_motion(overlay)?;
+            }
+            Event::Timer(TIMER_SETTINGS) => {
+                self.settings_timer_armed = false;
+                overlay.clear_timer(TIMER_SETTINGS);
+                if self.settings.is_some() {
+                    self.paint_settings(overlay)?;
+                }
             }
             Event::Timer(TIMER_CONFIG) => {
                 overlay.clear_timer(TIMER_CONFIG);
                 self.check_config(overlay)?;
                 self.clear_stray_focus(overlay)?;
-                self.sync_settings_apps()?;
+                self.sync_settings_apps(overlay)?;
                 overlay.set_timer(TIMER_CONFIG, CONFIG_POLL_MS);
             }
             Event::Timer(TIMER_PULSE) => {
@@ -1309,22 +1453,6 @@ impl App {
                 overlay.clear_timer(TIMER_SMOKE);
                 overlay.close();
             }
-            Event::Timer(TIMER_TITLE) => {
-                overlay.clear_timer(TIMER_TITLE);
-                match self.title_anim_start {
-                    Some(start) => {
-                        self.title_anim = title_progress(start.elapsed().as_millis() as u64);
-                        if self.title_anim >= 1.0 {
-                            self.title_anim = 1.0;
-                            self.title_anim_start = None;
-                        } else {
-                            overlay.set_timer(TIMER_TITLE, TITLE_TICK_MS);
-                        }
-                    }
-                    None => self.title_anim = 1.0,
-                }
-                self.render(overlay)?;
-            }
             Event::Timer(TIMER_BLINK) => {
                 if !self.blink_armed {
                     self.blink_on = true;
@@ -1339,7 +1467,7 @@ impl App {
                         .as_ref()
                         .is_some_and(|win| win.view.name_focused())
                     {
-                        self.paint_settings()?;
+                        self.paint_settings(overlay)?;
                     }
                 }
             }
@@ -1691,16 +1819,20 @@ impl App {
         let active = self.tasks.active().len();
         let layout =
             pill::running_layout(content_size_for(TabId::Running), active, self.recent.len());
-        match running_scroll_after(self.running_scroll, vk, &layout) {
+        match running_scroll_after(self.running_scroll_target, vk, &layout) {
             Some(next) => {
+                // Teclado y scroll directo: sin animación, ambos valores quedan iguales.
                 self.running_scroll = next;
+                self.running_scroll_target = next;
+                self.running_scroll_anim = Anim::settled(next);
                 true
             }
             None => false,
         }
     }
 
-    /// Desplaza la lista de Tareas con la rueda (una muesca de 120 = un paso); devuelve si cambió.
+    /// La rueda mueve el objetivo del scroll suave de Tareas (una muesca de 120 = un
+    /// paso); el tick común de UI acerca el desplazamiento dibujado con ease-out.
     fn scroll_running_with_wheel(&mut self, delta: i32) -> bool {
         let active = self.tasks.active().len();
         let layout =
@@ -1709,14 +1841,23 @@ impl App {
         if !step.is_finite() || step == 0.0 {
             return false;
         }
-        let before = if self.running_scroll.is_finite() {
-            self.running_scroll
+        let before = if self.running_scroll_target.is_finite() {
+            self.running_scroll_target
         } else {
             0.0
         };
         let next = (before - step).clamp(0.0, layout.max_scroll);
-        self.running_scroll = next;
-        (next - before).abs() > f32::EPSILON
+        if (next - before).abs() <= f32::EPSILON {
+            return false;
+        }
+        self.running_scroll_target = next;
+        let from = if self.running_scroll.is_finite() {
+            self.running_scroll.clamp(0.0, layout.max_scroll)
+        } else {
+            0.0
+        };
+        self.running_scroll_anim = Anim::new(Instant::now(), from, next, SCROLL_ANIM_MS);
+        true
     }
 
     /// Ajusta el foco de teclado del overlay: se toma si hay un campo escribiendo o si la
@@ -1775,11 +1916,11 @@ impl App {
         }
     }
 
-    /// Reinicia la animacion de entrada del titulo del apartado activo.
-    fn animate_title(&mut self, overlay: &Overlay) {
+    /// Reinicia la animacion de entrada del titulo del apartado activo. El tick comun
+    /// de UI se arma en el siguiente render mientras la animacion siga viva.
+    fn animate_title(&mut self) {
         self.title_anim = 0.0;
         self.title_anim_start = Some(Instant::now());
-        overlay.set_timer(TIMER_TITLE, TITLE_TICK_MS);
     }
 
     /// Abre la isla en la pestana activa: desde la pill compacta o, si el ajuste lo
@@ -1800,10 +1941,12 @@ impl App {
         }
         self.expanded = true;
         self.hover_tab = None;
+        self.hover_settings = false;
         self.left_was_down = input::left_button_down();
         if self.active == TabId::Home {
             self.home_due = true;
         }
+        self.start_content_anim(Instant::now());
         self.animate_to(overlay, Shape::for_tab(self.active), margin, true)?;
         self.sync_island_focus(overlay);
         Ok(())
@@ -1812,9 +1955,9 @@ impl App {
     fn collapse(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
         self.expanded = false;
         self.hover_tab = None;
+        self.hover_settings = false;
         self.title_anim = 1.0;
         self.title_anim_start = None;
-        overlay.clear_timer(TIMER_TITLE);
         if overlay.owns_focus() {
             overlay.give_back();
         }
@@ -1873,6 +2016,7 @@ impl App {
         let expand_from_notch = self.config.current().island.expand_from_notch;
         if can_expand(self.presence, self.expanded, expand_from_notch) {
             self.hover_tab = None;
+            self.hover_settings = false;
             self.expand(overlay)?;
         }
         Ok(())
@@ -1883,7 +2027,7 @@ impl App {
         self.shape = Shape::for_tab(tab);
         self.margin = TOP_MARGIN_DIP;
         self.morph = None;
-        overlay.clear_timer(TIMER_ANIM);
+        self.stop_motion_timer(overlay);
         self.render(overlay)
     }
 
@@ -1905,11 +2049,13 @@ impl App {
         }
         self.active = tab;
         self.hover_tab = None;
+        self.hover_settings = false;
         if tab == TabId::Home {
             self.home_due = true;
         }
-        self.animate_title(overlay);
         if self.expanded {
+            self.animate_title();
+            self.start_content_anim(Instant::now());
             self.snap_to_tab(overlay, tab)?;
             self.sync_island_focus(overlay);
         } else {
@@ -2238,13 +2384,21 @@ impl App {
         if !self.expanded {
             return Ok(());
         }
-        let new_hover = self.hits.hit_region(x, y).and_then(|region| {
+        let hit = self.hits.hit_region(x, y);
+        let new_hover = hit.and_then(|region| {
             (region.id == pill::TAB)
                 .then(|| TABS.get(region.extra as usize).copied())
                 .flatten()
         });
-        if new_hover != self.hover_tab {
+        let new_settings = hit.is_some_and(|region| region.id == pill::SETTINGS);
+        if new_hover != self.hover_tab || new_settings != self.hover_settings {
+            let title_changed = new_hover != self.hover_tab;
             self.hover_tab = new_hover;
+            self.hover_settings = new_settings;
+            if title_changed {
+                // El título descubrible de la pestaña entra con la misma animación suave.
+                self.animate_title();
+            }
             self.render(overlay)?;
         }
         if !matches!(self.active, TabId::Home | TabId::Running) {
@@ -2338,7 +2492,12 @@ impl App {
 
     fn mouse_leave_island(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
         self.pointer = None;
-        let mut repaint = self.hover_tab.take().is_some() && self.expanded;
+        let had_tab = self.hover_tab.take().is_some();
+        let had_hover = had_tab | std::mem::take(&mut self.hover_settings);
+        let mut repaint = had_hover && self.expanded;
+        if had_tab && self.expanded {
+            self.animate_title();
+        }
         if self.expanded {
             let tab = self.active;
             if let Some(module) = self.module_mut(tab) {
@@ -2482,7 +2641,9 @@ impl App {
         // En pantalla completa exclusiva no se dibuja ni se muestra la ventana.
         if self.presence == Presence::Hidden {
             self.morph = None;
-            overlay.clear_timer(TIMER_ANIM);
+            self.content_anim = Anim::settled(1.0);
+            self.running_scroll_anim = Anim::settled(self.running_scroll_target);
+            self.stop_motion_timer(overlay);
             self.drop.reset();
             self.hits = HitMap::default();
             self.arm_module_timer(overlay);
@@ -2513,6 +2674,8 @@ impl App {
         // región visible (recorte y zona clicable): durante un morph la tarjeta expandida es
         // el contenido fijo (destino al abrir, origen al cerrar) y la región crece o se
         // recoge simétrica desde arriba; el contenido no se recoloca ni salta de sitio.
+        let motion_now = Instant::now();
+        self.retarget_hovers(motion_now);
         let scale = overlay.scale();
         let window_shape = quantize_shape(self.shape, scale);
         let content_shape = self.content_shape(scale);
@@ -2598,13 +2761,38 @@ impl App {
             recent_items.len(),
         );
         if self.expanded && self.active == TabId::Running {
-            self.running_scroll = if self.running_scroll.is_finite() {
-                self.running_scroll.clamp(0.0, run_layout.max_scroll)
+            let max = run_layout.max_scroll;
+            let clamped = if self.running_scroll.is_finite() {
+                self.running_scroll.clamp(0.0, max)
             } else {
                 0.0
             };
+            if (clamped - self.running_scroll).abs() > f32::EPSILON {
+                self.running_scroll = clamped;
+                self.running_scroll_anim = Anim::settled(clamped);
+            }
+            let target = if self.running_scroll_target.is_finite() {
+                self.running_scroll_target.clamp(0.0, max)
+            } else {
+                0.0
+            };
+            if (target - self.running_scroll_target).abs() > f32::EPSILON
+                || !self.running_scroll_target.is_finite()
+            {
+                self.running_scroll_target = target;
+                if self.running_scroll_anim.finished(motion_now) {
+                    self.running_scroll_anim =
+                        Anim::new(motion_now, self.running_scroll, target, SCROLL_ANIM_MS);
+                } else {
+                    self.running_scroll_anim
+                        .retarget(motion_now, target, SCROLL_ANIM_MS);
+                }
+            }
         }
         let running_scroll = self.running_scroll;
+        let content_mix = self.content_anim.value(motion_now).clamp(0.0, 1.0);
+        let content_dip = (1.0 - content_mix) * CONTENT_SLIDE_DIP;
+        let hover_levels = self.hover_levels(motion_now);
         let home_view = View {
             clock: &clock,
             date: &date,
@@ -2683,66 +2871,71 @@ impl App {
                         title: &title_text,
                         title_anim,
                         tabs: &visible,
+                        hover_levels: &hover_levels,
                     };
                     let area = pill::draw_shell(painter, &theme, shape, &shell)?;
                     if area.w <= 0.0 || area.h <= 0.0 {
                         return Ok(());
                     }
                     painter.push_clip(area);
-                    let result = painter.with_translate(area.x, area.y, |painter| match active {
-                        TabId::Home => {
-                            pill::draw_home(painter, &theme, (area.w, area.h), &home_view)
-                        }
-                        TabId::Running => {
-                            pill::draw_running(painter, &theme, (area.w, area.h), &running_view)
-                        }
-                        TabId::Performance => {
-                            let seg = perf_segmented_rect(area.w);
-                            widgets::segmented(
-                                painter,
-                                &theme,
-                                PERF_SUB_OVERVIEW,
-                                &[PERF_SUB_OVERVIEW, PERF_SUB_STORAGE, PERF_SUB_PROCESSES],
-                                seg,
-                                &[
-                                    overview_label.as_str(),
-                                    storage_label.as_str(),
-                                    processes_label.as_str(),
-                                ],
-                                perf_section_index(perf_section),
-                            )?;
-                            let sub_size = (area.w, (area.h - PERF_CONTENT_Y).max(0.0));
-                            painter.with_translate(
-                                0.0,
-                                PERF_CONTENT_Y,
-                                |painter| match perf_section {
-                                    PerfSection::Overview => match module {
-                                        Some(Module::Performance(panel)) => {
-                                            panel.draw_embedded(painter, &content_theme, sub_size)
-                                        }
-                                        _ => Ok(()),
-                                    },
-                                    PerfSection::Storage => match storage {
-                                        Some(panel) => {
-                                            panel.draw_embedded(painter, &content_theme, sub_size)
-                                        }
-                                        None => Ok(()),
-                                    },
-                                    PerfSection::Processes => match taskmanager {
-                                        Some(panel) => {
-                                            panel.draw_embedded(painter, &content_theme, sub_size)
-                                        }
-                                        None => Ok(()),
-                                    },
-                                },
-                            )
-                        }
-                        _ => match module {
-                            Some(module) => {
-                                module.draw_embedded(painter, &content_theme, (area.w, area.h))
+                    let result = painter.with_opacity(area, content_mix, |painter| {
+                        painter.with_translate(area.x, area.y + content_dip, |painter| match active
+                        {
+                            TabId::Home => {
+                                pill::draw_home(painter, &theme, (area.w, area.h), &home_view)
                             }
-                            None => Ok(()),
-                        },
+                            TabId::Running => {
+                                pill::draw_running(painter, &theme, (area.w, area.h), &running_view)
+                            }
+                            TabId::Performance => {
+                                let seg = perf_segmented_rect(area.w);
+                                widgets::segmented(
+                                    painter,
+                                    &theme,
+                                    PERF_SUB_OVERVIEW,
+                                    &[PERF_SUB_OVERVIEW, PERF_SUB_STORAGE, PERF_SUB_PROCESSES],
+                                    seg,
+                                    &[
+                                        overview_label.as_str(),
+                                        storage_label.as_str(),
+                                        processes_label.as_str(),
+                                    ],
+                                    perf_section_index(perf_section),
+                                )?;
+                                let sub_size = (area.w, (area.h - PERF_CONTENT_Y).max(0.0));
+                                painter.with_translate(0.0, PERF_CONTENT_Y, |painter| {
+                                    match perf_section {
+                                        PerfSection::Overview => match module {
+                                            Some(Module::Performance(panel)) => panel
+                                                .draw_embedded(painter, &content_theme, sub_size),
+                                            _ => Ok(()),
+                                        },
+                                        PerfSection::Storage => match storage {
+                                            Some(panel) => panel.draw_embedded(
+                                                painter,
+                                                &content_theme,
+                                                sub_size,
+                                            ),
+                                            None => Ok(()),
+                                        },
+                                        PerfSection::Processes => match taskmanager {
+                                            Some(panel) => panel.draw_embedded(
+                                                painter,
+                                                &content_theme,
+                                                sub_size,
+                                            ),
+                                            None => Ok(()),
+                                        },
+                                    }
+                                })
+                            }
+                            _ => match module {
+                                Some(module) => {
+                                    module.draw_embedded(painter, &content_theme, (area.w, area.h))
+                                }
+                                None => Ok(()),
+                            },
+                        })
                     });
                     painter.pop_clip();
                     result
@@ -2761,6 +2954,7 @@ impl App {
         self.sync_hud(false)?;
         self.arm_hud_timer(overlay);
         self.sync_blink(overlay);
+        self.arm_motion_timer(overlay);
         Ok(())
     }
 
@@ -2863,9 +3057,9 @@ impl App {
         if collapse {
             self.expanded = false;
             self.hover_tab = None;
+            self.hover_settings = false;
             self.title_anim = 1.0;
             self.title_anim_start = None;
-            overlay.clear_timer(TIMER_TITLE);
             if overlay.owns_focus() {
                 overlay.give_back();
             }
@@ -2877,7 +3071,7 @@ impl App {
         // Ocultar y salir de oculto fijan la forma final sin morph; el resto anima.
         if next == Presence::Hidden || was_hidden {
             self.morph = None;
-            overlay.clear_timer(TIMER_ANIM);
+            self.stop_motion_timer(overlay);
             self.shape = shape;
             self.margin = margin;
             return self.render(overlay);
@@ -2926,12 +3120,13 @@ impl App {
         if !visible.contains(&self.active) {
             self.active = TabId::Home;
             self.hover_tab = None;
+            self.hover_settings = false;
             self.perf_section = PerfSection::Overview;
             if self.expanded {
                 self.shape = Shape::for_tab(TabId::Home);
                 self.margin = TOP_MARGIN_DIP;
                 self.morph = None;
-                overlay.clear_timer(TIMER_ANIM);
+                self.stop_motion_timer(overlay);
             }
         }
         if let Some(win) = &mut self.settings {
@@ -2939,7 +3134,7 @@ impl App {
             win.panel.set_title(&i18n::t("settings.title"));
         }
         if self.settings.is_some() {
-            self.paint_settings()?;
+            self.paint_settings(overlay)?;
         }
         self.arm_extras_timer(overlay);
         // Cambiar el ajuste de flechas en caliente toma o devuelve el foco de la isla.
@@ -2979,7 +3174,7 @@ impl App {
         if preview_failed {
             self.preview = None;
         }
-        self.paint_settings()?;
+        self.paint_settings(overlay)?;
         self.sync_hud(false)?;
         self.render(overlay)?;
         Ok(())
@@ -3009,9 +3204,11 @@ impl App {
                 self.module_timer = None;
                 overlay.clear_timer(TIMER_MODULE);
                 overlay.clear_timer(TIMER_HUD);
-                overlay.clear_timer(TIMER_TITLE);
+                overlay.clear_timer(TIMER_SETTINGS);
                 overlay.clear_timer(TIMER_BLINK);
                 overlay.clear_timer(TIMER_ANIM);
+                self.motion_armed = false;
+                self.settings_timer_armed = false;
                 overlay.clear_timer(TIMER_REMIND);
                 overlay.clear_timer(TIMER_OUTSIDE);
                 overlay.clear_timer(TIMER_PROGRESS);
@@ -3051,12 +3248,14 @@ impl App {
         ) {
             Ok(panel) => {
                 panel.set_dark_title(!self.theme.is_light);
+                let mut view = SettingsView::new(self.config.current());
+                view.set_motion(true);
                 self.settings = Some(SettingsWindow {
                     panel,
-                    view: SettingsView::new(self.config.current()),
+                    view,
                     hits: HitMap::default(),
                 });
-                self.paint_settings()?;
+                self.paint_settings(overlay)?;
                 if let Some(win) = &self.settings {
                     win.panel.focus();
                 }
@@ -3067,7 +3266,7 @@ impl App {
     }
 
     /// Refresca la lista de apps del historial en Ajustes si cambió mientras está abierta.
-    fn sync_settings_apps(&mut self) -> AnyResult<()> {
+    fn sync_settings_apps(&mut self, overlay: &Overlay) -> AnyResult<()> {
         let Some(win) = &self.settings else {
             return Ok(());
         };
@@ -3075,20 +3274,26 @@ impl App {
         if win.view.app_totals() == totals.as_slice() {
             return Ok(());
         }
-        self.paint_settings()
+        self.paint_settings(overlay)
     }
 
-    fn paint_settings(&mut self) -> AnyResult<()> {
+    fn paint_settings(&mut self, overlay: &Overlay) -> AnyResult<()> {
         let device = Arc::clone(&self.device);
         let theme = self.theme;
         // El historial del servicio se refresca en cada repintado de Ajustes.
         let app_totals = self.screentime.app_totals();
         let app_icons = self.screentime.app_icons();
         let Some(win) = self.settings.as_mut() else {
+            if self.settings_timer_armed {
+                self.settings_timer_armed = false;
+                overlay.clear_timer(TIMER_SETTINGS);
+            }
             return Ok(());
         };
         win.view.set_app_totals(app_totals);
         win.view.set_app_icons(app_icons);
+        // Avanza las animaciones antes de dibujar; el tick solo sigue armado si quedan.
+        let animating = win.view.tick(Instant::now());
         win.panel
             .sync_size()
             .map_err(|e| format!("tamaño de ajustes: {e}"))?;
@@ -3102,6 +3307,16 @@ impl App {
         )
         .map_err(|e| format!("dibujo de ajustes: {e}"))?;
         win.hits = hits;
+        let keep_ticking = animating && win.panel.alive();
+        if keep_ticking {
+            if !self.settings_timer_armed {
+                self.settings_timer_armed = true;
+                overlay.set_timer(TIMER_SETTINGS, UI_TICK_MS);
+            }
+        } else if self.settings_timer_armed {
+            self.settings_timer_armed = false;
+            overlay.clear_timer(TIMER_SETTINGS);
+        }
         Ok(())
     }
 
@@ -3188,6 +3403,7 @@ impl App {
                 }
                 PanelEvent::CloseRequested => {
                     self.settings = None;
+                    self.stop_settings_timer(overlay);
                     self.sync_blink(overlay);
                     return Ok(());
                 }
@@ -3201,6 +3417,7 @@ impl App {
                     match outcome {
                         KeyResult::Ignored => {
                             self.settings = None;
+                            self.stop_settings_timer(overlay);
                             self.sync_blink(overlay);
                             return Ok(());
                         }
@@ -3291,7 +3508,7 @@ impl App {
         }
         if repaint {
             self.sync_blink(overlay);
-            self.paint_settings()?;
+            self.paint_settings(overlay)?;
         }
         Ok(())
     }
@@ -3305,10 +3522,12 @@ impl App {
             module.select_tool(id);
         }
         if self.active != TabId::Tools {
-            self.animate_title(overlay);
+            self.animate_title();
+            self.start_content_anim(Instant::now());
         }
         self.active = TabId::Tools;
         self.hover_tab = None;
+        self.hover_settings = false;
         if self.expanded {
             self.snap_to_tab(overlay, TabId::Tools)?;
             self.sync_island_focus(overlay);
@@ -3348,7 +3567,9 @@ impl App {
             }
             self.active = TabId::Tools;
             self.hover_tab = None;
-            self.animate_title(overlay);
+            self.hover_settings = false;
+            self.animate_title();
+            self.start_content_anim(Instant::now());
             self.snap_to_tab(overlay, TabId::Tools)?;
             self.sync_island_focus(overlay);
         }
@@ -3400,9 +3621,11 @@ impl App {
         let was_expanded = self.expanded;
         self.active = TabId::Performance;
         self.hover_tab = None;
+        self.hover_settings = false;
         self.expanded = true;
         if tab_changed {
-            self.animate_title(overlay);
+            self.animate_title();
+            self.start_content_anim(Instant::now());
         }
         if was_expanded {
             self.snap_to_tab(overlay, TabId::Performance)?;
@@ -3444,7 +3667,7 @@ impl App {
                         && let Some(win) = &mut self.settings
                     {
                         win.view.click(nav);
-                        self.paint_settings()?;
+                        self.paint_settings(overlay)?;
                     }
                 } else if let Some(tool_id) = target.strip_prefix("tool:") {
                     self.open_tool(overlay, tool_id)?;

@@ -1376,3 +1376,233 @@ fn capturas_ajustes_r22() {
         guardar(&view, &theme, &format!("ajustes-inicio-nombre-{name}.png"));
     }
 }
+
+#[test]
+fn hover_animado_entra_sale_y_se_apaga_al_terminar() {
+    use std::time::{Duration, Instant};
+    let mut view = SettingsView::new(&AppConfig::default());
+    // Sin animaciones el cambio es inmediato (capturas y tests existentes).
+    assert!(!view.motion_enabled());
+    assert!(view.set_hover_region(Some((TOGGLE_SHOW_DATE, 0))));
+    assert_eq!(view.hover_level_of(TOGGLE_SHOW_DATE, 0), 1.0);
+    assert!(!view.tick(Instant::now()));
+
+    view.set_hover_region(None);
+    view.set_motion(true);
+    let t0 = Instant::now();
+    assert!(view.set_hover_region_at(Some((TOGGLE_SHOW_DATE, 0)), t0));
+    assert_eq!(view.hover_level_of(TOGGLE_SHOW_DATE, 0), 0.0);
+    let mid_time = t0 + Duration::from_millis(HOVER_MS as u64 / 2);
+    assert!(view.tick(mid_time));
+    let mid = view.hover_level_of(TOGGLE_SHOW_DATE, 0);
+    assert!(mid > 0.0 && mid < 1.0, "nivel intermedio {mid}");
+    let end = t0 + Duration::from_millis(HOVER_MS as u64);
+    assert!(
+        !view.tick(end),
+        "la animación debe terminar y soltar el tick"
+    );
+    assert_eq!(view.hover_level_of(TOGGLE_SHOW_DATE, 0), 1.0);
+    // Al salir se desvanece desde 1 hasta 0 en vez de cortar.
+    assert!(view.set_hover_region_at(None, end));
+    assert_eq!(view.hover_level_of(TOGGLE_SHOW_DATE, 0), 1.0);
+    assert!(view.tick(end + Duration::from_millis(HOVER_MS as u64 / 2)));
+    let out = view.hover_level_of(TOGGLE_SHOW_DATE, 0);
+    assert!(out > 0.0 && out < 1.0, "salida intermedia {out}");
+    let off = end + Duration::from_millis(HOVER_MS as u64);
+    assert!(!view.tick(off));
+    assert_eq!(view.hover_level_of(TOGGLE_SHOW_DATE, 0), 0.0);
+    assert!(!view.tick(off + Duration::from_millis(32)));
+    // Desactivar animaciones asienta el estado al instante.
+    view.set_hover_region_at(Some((NAV_ABOUT, 0)), off);
+    view.set_motion(false);
+    assert_eq!(view.hover_level_of(NAV_ABOUT, 0), 1.0);
+    assert!(!view.tick(off + Duration::from_millis(100)));
+}
+
+#[test]
+fn cambio_de_seccion_anima_y_converge_al_estado_final() {
+    use std::time::{Duration, Instant};
+    let mut view = SettingsView::new(&AppConfig::default());
+    view.set_motion(true);
+    let t0 = Instant::now();
+    assert!(view.click_at(NAV_ISLAND, t0).is_none());
+    assert_eq!(view.section(), Section::Island);
+    assert_eq!(view.section_from, Some(Section::General));
+    assert_eq!(view.section_mix, 0.0);
+    let mid = t0 + Duration::from_millis(CONTENT_MS as u64 / 2);
+    assert!(view.tick(mid));
+    assert!(view.section_mix > 0.0 && view.section_mix < 1.0);
+    let end = t0 + Duration::from_millis(CONTENT_MS as u64);
+    assert!(!view.tick(end));
+    assert_eq!(view.section_from, None);
+    assert_eq!(view.section_mix, 1.0);
+    // Pulsar la sección ya activa no reinicia la animación.
+    view.click_at(NAV_ISLAND, end);
+    assert_eq!(view.section_from, None);
+    // Sin animaciones el cambio de sección es directo.
+    view.set_motion(false);
+    view.click(NAV_GENERAL);
+    assert_eq!(view.section(), Section::General);
+    assert_eq!(view.section_from, None);
+}
+
+#[test]
+fn rueda_suave_converge_y_detiene_el_tick() {
+    use std::time::{Duration, Instant};
+    let totals: Vec<(String, u64)> = (0..10)
+        .map(|index| (format!("app{index}"), 1000 - index as u64))
+        .collect();
+    let mut view = SettingsView::new(&AppConfig::default());
+    view.set_motion(true);
+    view.set_app_totals(totals);
+    let t0 = Instant::now();
+    view.click_at(NAV_SCREENTIME, t0);
+    let t_settled = t0 + Duration::from_millis(CONTENT_MS as u64 + 16);
+    assert!(!view.tick(t_settled));
+    view.set_hover_region_at(Some((SCREENTIME_ACTIVITY_ROW, 0)), t_settled);
+    let t1 = t_settled + Duration::from_millis(HOVER_MS as u64);
+    assert!(!view.tick(t1));
+    assert!(view.wheel_at(-120, t1));
+    let target = view.scroll_activity_target;
+    assert!(target > 0.0);
+    // La rueda mueve el objetivo; el desplazamiento dibujado aún no ha saltado.
+    assert_eq!(view.scroll_activity, 0.0);
+    let mut now = t1;
+    let mut ticks = 0;
+    let first = view.tick(now + Duration::from_millis(16));
+    assert!(first);
+    assert!(view.scroll_activity > 0.0 && view.scroll_activity < target);
+    loop {
+        now += Duration::from_millis(16);
+        ticks += 1;
+        assert!(ticks < 200, "el scroll suave no converge");
+        if !view.tick(now) {
+            break;
+        }
+    }
+    assert_eq!(view.scroll_activity, target);
+    assert_eq!(
+        view.scroll_activity,
+        list_max_scroll(10).min(LIST_ROWS_PER_NOTCH * LIST_ROW_H)
+    );
+    // Ya asentado: nuevos ticks no reactivan nada.
+    assert!(!view.tick(now + Duration::from_millis(16)));
+    assert_eq!(view.scroll_activity, target);
+    // La rueda hacia arriba también converge a 0.
+    let t2 = now + Duration::from_millis(32);
+    assert!(view.wheel_at(120 * 100, t2));
+    let mut now = t2;
+    for _ in 0..200 {
+        now += Duration::from_millis(16);
+        if !view.tick(now) {
+            break;
+        }
+    }
+    assert_eq!(view.scroll_activity, 0.0);
+    assert_eq!(view.scroll_activity_target, 0.0);
+}
+
+/// Medida manual del coste por fotograma de Ajustes en debug (BitmapTarget):
+/// `cargo test -p dux-settings coste_de_pintado_r23 -- --ignored --nocapture`.
+#[test]
+#[ignore = "mide milisegundos por fotograma en debug"]
+fn coste_de_pintado_r23() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use std::time::Instant;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dwrite = dwrite_factory().expect("DirectWrite");
+    let scale = 1.5_f32;
+    let width = (SIZE.0 * scale).round() as u32;
+    let height = (SIZE.1 * scale).round() as u32;
+    let theme = Theme::dark();
+    let mut view = SettingsView::new(&AppConfig::default());
+    view.set_app_totals(
+        (0..10)
+            .map(|index| (format!("app{index}"), 1000 - index as u64 * 40))
+            .collect(),
+    );
+    // General (controles) y Tiempo de pantalla (lista larga).
+    for (nombre, section) in [("general", NAV_GENERAL), ("screentime", NAV_SCREENTIME)] {
+        view.click(section);
+        let target = BitmapTarget::new(width, height).expect("bitmap");
+        let frames = 60;
+        let start = Instant::now();
+        for _ in 0..frames {
+            target
+                .draw(|rt| {
+                    dux_ui::paint_target(rt, &dwrite, scale, |painter| {
+                        view.draw(painter, &theme, SIZE)
+                    })
+                })
+                .expect("dibujo");
+        }
+        eprintln!(
+            "ajustes {nombre} 820x560@1.5x: {:.3} ms/frame ({frames} frames)",
+            start.elapsed().as_secs_f64() * 1000.0 / frames as f64
+        );
+    }
+}
+
+/// Capturas manuales de las animaciones de Ajustes (r23):
+/// `cargo test -p dux-settings capturas_r23_ajustes_motion -- --ignored`.
+#[test]
+#[ignore = "genera capturas de Ajustes en capturas-fluidez-r23/"]
+fn capturas_r23_ajustes_motion() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capturas-fluidez-r23");
+    std::fs::create_dir_all(&dir).expect("crear carpeta de capturas");
+    let dwrite = dwrite_factory().expect("DirectWrite");
+    let scale = 1.5_f32;
+    let width = (SIZE.0 * scale).round() as u32;
+    let height = (SIZE.1 * scale).round() as u32;
+    let totals: Vec<(String, u64)> = (0..10)
+        .map(|index| (format!("app{index}"), 1000 - index as u64 * 40))
+        .collect();
+    let guardar = |view: &SettingsView, theme: &Theme, name: &str| {
+        let target = BitmapTarget::new(width, height).expect("bitmap");
+        target
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, scale, |painter| {
+                    view.draw(painter, theme, SIZE)
+                })
+            })
+            .expect("dibujo");
+        target.save_png(&dir.join(name)).expect("guardar PNG");
+    };
+    for (modo, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        // Transición de sección General → Isla al 50 % y al 100 %.
+        let mut view = SettingsView::new(&AppConfig::default());
+        view.set_motion(true);
+        let t0 = Instant::now();
+        view.click_at(NAV_ISLAND, t0);
+        view.tick(t0 + Duration::from_millis(CONTENT_MS as u64 / 4));
+        guardar(&view, &theme, &format!("ajustes-seccion-25-{modo}.png"));
+        view.tick(t0 + Duration::from_millis(CONTENT_MS as u64 / 2));
+        guardar(&view, &theme, &format!("ajustes-seccion-50-{modo}.png"));
+        view.tick(t0 + Duration::from_millis(CONTENT_MS as u64));
+        // Hover animado de una fila al 50 % y terminado.
+        let t1 = Instant::now();
+        view.set_hover_region_at(Some((TOGGLE_SHOW_DATE, 0)), t1);
+        view.tick(t1 + Duration::from_millis(HOVER_MS as u64 / 2));
+        guardar(&view, &theme, &format!("ajustes-hover-50-{modo}.png"));
+        view.tick(t1 + Duration::from_millis(HOVER_MS as u64));
+        guardar(&view, &theme, &format!("ajustes-hover-100-{modo}.png"));
+        // Scroll suave de la lista de actividad a mitad de recorrido.
+        let mut view = SettingsView::new(&AppConfig::default());
+        view.set_motion(true);
+        view.set_app_totals(totals.clone());
+        let t0 = Instant::now();
+        view.click_at(NAV_SCREENTIME, t0);
+        view.tick(t0 + Duration::from_millis(CONTENT_MS as u64 + 16));
+        let t1 = Instant::now();
+        view.set_hover_region_at(Some((SCREENTIME_ACTIVITY_ROW, 0)), t1);
+        view.wheel_at(-120 * 2, t1);
+        view.tick(t1 + Duration::from_millis(70));
+        guardar(&view, &theme, &format!("ajustes-scroll-50-{modo}.png"));
+    }
+}
