@@ -7,6 +7,7 @@ use dux_contracts::tool::{
     Category, FieldKind, RunMode, Tool, ToolDescriptor, ToolError, ToolField, ToolInput,
     ToolOutput, ToolRunContext,
 };
+use dux_core::i18n::t;
 
 use crate::rng::Rng;
 
@@ -154,8 +155,10 @@ impl Tool for RandomNames {
         let mut rng = Rng::seeded();
         let names: Vec<String> = (0..count).map(|_| random_full_name(&mut rng)).collect();
         let text = names.join("\n");
+        // Cabecera con el total generado; el cuerpo sale numerado por la vista de código.
+        let title = format!("{} · {count}", t("tools.misc.random_names.title"));
         let view = ResultView::Code(CodeView {
-            title: None,
+            title: Some(title),
             source: text.clone(),
         });
         Ok(ToolOutput::text(&text).with_view(view))

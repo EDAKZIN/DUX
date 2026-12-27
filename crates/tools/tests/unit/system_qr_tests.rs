@@ -65,7 +65,7 @@ fn decodifica_qr_desde_archivo_png() {
     assert_eq!(
         output.view,
         Some(ResultView::Code(CodeView {
-            title: None,
+            title: Some(dux_core::i18n::t("tools.panel.result")),
             source: "https://dux.local/hola?x=1".to_string(),
         }))
     );
@@ -132,7 +132,7 @@ fn decodifica_varios_qr_en_la_misma_imagen() {
     assert_eq!(
         view,
         Some(ResultView::Code(CodeView {
-            title: None,
+            title: Some(dux_core::i18n::t("tools.panel.result")),
             source: text.clone(),
         }))
     );

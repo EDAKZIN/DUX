@@ -145,7 +145,7 @@ impl Tool for QrRead {
         ctx.progress(1.0, &t("tools.system.qr_read.progress.done"));
         let text = texts.join("\n");
         let view = ResultView::Code(CodeView {
-            title: None,
+            title: Some(t("tools.panel.result")),
             source: text.clone(),
         });
         Ok(ToolOutput::text(&text).with_view(view))
@@ -238,7 +238,7 @@ fn paint_selection(hdc: HDC, screen: &FrozenScreen, drag: QrDrag) {
         drag.current.0.clamp(0, (screen.width - 1).max(0)),
         drag.current.1.clamp(0, (screen.height - 1).max(0)),
     );
-    let lines = if let Some((start_x, start_y)) = drag.start {
+    if let Some((start_x, start_y)) = drag.start {
         let start_x = start_x.clamp(0, (screen.width - 1).max(0));
         let start_y = start_y.clamp(0, (screen.height - 1).max(0));
         let left = start_x.min(cur_x);
@@ -247,22 +247,27 @@ fn paint_selection(hdc: HDC, screen: &FrozenScreen, drag: QrDrag) {
         let bottom = start_y.max(cur_y);
         draw_contrast_rect(hdc, left, top, right, bottom);
         draw_contrast_line(hdc, start_x, start_y, cur_x, cur_y);
-        vec![format!("{} × {} px", right - left, bottom - top)]
-    } else {
-        draw_contrast_rect(hdc, cur_x - 6, cur_y - 6, cur_x + 7, cur_y + 7);
-        vec![
-            t("tools.system.qr_read.out.hint_title"),
-            t("tools.system.qr_read.out.hint_body"),
-        ]
-    };
+        let lines = [format!("{} × {} px", right - left, bottom - top)];
+        let (label_w, label_h) = label_size(hdc, &lines, LABEL_PX);
+        let (label_x, label_y) = place_near(
+            (cur_x, cur_y),
+            (label_w, label_h),
+            (screen.width, screen.height),
+            12,
+            22,
+        );
+        draw_label(hdc, label_x, label_y, &lines, LABEL_PX);
+        return;
+    }
+    // Sin arrastre: marcador en el cursor y aviso fijo arriba, centrado y fuera del QR.
+    draw_contrast_rect(hdc, cur_x - 6, cur_y - 6, cur_x + 7, cur_y + 7);
+    let lines = [
+        t("tools.system.qr_read.out.hint_title"),
+        t("tools.system.qr_read.out.hint_body"),
+    ];
     let (label_w, label_h) = label_size(hdc, &lines, LABEL_PX);
-    let (label_x, label_y) = place_near(
-        (cur_x, cur_y),
-        (label_w, label_h),
-        (screen.width, screen.height),
-        12,
-        22,
-    );
+    let label_x = ((screen.width - label_w) / 2).max(12);
+    let label_y = 28.min((screen.height - label_h - 12).max(12));
     draw_label(hdc, label_x, label_y, &lines, LABEL_PX);
 }
 

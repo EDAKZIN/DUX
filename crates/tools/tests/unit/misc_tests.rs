@@ -16,7 +16,10 @@ fn nombres_completos_aleatorios() {
     assert_eq!(
         view,
         ResultView::Code(CodeView {
-            title: None,
+            title: Some(format!(
+                "{} · 25",
+                dux_core::i18n::t("tools.misc.random_names.title")
+            )),
             source: text.clone(),
         })
     );
