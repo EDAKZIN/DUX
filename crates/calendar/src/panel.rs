@@ -1,5 +1,5 @@
-//! Panel de Calendar: vista mensual con rejilla y panel del día, alta rápida en lenguaje
-//! natural y edición de eventos en una tarjeta modal.
+//! Panel de Calendar: vista mensual con rejilla, panel del día y tarjeta modal del editor
+//! para crear y editar eventos.
 //!
 //! Integración con la app:
 //! - `draw` limpia con `theme.window`, pinta en `size` y guarda las regiones de la última
@@ -12,51 +12,54 @@
 //! - `key` recibe códigos virtuales Win32 (`VK_*`); `char_input`, caracteres imprimibles;
 //!   `paste` y `copy` actúan sobre el campo enfocado; `wheel` desplaza la lista del día.
 //! - Teclado sin foco en campos: flechas mueven día/semana, RePág/AvPág cambian de mes,
-//!   Inicio vuelve a hoy, Tab enfoca el alta rápida, Intro abre el primer evento del día
-//!   (o enfoca el alta si no hay) y Ctrl+Arriba/Abajo (y Ctrl+RePág/AvPág) desplazan la
-//!   lista del día. Escape nunca se consume sin edición abierta: la app colapsa la isla.
-//!   Con la edición abierta, Escape la cierra y devuelve `true`.
+//!   Inicio vuelve a hoy, Tab abre el editor de un evento nuevo en el día seleccionado,
+//!   Intro abre el primer evento del día (o el editor de un evento nuevo si no hay) y
+//!   Ctrl+Arriba/Abajo (y Ctrl+RePág/AvPág) desplazan la lista del día. Escape nunca se
+//!   consume sin edición abierta: la app colapsa la isla. Con el editor abierto, Escape lo
+//!   cierra sin guardar y devuelve `true`.
 //!
 //! Regiones (prefijo `calendar.`):
 //! - `calendar.prev`, `calendar.next`, `calendar.today`: navegación del mes.
-//! - `calendar.new`: botón «Nuevo evento» de la cabecera (enfoca el alta con el día puesto).
+//! - `calendar.new`: botón «+ Nuevo evento» de la cabecera; abre el editor en modo creación
+//!   con el día seleccionado. Es el único acceso para crear eventos.
 //! - `calendar.day` (`extra` = índice en la cuadrícula visible, `0..42`): selecciona el día.
-//! - `calendar.day.add`, `calendar.day.empty_add`: añaden un evento en el día seleccionado
-//!   (también enfocan el alta con la fecha ya puesta).
 //! - `calendar.event` (`extra` = índice en la lista del día): abre la edición del evento.
-//!   La fila es un único objetivo: ya no tiene botones de copiar ni eliminar.
-//! - `calendar.quick`: enfoca la caja de alta rápida; `calendar.quick.add`: crea el evento.
-//! - Edición: `calendar.edit.card` (fondo de la tarjeta, consume el clic),
-//!   `calendar.edit.field` (`extra` = `EditField`), `calendar.edit.allday`,
+//!   La fila es un único objetivo: no tiene botones de copiar ni eliminar.
+//! - Editor (creación y edición): `calendar.edit.card` (fondo de la tarjeta, consume el
+//!   clic), `calendar.edit.field` (`extra` = `EditField`), `calendar.edit.allday`,
 //!   `calendar.edit.repeat` (cicla la repetición),
-//!   `calendar.edit.open` (devuelve `PanelAction::Open` con la ubicación no vacía),
-//!   `calendar.edit.delete` (dos clics para confirmar) y `calendar.edit.save`.
-//!   Un clic fuera de la tarjeta o Escape cierra la edición; no hay botón de cerrar.
+//!   `calendar.edit.open` (devuelve `PanelAction::Open` con la ubicación no vacía) y
+//!   `calendar.edit.save`; `calendar.edit.delete` (dos clics para confirmar) solo se pinta
+//!   al editar un evento existente. Un clic fuera de la tarjeta o Escape cierra sin guardar;
+//!   no hay botón de cerrar.
+//! - Regiones retiradas en la ronda 23: `calendar.day.add` (botón «+ Añadir» del día),
+//!   `calendar.day.empty_add` (botón del estado vacío), `calendar.quick` (caja de alta
+//!   rápida) y `calendar.quick.add`. La creación entra ahora por `calendar.new` o por el
+//!   teclado y abre directamente el editor.
 //!
 //! Reglas decididas:
-//! - Alta rápida: se prueba `natural::parse` con el texto completo y, si no lo entiende, con
-//!   el sufijo más largo posible (quitando las mínimas palabras iniciales); ese prefijo es el
-//!   título, o el texto entero si no queda prefijo. Si ningún sufijo se entiende, error suave
-//!   y no se crea nada. Si la hora resuelta es medianoche (00:00) el evento es de todo el día
-//!   (un día local); en cualquier otro caso dura una hora. Tras crear, se selecciona el día
-//!   del evento y la vista salta a su mes.
-//! - Al abrir el alta desde un día (botón «+ Nuevo evento», «+ Añadir» o el estado vacío) se
-//!   rellena un texto válido («Nuevo evento 26/12/2026 10:00») con el título seleccionado
-//!   para escribir encima sin perder la fecha; si el usuario ya escribió algo, se respeta.
+//! - Creación: «+ Nuevo evento» (o Intro/Tab sin foco) abre el editor con el título vacío
+//!   y enfocado, inicio en el día seleccionado (la siguiente hora en punto si es hoy y las
+//!   10:00 en otro día), fin una hora después, aviso de 10 minutos, «Todo el día»
+//!   desactivado, sin repetición y sin ubicación ni descripción. Al guardar se crea el
+//!   evento, se selecciona el día de su inicio y la vista salta a su mes. Sin botón de
+//!   eliminar.
 //! - Edición: se aplica al pulsar Guardar o Enter (no hay autoguardado). «Todo el día»
 //!   normaliza inicio y fin a medianoche local, con fin exclusivo y un día como mínimo. El
 //!   editor siempre actúa sobre el evento base, aunque se abra desde una ocurrencia
 //!   recurrente. Eliminar exige dos clics seguidos en el mismo botón. La repetición se
 //!   muestra en legible y se cicla (diaria, semanal, mensual, anual, ninguna) conservando
 //!   el resto de la regla (COUNT, UNTIL, etc.).
-//! - Eliminar solo existe en la tarjeta de edición; las filas del día no llevan acciones.
+//! - Eliminar solo existe en la tarjeta al editar un evento existente; las filas del día no
+//!   llevan acciones.
 //! - Días de la rejilla: el seleccionado usa solo un fondo suave (sin aro), «hoy» lleva el
 //!   número en tinta de acento, negrita y un punto a su lado; hoy seleccionado combina
 //!   ambas cosas sin círculos ni marcos concéntricos.
 
-use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{
+    Datelike, Days, Duration, Local, Months, NaiveDate, NaiveDateTime, NaiveTime, Timelike,
+};
 use dux_core::i18n;
-use dux_core::natural;
 use dux_ui::form::{
     VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB,
     VK_UP,
@@ -82,10 +85,6 @@ const PREV: &str = "calendar.prev";
 const NEXT: &str = "calendar.next";
 const TODAY: &str = "calendar.today";
 const NEW_EVENT: &str = "calendar.new";
-const DAY_ADD: &str = "calendar.day.add";
-const EMPTY_ADD: &str = "calendar.day.empty_add";
-const QUICK: &str = "calendar.quick";
-const QUICK_ADD: &str = "calendar.quick.add";
 const EVENT: &str = "calendar.event";
 const EDIT_CARD: &str = "calendar.edit.card";
 const EDIT_FIELD: &str = "calendar.edit.field";
@@ -284,28 +283,6 @@ pub enum PanelAction {
     Open(String),
 }
 
-/// Motivo por el que no se pudo crear un evento desde la caja rápida.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AddError {
-    /// El texto está vacío.
-    Empty,
-    /// Ningún sufijo del texto se entiende como fecha u hora.
-    NotUnderstood,
-    /// El almacén no pudo guardar el evento.
-    Save(String),
-}
-
-impl AddError {
-    /// Clave i18n del mensaje visible.
-    pub fn message_key(&self) -> &'static str {
-        match self {
-            Self::Empty => "calendar.empty_input",
-            Self::NotUnderstood => "calendar.parse_error",
-            Self::Save(_) => "calendar.save_error",
-        }
-    }
-}
-
 /// Campos editables del evento, en el mismo orden que el valor de `extra` de
 /// `calendar.edit.field` y que el recorrido de Tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -356,13 +333,13 @@ impl EditField {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
-    Quick,
     Edit(EditField),
 }
 
 #[derive(Clone, Debug)]
 struct EditState {
-    id: String,
+    /// Id del evento editado; `None` mientras se crea un evento nuevo.
+    id: Option<String>,
     title: TextField,
     location: TextField,
     description: TextField,
@@ -382,7 +359,7 @@ impl EditState {
             .map(|minutes| minutes.to_string())
             .unwrap_or_default();
         Self {
-            id: event.id.clone(),
+            id: Some(event.id.clone()),
             title: TextField::with_text(true, &event.title),
             location: TextField::with_text(true, &event.location),
             description: TextField::with_text(true, &event.description),
@@ -394,6 +371,40 @@ impl EditState {
             error: None,
             confirm_delete: false,
         }
+    }
+
+    /// Editor en blanco para crear un evento en `date`: título vacío, inicio en la
+    /// siguiente hora en punto si es hoy (a partir de `now`) o a las 10:00 en otro día,
+    /// fin una hora después y aviso de 10 minutos.
+    fn new_for_day(date: NaiveDate, now: NaiveDateTime) -> Self {
+        let hour = if date == now.date() {
+            (now.hour() + 1).min(23)
+        } else {
+            10
+        };
+        let start = date
+            .and_hms_opt(hour, 0, 0)
+            .unwrap_or_else(|| date.and_time(NaiveTime::MIN));
+        let end = start
+            .checked_add_signed(Duration::hours(1))
+            .unwrap_or(start);
+        Self {
+            id: None,
+            title: TextField::new(true),
+            location: TextField::new(true),
+            description: TextField::new(true),
+            start: TextField::with_text(true, &format_local_datetime(start)),
+            end: TextField::with_text(true, &format_local_datetime(end)),
+            reminder: TextField::with_text(true, "10"),
+            all_day: false,
+            rrule: None,
+            error: None,
+            confirm_delete: false,
+        }
+    }
+
+    fn is_creating(&self) -> bool {
+        self.id.is_none()
     }
 
     fn field_mut(&mut self, field: EditField) -> &mut TextField {
@@ -423,7 +434,6 @@ struct Layout {
     right_header: Rect,
     grid: Rect,
     day_card: Rect,
-    quick: Rect,
 }
 
 /// Panel de Calendar con estado propio (vista, selección, foco y edición en curso).
@@ -434,10 +444,6 @@ pub struct CalendarPanel {
     view_year: i32,
     view_month: u32,
     selected_day: NaiveDate,
-    quick: TextField,
-    quick_error: Option<&'static str>,
-    /// Texto pre-rellenado por `start_quick_for_day` mientras el usuario no lo edite.
-    quick_prefill: Option<String>,
     list: ListState,
     list_view_h: f32,
     list_row_h: f32,
@@ -459,9 +465,6 @@ impl CalendarPanel {
             view_year: today.year(),
             view_month: today.month(),
             selected_day: today,
-            quick: TextField::new(true),
-            quick_error: None,
-            quick_prefill: None,
             list: ListState::new(),
             list_view_h: 0.0,
             list_row_h: ROW_H,
@@ -487,9 +490,10 @@ impl CalendarPanel {
         (self.view_year, self.view_month)
     }
 
-    /// Id del evento abierto en la tarjeta de edición, si la hay.
+    /// Id del evento abierto en la tarjeta de edición, si la hay. En modo creación no hay
+    /// evento todavía y devuelve `None`.
     pub fn editing(&self) -> Option<&str> {
-        self.edit.as_ref().map(|edit| edit.id.as_str())
+        self.edit.as_ref().and_then(|edit| edit.id.as_deref())
     }
 
     /// Región actualmente bajo el puntero, si la hay (para pruebas y depuración).
@@ -528,62 +532,20 @@ impl CalendarPanel {
         self.list.scroll = 0.0;
     }
 
-    /// Enfoca la caja de alta rápida; devuelve si el foco cambió.
-    pub fn focus_quick(&mut self) -> bool {
-        if self.focus == Some(Focus::Quick) {
-            return false;
-        }
-        self.focus = Some(Focus::Quick);
-        true
+    /// Abre el editor en modo creación para el día `date` con la hora local actual.
+    /// Devuelve falso si ya hay un editor abierto.
+    pub fn new_event_for_day(&mut self, date: NaiveDate) -> bool {
+        self.new_event_for_day_with_now(date, Local::now().naive_local())
     }
 
-    /// Enfoca el alta rápida con `date` ya puesta como fecha del evento (hora local actual).
-    /// Devuelve si cambió el foco o el texto. Si la edición está abierta, no hace nada.
-    pub fn start_quick_for_day(&mut self, date: NaiveDate) -> bool {
-        self.start_quick_for_day_with_now(date, Local::now().naive_local())
-    }
-
-    /// Igual que [`Self::start_quick_for_day`] con un instante de referencia explícito.
-    /// Si la caja está vacía o solo tiene el pre-relleno anterior, escribe
-    /// «Nuevo evento DD/MM/AAAA HH:00» con el título seleccionado para escribir encima;
-    /// si el usuario ya escribió otra cosa, solo enfoca la caja sin pisarla.
-    pub fn start_quick_for_day_with_now(&mut self, date: NaiveDate, now: NaiveDateTime) -> bool {
+    /// Igual que [`Self::new_event_for_day`] con un instante de referencia explícito.
+    pub fn new_event_for_day_with_now(&mut self, date: NaiveDate, now: NaiveDateTime) -> bool {
         if self.edit.is_some() {
             return false;
         }
-        let current = self.quick.edit.text().to_string();
-        let untouched =
-            current.is_empty() || self.quick_prefill.as_deref() == Some(current.as_str());
-        if untouched {
-            let title = tr("calendar.new_event", "Nuevo evento");
-            let hour = if date == now.date() {
-                (now.hour() + 1).min(23)
-            } else {
-                10
-            };
-            let text = format!(
-                "{title} {:02}/{:02}/{:04} {hour:02}:00",
-                date.day(),
-                date.month(),
-                date.year()
-            );
-            self.quick.edit.set_text(&text);
-            // Selecciona solo el título: lo que se escriba lo reemplaza y conserva la fecha.
-            self.quick.edit.key(Key::Home, false, false);
-            for _ in title.chars() {
-                self.quick.edit.key(Key::Right, false, true);
-            }
-            self.quick_prefill = Some(text);
-            self.quick_error = None;
-            self.focus = Some(Focus::Quick);
-            return true;
-        }
-        if self.focus == Some(Focus::Quick) {
-            false
-        } else {
-            self.focus = Some(Focus::Quick);
-            true
-        }
+        self.edit = Some(EditState::new_for_day(date, now));
+        self.focus = Some(Focus::Edit(EditField::Title));
+        true
     }
 
     /// Ocurrencias que tocan el día local `date`, incluidas las recurrentes, ordenadas.
@@ -592,51 +554,6 @@ impl CalendarPanel {
         let (start, end) = local_day_bounds(day_ms);
         let events: Vec<CalendarEvent> = self.store.list().into_iter().cloned().collect();
         expand_range(&events, start, end)
-    }
-
-    /// Crea un evento a partir del texto de la caja rápida usando la hora local actual.
-    pub fn submit_quick(&mut self) -> std::result::Result<CalendarEvent, AddError> {
-        let text = self.quick.edit.text().to_string();
-        let now = Local::now().naive_local();
-        match self.add_from_input_with_now(&text, now) {
-            Ok(event) => {
-                self.quick.edit.set_text("");
-                self.quick_error = None;
-                self.quick_prefill = None;
-                Ok(event)
-            }
-            Err(error) => {
-                self.quick_error = Some(error.message_key());
-                Err(error)
-            }
-        }
-    }
-
-    /// Crea un evento interpretando `text` respecto a `now` (sin tocar la caja rápida).
-    pub fn add_from_input_with_now(
-        &mut self,
-        text: &str,
-        now: NaiveDateTime,
-    ) -> std::result::Result<CalendarEvent, AddError> {
-        if text.trim().is_empty() {
-            return Err(AddError::Empty);
-        }
-        let (title, when) = parse_quick(text, now).ok_or(AddError::NotUnderstood)?;
-        let all_day = when.time() == NaiveTime::MIN;
-        let (start, end) = if all_day {
-            local_day_bounds(local_to_ms(when))
-        } else {
-            let start = local_to_ms(when);
-            (start, start.saturating_add(60 * 60 * 1_000))
-        };
-        let mut event = CalendarEvent::new(title, start, end);
-        event.all_day = all_day;
-        let saved = self
-            .store
-            .add(event)
-            .map_err(|error| AddError::Save(error.to_string()))?;
-        self.select_day(ms_to_local(saved.start).date());
-        Ok(saved)
     }
 
     /// Abre la tarjeta de edición del evento `id`; devuelve si existe.
@@ -678,9 +595,11 @@ impl CalendarPanel {
         }
     }
 
-    /// Valida y guarda el evento en edición; si hay error lo deja en la tarjeta y sigue abierta.
+    /// Valida y guarda el editor: crea el evento si está en modo creación o actualiza el
+    /// existente. Si hay error lo deja en la tarjeta y esta sigue abierta. Al crear,
+    /// selecciona el día del evento y lleva la vista a su mes.
     pub fn save_edit(&mut self) -> bool {
-        let attempt = self.build_edit_update();
+        let attempt = self.build_edit_event();
         let next = match attempt {
             Ok(next) => next,
             Err(key) => {
@@ -688,10 +607,18 @@ impl CalendarPanel {
                 return false;
             }
         };
-        match self.store.update(next) {
-            Ok(_) => {
-                self.edit = None;
-                self.focus = None;
+        let creating = self.edit.as_ref().is_some_and(EditState::is_creating);
+        let saved = if creating {
+            self.store.add(next)
+        } else {
+            self.store.update(next)
+        };
+        match saved {
+            Ok(saved) => {
+                if creating {
+                    self.select_day(ms_to_local(saved.start).date());
+                }
+                self.close_edit();
                 true
             }
             Err(error) => {
@@ -702,11 +629,14 @@ impl CalendarPanel {
     }
 
     /// Clic en el botón eliminar de la edición: el primero pide confirmación y el segundo
-    /// elimina. Devuelve verdadero solo si llegó a eliminar.
+    /// elimina. Devuelve verdadero solo si llegó a eliminar. En modo creación no hace nada.
     pub fn request_delete_edit(&mut self) -> bool {
         let Some(edit) = self.edit.as_mut() else {
             return false;
         };
+        if edit.is_creating() {
+            return false;
+        }
         if !edit.confirm_delete {
             edit.confirm_delete = true;
             return false;
@@ -714,9 +644,10 @@ impl CalendarPanel {
         self.delete_editing()
     }
 
-    /// Elimina directamente el evento en edición (sin confirmación).
+    /// Elimina directamente el evento en edición (sin confirmación). No afecta al modo
+    /// creación.
     pub fn delete_editing(&mut self) -> bool {
-        let Some(id) = self.edit.as_ref().map(|edit| edit.id.clone()) else {
+        let Some(id) = self.edit.as_ref().and_then(|edit| edit.id.clone()) else {
             return false;
         };
         match self.store.delete(&id) {
@@ -752,14 +683,13 @@ impl CalendarPanel {
         self.draw_body(painter, theme, size, true)
     }
 
-    /// Verdadero si hay un campo de texto enfocado (caja rápida o edición abierta).
+    /// Verdadero si hay un campo de texto enfocado (editor abierto).
     pub fn is_typing(&self) -> bool {
         self.focus.is_some()
     }
 
     /// Enciende o apaga el cursor de los campos de texto (parpadeo de la app).
     pub fn set_blink(&mut self, on: bool) {
-        self.quick.blink_on = on;
         if let Some(edit) = &mut self.edit {
             for field in [
                 EditField::Title,
@@ -813,8 +743,6 @@ impl CalendarPanel {
         self.today = Local::now().date_naive();
         self.list_view_h = 0.0;
         self.list_row_h = if embedded { EMBED_ROW_H } else { ROW_H };
-        // En modo embebido los campos usan un vidrio oscuro en vez de tarjeta opaca.
-        let field_theme = field_theme_for(theme, embedded);
 
         let view_year = self.view_year;
         let view_month = self.view_month;
@@ -896,17 +824,6 @@ impl CalendarPanel {
             embedded,
             hover,
         )?;
-        draw_quick(
-            painter,
-            &field_theme,
-            &mut self.regions,
-            &mut self.quick,
-            self.focus == Some(Focus::Quick),
-            self.quick_error,
-            layout.quick,
-            embedded,
-            hover,
-        )?;
         self.draw_edit_layer(painter, theme, width, height, embedded)?;
 
         // Descarta un hover que ya no apunte a ninguna región válida de esta vista.
@@ -964,16 +881,9 @@ impl CalendarPanel {
                 self.select_today();
                 self.focus = None;
             }
-            NEW_EVENT | DAY_ADD | EMPTY_ADD => {
+            NEW_EVENT => {
                 let day = self.selected_day;
-                self.start_quick_for_day(day);
-            }
-            QUICK => {
-                self.focus = Some(Focus::Quick);
-            }
-            QUICK_ADD => {
-                let _ = self.submit_quick();
-                self.focus = Some(Focus::Quick);
+                self.new_event_for_day(day);
             }
             EVENT => {
                 if let Some(id) = self
@@ -1012,7 +922,6 @@ impl CalendarPanel {
             };
         }
         match self.focus {
-            Some(Focus::Quick) => self.key_quick(vk, ctrl, shift),
             Some(Focus::Edit(field)) => self.key_edit(field, vk, ctrl, shift),
             None => self.key_idle(vk, ctrl, shift),
         }
@@ -1021,14 +930,6 @@ impl CalendarPanel {
     /// Inserta un carácter imprimible en el campo enfocado.
     pub fn char_input(&mut self, ch: char) -> bool {
         match self.focus {
-            Some(Focus::Quick) => {
-                let changed = self.quick.edit.insert_char(ch);
-                if changed {
-                    self.quick_error = None;
-                    self.quick_prefill = None;
-                }
-                changed
-            }
             Some(Focus::Edit(field)) => {
                 let Some(edit) = self.edit.as_mut() else {
                     self.focus = None;
@@ -1048,14 +949,6 @@ impl CalendarPanel {
     /// Pega texto en el campo enfocado.
     pub fn paste(&mut self, text: &str) -> bool {
         match self.focus {
-            Some(Focus::Quick) => {
-                let changed = self.quick.edit.paste(text);
-                if changed {
-                    self.quick_error = None;
-                    self.quick_prefill = None;
-                }
-                changed
-            }
             Some(Focus::Edit(field)) => {
                 let Some(edit) = self.edit.as_mut() else {
                     self.focus = None;
@@ -1075,7 +968,6 @@ impl CalendarPanel {
     /// Texto seleccionado del campo enfocado (para Ctrl+C).
     pub fn copy(&self) -> Option<String> {
         match self.focus {
-            Some(Focus::Quick) => self.quick.edit.copy(),
             Some(Focus::Edit(field)) => self.edit.as_ref()?.field(field).edit.copy(),
             None => None,
         }
@@ -1144,12 +1036,10 @@ impl CalendarPanel {
         }
     }
 
-    /// Evento actualizado a partir de los campos, o clave i18n del primer error.
-    fn build_edit_update(&self) -> std::result::Result<CalendarEvent, &'static str> {
+    /// Evento nuevo o actualizado a partir de los campos del editor, o clave i18n del
+    /// primer error de validación.
+    fn build_edit_event(&self) -> std::result::Result<CalendarEvent, &'static str> {
         let Some(edit) = self.edit.as_ref() else {
-            return Err("calendar.save_error");
-        };
-        let Some(original) = self.store.get(&edit.id).cloned() else {
             return Err("calendar.save_error");
         };
         let title = edit.title.edit.text().trim().to_string();
@@ -1188,7 +1078,10 @@ impl CalendarPanel {
         } else {
             (local_to_ms(start_dt), local_to_ms(end_dt))
         };
-        let mut next = original;
+        let mut next = match edit.id.as_deref() {
+            Some(id) => self.store.get(id).cloned().ok_or("calendar.save_error")?,
+            None => CalendarEvent::new(&title, start, end),
+        };
         next.title = title;
         next.description = edit.description.edit.text().trim().to_string();
         next.location = edit.location.edit.text().trim().to_string();
@@ -1227,36 +1120,6 @@ impl CalendarPanel {
             _ => {}
         }
         None
-    }
-
-    fn key_quick(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
-        match vk {
-            VK_RETURN => {
-                let _ = self.submit_quick();
-                return true;
-            }
-            VK_ESCAPE => {
-                self.focus = None;
-                return true;
-            }
-            VK_TAB => {
-                self.focus = None;
-                return true;
-            }
-            _ => {}
-        }
-        self.key_text_quick(vk, ctrl, shift)
-    }
-
-    fn key_text_quick(&mut self, vk: u32, ctrl: bool, shift: bool) -> bool {
-        let Some(changed) = Self::edit_key(&mut self.quick.edit, vk, ctrl, shift) else {
-            return false;
-        };
-        if changed {
-            self.quick_error = None;
-            self.quick_prefill = None;
-        }
-        changed
     }
 
     fn key_edit(&mut self, field: EditField, vk: u32, ctrl: bool, shift: bool) -> bool {
@@ -1303,8 +1166,8 @@ impl CalendarPanel {
         }
         match vk {
             VK_TAB => {
-                self.focus = Some(Focus::Quick);
-                true
+                let day = self.selected_day;
+                self.new_event_for_day(day)
             }
             VK_LEFT => self.nudge_day(-1),
             VK_RIGHT => self.nudge_day(1),
@@ -1327,7 +1190,7 @@ impl CalendarPanel {
                     self.edit_event(&id);
                 } else {
                     let day = self.selected_day;
-                    self.start_quick_for_day(day);
+                    self.new_event_for_day(day);
                 }
                 true
             }
@@ -1468,53 +1331,6 @@ pub fn format_local_datetime(datetime: NaiveDateTime) -> String {
 /// Interpreta `YYYY-MM-DD HH:MM` en hora local de pared.
 pub fn parse_local_datetime(text: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(text.trim(), "%Y-%m-%d %H:%M").ok()
-}
-
-/// Separa el texto de la caja rápida en título y fecha/hora. Primero prueba el texto
-/// completo y después cada sufijo quitando palabras iniciales; el primer acierto gana.
-pub fn parse_quick(text: &str, now: NaiveDateTime) -> Option<(String, NaiveDateTime)> {
-    let original = text.trim();
-    if original.is_empty() {
-        return None;
-    }
-    if let Some(when) = natural::parse(original, now) {
-        return Some((original.to_string(), when));
-    }
-    let starts = token_starts(original);
-    for pair in starts.windows(2) {
-        let skipped = original[pair[0]..pair[1]].trim();
-        // Un título no lleva tokens con forma de fecha u hora: si aparece uno, el texto
-        // tenía una fecha inválida y no se sigue recortando.
-        if looks_temporal(skipped) {
-            break;
-        }
-        let suffix = &original[pair[1]..];
-        if let Some(when) = natural::parse(suffix, now) {
-            let prefix = original[..pair[1]].trim();
-            let title = if prefix.is_empty() { original } else { prefix };
-            return Some((title.to_string(), when));
-        }
-    }
-    None
-}
-
-fn looks_temporal(token: &str) -> bool {
-    token.chars().any(|ch| ch == ':' || ch == '/')
-        || (token.contains('-') && token.chars().any(|ch| ch.is_ascii_digit()))
-}
-
-fn token_starts(text: &str) -> Vec<usize> {
-    let mut starts = Vec::new();
-    let mut in_token = false;
-    for (index, ch) in text.char_indices() {
-        if ch.is_whitespace() {
-            in_token = false;
-        } else if !in_token {
-            starts.push(index);
-            in_token = true;
-        }
-    }
-    starts
 }
 
 fn days_in_month(year: i32, month: u32) -> u32 {
@@ -1731,9 +1547,6 @@ fn interactive(id: &str) -> bool {
             | NEXT
             | TODAY
             | NEW_EVENT
-            | DAY_ADD
-            | EMPTY_ADD
-            | QUICK_ADD
             | EVENT
             | EDIT_ALLDAY
             | EDIT_REPEAT
@@ -1762,7 +1575,6 @@ fn compute_layout(embedded: bool, width: f32, body_top: f32, body_bottom: f32) -
     let avail_h = (bottom - top).max(0.0);
     let header_h = if embedded { 24.0 } else { 28.0 };
     let hgap = if embedded { 4.0 } else { 6.0 };
-    let quick_h = if embedded { 46.0 } else { 58.0 };
     if width >= WIDE_MIN && avail_w > 0.0 {
         let gap = if embedded { 14.0 } else { GAP };
         let left_w = ((avail_w - gap) * WIDE_LEFT_FRACTION).floor().max(0.0);
@@ -1776,52 +1588,31 @@ fn compute_layout(embedded: bool, width: f32, body_top: f32, body_bottom: f32) -
             left_w,
             (avail_h - header_h - hgap).max(0.0),
         );
-        let quick = Rect::new(
-            right_x,
-            (bottom - quick_h).max(top + header_h + hgap),
-            right_w,
-            quick_h,
-        );
         let card_top = top + header_h + hgap;
-        let card_bottom = (quick.y - if embedded { 5.0 } else { 8.0 }).max(card_top);
-        let day_card = Rect::new(
-            right_x,
-            card_top,
-            right_w,
-            (card_bottom - card_top).max(0.0),
-        );
+        let day_card = Rect::new(right_x, card_top, right_w, (bottom - card_top).max(0.0));
         Layout {
             wide: true,
             left_header,
             right_header,
             grid,
             day_card,
-            quick,
         }
     } else {
         let header = Rect::new(pad_x, top, avail_w, header_h);
-        let quick = Rect::new(
-            pad_x,
-            (bottom - quick_h).max(top + header_h),
-            avail_w,
-            quick_h,
-        );
         let mid_top = top + header_h + hgap;
-        let mid_bottom = (quick.y - hgap).max(mid_top);
-        let mid_h = (mid_bottom - mid_top).max(0.0);
+        let mid_h = (bottom - mid_top).max(0.0);
         let grid_h = ((mid_h - hgap) * 0.55)
             .max(110.0)
             .min((mid_h - hgap).max(0.0));
         let grid = Rect::new(pad_x, mid_top, avail_w, grid_h);
         let card_top = mid_top + grid_h + hgap;
-        let day_card = Rect::new(pad_x, card_top, avail_w, (mid_bottom - card_top).max(0.0));
+        let day_card = Rect::new(pad_x, card_top, avail_w, (bottom - card_top).max(0.0));
         Layout {
             wide: false,
             left_header: header,
             right_header: header,
             grid,
             day_card,
-            quick,
         }
     }
 }
@@ -2376,25 +2167,11 @@ fn draw_day_panel(
     };
     let inset = if embedded { 12.0 } else { 16.0 };
 
-    // Botón «+ Añadir» de la cabecera del día.
-    let add_font: f32 = if embedded { 11.5 } else { 12.0 };
-    let add_label = tr("calendar.add", "Añadir");
-    let add_h: f32 = if embedded { 22.0 } else { 24.0 };
-    let add_icon = (add_font + 0.5).min(add_h - 6.0).max(8.0);
-    let add_text_w = painter.measure_text(&add_label, add_font, 600);
-    let add_w =
-        (8.0 + add_icon + 1.0 + 3.0 + add_text_w + 8.0).min((area.w - inset * 2.0).max(0.0));
-    let add_rect = Rect::new(
-        area.x + area.w - inset - add_w,
-        area.y + (head_h - 1.0 - add_h) / 2.0,
-        add_w,
-        add_h,
-    );
-
+    // Cabecera del día sin botones: crear eventos se hace desde «+ Nuevo evento».
     let head_size = if embedded { 13.5 } else { 16.0 };
     let head_y = area.y + 6.0;
     let head_h_text = if embedded { 18.0 } else { 22.0 };
-    let head_w = (add_rect.x - 8.0 - (area.x + inset)).max(0.0);
+    let head_w = (area.w - inset * 2.0).max(0.0);
     let heading = format_day_heading(day);
     let fitted = ellipsize(painter, &heading, head_size, 700, head_w);
     if !fitted.is_empty() {
@@ -2402,20 +2179,6 @@ fn draw_day_panel(
             &fitted,
             Rect::new(area.x + inset, head_y, head_w, head_h_text),
             TextStyle::new(head_size, 700, theme.text, Align::Left),
-        )?;
-    }
-    if add_w > 10.0 {
-        draw_pill_button(
-            painter,
-            theme,
-            regions,
-            DAY_ADD,
-            add_rect,
-            &add_label,
-            Some(GLYPH_ADD),
-            false,
-            hover == Some((DAY_ADD, 0)),
-            add_font,
         )?;
     }
     painter.hline(
@@ -2443,7 +2206,7 @@ fn draw_day_panel(
     };
 
     if items.is_empty() {
-        draw_day_empty(painter, theme, regions, view, embedded, hover)?;
+        draw_day_empty(painter, theme, view, embedded)?;
         return Ok(view.h);
     }
 
@@ -2641,36 +2404,26 @@ fn draw_day_panel(
     Ok(view.h)
 }
 
-/// Estado vacío del día: icono, mensaje amable y botón «Añadir evento» con la fecha puesta.
+/// Estado vacío del día: icono y mensaje amable, sin botón de añadir (el alta entra por
+/// «+ Nuevo evento» o por Intro/Tab).
 fn draw_day_empty(
     painter: &mut Painter<'_>,
     theme: &Theme,
-    regions: &mut Vec<Region>,
     view: Rect,
     embedded: bool,
-    hover: Option<Hover>,
 ) -> Result<()> {
     let title = tr("calendar.day_empty_title", "Nada este día");
     let hint = tr("calendar.day_empty_hint", "Tienes el día libre");
-    let add_label = tr("calendar.add_event", "Añadir evento");
     let title_size = if embedded { 12.5 } else { 14.0 };
     let hint_size = if embedded { 11.0 } else { 12.0 };
-    let btn_h: f32 = if embedded { 28.0 } else { 32.0 };
-    let btn_font: f32 = if embedded { 11.5 } else { 12.5 };
     let icon_side = if embedded { 34.0 } else { 40.0 };
-    let btn_icon = (btn_font + 0.5).min(btn_h - 6.0).max(8.0);
-    let btn_text_w = painter.measure_text(&add_label, btn_font, 600);
-    let btn_w = 12.0 + btn_icon + 1.0 + 4.0 + btn_text_w + 12.0;
-
     let icon_block = icon_side + 8.0;
     let text_block = 18.0 + 2.0 + 15.0;
-    let btn_block = 10.0 + btn_h;
-    let full_h = icon_block + text_block + btn_block;
-    let compact = view.h < full_h + 8.0;
+    let compact = view.h < icon_block + text_block + 8.0;
     let block_h = if compact {
-        text_block + btn_block
+        text_block
     } else {
-        full_h
+        icon_block + text_block
     };
     let mut y = view.y + ((view.h - block_h) / 2.0).max(4.0);
     if !compact {
@@ -2691,105 +2444,11 @@ fn draw_day_empty(
         TextStyle::new(title_size, 600, theme.text, Align::Center),
     )?;
     y += 18.0 + 2.0;
-    let show_hint = view.h >= 18.0 + 2.0 + 15.0 + btn_block + 6.0;
-    if show_hint {
+    if y + 15.0 <= view.y + view.h + 0.5 {
         painter.text(
             &hint,
             Rect::new(view.x, y, view.w, 15.0),
             TextStyle::new(hint_size, 400, theme.muted, Align::Center),
-        )?;
-        y += 15.0;
-    }
-    y += 10.0;
-    if y + btn_h <= view.y + view.h + 0.5 && view.w > btn_w + 16.0 {
-        let btn_w = btn_w.min(view.w - 16.0);
-        let btn_rect = Rect::new(view.x + (view.w - btn_w) / 2.0, y, btn_w, btn_h);
-        draw_pill_button(
-            painter,
-            theme,
-            regions,
-            EMPTY_ADD,
-            btn_rect,
-            &add_label,
-            Some(GLYPH_ADD),
-            true,
-            hover == Some((EMPTY_ADD, 0)),
-            btn_font,
-        )?;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_quick(
-    painter: &mut Painter<'_>,
-    theme: &Theme,
-    regions: &mut Vec<Region>,
-    quick: &mut TextField,
-    focused: bool,
-    error_key: Option<&'static str>,
-    area: Rect,
-    embedded: bool,
-    hover: Option<Hover>,
-) -> Result<()> {
-    if area.w <= 2.0 || area.h <= 2.0 {
-        return Ok(());
-    }
-    let quick_h = if embedded { 30.0 } else { 36.0 };
-    let add_w = if embedded { 64.0 } else { 78.0 };
-    let field_w = (area.w - add_w - 6.0).max(0.0);
-    let field_rect = Rect::new(area.x, area.y, field_w, quick_h);
-    let add_rect = Rect::new(area.x + area.w - add_w, area.y, add_w, quick_h);
-    let placeholder = tr("calendar.quick_placeholder", "Nuevo evento — mañana 18:00");
-    quick.draw(
-        painter,
-        theme,
-        QUICK,
-        field_rect,
-        focused,
-        Some(&placeholder),
-    )?;
-    reg(painter, regions, QUICK, field_rect, 0);
-
-    let add_label = tr("calendar.add", "Añadir");
-    draw_pill_button(
-        painter,
-        theme,
-        regions,
-        QUICK_ADD,
-        add_rect,
-        &add_label,
-        Some(GLYPH_ADD),
-        true,
-        hover == Some((QUICK_ADD, 0)),
-        if embedded { 12.0 } else { 12.5 },
-    )?;
-
-    let hint_y = area.y + quick_h + 2.0;
-    let hint_h = (area.y + area.h - hint_y).max(12.0);
-    let hint_rect = Rect::new(area.x + 2.0, hint_y, (area.w - 4.0).max(0.0), hint_h);
-    let (text, color, weight) = match error_key {
-        Some(key) => (i18n::t(key), theme.danger, 500),
-        None if focused => (
-            tr("calendar.quick_enter_hint", "↵ Intro para añadir"),
-            theme.muted,
-            500,
-        ),
-        None => (
-            tr(
-                "calendar.quick_hint",
-                "Ej.: Dentista mañana 17:00 · 25/12 10:00",
-            ),
-            theme.muted,
-            400,
-        ),
-    };
-    let fitted = ellipsize(painter, &text, 11.0, weight, hint_rect.w);
-    if !fitted.is_empty() {
-        painter.text(
-            &fitted,
-            hint_rect,
-            TextStyle::new(11.0, weight, color, Align::Left),
         )?;
     }
     Ok(())
@@ -3008,7 +2667,11 @@ fn draw_edit(
         pill_h,
     );
     let title_w = (repeat_rect.x - 8.0 - inner_x).max(0.0);
-    let edit_title = i18n::t("calendar.edit");
+    let edit_title = if edit.is_creating() {
+        tr("calendar.new_event", "Nuevo evento")
+    } else {
+        i18n::t("calendar.edit")
+    };
     let fitted_title = ellipsize(painter, &edit_title, m.title_size, 700, title_w);
     if !fitted_title.is_empty() {
         painter.text(
@@ -3264,35 +2927,38 @@ fn draw_edit(
         y += m.error_h + m.extra_gap;
     }
 
-    // Botones: eliminar (con confirmación en el mismo botón) y guardar.
+    // Botones: eliminar (solo al editar un evento existente, con confirmación en el mismo
+    // botón) y guardar.
     let btn_radius = m.btn_h / 2.0;
-    let delete_rect = Rect::new(inner_x, y, m.delete_w, m.btn_h);
-    let delete_hover = hover == Some((EDIT_DELETE, 0));
-    let (delete_fill, delete_color, delete_label) = if edit.confirm_delete {
-        (
-            theme.danger,
-            theme.on_accent,
-            i18n::t("calendar.delete_confirm"),
-        )
-    } else {
-        (
-            if delete_hover {
-                theme.glass_hover
-            } else {
-                theme.glass_strong
-            },
-            theme.danger,
-            i18n::t("calendar.delete"),
-        )
-    };
-    painter.rounded_rect(delete_rect, btn_radius, delete_fill)?;
-    painter.round_rect_stroke(delete_rect, btn_radius, 1.0, theme.line)?;
-    painter.text(
-        &delete_label,
-        delete_rect,
-        TextStyle::new(m.button_size, 600, delete_color, Align::Center),
-    )?;
-    reg(painter, regions, EDIT_DELETE, delete_rect, 0);
+    if !edit.is_creating() {
+        let delete_rect = Rect::new(inner_x, y, m.delete_w, m.btn_h);
+        let delete_hover = hover == Some((EDIT_DELETE, 0));
+        let (delete_fill, delete_color, delete_label) = if edit.confirm_delete {
+            (
+                theme.danger,
+                theme.on_accent,
+                i18n::t("calendar.delete_confirm"),
+            )
+        } else {
+            (
+                if delete_hover {
+                    theme.glass_hover
+                } else {
+                    theme.glass_strong
+                },
+                theme.danger,
+                i18n::t("calendar.delete"),
+            )
+        };
+        painter.rounded_rect(delete_rect, btn_radius, delete_fill)?;
+        painter.round_rect_stroke(delete_rect, btn_radius, 1.0, theme.line)?;
+        painter.text(
+            &delete_label,
+            delete_rect,
+            TextStyle::new(m.button_size, 600, delete_color, Align::Center),
+        )?;
+        reg(painter, regions, EDIT_DELETE, delete_rect, 0);
+    }
 
     let save_rect = Rect::new(inner_x + inner_w - m.save_w, y, m.save_w, m.btn_h);
     draw_pill_button(

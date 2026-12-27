@@ -1,4 +1,4 @@
-//! Pruebas de render (BitmapTarget) y de interacción de la ronda 20-B del panel Calendario.
+//! Pruebas de render (BitmapTarget) y de interacción de la ronda 23-B del panel Calendario.
 //! Se incluyen dentro de `panel.rs` para reutilizar sus tipos privados y las métricas.
 
 use super::*;
@@ -246,16 +246,19 @@ fn render_668x324_oscuro_y_claro_con_regiones() {
         let regions = render_regions(&mut panel, &theme, (668.0, 324.0), true);
         let days = regions.iter().filter(|region| region.id == DAY).count();
         assert!(days == 35 || days == 42, "celdas de día: {days}");
-        for id in [
-            PREV, NEXT, TODAY, NEW_EVENT, DAY_ADD, QUICK, QUICK_ADD, EVENT,
-        ] {
+        for id in [PREV, NEXT, TODAY, NEW_EVENT, EVENT] {
             assert!(
                 regions.iter().any(|region| region.id == id),
                 "falta la región {id}"
             );
         }
-        // Las filas ya no tienen acciones y el editor no tiene botón de cerrar.
+        // Sin alta rápida ni botones de añadir en el panel del día; las filas no tienen
+        // acciones y el editor no tiene botón de cerrar.
         for retirada in [
+            "calendar.quick",
+            "calendar.quick.add",
+            "calendar.day.add",
+            "calendar.day.empty_add",
             "calendar.event.copy",
             "calendar.event.remove",
             "calendar.edit.close",
@@ -269,10 +272,6 @@ fn render_668x324_oscuro_y_claro_con_regiones() {
         assert_eq!(
             regions.iter().filter(|region| region.id == EVENT).count(),
             4
-        );
-        assert!(
-            !regions.iter().any(|region| region.id == EMPTY_ADD),
-            "con eventos no se pinta el estado vacío"
         );
         for region in &regions {
             assert!(
@@ -297,13 +296,17 @@ fn render_668x294_668x324_y_ventana_760x480_sin_panicos() {
                 42,
                 "noviembre de 2026 tiene 6 filas"
             );
-            for id in [PREV, NEXT, TODAY, NEW_EVENT, DAY_ADD, QUICK, QUICK_ADD] {
+            for id in [PREV, NEXT, TODAY, NEW_EVENT] {
                 assert!(
                     regions.iter().any(|region| region.id == id),
                     "falta {id} a {w}x{h}"
                 );
             }
             for retirada in [
+                "calendar.quick",
+                "calendar.quick.add",
+                "calendar.day.add",
+                "calendar.day.empty_add",
                 "calendar.event.copy",
                 "calendar.event.remove",
                 "calendar.edit.close",
@@ -328,12 +331,21 @@ fn render_668x294_668x324_y_ventana_760x480_sin_panicos() {
             window_days == 35 || window_days == 42,
             "celdas: {window_days}"
         );
-        for id in [
-            PREV, NEXT, TODAY, NEW_EVENT, DAY_ADD, QUICK, QUICK_ADD, EVENT,
-        ] {
+        for id in [PREV, NEXT, TODAY, NEW_EVENT, EVENT] {
             assert!(
                 regions.iter().any(|region| region.id == id),
                 "falta {id} en ventana"
+            );
+        }
+        for retirada in [
+            "calendar.quick",
+            "calendar.quick.add",
+            "calendar.day.add",
+            "calendar.day.empty_add",
+        ] {
+            assert!(
+                !regions.iter().any(|region| region.id == retirada),
+                "no debe existir {retirada} en ventana"
             );
         }
         for region in &regions {
@@ -353,7 +365,7 @@ fn regiones_clave_no_se_solapan_entre_si() {
     render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
 
     let mut singles = Vec::new();
-    for id in [PREV, NEXT, TODAY, NEW_EVENT, DAY_ADD, QUICK, QUICK_ADD] {
+    for id in [PREV, NEXT, TODAY, NEW_EVENT] {
         if let Some(rect) = find_region(&panel, id, None) {
             singles.push((id, rect));
         }
@@ -410,6 +422,10 @@ fn regiones_clave_no_se_solapan_entre_si() {
         }
     }
     for retirada in [
+        "calendar.quick",
+        "calendar.quick.add",
+        "calendar.day.add",
+        "calendar.day.empty_add",
         "calendar.event.copy",
         "calendar.event.remove",
         "calendar.edit.close",
@@ -454,7 +470,15 @@ fn clic_en_celda_selecciona_dia_y_siguiente_mes() {
     assert_eq!(panel.view_month(), (2026, 11));
     render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
     assert_eq!(panel.day_items.len(), 0);
-    assert!(find_region(&panel, EMPTY_ADD, None).is_some());
+    for retirada in [
+        "calendar.quick",
+        "calendar.quick.add",
+        "calendar.day.add",
+        "calendar.day.empty_add",
+    ] {
+        assert!(find_region(&panel, retirada, None).is_none());
+    }
+    assert!(find_region(&panel, NEW_EVENT, None).is_some());
 }
 
 #[test]
@@ -482,97 +506,173 @@ fn navegacion_mes_hoy_y_boton_nuevo_evento() {
     );
     render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
     click_region(&mut panel, NEW_EVENT, None);
-    assert_eq!(panel.focus, Some(Focus::Quick));
-    let text = panel.quick.edit.text().to_string();
-    assert!(text.starts_with("Nuevo evento "), "texto: {text}");
+    // «+ Nuevo evento» abre directamente el editor en modo creación.
+    assert_eq!(panel.focus, Some(Focus::Edit(EditField::Title)));
+    assert_eq!(panel.editing(), None);
+    let edit = panel.edit.as_ref().expect("editor en modo creación");
+    assert!(edit.is_creating());
+    assert!(edit.title.edit.is_empty());
     assert!(
-        text.contains(&format!(
-            "{:02}/{:02}/{:04}",
-            chrono::Datelike::day(&today),
-            chrono::Datelike::month(&today),
-            chrono::Datelike::year(&today)
-        )),
-        "texto: {text}"
+        edit.start
+            .edit
+            .text()
+            .starts_with(&format!("{} ", today.format("%Y-%m-%d")))
+    );
+    let start = parse_local_datetime(edit.start.edit.text()).expect("inicio válido");
+    let end = parse_local_datetime(edit.end.edit.text()).expect("fin válido");
+    assert_eq!(end, start + Duration::hours(1));
+    assert_eq!(edit.reminder.edit.text(), "10");
+    let regions = render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
+    for id in [EDIT_CARD, EDIT_SAVE, EDIT_ALLDAY, EDIT_REPEAT] {
+        assert!(regions.iter().any(|region| region.id == id), "falta {id}");
+    }
+    assert!(find_region(&panel, EDIT_DELETE, None).is_none());
+    assert_eq!(
+        regions
+            .iter()
+            .filter(|region| region.id == EDIT_FIELD)
+            .count(),
+        6
     );
 }
 
 #[test]
-fn alta_rapida_prellenada_desde_dia_y_escritura() {
-    let (mut panel, _dir) = nuevo_panel("alta-dia");
+fn nuevo_evento_desde_cabecera_edita_y_guarda() {
+    let (mut panel, _dir) = nuevo_panel("nuevo-cabecera");
     panel.select_day(date(2031, 3, 15));
     render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
-    click_region(&mut panel, DAY_ADD, None);
-    assert_eq!(panel.focus, Some(Focus::Quick));
+    click_region(&mut panel, NEW_EVENT, None);
+    assert_eq!(panel.focus, Some(Focus::Edit(EditField::Title)));
     assert!(panel.is_typing());
-    assert_eq!(panel.quick.edit.text(), "Nuevo evento 15/03/2031 10:00");
-    // El título queda seleccionado para escribir encima sin perder la fecha.
-    assert_eq!(panel.copy().as_deref(), Some("Nuevo evento"));
+    assert_eq!(panel.editing(), None);
+    {
+        let edit = panel.edit.as_ref().expect("editor abierto");
+        assert!(edit.title.edit.is_empty());
+        assert_eq!(edit.start.edit.text(), "2031-03-15 10:00");
+        assert_eq!(edit.end.edit.text(), "2031-03-15 11:00");
+        assert_eq!(edit.reminder.edit.text(), "10");
+        assert!(!edit.all_day);
+        assert_eq!(edit.rrule, None);
+        assert!(edit.location.edit.is_empty());
+        assert!(edit.description.edit.is_empty());
+    }
+    let regions = render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
+    assert!(regions.iter().any(|region| region.id == EDIT_SAVE));
+    assert!(
+        find_region(&panel, EDIT_DELETE, None).is_none(),
+        "en creación no hay botón de eliminar"
+    );
+
+    // Escribir el título y guardar con Enter crea el evento en el día seleccionado.
     for ch in "Cena".chars() {
         assert!(panel.char_input(ch));
     }
-    assert_eq!(panel.quick.edit.text(), "Cena 15/03/2031 10:00");
+    assert_eq!(panel.edit.as_ref().unwrap().title.edit.text(), "Cena");
     assert!(panel.key(VK_RETURN, false, false));
+    assert!(panel.edit.is_none());
+    assert_eq!(panel.focus, None);
     assert_eq!(panel.store.len(), 1);
     let event = panel.store.list()[0].clone();
     assert_eq!(event.title, "Cena");
     assert_eq!(event.start, ms(dt(2031, 3, 15, 10, 0)));
     assert_eq!(event.end, ms(dt(2031, 3, 15, 11, 0)));
+    assert_eq!(event.reminder_minutes_before, Some(10));
     assert_eq!(panel.selected_day(), date(2031, 3, 15));
-    assert_eq!(panel.quick.edit.text(), "");
-    assert_eq!(panel.quick_prefill, None);
+    let regions = render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
+    assert_eq!(
+        regions.iter().filter(|region| region.id == EVENT).count(),
+        1
+    );
 
-    // Si el usuario ya escribió, abrir el alta no pisa su texto.
-    panel.select_day(date(2031, 3, 16));
-    panel.paste("Comprar pan");
-    assert_eq!(panel.focus, Some(Focus::Quick));
-    panel.key(VK_ESCAPE, false, false);
+    // Título vacío: error en línea, el editor sigue abierto y no se crea nada.
     render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
-    click_region(&mut panel, DAY_ADD, None);
-    assert_eq!(panel.focus, Some(Focus::Quick));
-    assert_eq!(panel.quick.edit.text(), "Comprar pan");
+    click_region(&mut panel, NEW_EVENT, None);
+    let regions = render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
+    assert!(regions.iter().any(|region| region.id == EDIT_SAVE));
+    click_region(&mut panel, EDIT_SAVE, None);
+    assert!(panel.edit.is_some());
+    assert_eq!(
+        panel.edit.as_ref().and_then(|edit| edit.error.as_deref()),
+        Some(i18n::t("calendar.error.title").as_str())
+    );
+    assert_eq!(panel.store.len(), 1);
+    // Escribir limpia el error.
+    assert!(panel.char_input('x'));
+    assert!(panel.edit.as_ref().unwrap().error.is_none());
 
-    // Hora por defecto: siguiente hora en hoy, 10:00 en otro día.
-    let (mut other, _d2) = nuevo_panel("alta-hora");
+    // Escape cancela sin crear.
+    assert!(panel.key(VK_ESCAPE, false, false));
+    assert!(panel.edit.is_none());
+    assert_eq!(panel.store.len(), 1);
+
+    // Clic fuera de la tarjeta cancela sin crear.
+    render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
+    click_region(&mut panel, NEW_EVENT, None);
+    panel.paste("Borrador");
+    render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
+    let card = find_region(&panel, EDIT_CARD, None).expect("tarjeta");
+    assert!(card.x > 5.0);
+    panel.click(2.0, 162.0);
+    assert!(panel.edit.is_none());
+    assert_eq!(panel.focus, None);
+    assert_eq!(panel.store.len(), 1);
+
+    // Hora propuesta: siguiente hora en hoy, 10:00 en otro día, 23:00 al final del día.
+    let (mut other, _d2) = nuevo_panel("nuevo-hora");
     let now = dt(2026, 12, 24, 15, 30);
-    assert!(other.start_quick_for_day_with_now(date(2026, 12, 24), now));
-    assert_eq!(other.quick.edit.text(), "Nuevo evento 24/12/2026 16:00");
+    assert!(other.new_event_for_day_with_now(date(2026, 12, 24), now));
+    let edit = other.edit.as_ref().unwrap();
+    assert_eq!(edit.start.edit.text(), "2026-12-24 16:00");
+    assert_eq!(edit.end.edit.text(), "2026-12-24 17:00");
+    other.key(VK_ESCAPE, false, false);
     let late = dt(2026, 12, 24, 23, 10);
-    assert!(other.start_quick_for_day_with_now(date(2026, 12, 25), late));
-    assert_eq!(other.quick.edit.text(), "Nuevo evento 25/12/2026 10:00");
-    let (mut third, _d3) = nuevo_panel("alta-tarde");
-    assert!(third.start_quick_for_day_with_now(date(2026, 12, 24), dt(2026, 12, 24, 23, 10)));
-    assert_eq!(third.quick.edit.text(), "Nuevo evento 24/12/2026 23:00");
+    assert!(other.new_event_for_day_with_now(date(2026, 12, 25), late));
+    let edit = other.edit.as_ref().unwrap();
+    assert_eq!(edit.start.edit.text(), "2026-12-25 10:00");
+    assert_eq!(edit.end.edit.text(), "2026-12-25 11:00");
+    other.key(VK_ESCAPE, false, false);
+    assert!(other.new_event_for_day_with_now(date(2026, 12, 24), late));
+    let edit = other.edit.as_ref().unwrap();
+    assert_eq!(edit.start.edit.text(), "2026-12-24 23:00");
+    assert_eq!(edit.end.edit.text(), "2026-12-25 00:00");
 }
 
 #[test]
-fn estado_vacio_boton_anade_con_fecha_puesta() {
+fn estado_vacio_sin_botones_de_anadir() {
     let (mut panel, _dir) = nuevo_panel("vacio");
     panel.select_day(date(2031, 12, 20));
     for theme in [Theme::dark(), Theme::light()] {
-        render_regions(&mut panel, &theme, (668.0, 294.0), true);
-        assert!(find_region(&panel, EMPTY_ADD, None).is_some());
+        let regions = render_regions(&mut panel, &theme, (668.0, 294.0), true);
         assert!(find_region(&panel, EVENT, None).is_none());
-        let rect = find_region(&panel, EMPTY_ADD, None).expect("botón vacío");
-        assert!(inside(rect, 668.0, 294.0));
+        assert!(find_region(&panel, NEW_EVENT, None).is_some());
+        for retirada in [
+            "calendar.quick",
+            "calendar.quick.add",
+            "calendar.day.add",
+            "calendar.day.empty_add",
+        ] {
+            assert!(
+                !regions.iter().any(|region| region.id == retirada),
+                "no debe existir la región {retirada}"
+            );
+        }
+        for region in &regions {
+            assert!(inside(region.rect, 668.0, 294.0));
+        }
     }
-    click_region(&mut panel, EMPTY_ADD, None);
-    assert_eq!(panel.focus, Some(Focus::Quick));
-    assert_eq!(panel.quick.edit.text(), "Nuevo evento 20/12/2031 10:00");
-    // Escape suelta el foco y lo consume (la app no colapsa la isla).
+    // El único acceso visible abre el editor en modo creación con la fecha puesta.
+    click_region(&mut panel, NEW_EVENT, None);
+    assert_eq!(panel.focus, Some(Focus::Edit(EditField::Title)));
+    assert_eq!(panel.editing(), None);
+    let edit = panel.edit.as_ref().expect("editor abierto");
+    assert_eq!(edit.start.edit.text(), "2031-12-20 10:00");
+    assert_eq!(edit.end.edit.text(), "2031-12-20 11:00");
+    // Escape cierra el editor y se consume (la app no colapsa la isla).
     assert!(panel.key(VK_ESCAPE, false, false));
     assert_eq!(panel.focus, None);
     assert!(!panel.is_typing());
-
-    // El botón «Añadir» crea el evento con el texto pre-rellenado.
-    render_regions(&mut panel, &Theme::dark(), (668.0, 294.0), true);
-    click_region(&mut panel, DAY_ADD, None);
-    render_regions(&mut panel, &Theme::dark(), (668.0, 294.0), true);
-    click_region(&mut panel, QUICK_ADD, None);
-    assert_eq!(panel.store.len(), 1);
-    assert_eq!(panel.store.list()[0].title, "Nuevo evento");
-    assert_eq!(panel.store.list()[0].start, ms(dt(2031, 12, 20, 10, 0)));
-    assert_eq!(panel.focus, Some(Focus::Quick));
-    assert_eq!(panel.quick_error, None);
+    assert!(panel.edit.is_none());
+    assert!(!panel.key(VK_ESCAPE, false, false));
 }
 
 #[test]
@@ -1062,14 +1162,28 @@ fn teclado_inactivo_enter_abre_o_enfoca() {
     let (mut panel, _dir) = nuevo_panel("teclado-enter");
     panel.select_day(date(2026, 12, 10));
     render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
-    // Sin eventos: Intro enfoca el alta con la fecha puesta.
+    // Sin eventos: Intro abre el editor de un evento nuevo con la fecha puesta.
     assert!(panel.key(VK_RETURN, false, false));
-    assert_eq!(panel.focus, Some(Focus::Quick));
-    assert_eq!(panel.quick.edit.text(), "Nuevo evento 10/12/2026 10:00");
+    assert_eq!(panel.focus, Some(Focus::Edit(EditField::Title)));
+    assert_eq!(panel.editing(), None);
+    {
+        let edit = panel.edit.as_ref().expect("editor abierto");
+        assert!(edit.title.edit.is_empty());
+        assert_eq!(edit.start.edit.text(), "2026-12-10 10:00");
+        assert_eq!(edit.end.edit.text(), "2026-12-10 11:00");
+        assert_eq!(edit.reminder.edit.text(), "10");
+    }
     assert!(panel.key(VK_ESCAPE, false, false));
     assert_eq!(panel.focus, None);
+    assert!(panel.edit.is_none());
     // Sin foco ni edición, Escape no se consume (la app colapsa la isla).
     assert!(!panel.key(VK_ESCAPE, false, false));
+    // Tab sin foco también abre el editor de un evento nuevo.
+    assert!(panel.key(VK_TAB, false, false));
+    assert_eq!(panel.focus, Some(Focus::Edit(EditField::Title)));
+    assert_eq!(panel.editing(), None);
+    assert!(panel.key(VK_ESCAPE, false, false));
+    assert!(panel.edit.is_none());
 
     // Con eventos: Intro abre la edición del primero.
     let first = add_timed(&mut panel, "Primero", date(2026, 12, 10), (10, 0), (11, 0));
@@ -1283,20 +1397,20 @@ fn seed_noviembre(panel: &mut CalendarPanel) -> NaiveDate {
     selected
 }
 
-/// Capturas de la ronda 20-B: `cargo test -p dux-calendar -- --ignored captura_calendario_r20`.
-/// Escribe en `capturas-calendar-r20` la isla de 700x398 (contenido 668x324) en oscuro y claro.
+/// Capturas de la ronda 23-B: `cargo test -p dux-calendar -- --ignored captura_calendario_r23`.
+/// Escribe en `capturas-calendar-r23` la isla de 700x398 (contenido 668x324) en oscuro y claro.
 #[test]
-#[ignore = "genera capturas PNG en capturas-calendar-r20"]
-fn captura_calendario_r20() {
+#[ignore = "genera capturas PNG en capturas-calendar-r23"]
+fn captura_calendario_r23() {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     let _textos = TextosNuevos::set();
     let out_dir =
-        PathBuf::from(r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-calendar-r20");
+        PathBuf::from(r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-calendar-r23");
     fs::create_dir_all(&out_dir).expect("crear carpeta de capturas");
     let themes = [("oscuro", Theme::dark()), ("claro", Theme::light())];
 
     for (suffix, theme) in &themes {
-        // 1. Mes con eventos (hoy seleccionado, 2 eventos en la lista) y variante con hover.
+        // 1. Mes con eventos (hoy seleccionado, 2 eventos en la lista).
         let (mut panel, _dir) = nuevo_panel("cap-mes");
         seed_demo(&mut panel);
         let today = panel.today;
@@ -1307,43 +1421,23 @@ fn captura_calendario_r20() {
             theme,
             &mut panel,
         );
-        if let Some(cell) = find_region(&panel, DAY, Some(19)) {
-            let (x, y) = center(cell);
-            panel.mouse_move(x, y);
-        }
-        save_island(
-            &out_dir,
-            &format!("mes-con-eventos-hover-{suffix}.png"),
-            theme,
-            &mut panel,
-        );
 
-        // 2. Día seleccionado distinto de hoy, con 4 eventos.
-        let (mut panel, _dir) = nuevo_panel("cap-dia");
+        // 2. Editor abierto al pulsar «+ Nuevo evento»: vacío, en modo creación.
+        let (mut panel, _dir) = nuevo_panel("cap-editor-nuevo");
         let selected = seed_demo(&mut panel);
         panel.select_day(selected);
+        render_regions(&mut panel, theme, (668.0, 324.0), true);
+        click_region(&mut panel, NEW_EVENT, None);
+        assert_eq!(panel.editing(), None);
         save_island(
             &out_dir,
-            &format!("dia-seleccionado-{suffix}.png"),
+            &format!("editor-nuevo-{suffix}.png"),
             theme,
             &mut panel,
         );
 
-        // 3. Alta rápida con la fecha puesta y un título escrito.
-        let (mut panel, _dir) = nuevo_panel("cap-alta");
-        panel.select_day(today);
-        let now = Local::now().naive_local();
-        panel.start_quick_for_day_with_now(today, now);
-        panel.paste("Cena con Ana ");
-        save_island(&out_dir, &format!("alta-{suffix}.png"), theme, &mut panel);
-
-        // 4. Día vacío (hoy seleccionado).
-        let (mut panel, _dir) = nuevo_panel("cap-vacio");
-        panel.select_day(today);
-        save_island(&out_dir, &format!("vacio-{suffix}.png"), theme, &mut panel);
-
-        // 5. Edición de un evento recurrente con aviso.
-        let (mut panel, _dir) = nuevo_panel("cap-editar");
+        // 3. Edición de un evento recurrente con aviso.
+        let (mut panel, _dir) = nuevo_panel("cap-editor-edicion");
         let selected = seed_demo(&mut panel);
         panel.select_day(selected);
         let class = panel
@@ -1356,47 +1450,40 @@ fn captura_calendario_r20() {
         assert!(panel.edit_event(&class));
         save_island(
             &out_dir,
-            &format!("editar-evento-{suffix}.png"),
+            &format!("editor-edicion-{suffix}.png"),
             theme,
             &mut panel,
         );
 
-        // 6. Edición con error en línea y confirmación de borrado.
-        let (mut panel, _dir) = nuevo_panel("cap-editar-error");
-        let selected = seed_demo(&mut panel);
-        panel.select_day(selected);
-        let meeting = panel
-            .store
-            .list()
-            .into_iter()
-            .find(|event| event.title == "Reunión de equipo")
-            .map(|event| event.id.clone())
-            .expect("evento con reunión");
-        assert!(panel.edit_event(&meeting));
-        panel.set_edit_field(EditField::Start, "24/11/2026 09:00");
-        assert!(!panel.save_edit());
+        // 4. Día vacío: solo el estado vacío, sin botones de añadir en el panel del día.
+        let (mut panel, _dir) = nuevo_panel("cap-dia-vacio");
+        panel.select_day(date(2026, 12, 20));
         save_island(
             &out_dir,
-            &format!("editar-evento-error-{suffix}.png"),
+            &format!("dia-vacio-{suffix}.png"),
             theme,
             &mut panel,
         );
-        if let Some(delete) = find_region(&panel, EDIT_DELETE, None) {
-            let (x, y) = center(delete);
-            panel.click(x, y);
-        }
+
+        // 5. Alta con error en línea: guardar con el título vacío.
+        let (mut panel, _dir) = nuevo_panel("cap-alta-error");
+        panel.select_day(date(2026, 12, 15));
+        render_regions(&mut panel, theme, (668.0, 324.0), true);
+        click_region(&mut panel, NEW_EVENT, None);
+        render_regions(&mut panel, theme, (668.0, 324.0), true);
+        click_region(&mut panel, EDIT_SAVE, None);
         assert!(
-            panel.edit.as_ref().is_some_and(|edit| edit.confirm_delete),
-            "el primer clic pide confirmación"
+            panel.edit.as_ref().is_some_and(|edit| edit.error.is_some()),
+            "guardar sin título deja error en línea"
         );
         save_island(
             &out_dir,
-            &format!("editar-evento-confirmar-{suffix}.png"),
+            &format!("alta-error-{suffix}.png"),
             theme,
             &mut panel,
         );
 
-        // 7. Mes de 6 filas (noviembre de 2026) con eventos y día seleccionado.
+        // 6. Mes de 6 filas (noviembre de 2026) con eventos y día seleccionado.
         let (mut panel, _dir) = nuevo_panel("cap-seis-filas");
         let selected = seed_noviembre(&mut panel);
         panel.select_day(selected);
@@ -1407,7 +1494,7 @@ fn captura_calendario_r20() {
             &mut panel,
         );
 
-        // 8. Modo ventana 760x480 con el día seleccionado y sus eventos.
+        // 7. Modo ventana 760x480 con el día seleccionado y sus eventos.
         let (mut panel, _dir) = nuevo_panel("cap-ventana");
         let selected = seed_demo(&mut panel);
         panel.select_day(selected);

@@ -16,8 +16,8 @@ mod time;
 pub use ics::{parse_ics, to_ics};
 pub use model::{CalendarEvent, EventSource, Occurrence};
 pub use panel::{
-    AddError, CalendarPanel, EditField, GridDay, PanelAction, format_local_datetime, month_grid,
-    parse_local_datetime, parse_quick, shift_month,
+    CalendarPanel, EditField, GridDay, PanelAction, format_local_datetime, month_grid,
+    parse_local_datetime, shift_month,
 };
 pub use recurrence::{expand_event, expand_range};
 pub use reminder::{CalendarReminder, upcoming_reminders};

@@ -184,180 +184,228 @@ fn seleccion_cambia_de_mes_y_ajusta_el_dia() {
 }
 
 #[test]
-fn alta_natural_con_titulo_y_hora() {
-    let (mut panel, _dir) = panel("alta-hora");
+fn nuevo_evento_abre_editor_en_modo_creacion() {
+    let (mut panel, _dir) = panel("nuevo-editor");
+    panel.select_day(date(2026, 12, 24));
     let now = dt(2026, 12, 24, 15, 30);
-    let event = panel
-        .add_from_input_with_now("Cita dentista mañana 17:00", now)
-        .unwrap();
-    assert_eq!(event.title, "Cita dentista");
-    assert!(!event.all_day);
-    assert_eq!(event.start, ms(dt(2026, 12, 25, 17, 0)));
-    assert_eq!(event.end, ms(dt(2026, 12, 25, 18, 0)));
-    assert_eq!(event.description, "");
-    assert_eq!(event.reminder_minutes_before, None);
-    assert_eq!(panel.store().len(), 1);
-    assert_eq!(panel.selected_day(), date(2026, 12, 25));
-    assert_eq!(panel.view_month(), (2026, 12));
-}
+    assert!(panel.new_event_for_day_with_now(date(2026, 12, 24), now));
+    // Con el editor abierto no se abre otro encima.
+    assert!(!panel.new_event_for_day_with_now(date(2026, 12, 25), now));
 
-#[test]
-fn alta_natural_variantes_de_titulo() {
-    let (mut panel, _dir) = panel("alta-variantes");
-    let now = dt(2026, 12, 24, 15, 30);
-
-    let meeting = panel
-        .add_from_input_with_now("reunión 25/12 10:00", now)
-        .unwrap();
-    assert_eq!(meeting.title, "reunión");
-    assert!(!meeting.all_day);
-    assert_eq!(meeting.start, ms(dt(2026, 12, 25, 10, 0)));
-    assert_eq!(meeting.end, ms(dt(2026, 12, 25, 11, 0)));
-
-    let long = panel
-        .add_from_input_with_now("Dentista 25 de diciembre a las 9:00", now)
-        .unwrap();
-    assert_eq!(long.title, "Dentista");
-    assert_eq!(long.start, ms(dt(2026, 12, 25, 9, 0)));
-
-    // Hora sin fecha: hoy si aún no ha pasado.
-    let today = panel
-        .add_from_input_with_now("Cita a las 17:00", now)
-        .unwrap();
-    assert_eq!(today.title, "Cita");
-    assert_eq!(today.start, ms(dt(2026, 12, 24, 17, 0)));
-
-    let soon = panel
-        .add_from_input_with_now("Reunión en 2 horas", now)
-        .unwrap();
-    assert_eq!(soon.title, "Reunión");
-    assert_eq!(soon.start, ms(dt(2026, 12, 24, 17, 30)));
-    assert_eq!(soon.end, ms(dt(2026, 12, 24, 18, 30)));
-
-    let spaced = panel
-        .add_from_input_with_now("Cita   dentista   mañana   17:00", now)
-        .unwrap();
-    assert_eq!(spaced.title, "Cita   dentista");
-    assert_eq!(panel.store().len(), 5);
-}
-
-#[test]
-fn alta_natural_sin_hora_es_todo_el_dia() {
-    let (mut panel, _dir) = panel("alta-dia");
-    let now = dt(2026, 12, 24, 15, 30);
-    let event = panel
-        .add_from_input_with_now("Dentista 25 de diciembre", now)
-        .unwrap();
-    assert_eq!(event.title, "Dentista");
-    assert!(event.all_day);
-    assert_eq!(event.start, ms(dt(2026, 12, 25, 0, 0)));
-    assert_eq!(event.end, ms(dt(2026, 12, 26, 0, 0)));
-    assert_eq!(panel.selected_day(), date(2026, 12, 25));
-
-    // Texto que es solo fecha: el título es el texto completo.
-    let only = panel.add_from_input_with_now("mañana", now).unwrap();
-    assert_eq!(only.title, "mañana");
-    assert!(only.all_day);
-    assert_eq!(only.start, ms(dt(2026, 12, 25, 0, 0)));
-    assert_eq!(only.end, ms(dt(2026, 12, 26, 0, 0)));
-
-    // "medianoche" también resuelve a medianoche: todo el día.
-    let midnight = panel
-        .add_from_input_with_now("Cierre mañana medianoche", now)
-        .unwrap();
-    assert_eq!(midnight.title, "Cierre");
-    assert!(midnight.all_day);
-    assert_eq!(midnight.start, ms(dt(2026, 12, 25, 0, 0)));
-}
-
-#[test]
-fn alta_natural_errores_suaves() {
-    let (mut panel, _dir) = panel("alta-errores");
-    let now = dt(2026, 12, 24, 15, 30);
-    assert_eq!(panel.add_from_input_with_now("", now), Err(AddError::Empty));
-    assert_eq!(
-        panel.add_from_input_with_now("   ", now),
-        Err(AddError::Empty)
-    );
-    assert_eq!(
-        panel.add_from_input_with_now("hola", now),
-        Err(AddError::NotUnderstood)
-    );
-    assert_eq!(
-        panel.add_from_input_with_now("Comprar pan 2", now),
-        Err(AddError::NotUnderstood)
-    );
-    assert_eq!(
-        panel.add_from_input_with_now("31/02 10:00", now),
-        Err(AddError::NotUnderstood)
-    );
-    assert_eq!(AddError::Empty.message_key(), "calendar.empty_input");
-    assert_eq!(
-        AddError::NotUnderstood.message_key(),
-        "calendar.parse_error"
-    );
-    assert_eq!(
-        AddError::Save("x".into()).message_key(),
-        "calendar.save_error"
-    );
+    assert_eq!(panel.focus, Some(Focus::Edit(EditField::Title)));
+    assert!(panel.is_typing());
+    assert_eq!(panel.editing(), None);
+    let edit = panel.edit.as_ref().expect("editor abierto");
+    assert!(edit.is_creating());
+    assert!(edit.title.edit.is_empty());
+    assert_eq!(edit.start.edit.text(), "2026-12-24 16:00");
+    assert_eq!(edit.end.edit.text(), "2026-12-24 17:00");
+    assert_eq!(edit.reminder.edit.text(), "10");
+    assert!(!edit.all_day);
+    assert_eq!(edit.rrule, None);
+    assert!(edit.location.edit.is_empty());
+    assert!(edit.description.edit.is_empty());
+    assert!(edit.error.is_none());
+    // Sin evento todavía no se puede eliminar y el almacén sigue vacío.
+    assert!(!panel.request_delete_edit());
+    assert!(!panel.delete_editing());
+    assert!(panel.edit.is_some());
     assert!(panel.store().is_empty());
 }
 
 #[test]
-fn alta_navega_al_mes_del_evento() {
-    let (mut panel, _dir) = panel("alta-mes");
-    panel.select_day(date(2026, 12, 24));
-    let now = dt(2026, 12, 24, 15, 30);
-    let event = panel
-        .add_from_input_with_now("Entrega 15/03/2027 09:00", now)
-        .unwrap();
-    assert_eq!(event.start, ms(dt(2027, 3, 15, 9, 0)));
-    assert_eq!(panel.selected_day(), date(2027, 3, 15));
-    assert_eq!(panel.view_month(), (2027, 3));
+fn hora_propuesta_al_crear_evento() {
+    let (mut panel, _dir) = panel("hora-nuevo");
+    // Hoy: siguiente hora en punto.
+    assert!(panel.new_event_for_day_with_now(date(2026, 12, 24), dt(2026, 12, 24, 15, 30)));
+    let edit = panel.edit.as_ref().unwrap();
+    assert_eq!(edit.start.edit.text(), "2026-12-24 16:00");
+    assert_eq!(edit.end.edit.text(), "2026-12-24 17:00");
+    assert!(panel.key(VK_ESCAPE, false, false));
+
+    // Medianoche exacta: siguiente hora en punto.
+    assert!(panel.new_event_for_day_with_now(date(2026, 12, 24), dt(2026, 12, 24, 0, 0)));
+    let edit = panel.edit.as_ref().unwrap();
+    assert_eq!(edit.start.edit.text(), "2026-12-24 01:00");
+    assert!(panel.key(VK_ESCAPE, false, false));
+
+    // Última hora del día: se queda en las 23:00 del mismo día y el fin pasa al siguiente.
+    assert!(panel.new_event_for_day_with_now(date(2026, 12, 24), dt(2026, 12, 24, 23, 10)));
+    let edit = panel.edit.as_ref().unwrap();
+    assert_eq!(edit.start.edit.text(), "2026-12-24 23:00");
+    assert_eq!(edit.end.edit.text(), "2026-12-25 00:00");
+    assert!(panel.key(VK_ESCAPE, false, false));
+
+    // Otro día: 10:00.
+    assert!(panel.new_event_for_day_with_now(date(2026, 12, 25), dt(2026, 12, 24, 23, 10)));
+    let edit = panel.edit.as_ref().unwrap();
+    assert_eq!(edit.start.edit.text(), "2026-12-25 10:00");
+    assert_eq!(edit.end.edit.text(), "2026-12-25 11:00");
 }
 
 #[test]
-fn alta_con_guardado_fallido_devuelve_error() {
-    let dir = TempDir::new("alta-fallo");
+fn guardar_nuevo_evento_lo_crea_y_selecciona_su_dia() {
+    let (mut panel, _dir) = panel("crear-guardar");
+    panel.select_day(date(2026, 12, 10));
+    assert!(panel.new_event_for_day_with_now(date(2031, 3, 15), dt(2026, 12, 24, 15, 30)));
+    assert!(panel.paste("Cena con Ana"));
+    panel.set_edit_field(EditField::Location, "Casa");
+    panel.set_edit_field(EditField::Description, "Llevar vino");
+    assert!(panel.save_edit());
+    assert_eq!(panel.editing(), None);
+    assert_eq!(panel.focus, None);
+    assert!(panel.edit.is_none());
+    assert_eq!(panel.store().len(), 1);
+    let saved = panel.store().list()[0].clone();
+    assert_eq!(saved.title, "Cena con Ana");
+    assert_eq!(saved.location, "Casa");
+    assert_eq!(saved.description, "Llevar vino");
+    assert_eq!(saved.start, ms(dt(2031, 3, 15, 10, 0)));
+    assert_eq!(saved.end, ms(dt(2031, 3, 15, 11, 0)));
+    assert_eq!(saved.reminder_minutes_before, Some(10));
+    assert!(!saved.all_day);
+    assert_eq!(saved.rrule, None);
+    assert_eq!(saved.color, None);
+    // Se selecciona el día del evento y la vista salta a su mes.
+    assert_eq!(panel.selected_day(), date(2031, 3, 15));
+    assert_eq!(panel.view_month(), (2031, 3));
+    assert_eq!(panel.occurrences_on_day(date(2031, 3, 15)).len(), 1);
+
+    // Si el inicio se cambia a otro mes, se selecciona el día indicado.
+    panel.select_day(date(2026, 12, 10));
+    assert!(panel.new_event_for_day_with_now(date(2026, 12, 10), dt(2026, 12, 10, 8, 0)));
+    assert!(panel.paste("Viaje"));
+    panel.set_edit_field(EditField::Start, "2027-02-03 07:30");
+    panel.set_edit_field(EditField::End, "2027-02-03 08:30");
+    assert!(panel.save_edit());
+    assert_eq!(panel.store().len(), 2);
+    assert_eq!(panel.selected_day(), date(2027, 2, 3));
+    assert_eq!(panel.view_month(), (2027, 2));
+    let trip = panel
+        .store()
+        .list()
+        .into_iter()
+        .find(|event| event.title == "Viaje")
+        .cloned()
+        .expect("evento Viaje");
+    assert_eq!(trip.start, ms(dt(2027, 2, 3, 7, 30)));
+    assert_eq!(trip.end, ms(dt(2027, 2, 3, 8, 30)));
+}
+
+#[test]
+fn crear_evento_todo_el_dia_y_repeticion() {
+    let (mut panel, _dir) = panel("crear-dia-rep");
+    assert!(panel.new_event_for_day_with_now(date(2031, 3, 15), dt(2031, 3, 15, 9, 0)));
+    assert!(panel.paste("Festivo"));
+    panel.toggle_edit_all_day();
+    panel.cycle_edit_repeat();
+    panel.set_edit_field(EditField::Reminder, "");
+    assert!(panel.save_edit());
+    let saved = panel.store().list()[0].clone();
+    assert!(saved.all_day);
+    assert_eq!(saved.start, ms(dt(2031, 3, 15, 0, 0)));
+    assert_eq!(saved.end, ms(dt(2031, 3, 16, 0, 0)));
+    assert_eq!(saved.rrule.as_deref(), Some("FREQ=DAILY"));
+    assert_eq!(saved.reminder_minutes_before, None);
+}
+
+#[test]
+fn crear_evento_valida_campos_en_linea() {
+    let (mut panel, _dir) = panel("crear-validacion");
+    assert!(panel.new_event_for_day_with_now(date(2031, 3, 15), dt(2031, 3, 15, 9, 0)));
+
+    // Título vacío.
+    assert!(!panel.save_edit());
+    assert_eq!(panel.editing(), None);
+    assert!(panel.edit.is_some());
+    assert_eq!(
+        panel.edit.as_ref().unwrap().error.as_deref(),
+        Some(i18n::t("calendar.error.title").as_str())
+    );
+
+    // Fecha no válida.
+    assert!(panel.paste("Cita"));
+    panel.set_edit_field(EditField::Start, "15/03/2031 10:00");
+    assert!(!panel.save_edit());
+    assert_eq!(
+        panel.edit.as_ref().unwrap().error.as_deref(),
+        Some(i18n::t("calendar.error.datetime").as_str())
+    );
+
+    // Rango inválido.
+    panel.set_edit_field(EditField::Start, "2031-03-15 10:00");
+    panel.set_edit_field(EditField::End, "2031-03-15 09:00");
+    assert!(!panel.save_edit());
+    assert_eq!(
+        panel.edit.as_ref().unwrap().error.as_deref(),
+        Some(i18n::t("calendar.error.range").as_str())
+    );
+
+    // Aviso no numérico.
+    panel.set_edit_field(EditField::End, "2031-03-15 11:00");
+    panel.set_edit_field(EditField::Reminder, "-5");
+    assert!(!panel.save_edit());
+    assert_eq!(
+        panel.edit.as_ref().unwrap().error.as_deref(),
+        Some(i18n::t("calendar.error.reminder").as_str())
+    );
+    assert!(panel.store().is_empty());
+
+    // Editar un campo limpia el error; corregir y guardar crea el evento.
+    panel.set_edit_field(EditField::Reminder, "10");
+    assert!(panel.edit.as_ref().unwrap().error.is_none());
+    assert!(panel.save_edit());
+    assert_eq!(panel.editing(), None);
+    assert_eq!(panel.store().len(), 1);
+    assert_eq!(panel.store().list()[0].title, "Cita");
+    assert_eq!(panel.store().list()[0].start, ms(dt(2031, 3, 15, 10, 0)));
+}
+
+#[test]
+fn cancelar_nuevo_evento_no_crea_nada() {
+    let (mut panel, _dir) = panel("crear-cancelar");
+    panel.select_day(date(2031, 3, 15));
+    assert!(panel.new_event_for_day_with_now(date(2031, 3, 15), dt(2031, 3, 15, 9, 0)));
+    assert!(panel.paste("Borrador"));
+    assert!(panel.key(VK_ESCAPE, false, false));
+    assert!(panel.edit.is_none());
+    assert_eq!(panel.focus, None);
+    assert!(panel.store().is_empty());
+
+    // Clic fuera de la tarjeta cancela sin crear.
+    assert!(panel.new_event_for_day_with_now(date(2031, 3, 15), dt(2031, 3, 15, 9, 0)));
+    assert!(panel.paste("Otro borrador"));
+    assert_eq!(panel.click(0.0, 0.0), None);
+    assert!(panel.edit.is_none());
+    assert_eq!(panel.focus, None);
+    assert!(panel.store().is_empty());
+
+    // Escape sin editor abierto no se consume.
+    assert!(!panel.key(VK_ESCAPE, false, false));
+}
+
+#[test]
+fn crear_evento_con_guardado_fallido_muestra_error() {
+    let dir = TempDir::new("crear-fallo");
     // El archivo es un directorio: la carga falla y guardar también.
     let path = dir.file("calendar.json");
     fs::create_dir(&path).unwrap();
     let mut panel = CalendarPanel::new(CalendarStore::open(&path));
-    assert!(matches!(
-        panel.add_from_input_with_now("Cita mañana 17:00", dt(2026, 12, 24, 15, 30)),
-        Err(AddError::Save(_))
-    ));
+    assert!(panel.new_event_for_day_with_now(date(2031, 3, 15), dt(2031, 3, 15, 9, 0)));
+    assert!(panel.paste("Cita"));
+    assert!(!panel.save_edit());
+    assert!(panel.edit.is_some());
+    assert_eq!(panel.editing(), None);
+    let error = panel
+        .edit
+        .as_ref()
+        .and_then(|edit| edit.error.as_deref())
+        .unwrap_or("");
+    assert!(
+        error.starts_with(&i18n::t("calendar.save_error")),
+        "error: {error}"
+    );
     assert!(panel.store().is_empty());
-}
-
-#[test]
-fn teclado_en_caja_rapida_crea_y_limpia() {
-    let (mut panel, _dir) = panel("teclado-rapida");
-    assert!(panel.focus_quick());
-    assert!(!panel.focus_quick());
-    assert!(panel.paste("Cita mañana 17:00"));
-    assert!(panel.key(VK_RETURN, false, false));
-    assert_eq!(panel.store().len(), 1);
-    let event = panel.store().list()[0].clone();
-    assert_eq!(event.title, "Cita");
-    assert!(!event.all_day);
-    assert_eq!(panel.selected_day(), ms_to_local(event.start).date());
-    assert!(panel.quick.edit.is_empty());
-    assert_eq!(panel.quick_error, None);
-    assert_eq!(panel.copy(), None);
-
-    // Texto no entendido: error suave, se conserva el texto y no se crea nada.
-    assert!(panel.paste("hola"));
-    assert!(panel.key(VK_RETURN, false, false));
-    assert_eq!(panel.store().len(), 1);
-    assert_eq!(panel.quick_error, Some("calendar.parse_error"));
-    assert_eq!(panel.quick.edit.text(), "hola");
-    // Editar limpia el error; Escape quita el foco.
-    assert!(panel.key(VK_BACK, false, false));
-    assert_eq!(panel.quick_error, None);
-    assert!(panel.key(VK_ESCAPE, false, false));
-    assert_eq!(panel.focus, None);
-    assert!(!panel.char_input('x'));
 }
 
 #[test]
@@ -377,13 +425,20 @@ fn teclas_sin_foco_navegan_por_dias_y_meses() {
     assert_eq!(panel.selected_day(), date(2027, 1, 24));
     assert!(panel.key(VK_PRIOR, false, false));
     assert_eq!(panel.view_month(), (2026, 12));
+    // Tab sin foco abre el editor de un evento nuevo en el día seleccionado.
     assert!(panel.key(VK_TAB, false, false));
-    assert_eq!(panel.focus, Some(Focus::Quick));
-    // Con foco en un campo, las flechas no cambian el día.
-    assert!(!panel.key(VK_RIGHT, false, false));
+    assert_eq!(panel.focus, Some(Focus::Edit(EditField::Title)));
+    assert_eq!(panel.editing(), None);
+    assert_eq!(
+        panel.edit.as_ref().unwrap().start.edit.text(),
+        "2026-12-24 10:00"
+    );
+    // Con el editor abierto, las flechas no cambian el día.
+    let _ = panel.key(VK_RIGHT, false, false);
     assert_eq!(panel.selected_day(), date(2026, 12, 24));
-    assert!(panel.key(VK_TAB, false, false));
+    assert!(panel.key(VK_ESCAPE, false, false));
     assert_eq!(panel.focus, None);
+    assert!(panel.edit.is_none());
     // Home vuelve a hoy.
     panel.select_day(date(2020, 1, 1));
     assert!(panel.key(VK_HOME, false, false));
@@ -676,10 +731,11 @@ fn is_typing_y_editor_cabe_en_la_isla() {
     let (mut panel, _dir) = panel("typing");
     // Sin foco no hay campo de texto activo.
     assert!(!panel.is_typing());
-    assert!(panel.focus_quick());
+    assert!(panel.new_event_for_day_with_now(date(2026, 12, 24), dt(2026, 12, 24, 15, 30)));
     assert!(panel.is_typing());
     assert!(panel.key(VK_ESCAPE, false, false));
     assert!(!panel.is_typing());
+    assert!(panel.edit.is_none());
 
     // La tarjeta de edicion compacta cabe en el area de la isla (676x318).
     for has_error in [false, true] {
