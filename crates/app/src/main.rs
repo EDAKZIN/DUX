@@ -195,17 +195,16 @@ fn alert_beep() {
 /// Cadencia del temporizador del modulo visible: Musica fluida, Herramientas a ~33 ms
 /// mientras hay debounce o ejecucion (para el debounce y el progreso) y el resto a 1 s.
 fn module_tick_ms(is_music: bool, is_tools: bool, wants_ticks: bool) -> Option<u32> {
-    if is_music {
-        Some(MUSIC_TICK_MS)
-    } else if wants_ticks {
-        Some(if is_tools {
-            TOOLS_TICK_MS
-        } else {
-            MODULE_TICK_MS
-        })
-    } else {
-        None
+    if !wants_ticks {
+        return None;
     }
+    Some(if is_music {
+        MUSIC_TICK_MS
+    } else if is_tools {
+        TOOLS_TICK_MS
+    } else {
+        MODULE_TICK_MS
+    })
 }
 
 /// Margen superior de destino al expandir: normal desde la pill.
@@ -812,6 +811,8 @@ impl Module {
             Module::Downloads(panel) => panel.wants_ticks(),
             Module::Ports(panel) => panel.wants_ticks(),
             Module::Extras(panel) => panel.wants_ticks(),
+            // Musica solo pide refresco mientras suena; en pausa o sin sesion es estatica.
+            Module::Music(panel) => panel.wants_ticks(),
             _ => false,
         }
     }
@@ -4139,6 +4140,18 @@ impl App {
         if let Some(Module::Search(panel)) = self.module_mut(TabId::Search) {
             panel.tick();
         }
+        // El hilo de Musica avisa por aqui al arrancar (o al fallar) y cuando cambia la sesion.
+        let music_error = match self.module_mut(TabId::Music) {
+            Some(Module::Music(panel)) => panel.take_error(),
+            _ => None,
+        };
+        if let Some(error) = music_error {
+            logging::warn(&format!("no se pudo iniciar la musica: {error}"));
+            self.toast = Some(Toast {
+                text: i18n::t("music.start_error"),
+                until: Instant::now() + Duration::from_millis(TOAST_MS),
+            });
+        }
 
         self.render(overlay)?;
         Ok(())
@@ -4356,9 +4369,6 @@ impl App {
                 }),
             },
             _ => self.module_mut(self.active).is_some_and(|module| {
-                if module.is_music() {
-                    return true;
-                }
                 if module.wants_ticks() {
                     module.tick();
                     true

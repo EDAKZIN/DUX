@@ -12,7 +12,9 @@
 //! ±5 s (Mayús ±30 s) y Ctrl+flechas cambian de pista.
 
 use dux_contracts::media::{MediaController, MediaSnapshot, PlaybackStatus, RepeatMode};
-use dux_ui::{Align, Painter, Rect, Result, Rgba, TextStyle, Theme};
+use dux_ui::{
+    Align, ImagePixels, Painter, Rect, Result, Rgba, TextStyle, Theme, decode_image_scaled,
+};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(test)]
@@ -52,6 +54,10 @@ const BOTTOM_PAD: f32 = 18.0;
 // Composición de la tarjeta del reproductor (común a ventana y modo embebido).
 const CARD_PAD: f32 = 14.0;
 const COVER: f32 = 112.0;
+/// Lado máximo, en píxeles, de la portada decodificada: la textura que sube a la GPU
+/// queda pequeña aunque la sesión entregue una carátula de alta resolución.
+const COVER_MAX_PX: u32 = 320;
+/// Bytes de portada de la sesión antes de decodificarla.
 const COVER_RADIUS: f32 = 14.0;
 const COVER_GAP: f32 = 18.0;
 const TITLE_TOP: f32 = 0.0;
@@ -129,6 +135,10 @@ trait MediaSource {
     fn take_cover_art(&self) -> Option<Vec<u8>> {
         None
     }
+    /// Error de arranque del lector de medios, si lo hubo.
+    fn take_error(&self) -> Option<String> {
+        None
+    }
 }
 
 impl MediaSource for SystemMedia {
@@ -166,6 +176,10 @@ impl MediaSource for SystemMedia {
 
     fn take_cover_art(&self) -> Option<Vec<u8>> {
         SystemMedia::take_cover_art(self)
+    }
+
+    fn take_error(&self) -> Option<String> {
+        SystemMedia::take_error(self)
     }
 }
 
@@ -322,10 +336,12 @@ pub struct MusicPanel {
     /// Control bajo el puntero.
     hover: Option<Control>,
     phase: f32,
-    /// Bytes de portada de la pista actual, si ya se recibieron.
-    cover: Option<Vec<u8>>,
+    /// Portada ya decodificada y reducida de la pista actual, si ya se recibió.
+    cover: Option<ImagePixels>,
     /// Clave `título\0artista` para la que se pidió la portada.
     cover_key: Option<String>,
+    /// Ya se pidió la portada de esta pista (no se repite aunque no llegue).
+    cover_requested: bool,
 }
 
 impl MusicPanel {
@@ -349,12 +365,25 @@ impl MusicPanel {
             phase: 0.0,
             cover: None,
             cover_key: None,
+            cover_requested: false,
         }
     }
 
     /// Instantánea actual de la sesión de medios.
     pub fn snapshot(&self) -> MediaSnapshot {
         self.source.snapshot()
+    }
+
+    /// `true` solo mientras hay una sesión reproduciendo: la barra avanza y conviene
+    /// el tick de refresco; en pausa o sin sesión la vista es estática.
+    pub fn wants_ticks(&self) -> bool {
+        let snapshot = self.source.snapshot();
+        has_session(&snapshot) && snapshot.status == PlaybackStatus::Playing
+    }
+
+    /// Error de arranque del lector de medios, si lo hubo (se entrega una sola vez).
+    pub fn take_error(&self) -> Option<String> {
+        self.source.take_error()
     }
 
     /// El panel no tiene campos de texto enfocados.
@@ -421,27 +450,33 @@ impl MusicPanel {
         }
     }
 
-    /// Pide y recoge la portada cuando cambia la pista (título/artista) o aún no hay.
-    /// No bloquea: si los bytes no están listos se reintenta en el siguiente dibujo.
+    /// Pide la portada una sola vez por pista y, si llega, la decodifica una vez a un
+    /// tamaño pequeño. Sin portada disponible se queda el icono genérico: no se repiten
+    /// peticiones en cada fotograma.
     fn refresh_cover(&mut self, snapshot: &MediaSnapshot) {
         if !has_session(snapshot) {
             self.cover = None;
             self.cover_key = None;
+            self.cover_requested = false;
             let _ = self.source.take_cover_art();
             return;
         }
         let key = format!("{}\u{1f}{}", snapshot.title, snapshot.artist);
-        let changed = self.cover_key.as_deref() != Some(key.as_str());
-        if changed {
+        if self.cover_key.as_deref() != Some(key.as_str()) {
             // La portada anterior pertenece a otra pista.
             self.cover = None;
             self.cover_key = Some(key);
+            self.cover_requested = false;
         }
-        if changed || self.cover.is_none() {
+        if self.cover.is_some() {
+            return;
+        }
+        if !self.cover_requested {
             self.source.request_cover_art();
-            if let Some(bytes) = self.source.take_cover_art() {
-                self.cover = Some(bytes);
-            }
+            self.cover_requested = true;
+        }
+        if let Some(bytes) = self.source.take_cover_art() {
+            self.cover = decode_image_scaled(&bytes, COVER_MAX_PX);
         }
     }
 
@@ -674,7 +709,7 @@ impl MusicPanel {
                 theme,
                 cover_rect,
                 COVER_RADIUS,
-                self.cover.as_deref(),
+                self.cover.as_ref(),
                 (cover_side * 0.36).clamp(15.0, 40.0),
             )?;
         }
@@ -979,11 +1014,11 @@ fn draw_cover(
     theme: &Theme,
     rect: Rect,
     radius: f32,
-    cover: Option<&[u8]>,
+    cover: Option<&ImagePixels>,
     glyph_size: f32,
 ) -> Result<()> {
-    if let Some(bytes) = cover
-        && painter.image(rect, radius, bytes).is_ok()
+    if let Some(image) = cover
+        && painter.pixels(rect, radius, image).is_ok()
     {
         return Ok(());
     }

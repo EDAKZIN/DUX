@@ -111,7 +111,13 @@ fn fake_cover_png() -> Option<Vec<u8>> {
             })
         })
         .ok()?;
-    let path = std::env::temp_dir().join(format!("dux-music-cover-{}.png", std::process::id()));
+    // Nombre único: los tests del mismo proceso corren en paralelo y comparten PID.
+    static SECUENCIA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let turno = SECUENCIA.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!(
+        "dux-music-cover-{}-{turno}.png",
+        std::process::id()
+    ));
     target.save_png(&path).ok()?;
     let bytes = std::fs::read(&path).ok()?;
     let _ = std::fs::remove_file(&path);
@@ -119,29 +125,39 @@ fn fake_cover_png() -> Option<Vec<u8>> {
 }
 
 #[test]
-fn portada_se_pide_al_cambiar_pista_y_se_limpia_sin_sesion() {
+fn portada_se_pide_una_vez_por_pista_y_se_limpia_sin_sesion() {
     let (mut panel, source) = fake(playing());
     let snapshot = playing();
-    // Primera petición: aún no hay bytes y se reintenta en el siguiente dibujo.
+    // Primera petición: aún no hay bytes y no se repite en cada dibujo.
     panel.refresh_cover(&snapshot);
     assert_eq!(source.inner.cover_requests.load(Ordering::SeqCst), 1);
     assert!(panel.cover.is_none());
     panel.refresh_cover(&snapshot);
-    assert_eq!(source.inner.cover_requests.load(Ordering::SeqCst), 2);
-    // Llegan los bytes: se guardan y no se vuelve a pedir mientras siga la pista.
+    assert_eq!(source.inner.cover_requests.load(Ordering::SeqCst), 1);
+    // Llegan bytes que no son una imagen: se descartan y no se vuelve a pedir.
     *source.inner.cover.lock().unwrap() = Some(vec![1, 2, 3]);
     panel.refresh_cover(&snapshot);
-    assert_eq!(source.inner.cover_requests.load(Ordering::SeqCst), 3);
-    assert_eq!(panel.cover.as_deref(), Some(&[1, 2, 3][..]));
+    assert_eq!(source.inner.cover_requests.load(Ordering::SeqCst), 1);
+    assert!(panel.cover.is_none());
     panel.refresh_cover(&snapshot);
-    assert_eq!(source.inner.cover_requests.load(Ordering::SeqCst), 3);
-    assert_eq!(panel.cover.as_deref(), Some(&[1, 2, 3][..]));
-    // Cambia la pista: se descarta la portada anterior y se vuelve a pedir.
+    assert_eq!(source.inner.cover_requests.load(Ordering::SeqCst), 1);
+    // Cambia la pista: se descarta la portada anterior y se pide la nueva una vez.
     let mut otra = playing();
     otra.title = "Otra".into();
     panel.refresh_cover(&otra);
-    assert_eq!(source.inner.cover_requests.load(Ordering::SeqCst), 4);
+    assert_eq!(source.inner.cover_requests.load(Ordering::SeqCst), 2);
     assert!(panel.cover.is_none());
+    // Con un PNG válido se decodifica una vez, en tamaño reducido, y no se vuelve a pedir.
+    if let Some(bytes) = fake_cover_png() {
+        *source.inner.cover.lock().unwrap() = Some(bytes);
+        panel.refresh_cover(&otra);
+        assert_eq!(source.inner.cover_requests.load(Ordering::SeqCst), 2);
+        let image = panel.cover.as_ref().expect("portada decodificada");
+        assert!(image.width() > 0 && image.height() > 0);
+        assert!(image.width() <= COVER_MAX_PX && image.height() <= COVER_MAX_PX);
+        panel.refresh_cover(&otra);
+        assert_eq!(source.inner.cover_requests.load(Ordering::SeqCst), 2);
+    }
     // Sin sesión se limpia la portada y se descartan bytes pendientes.
     *source.inner.cover.lock().unwrap() = Some(vec![9]);
     let vacia = MediaSnapshot::default();
@@ -149,7 +165,19 @@ fn portada_se_pide_al_cambiar_pista_y_se_limpia_sin_sesion() {
     assert!(panel.cover.is_none());
     assert!(panel.cover_key.is_none());
     assert!(source.inner.cover.lock().unwrap().is_none());
-    assert_eq!(source.inner.cover_requests.load(Ordering::SeqCst), 4);
+    assert_eq!(source.inner.cover_requests.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn quiere_ticks_solo_mientras_reproduce() {
+    let (panel, _) = fake(playing());
+    assert!(panel.wants_ticks());
+    let mut pausa = playing();
+    pausa.status = PlaybackStatus::Paused;
+    let (panel, _) = fake(pausa);
+    assert!(!panel.wants_ticks());
+    let (panel, _) = fake(MediaSnapshot::default());
+    assert!(!panel.wants_ticks());
 }
 
 #[test]

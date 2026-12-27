@@ -10,7 +10,9 @@ pub mod pill;
 pub mod theme;
 pub mod widgets;
 
-pub use painter::{Align, HitMap, Painter, Rect, Region, TextStyle};
+pub use painter::{
+    Align, HitMap, ImagePixels, Painter, Rect, Region, TextStyle, decode_image_scaled,
+};
 pub use theme::{Rgba, Theme, accents};
 pub use widgets::{glass_card, icon_badge, sheen};
 

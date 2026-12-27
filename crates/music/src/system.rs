@@ -13,7 +13,6 @@
 //! grande (seek) o un cambio de pista reanclan; las lecturas estancadas se ignoran.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -510,6 +509,8 @@ struct Shared {
     next_requests: AtomicU32,
     previous_requests: AtomicU32,
     commands: Mutex<Vec<Command>>,
+    /// Error al obtener el gestor GSMTC; lo recoge `take_error` una sola vez.
+    init_error: Mutex<Option<String>>,
     on_change: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -991,15 +992,19 @@ fn run_commands(shared: &Shared, hooks: Option<&SessionHooks>) -> bool {
     true
 }
 
-fn worker(shared: Arc<Shared>, ready: Sender<Result<(), String>>) {
+fn worker(shared: Arc<Shared>) {
     // SAFETY: COM MTA propio del hilo; se libera al terminar si lo inicializamos aquí.
     let com_owned = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
     let manager = match SessionManager::RequestAsync().and_then(|operation| operation.join()) {
         Ok(manager) => manager,
         Err(error) => {
-            let _ = ready.send(Err(format!(
+            *shared
+                .init_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(format!(
                 "no se pudo obtener la sesion de medios del sistema: {error}"
-            )));
+            ));
+            shared.notify();
             if com_owned {
                 // SAFETY: equilibra el CoInitializeEx correcto de este hilo.
                 unsafe { CoUninitialize() };
@@ -1021,7 +1026,6 @@ fn worker(shared: Arc<Shared>, ready: Sender<Result<(), String>>) {
     let mut hooks: Option<SessionHooks> = None;
     let mut pending = WAKE_SESSION;
     let mut last_position = Instant::now();
-    let _ = ready.send(Ok(()));
 
     loop {
         if shared.stop.load(Ordering::SeqCst) {
@@ -1096,9 +1100,11 @@ pub struct SystemMedia {
 }
 
 impl SystemMedia {
-    /// Arranca el hilo MTA y obtiene el gestor GSMTC. `on_change` se invoca desde ese hilo
-    /// cada vez que cambia la instantánea; debe ser rápido y no bloquear (por ejemplo, solo
-    /// publicar un mensaje Win32). Funciona aunque no haya ninguna sesión activa.
+    /// Arranca el hilo MTA y devuelve el control sin esperar a que GSMTC esté listo: la
+    /// inicialización ocurre en el hilo y avisa con `on_change` (o deja el error para
+    /// [`SystemMedia::take_error`]). `on_change` se invoca desde ese hilo cada vez que
+    /// cambia la instantánea; debe ser rápido y no bloquear (por ejemplo, solo publicar
+    /// un mensaje Win32). Funciona aunque no haya ninguna sesión activa.
     pub fn start(on_change: Box<dyn Fn() + Send + Sync>) -> Result<SystemMedia, String> {
         let shared = Arc::new(Shared {
             snapshot: RwLock::new(MediaSnapshot::default()),
@@ -1112,28 +1118,27 @@ impl SystemMedia {
             next_requests: AtomicU32::new(0),
             previous_requests: AtomicU32::new(0),
             commands: Mutex::new(Vec::new()),
+            init_error: Mutex::new(None),
             on_change,
         });
-        let (ready, initialized) = mpsc::channel::<Result<(), String>>();
         let worker_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("dux-music".to_string())
-            .spawn(move || worker(worker_shared, ready))
+            .spawn(move || worker(worker_shared))
             .map_err(|error| format!("no se pudo crear el hilo de medios: {error}"))?;
-        match initialized.recv() {
-            Ok(Ok(())) => Ok(Self {
-                shared,
-                thread: Mutex::new(Some(handle)),
-            }),
-            Ok(Err(message)) => {
-                let _ = handle.join();
-                Err(message)
-            }
-            Err(_) => {
-                let _ = handle.join();
-                Err("el hilo de medios termino antes de arrancar".to_string())
-            }
-        }
+        Ok(Self {
+            shared,
+            thread: Mutex::new(Some(handle)),
+        })
+    }
+
+    /// Error al inicializar GSMTC, si lo hubo (se entrega una sola vez).
+    pub fn take_error(&self) -> Option<String> {
+        self.shared
+            .init_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     /// Detiene el hilo, da de baja los eventos y espera a que termine. Idempotente.

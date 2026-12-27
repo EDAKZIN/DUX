@@ -6,18 +6,18 @@
 use windows::Foundation::Numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::E_OUTOFMEMORY;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_F, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
-    D2D1_GRADIENT_STOP,
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
-    D2D1_DASH_STYLE_CUSTOM, D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
-    D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, ID2D1Geometry, ID2D1PathGeometry, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_FLAT,
+    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM, D2D1_DASH_STYLE_SOLID,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS_NONE,
+    D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, ID2D1Bitmap, ID2D1Geometry, ID2D1PathGeometry,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
@@ -25,9 +25,11 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
     DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapScaler, IWICBitmapSource,
+    IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::SHCreateMemStream;
@@ -163,8 +165,86 @@ pub struct Painter<'a> {
     dwrite: &'a IDWriteFactory,
     brush: ID2D1SolidColorBrush,
     regions: Vec<Region>,
+    /// Escala base del destino (px por DIP) para limitar el tamaño de las texturas.
+    scale: f32,
     /// Desplazamiento acumulado de `with_translate`, aplicado al registrar regiones.
     region_offset: (f32, f32),
+}
+
+/// Imagen ya decodificada a BGRA premultiplicado, lista para [`Painter::pixels`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImagePixels {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl ImagePixels {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+}
+
+/// Decodifica `bytes` (PNG/JPEG/BMP/GIF) y la reduce, si hace falta, para que su lado
+/// mayor no supere `max_side` píxeles. Devuelve `None` si los bytes no son una imagen.
+pub fn decode_image_scaled(bytes: &[u8], max_side: u32) -> Option<ImagePixels> {
+    if bytes.is_empty() || max_side == 0 {
+        return None;
+    }
+    unsafe {
+        let stream = SHCreateMemStream(Some(bytes))?;
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, core::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut ow, mut oh) = (0u32, 0u32);
+        frame.GetSize(&mut ow, &mut oh).ok()?;
+        if ow == 0 || oh == 0 {
+            return None;
+        }
+        let frame_source: IWICBitmapSource = frame.cast().ok()?;
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &frame_source,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        let converted: IWICBitmapSource = converter.cast().ok()?;
+        let k = (max_side as f32 / ow.max(oh) as f32).min(1.0);
+        let tw = ((ow as f32 * k).round() as u32).max(1);
+        let th = ((oh as f32 * k).round() as u32).max(1);
+        let source: IWICBitmapSource = if tw < ow || th < oh {
+            let scaler: IWICBitmapScaler = factory.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&converted, tw, th, WICBitmapInterpolationModeFant)
+                .ok()?;
+            scaler.cast().ok()?
+        } else {
+            converted
+        };
+        let stride = tw.checked_mul(4)?;
+        let len = (stride as usize).checked_mul(th as usize)?;
+        let mut pixels = vec![0u8; len];
+        source
+            .CopyPixels(core::ptr::null(), stride, &mut pixels)
+            .ok()?;
+        Some(ImagePixels {
+            width: tw,
+            height: th,
+            pixels,
+        })
+    }
 }
 
 fn d2d_color(color: Rgba) -> D2D1_COLOR_F {
@@ -216,6 +296,11 @@ impl<'a> Painter<'a> {
                 dwrite,
                 brush,
                 regions: Vec::new(),
+                scale: if scale.is_finite() && scale > 0.0 {
+                    scale
+                } else {
+                    1.0
+                },
                 region_offset: (0.0, 0.0),
             })
         }
@@ -437,6 +522,8 @@ impl<'a> Painter<'a> {
                 WICDecodeMetadataCacheOnDemand,
             )?;
             let frame = decoder.GetFrame(0)?;
+            let (mut ow, mut oh) = (0u32, 0u32);
+            frame.GetSize(&mut ow, &mut oh)?;
             let frame_source: IWICBitmapSource = frame.cast()?;
             let converter = factory.CreateFormatConverter()?;
             converter.Initialize(
@@ -447,9 +534,69 @@ impl<'a> Painter<'a> {
                 0.0,
                 WICBitmapPaletteTypeCustom,
             )?;
-            let source: IWICBitmapSource = converter.cast()?;
+            let mut source: IWICBitmapSource = converter.cast()?;
+            // La textura se limita al tamaño en píxeles en que se dibuja: evita subir a la
+            // GPU imágenes mucho mayores que su destino (portadas, miniaturas, iconos).
+            if ow > 0 && oh > 0 {
+                let max_w = (rect.w * self.scale).ceil().max(1.0);
+                let max_h = (rect.h * self.scale).ceil().max(1.0);
+                let k = (max_w / ow as f32).min(max_h / oh as f32).min(1.0);
+                if k < 0.99 {
+                    let tw = ((ow as f32 * k).round() as u32).max(1);
+                    let th = ((oh as f32 * k).round() as u32).max(1);
+                    let scaler = factory.CreateBitmapScaler()?;
+                    scaler.Initialize(&source, tw, th, WICBitmapInterpolationModeFant)?;
+                    source = scaler.cast()?;
+                }
+            }
             let bitmap = self.target.CreateBitmapFromWicBitmap(&source, None)?;
+            self.draw_bitmap(&bitmap, rect, radius)
+        }
+    }
 
+    /// Dibuja una imagen ya decodificada (BGRA premultiplicado; ver [`decode_image_scaled`])
+    /// escalándola a `rect`, con recorte redondeado si `radius > 0`.
+    pub fn pixels(&mut self, rect: Rect, radius: f32, image: &ImagePixels) -> Result<()> {
+        if image.width == 0
+            || image.height == 0
+            || image.pixels.len() < (image.width as usize * image.height as usize * 4)
+            || rect.w <= 0.0
+            || rect.h <= 0.0
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+        {
+            return Ok(());
+        }
+        unsafe {
+            let size = D2D_SIZE_U {
+                width: image.width,
+                height: image.height,
+            };
+            let properties = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let stride = image
+                .width
+                .checked_mul(4)
+                .ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
+            let bitmap = self.target.CreateBitmap(
+                size,
+                Some(image.pixels.as_ptr().cast()),
+                stride,
+                &properties,
+            )?;
+            self.draw_bitmap(&bitmap, rect, radius)
+        }
+    }
+
+    /// Dibuja `bitmap` escalándolo a `rect`, con recorte redondeado si `radius > 0`.
+    fn draw_bitmap(&mut self, bitmap: &ID2D1Bitmap, rect: Rect, radius: f32) -> Result<()> {
+        unsafe {
             let dest = rect.to_d2d();
             let radius = if radius.is_finite() {
                 radius.clamp(0.0, rect.w.min(rect.h) / 2.0)
@@ -484,7 +631,7 @@ impl<'a> Painter<'a> {
                 };
                 self.target.PushLayer(&parameters, &layer);
                 self.target.DrawBitmap(
-                    &bitmap,
+                    bitmap,
                     Some(&dest),
                     1.0,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -493,7 +640,7 @@ impl<'a> Painter<'a> {
                 self.target.PopLayer();
             } else {
                 self.target.DrawBitmap(
-                    &bitmap,
+                    bitmap,
                     Some(&dest),
                     1.0,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,

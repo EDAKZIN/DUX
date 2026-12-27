@@ -66,6 +66,19 @@ fn image_decodifica_png_y_falla_sin_romper() {
 }
 
 #[test]
+fn decode_image_scaled_reduce_al_lado_maximo() {
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    // El PNG de prueba es 4x4: sin recorte conserva su tamaño y con max_side=2 se reduce.
+    let entera = decode_image_scaled(PNG_ROJO, 320).expect("PNG valido");
+    assert_eq!((entera.width(), entera.height()), (4, 4));
+    let pequena = decode_image_scaled(PNG_ROJO, 2).expect("PNG reducido");
+    assert_eq!((pequena.width(), pequena.height()), (2, 2));
+    assert!(decode_image_scaled(&[1, 2, 3, 4], 320).is_none());
+    assert!(decode_image_scaled(PNG_ROJO, 0).is_none());
+}
+
+#[test]
 fn rect_contiene_solo_su_interior() {
     let rect = Rect::new(10.0, 20.0, 30.0, 40.0);
     assert!(rect.contains(10.0, 20.0));
