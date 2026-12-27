@@ -62,10 +62,10 @@ fn required_non_empty<'a>(
 // JSON / YAML / CSV
 // ---------------------------------------------------------------------------
 
-/// Vista de código de solo lectura con el mismo texto que el resultado.
-fn code_view(source: &str) -> ResultView {
+/// Vista de código de solo lectura con el mismo texto que el resultado y cabecera opcional.
+fn code_view(title: Option<String>, source: &str) -> ResultView {
     ResultView::Code(CodeView {
-        title: None,
+        title,
         source: source.to_string(),
     })
 }
@@ -135,7 +135,8 @@ impl Tool for JsonFormat {
         }
         let value = parse_json(raw)?;
         let formatted = format_json(&value, indent as usize)?;
-        Ok(ToolOutput::text(&formatted).with_view(code_view(&formatted)))
+        let title = Some(t("tools.dev.json.format.field.json"));
+        Ok(ToolOutput::text(&formatted).with_view(code_view(title, &formatted)))
     }
 }
 
@@ -175,7 +176,8 @@ impl Tool for JsonToYaml {
         let yaml = serde_saphyr::to_string_with_options(&value, options)
             .map_err(|error| ToolError::failed(format!("no se pudo convertir a YAML: {error}")))?;
         let yaml = yaml.trim_end();
-        Ok(ToolOutput::text(yaml).with_view(code_view(yaml)))
+        let title = Some(t("tools.dev.yaml.to_json.field.yaml"));
+        Ok(ToolOutput::text(yaml).with_view(code_view(title, yaml)))
     }
 }
 
@@ -211,7 +213,8 @@ impl Tool for YamlToJson {
             .map_err(|error| ToolError::invalid(format!("YAML no válido: {error}")))?;
         let json = serde_json::to_string_pretty(&value)
             .map_err(|error| ToolError::failed(format!("no se pudo convertir a JSON: {error}")))?;
-        Ok(ToolOutput::text(&json).with_view(code_view(&json)))
+        let title = Some(t("tools.dev.json.format.field.json"));
+        Ok(ToolOutput::text(&json).with_view(code_view(title, &json)))
     }
 }
 
@@ -713,7 +716,8 @@ impl Tool for XmlFormat {
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let raw = required_non_empty(input, "xml", "el XML está vacío")?;
         let formatted = format_xml(raw)?;
-        Ok(ToolOutput::text(&formatted).with_view(code_view(&formatted)))
+        let title = Some(t("tools.dev.xml.format.field.xml"));
+        Ok(ToolOutput::text(&formatted).with_view(code_view(title, &formatted)))
     }
 }
 
@@ -750,7 +754,8 @@ impl Tool for Base64Encode {
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let text = required_non_empty(input, "text", "el texto está vacío")?;
         let encoded = STANDARD.encode(text.as_bytes());
-        Ok(ToolOutput::text(&encoded).with_view(code_view(&encoded)))
+        let title = Some(t("tools.dev.base64.decode.field.text"));
+        Ok(ToolOutput::text(&encoded).with_view(code_view(title, &encoded)))
     }
 }
 
@@ -792,7 +797,8 @@ impl Tool for Base64Decode {
             .map_err(|error| ToolError::invalid(format!("Base64 no válido: {error}")))?;
         let text = String::from_utf8(bytes)
             .map_err(|_| ToolError::invalid("el resultado no es texto UTF-8 válido"))?;
-        Ok(ToolOutput::text(&text).with_view(code_view(&text)))
+        let title = Some(t("tools.dev.base64.encode.field.text"));
+        Ok(ToolOutput::text(&text).with_view(code_view(title, &text)))
     }
 }
 
@@ -848,7 +854,8 @@ impl Tool for UuidGenerate {
             lines.push(uuid);
         }
         let output = lines.join("\n");
-        Ok(ToolOutput::text(&output).with_view(code_view(&output)))
+        let title = format!("{} · {count}", t("tools.dev.uuid.generate.title"));
+        Ok(ToolOutput::text(&output).with_view(code_view(Some(title), &output)))
     }
 }
 
@@ -1197,7 +1204,9 @@ impl Tool for QrGenerate {
             .min_dimensions(256, 256)
             .quiet_zone(true)
             .build();
-        Ok(ToolOutput::text(&rendered).with_view(code_view(&rendered)))
+        // Un elemento SVG por línea para que la vista de código sea legible.
+        let rendered = rendered.replace("><", ">\n<");
+        Ok(ToolOutput::text(&rendered).with_view(code_view(None, &rendered)))
     }
 }
 
@@ -1233,7 +1242,7 @@ fn code128_svg(text: &str) -> Result<String, ToolError> {
         }
         let width = (index - start) as u32;
         if bit == 1 {
-            let _ = write!(
+            let _ = writeln!(
                 rects,
                 "<rect x=\"{x}\" y=\"0\" width=\"{width}\" height=\"{bar_height}\"/>"
             );
@@ -1241,14 +1250,17 @@ fn code128_svg(text: &str) -> Result<String, ToolError> {
         x += width;
     }
     let total_width = x + quiet;
-    Ok(format!(
+    let mut svg = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {total_width} {bar_height}\" \
-         width=\"{scaled_width}\" height=\"{scaled_height}\">\
-         <rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\
-         <g fill=\"#000000\">{rects}</g></svg>",
+         width=\"{scaled_width}\" height=\"{scaled_height}\">\n",
         scaled_width = total_width * 2,
         scaled_height = bar_height * 2,
-    ))
+    );
+    svg.push_str("<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\n");
+    svg.push_str("<g fill=\"#000000\">\n");
+    svg.push_str(&rects);
+    svg.push_str("</g>\n</svg>");
+    Ok(svg)
 }
 
 struct BarcodeGenerate;
@@ -1281,7 +1293,7 @@ impl Tool for BarcodeGenerate {
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let text = input.text("text");
         let svg = code128_svg(text)?;
-        Ok(ToolOutput::text(&svg).with_view(code_view(&svg)))
+        Ok(ToolOutput::text(&svg).with_view(code_view(None, &svg)))
     }
 }
 

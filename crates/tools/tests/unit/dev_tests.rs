@@ -517,8 +517,14 @@ fn qr_genera_svg_y_valida_entrada() {
     let tool = QrGenerate;
     let svg = text_of(&tool, ToolInput::new().with("text", "https://dux.local"));
     assert!(svg.contains("<svg"), "{svg:.80}");
-    assert!(svg.contains("</svg>"));
+    assert!(svg.ends_with("</svg>"));
     assert!(svg.contains("width=") && svg.contains("height="));
+    // Cada elemento SVG va en su propia línea para que la vista de código sea legible.
+    assert!(svg.lines().count() > 1, "{svg:.120}");
+    assert!(
+        svg.lines()
+            .all(|line| line.starts_with('<') && line.ends_with('>'))
+    );
     let high = text_of(
         &tool,
         ToolInput::new()
@@ -550,6 +556,12 @@ fn codigo_de_barras_code128_en_svg() {
     // 123 módulos de código + 10 de margen a cada lado.
     assert!(svg.contains("viewBox=\"0 0 143 60\""), "{svg}");
     assert!(svg.contains("width=\"286\" height=\"120\""), "{svg}");
+    // Una barra por línea: cabecera, fondo, apertura del grupo, 34 barras y dos cierres.
+    assert_eq!(svg.lines().count(), 39, "{svg}");
+    assert!(
+        svg.lines()
+            .all(|line| line.starts_with('<') && line.ends_with('>'))
+    );
     let other = text_of(&tool, ToolInput::new().with("text", "DUX-2027"));
     assert_ne!(svg, other);
     assert!(matches!(
@@ -570,7 +582,7 @@ fn vistas_de_formateadores_usan_code_con_el_mismo_texto() {
     assert_eq!(
         json.view,
         Some(ResultView::Code(CodeView {
-            title: None,
+            title: Some(es("tools.dev.json.format.field.json")),
             source: json_text.into(),
         }))
     );
@@ -585,7 +597,7 @@ fn vistas_de_formateadores_usan_code_con_el_mismo_texto() {
     assert_eq!(
         yaml.view,
         Some(ResultView::Code(CodeView {
-            title: None,
+            title: Some(es("tools.dev.yaml.to_json.field.yaml")),
             source: yaml_text.into(),
         }))
     );
@@ -601,7 +613,7 @@ fn vistas_de_formateadores_usan_code_con_el_mismo_texto() {
     assert_eq!(
         converted.view,
         Some(ResultView::Code(CodeView {
-            title: None,
+            title: Some(es("tools.dev.json.format.field.json")),
             source: expected_json,
         }))
     );
@@ -616,7 +628,7 @@ fn vistas_de_formateadores_usan_code_con_el_mismo_texto() {
     assert_eq!(
         xml.view,
         Some(ResultView::Code(CodeView {
-            title: None,
+            title: Some(es("tools.dev.xml.format.field.xml")),
             source: xml_text.into(),
         }))
     );
@@ -703,7 +715,7 @@ fn vistas_base64_uuid_y_hashes() {
     assert_eq!(
         encoded.view,
         Some(ResultView::Code(CodeView {
-            title: None,
+            title: Some(es("tools.dev.base64.decode.field.text")),
             source: "SG9sYSBEVVg=".into(),
         }))
     );
@@ -713,7 +725,7 @@ fn vistas_base64_uuid_y_hashes() {
     assert_eq!(
         decoded.view,
         Some(ResultView::Code(CodeView {
-            title: None,
+            title: Some(es("tools.dev.base64.encode.field.text")),
             source: "Hola DUX".into(),
         }))
     );
@@ -724,7 +736,7 @@ fn vistas_base64_uuid_y_hashes() {
     assert_eq!(
         uuids.view,
         Some(ResultView::Code(CodeView {
-            title: None,
+            title: Some(format!("{} · 3", es("tools.dev.uuid.generate.title"))),
             source: uuid_text,
         }))
     );
@@ -735,7 +747,7 @@ fn vistas_base64_uuid_y_hashes() {
     assert_eq!(
         single.view,
         Some(ResultView::Code(CodeView {
-            title: None,
+            title: Some(format!("{} · 1", es("tools.dev.uuid.generate.title"))),
             source: single_text,
         }))
     );
@@ -765,6 +777,84 @@ fn vistas_base64_uuid_y_hashes() {
             }],
         }))
     );
+}
+
+#[test]
+fn catalogo_dev_claves_documentadas_y_formularios_estables() {
+    use std::collections::BTreeSet;
+    let documented = crate::locale_keys();
+    let all = tools();
+    assert_eq!(all.len(), 14);
+    let ids: BTreeSet<&str> = all.iter().map(|tool| tool.descriptor().id).collect();
+    assert_eq!(ids.len(), 14);
+    for tool in &all {
+        let descriptor = tool.descriptor();
+        assert_eq!(descriptor.run_mode, RunMode::Live, "{}", descriptor.id);
+        let mut used: BTreeSet<String> = BTreeSet::new();
+        used.insert(descriptor.name_key.to_string());
+        used.insert(descriptor.description_key.to_string());
+        for field in descriptor.fields {
+            used.insert(field.label_key.to_string());
+            if let Some(hint) = field.hint_key {
+                used.insert(hint.to_string());
+            }
+            if let Some(placeholder) = field.placeholder_key {
+                used.insert(placeholder.to_string());
+            }
+            if let FieldKind::Choice(choices) = field.kind {
+                for choice in choices {
+                    used.insert(choice.label_key.to_string());
+                }
+            }
+        }
+        let missing: Vec<&String> = used.difference(&documented).collect();
+        assert!(
+            missing.is_empty(),
+            "claves sin documentar en {}: {missing:?}",
+            descriptor.id
+        );
+    }
+
+    let descriptor_of = |id: &str| {
+        all.iter()
+            .find(|tool| tool.descriptor().id == id)
+            .expect("herramienta dev")
+            .descriptor()
+    };
+    let json = descriptor_of("dev.json.format");
+    assert_eq!(
+        json.fields
+            .iter()
+            .map(|field| field.key)
+            .collect::<Vec<_>>(),
+        vec!["json", "indent"]
+    );
+    assert!(json.fields[0].required);
+    assert_eq!(json.fields[1].default, Some("2"));
+    assert!(!json.fields[1].required);
+
+    let uuid = descriptor_of("dev.uuid.generate");
+    assert_eq!(
+        uuid.fields
+            .iter()
+            .map(|field| (field.key, field.default))
+            .collect::<Vec<_>>(),
+        vec![("count", Some("1")), ("uppercase", Some("false"))]
+    );
+
+    let qr = descriptor_of("dev.qr.generate");
+    assert_eq!(
+        qr.fields.iter().map(|field| field.key).collect::<Vec<_>>(),
+        vec!["text", "level"]
+    );
+    assert_eq!(qr.fields[1].default, Some("m"));
+    match qr.fields[1].kind {
+        FieldKind::Choice(choices) => {
+            let values: Vec<&str> = choices.iter().map(|choice| choice.value).collect();
+            assert_eq!(values, vec!["l", "m", "q", "h"]);
+        }
+        other => panic!("tipo inesperado para level: {other:?}"),
+    }
 }
 
 #[test]
