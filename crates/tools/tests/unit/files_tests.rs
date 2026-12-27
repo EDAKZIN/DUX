@@ -507,3 +507,175 @@ fn cambiar_extensiones_en_masa() {
         Err(ToolError::Invalid(_))
     ));
 }
+
+#[test]
+fn presentacion_de_archivos_cumple_copy_y_claves() {
+    use std::collections::BTreeSet;
+
+    let documented = crate::locale_keys();
+    let tools = tools();
+    assert_eq!(tools.len(), 4, "herramientas de archivos registradas");
+    let mut ids = BTreeSet::new();
+    for tool in &tools {
+        let descriptor = tool.descriptor();
+        assert!(ids.insert(descriptor.id), "id duplicado: {}", descriptor.id);
+        assert_eq!(descriptor.categories, &[Category::Files]);
+        assert!(!descriptor.custom_view);
+        assert_eq!(descriptor.run_mode, RunMode::Manual);
+        assert_eq!(
+            descriptor.name_key,
+            format!("tools.{}.title", descriptor.id)
+        );
+        assert_eq!(
+            descriptor.description_key,
+            format!("tools.{}.description", descriptor.id)
+        );
+        for language in ["es", "en"] {
+            let title = dux_core::i18n::translate(language, descriptor.name_key);
+            assert!(
+                title.chars().count() <= 40,
+                "título largo en {}: {title}",
+                descriptor.id
+            );
+            let description = dux_core::i18n::translate(language, descriptor.description_key);
+            assert!(
+                description.chars().count() <= 55,
+                "descripción larga en {}: {description}",
+                descriptor.id
+            );
+        }
+        let mut field_keys = BTreeSet::new();
+        for field in descriptor.fields {
+            assert!(
+                field_keys.insert(field.key),
+                "campo repetido en {}",
+                descriptor.id
+            );
+            assert_eq!(
+                field.label_key,
+                format!("tools.{}.field.{}", descriptor.id, field.key)
+            );
+            assert!(
+                documented.contains(field.label_key),
+                "etiqueta sin traducir en {}: {}",
+                descriptor.id,
+                field.label_key
+            );
+            for language in ["es", "en"] {
+                let label = dux_core::i18n::translate(language, field.label_key);
+                assert!(
+                    label.chars().count() <= 22,
+                    "etiqueta larga en {}.{}: {label}",
+                    descriptor.id,
+                    field.key
+                );
+            }
+            if let Some(hint) = field.hint_key {
+                assert!(
+                    crate::field_aux_key_matches(hint, descriptor.id, field.key, "hint"),
+                    "hint fuera de nomenclatura en {}: {hint}",
+                    descriptor.id
+                );
+                assert!(
+                    documented.contains(hint),
+                    "hint sin traducir en {}: {hint}",
+                    descriptor.id
+                );
+            }
+            if let Some(placeholder) = field.placeholder_key {
+                assert!(
+                    crate::field_aux_key_matches(
+                        placeholder,
+                        descriptor.id,
+                        field.key,
+                        "placeholder"
+                    ),
+                    "placeholder fuera de nomenclatura en {}: {placeholder}",
+                    descriptor.id
+                );
+                assert!(
+                    documented.contains(placeholder),
+                    "placeholder sin traducir en {}: {placeholder}",
+                    descriptor.id
+                );
+            }
+            if let FieldKind::Choice(choices) = field.kind {
+                assert!(!choices.is_empty(), "opciones vacías en {}", descriptor.id);
+                for choice in choices {
+                    assert_eq!(
+                        choice.label_key,
+                        format!("tools.{}.opt.{}", descriptor.id, choice.value)
+                    );
+                    assert!(
+                        documented.contains(choice.label_key),
+                        "opción sin traducir en {}: {}",
+                        descriptor.id,
+                        choice.label_key
+                    );
+                    for language in ["es", "en"] {
+                        let label = dux_core::i18n::translate(language, choice.label_key);
+                        assert!(
+                            label.chars().count() <= 22,
+                            "opción larga en {}: {label}",
+                            descriptor.id
+                        );
+                    }
+                }
+                if let Some(default) = field.default {
+                    assert!(
+                        choices.iter().any(|choice| choice.value == default),
+                        "valor por defecto inválido en {}.{}",
+                        descriptor.id,
+                        field.key
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(ids.len(), 4);
+}
+
+#[test]
+fn formularios_de_archivos_mantienen_campos_y_requisitos() {
+    let list = tools();
+    let descriptor = |id: &str| {
+        list.iter()
+            .find(|tool| tool.descriptor().id == id)
+            .map(|tool| tool.descriptor())
+            .unwrap_or_else(|| panic!("falta {id}"))
+    };
+
+    let split = descriptor("files.split");
+    let keys: Vec<&str> = split.fields.iter().map(|field| field.key).collect();
+    assert_eq!(keys, vec!["file", "part_size", "unit", "output_folder"]);
+    assert!(split.fields[0].required);
+    assert!(split.fields[1].required);
+    assert!(
+        split.fields[1].default.is_none(),
+        "part_size no lleva valor inicial para no habilitar Ejecutar antes de tiempo"
+    );
+    assert_eq!(split.fields[2].default, Some("mb"));
+    assert!(!split.fields[3].required);
+
+    let join = descriptor("files.join");
+    let keys: Vec<&str> = join.fields.iter().map(|field| field.key).collect();
+    assert_eq!(keys, vec!["files", "folder", "output"]);
+    assert!(!join.fields[0].required);
+    assert!(!join.fields[1].required);
+    assert!(join.fields[2].required);
+
+    let rename = descriptor("files.bulk_rename");
+    let keys: Vec<&str> = rename.fields.iter().map(|field| field.key).collect();
+    assert_eq!(keys, vec!["folder", "pattern", "start", "extension"]);
+    assert!(rename.fields[0].required);
+    assert!(rename.fields[1].required);
+    assert_eq!(rename.fields[2].default, Some("1"));
+    assert!(!rename.fields[3].required);
+
+    let change = descriptor("files.change_extension");
+    let keys: Vec<&str> = change.fields.iter().map(|field| field.key).collect();
+    assert_eq!(keys, vec!["folder", "from_ext", "to_ext"]);
+    assert!(change.fields[0].required);
+    assert!(change.fields[1].required);
+    assert!(!change.fields[2].required);
+}
