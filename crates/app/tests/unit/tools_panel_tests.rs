@@ -1141,7 +1141,7 @@ fn layout_de_stats_es_responsive_y_respeta_el_hero() {
     assert_eq!(layout.slots[0].rect, Rect::new(0.0, 0.0, 600.0, 90.0));
     assert_eq!(layout.content_h, 90.0);
 
-    // Héroe a ancho completo + 3 compactos en una fila de 3 columnas.
+    // Héroe (600, ancho >= 480: 90) + 3 compactos en una fila de 3 columnas de 66.
     let hero_and_three = StatsView {
         items: vec![
             StatItem::new("Palabras", "1 248").hero(),
@@ -1154,18 +1154,21 @@ fn layout_de_stats_es_responsive_y_respeta_el_hero() {
     assert_eq!(layout.slots.len(), 4);
     assert!(layout.slots[0].hero);
     assert_eq!(layout.slots[0].rect, Rect::new(0.0, 0.0, 600.0, 90.0));
-    let card_w = (600.0 - 20.0) / 3.0;
+    let card_w = (600.0 - 16.0) / 3.0;
     for (position, slot) in layout.slots[1..].iter().enumerate() {
         assert!(!slot.hero);
         assert_eq!(slot.index, position + 1);
         assert!((slot.rect.w - card_w).abs() < 0.01);
-        assert_eq!(slot.rect.h, 68.0);
-        assert_eq!(slot.rect.y, 100.0);
-        assert!((slot.rect.x - position as f32 * (card_w + 10.0)).abs() < 0.01);
+        assert_eq!(slot.rect.h, 66.0);
+        assert_eq!(slot.rect.y, 98.0);
+        assert!((slot.rect.x - position as f32 * (card_w + 8.0)).abs() < 0.01);
     }
-    assert!((layout.content_h - 168.0).abs() < 0.01);
+    assert!((layout.content_h - 164.0).abs() < 0.01);
 
-    // Héroe + 5 compactos en ancho 400: 2 columnas y 3 filas.
+    // En 600x164 (cuerpo típico sin campos) el héroe y una fila de compactos caben exactos.
+    assert!(layout.content_h <= 164.0 + 0.01);
+
+    // Héroe + 5 compactos en ancho 400 (< 480): alturas reducidas (74 y 58) y 2 columnas.
     let many = StatsView {
         items: vec![
             StatItem::new("Palabras", "10").hero(),
@@ -1178,12 +1181,21 @@ fn layout_de_stats_es_responsive_y_respeta_el_hero() {
     };
     let layout = stats_layout(&many, 400.0);
     assert_eq!(layout.slots.len(), 6);
-    assert_eq!(layout.slots[1].rect, Rect::new(0.0, 100.0, 195.0, 68.0));
-    assert_eq!(layout.slots[2].rect, Rect::new(205.0, 100.0, 195.0, 68.0));
-    assert_eq!(layout.slots[3].rect, Rect::new(0.0, 178.0, 195.0, 68.0));
-    assert_eq!(layout.slots[4].rect, Rect::new(205.0, 178.0, 195.0, 68.0));
-    assert_eq!(layout.slots[5].rect, Rect::new(0.0, 256.0, 195.0, 68.0));
-    assert!((layout.content_h - 324.0).abs() < 0.01);
+    assert_eq!(layout.slots[0].rect, Rect::new(0.0, 0.0, 400.0, 74.0));
+    assert_eq!(layout.slots[1].rect, Rect::new(0.0, 82.0, 196.0, 58.0));
+    assert_eq!(layout.slots[2].rect, Rect::new(204.0, 82.0, 196.0, 58.0));
+    assert_eq!(layout.slots[3].rect, Rect::new(0.0, 148.0, 196.0, 58.0));
+    assert_eq!(layout.slots[4].rect, Rect::new(204.0, 148.0, 196.0, 58.0));
+    assert_eq!(layout.slots[5].rect, Rect::new(0.0, 214.0, 196.0, 58.0));
+    assert!((layout.content_h - 272.0).abs() < 0.01);
+
+    // A 352 (cuerpo estrecho de 648x324) el héroe y la primera fila de 2 caben en 141.
+    let narrow = stats_layout(&hero_and_three, 352.0);
+    assert!((narrow.slots[0].rect.h - 74.0).abs() < 0.01);
+    assert_eq!(narrow.slots[1].rect.y, 82.0);
+    assert!((narrow.slots[1].rect.h - 58.0).abs() < 0.01);
+    assert!((narrow.slots[1].rect.y + narrow.slots[1].rect.h - 140.0).abs() < 0.01);
+    assert!(narrow.content_h > 141.0);
 
     // Todos compactos sin héroe: rejilla uniforme de 4 columnas y 2 filas a 600.
     let compact_six = StatsView {
@@ -1194,33 +1206,34 @@ fn layout_de_stats_es_responsive_y_respeta_el_hero() {
     let layout = stats_layout(&compact_six, 600.0);
     assert_eq!(layout.slots.len(), 6);
     assert!(layout.slots.iter().all(|slot| !slot.hero));
-    let card_w = (600.0 - 30.0) / 4.0;
+    let card_w = (600.0 - 24.0) / 4.0;
     assert!((layout.slots[0].rect.w - card_w).abs() < 0.01);
-    assert_eq!(layout.slots[0].rect.h, 68.0);
-    assert_eq!(layout.slots[1].rect.x, card_w + 10.0);
+    assert_eq!(layout.slots[0].rect.h, 66.0);
+    assert_eq!(layout.slots[1].rect.x, card_w + 8.0);
     assert_eq!(layout.slots[3].rect.y, 0.0);
-    assert_eq!(layout.slots[4].rect.y, 78.0);
+    assert_eq!(layout.slots[4].rect.y, 74.0);
     assert_eq!(layout.slots[4].rect.x, 0.0);
-    assert!((layout.content_h - 146.0).abs() < 0.01);
+    assert!((layout.content_h - 140.0).abs() < 0.01);
 
-    // Menos de 320 DIP: una sola columna.
+    // Menos de 320 DIP: una sola columna con tarjetas compactas de 58 y separación 8.
     let layout = stats_layout(&compact_six, 319.0);
     assert!(layout.slots.iter().all(|slot| slot.rect.x == 0.0));
-    assert!((layout.slots[1].rect.y - 78.0).abs() < 0.01);
+    assert!((layout.slots[1].rect.y - 66.0).abs() < 0.01);
     assert!((layout.slots[0].rect.w - 319.0).abs() < 0.01);
-    assert!((layout.content_h - (6.0 * 68.0 + 5.0 * 10.0)).abs() < 0.01);
+    assert!((layout.slots[0].rect.h - 58.0).abs() < 0.01);
+    assert!((layout.content_h - (6.0 * 58.0 + 5.0 * 8.0)).abs() < 0.01);
 
-    // A 430 caben 3 compactos; a 558 caben 4.
+    // Columnas por ancho: 2 desde 320 y hasta 4 desde 557 con el mínimo de 132 + 8.
     assert_eq!(stats_columns(319.0), 1);
     assert_eq!(stats_columns(320.0), 2);
-    assert_eq!(stats_columns(415.0), 2);
+    assert_eq!(stats_columns(415.0), 3);
     assert_eq!(stats_columns(416.0), 3);
-    assert_eq!(stats_columns(557.0), 3);
+    assert_eq!(stats_columns(557.0), 4);
     assert_eq!(stats_columns(558.0), 4);
     assert_eq!(stats_columns(2000.0), 4);
     let layout = stats_layout(&compact_six, 430.0);
     assert_eq!(layout.slots[2].rect.y, 0.0);
-    assert_eq!(layout.slots[3].rect.y, 78.0);
+    assert_eq!(layout.slots[3].rect.y, 66.0);
     assert_eq!(
         stats_layout(&StatsView::default(), 600.0),
         StatsLayout::default()
@@ -3585,5 +3598,369 @@ fn tools_r19_demo_capturas() {
             648,
             324,
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ronda 20: presentacion de resultados (solapes, scroll, estados y capturas)
+// ---------------------------------------------------------------------------
+
+/// Comprueba que todas las regiones registradas quedan dentro del panel y que ninguna
+/// se solapa con otra (acciones, filas de archivos, conmutador, cabecera...).
+fn assert_regiones_validas(panel: &ToolsPanel, width: f32, height: f32, context: &str) {
+    for region in &panel.regions {
+        let rect = region.rect;
+        assert!(
+            rect.w >= 0.0 && rect.h >= 0.0,
+            "{context}: region {} con tamano negativo: {rect:?}",
+            region.id
+        );
+        assert!(
+            rect.x >= -0.01
+                && rect.y >= -0.01
+                && rect.x + rect.w <= width + 0.01
+                && rect.y + rect.h <= height + 0.01,
+            "{context}: region {} fuera de {width}x{height}: {rect:?}",
+            region.id
+        );
+    }
+    for (index, first) in panel.regions.iter().enumerate() {
+        for second in panel.regions.iter().skip(index + 1) {
+            assert!(
+                !rects_overlap(first.rect, second.rect),
+                "{context}: regiones solapadas {} {:?} y {} {:?}",
+                first.id,
+                first.rect,
+                second.id,
+                second.rect
+            );
+        }
+    }
+}
+
+#[test]
+fn vistas_r20_se_pintan_sin_solapes_en_varios_tamanos_y_temas() {
+    for (tool_id, name, view) in sample_views() {
+        for (suffix, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+            for (width, height) in [(648.0, 324.0), (900.0, 520.0), (380.0, 360.0)] {
+                let mut panel = panel("views-r20");
+                assert!(panel.select_tool(tool_id));
+                panel.set_result(Ok(
+                    ToolOutput::text("respaldo\nlinea 2\nlinea 3").with_view(view.clone())
+                ));
+                assert!(render_panel(&mut panel, &theme, width, height));
+                assert!(panel.is_result_view(), "{name} {suffix}");
+                assert!(
+                    panel.result_max_scroll >= 0.0,
+                    "{name} {suffix}: max scroll negativo"
+                );
+                assert!(
+                    panel.result_scroll <= panel.result_max_scroll + 0.01,
+                    "{name} {suffix}: scroll fuera de rango"
+                );
+                assert!(panel.result_page >= 0.0, "{name} {suffix}: pagina negativa");
+                assert_regiones_validas(
+                    &panel,
+                    width,
+                    height,
+                    &format!("{name} {suffix} {width}x{height}"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn scroll_de_las_vistas_r20_respeta_limites() {
+    for (tool_id, name, view) in sample_views() {
+        let mut panel = panel("scroll-r20");
+        assert!(panel.select_tool(tool_id));
+        panel.set_result(Ok(ToolOutput::text("respaldo").with_view(view.clone())));
+        assert!(render_panel(&mut panel, &Theme::dark(), 648.0, 324.0));
+        assert!(panel.result_page > 0.0, "{name}: pagina sin alto");
+        if panel.result_max_scroll > 0.0 {
+            assert!(panel.wheel(-120), "{name}: la rueda debe bajar");
+            assert!(
+                panel.result_scroll > 0.0 && panel.result_scroll <= panel.result_max_scroll + 0.01,
+                "{name}: tras la rueda"
+            );
+            assert!(panel.wheel(120), "{name}: la rueda debe subir");
+            assert!(panel.result_scroll <= 0.01, "{name}: vuelta arriba");
+            assert!(panel.key(0x23, false, false), "{name}: Fin");
+            assert!(
+                (panel.result_scroll - panel.result_max_scroll).abs() < 0.02,
+                "{name}: Fin al maximo"
+            );
+            assert!(panel.key(0x24, false, false), "{name}: Inicio");
+            assert!(panel.result_scroll <= 0.01, "{name}: Inicio a cero");
+        } else {
+            assert!(!panel.wheel(-120), "{name}: sin scroll no debe moverse");
+            assert!(!panel.key(0x23, false, false), "{name}: Fin sin scroll");
+        }
+        // La alternancia Vista | Texto sigue reiniciando el scroll en todas las vistas.
+        if let Some(toggle) = region_for(&panel, RAW_TOGGLE_ID) {
+            if panel.wheel(-120) {
+                assert!(panel.result_scroll > 0.0, "{name}: rueda antes de alternar");
+            }
+            assert!(
+                panel
+                    .click(toggle.x + toggle.w / 2.0, toggle.y + toggle.h / 2.0)
+                    .is_none(),
+                "{name}"
+            );
+            assert!(panel.show_raw, "{name}: debe pasar a texto");
+            assert_eq!(panel.result_scroll, 0.0, "{name}: alternar reinicia scroll");
+            assert!(render_panel(&mut panel, &Theme::dark(), 648.0, 324.0));
+            let toggle = region_for(&panel, RAW_TOGGLE_ID).expect("conmutador en texto");
+            assert!(
+                panel
+                    .click(toggle.x + toggle.w / 2.0, toggle.y + toggle.h / 2.0)
+                    .is_none(),
+                "{name}"
+            );
+            assert!(!panel.show_raw, "{name}: debe volver a la vista");
+            assert_eq!(panel.result_scroll, 0.0, "{name}: volver a vista");
+            assert!(render_panel(&mut panel, &Theme::dark(), 648.0, 324.0));
+            assert!(panel.is_result_view(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn vistas_vacias_muestran_estado_coherente_sin_panico() {
+    let empty_views: Vec<(&str, ResultView)> = vec![
+        ("stats", ResultView::Stats(StatsView::default())),
+        (
+            "bars",
+            ResultView::Bars(BarsView {
+                title: Some("Vacio".into()),
+                rows: Vec::new(),
+            }),
+        ),
+        ("keyvalues", ResultView::KeyValues(KeyValuesView::default())),
+        (
+            "table",
+            ResultView::Table(TableView {
+                columns: vec!["Archivo".into(), "Peso".into()],
+                rows: Vec::new(),
+                mono_columns: vec![1],
+            }),
+        ),
+        (
+            "code",
+            ResultView::Code(CodeView {
+                title: Some("vacio.json".into()),
+                source: String::new(),
+            }),
+        ),
+        (
+            "diff",
+            ResultView::Diff(DiffView {
+                title: Some("vacio.txt".into()),
+                unified: String::new(),
+            }),
+        ),
+        ("files", ResultView::Files(FilesView::default())),
+        (
+            "palette",
+            ResultView::Palette(PaletteView {
+                title: Some("Paleta".into()),
+                colors: Vec::new(),
+            }),
+        ),
+    ];
+    for (name, view) in empty_views {
+        for (suffix, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+            for (width, height) in [(648.0, 324.0), (900.0, 520.0), (380.0, 360.0)] {
+                let mut panel = panel("empty-r20");
+                assert!(panel.select_tool("dev.json.format"));
+                panel.set_result(Ok(ToolOutput::text("respaldo").with_view(view.clone())));
+                assert!(render_panel(&mut panel, &theme, width, height));
+                assert_eq!(
+                    panel.result_max_scroll, 0.0,
+                    "{name} {suffix} {width}x{height}"
+                );
+                assert_regiones_validas(
+                    &panel,
+                    width,
+                    height,
+                    &format!("vacia {name} {suffix} {width}x{height}"),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn resultado_cancelado_es_neutro_y_sin_acciones() {
+    for theme in [Theme::dark(), Theme::light()] {
+        for tool_id in ["dev.json.format", "network.speed_test"] {
+            let mut panel = panel("cancelado-r20");
+            assert!(panel.select_tool(tool_id));
+            panel.set_result(Err(i18n::t("tools.panel.cancelled")));
+            let (width, height) = (648.0, 342.0);
+            assert!(render_panel(&mut panel, &theme, width, height));
+            assert!(region_for(&panel, OPEN_ID).is_none(), "{tool_id}");
+            assert!(region_for(&panel, COPY_ID).is_none(), "{tool_id}");
+            assert!(region_for(&panel, RAW_TOGGLE_ID).is_none(), "{tool_id}");
+            assert_eq!(panel.result_max_scroll, 0.0, "{tool_id}");
+            assert_regiones_validas(&panel, width, height, &format!("cancelado {tool_id}"));
+        }
+    }
+}
+
+#[test]
+fn helpers_r20_de_tabla_archivos_y_paleta() {
+    // Deteccion de columnas numericas y reparto del detalle de archivos.
+    assert!(looks_numeric("120 KB"));
+    assert!(looks_numeric("−30 %"));
+    assert!(looks_numeric("1 248"));
+    assert!(looks_numeric("00:01:34.20"));
+    assert!(!looks_numeric("archivo_00.png"));
+    assert!(!looks_numeric("MP4 (H.264)"));
+    assert!(!looks_numeric(""));
+    assert_eq!(split_file_detail("1,84 MB · PNG"), ("PNG", Some("1,84 MB")));
+    assert_eq!(split_file_detail("solo texto"), ("solo texto", None));
+    assert_eq!(split_file_detail(""), ("", None));
+    let view = TableView {
+        columns: vec!["Archivo".into(), "Peso".into(), "Nota".into()],
+        rows: vec![
+            vec!["a.png".into(), "120 KB".into(), "ok".into()],
+            vec!["b.png".into(), "8 KB".into(), "".into()],
+        ],
+        mono_columns: vec![1],
+    };
+    assert!(!column_is_numeric(&view, 0));
+    assert!(column_is_numeric(&view, 1));
+    assert!(!column_is_numeric(&view, 2));
+    // Columnas de paleta: ~98 DIP por muestra para no truncar hex + porcentaje.
+    assert_eq!(palette_columns(600.0), 6);
+    assert_eq!(palette_columns(520.0), 5);
+    assert_eq!(palette_columns(420.0), 4);
+    assert_eq!(palette_columns(352.0), 3);
+    assert_eq!(palette_columns(200.0), 2);
+    assert_eq!(palette_columns(f32::NAN), 2);
+}
+
+#[test]
+#[ignore = "genera capturas de la ronda 20 en capturas-tools-r20/"]
+fn tools_r20_demo_capturas() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capturas-tools-r20");
+    fs::create_dir_all(&dir).expect("crear carpeta de capturas");
+
+    let save = |name: &str, theme: &Theme, panel: &mut ToolsPanel, width: u32, height: u32| {
+        let target = BitmapTarget::new(width, height).expect("bitmap panel");
+        let dwrite = dwrite_factory().expect("dwrite");
+        target
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, 1.0, |painter| {
+                    painter.rounded_rect(
+                        Rect::new(0.0, 0.0, width as f32, height as f32),
+                        0.0,
+                        theme.window,
+                    )?;
+                    painter.rounded_rect(
+                        Rect::new(0.0, 0.0, width as f32, height as f32),
+                        22.0,
+                        theme.surface_top,
+                    )?;
+                    panel.draw_embedded(painter, theme, (width as f32, height as f32))
+                })
+            })
+            .expect("pintar panel");
+        target
+            .save_png(&dir.join(name))
+            .expect("guardar captura r20");
+    };
+
+    for (suffix, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        // Una captura por tipo de vista a 648x324 y a 900x520.
+        for (tool_id, name, view) in sample_views() {
+            let mut panel = panel("cap-r20-view");
+            assert!(panel.select_tool(tool_id));
+            let output = match name {
+                "files" => ToolOutput::mixed(
+                    Some("Cambiados 3 archivos".into()),
+                    vec![
+                        PathBuf::from(r"C:\salida\banner.png"),
+                        PathBuf::from(r"C:\salida\hero@2x.webp"),
+                        PathBuf::from(r"C:\salida\informe.pdf"),
+                    ],
+                    Some(PathBuf::from(r"C:\salida")),
+                ),
+                _ => ToolOutput::text("respaldo de texto\nsegunda linea\ntercera linea"),
+            }
+            .with_view(view.clone());
+            panel.set_result(Ok(output));
+            save(
+                &format!("{name}-{suffix}.png"),
+                &theme,
+                &mut panel,
+                648,
+                324,
+            );
+            save(
+                &format!("{name}-900x520-{suffix}.png"),
+                &theme,
+                &mut panel,
+                900,
+                520,
+            );
+        }
+
+        // Resultado completo: herramienta con campos, archivo de salida, texto y vista.
+        let mut complete = panel("cap-r20-complete");
+        assert!(complete.select_tool("image.compress"));
+        set_field(&mut complete, "file", r"C:\fotos\foto.jpg");
+        set_field(&mut complete, "quality", "85");
+        complete.execute_selected();
+        let request = complete.take_run_request().expect("peticion manual");
+        let output = ToolOutput::mixed(
+            Some("Ahorro: 62 %\nOriginal: 2.4 MB\nFinal: 0.9 MB".into()),
+            vec![PathBuf::from(r"C:\fotos\foto-comprimida.jpg")],
+            Some(PathBuf::from(r"C:\fotos")),
+        )
+        .with_view(sample_stats());
+        assert!(complete.set_result_for(request.run_id, Ok(output)));
+        save(
+            &format!("resultado-completo-{suffix}.png"),
+            &theme,
+            &mut complete,
+            648,
+            324,
+        );
+        save(
+            &format!("resultado-completo-900x520-{suffix}.png"),
+            &theme,
+            &mut complete,
+            900,
+            520,
+        );
+
+        // Estados del contenedor: cancelado y vista vacia.
+        let mut cancelled = panel("cap-r20-cancelled");
+        assert!(cancelled.select_tool("network.speed_test"));
+        cancelled.set_result(Err(i18n::t("tools.panel.cancelled")));
+        save(
+            &format!("cancelado-{suffix}.png"),
+            &theme,
+            &mut cancelled,
+            648,
+            324,
+        );
+
+        let mut empty = panel("cap-r20-empty");
+        assert!(empty.select_tool("dev.json.format"));
+        empty.set_result(Ok(ToolOutput::text("respaldo").with_view(
+            ResultView::Table(TableView {
+                columns: vec!["Archivo".into(), "Peso".into()],
+                rows: Vec::new(),
+                mono_columns: vec![1],
+            }),
+        )));
+        save(&format!("vacio-{suffix}.png"), &theme, &mut empty, 648, 324);
     }
 }

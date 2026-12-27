@@ -254,6 +254,7 @@ fn draw_kit_sheet(painter: &mut Painter<'_>, theme: &Theme) -> Result<()> {
             detail: "1,2 MB · PNG",
             glyph: None,
             selected: true,
+            right: None,
         },
         FileRow::new(
             r"C:\Users\ana\Vídeos\reel_recortado_vertical.mp4",

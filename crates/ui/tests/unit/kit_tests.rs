@@ -647,7 +647,8 @@ fn listas_con_scroll_devuelven_layouts_coherentes() {
             })
         })
         .expect("pintar KeyValue");
-    approx(kv_layout.content_h, 18.0 + 27.5 + 45.0 + 27.5, 0.02);
+    // Margen superior e inferior de la tarjeta (7 + 7 DIP) además de grupos y filas.
+    approx(kv_layout.content_h, 14.0 + 18.0 + 27.5 + 45.0 + 27.5, 0.02);
 
     // FileList: 5 filas de 42 = 210 en viewport 90 -> scroll 120 y 3 filas visibles.
     let mut file_layout = FileListLayout::default();
@@ -660,6 +661,7 @@ fn listas_con_scroll_devuelven_layouts_coherentes() {
                         detail: "1,2 MB · PNG",
                         glyph: None,
                         selected: true,
+                        right: Some("1,2 MB"),
                     },
                     FileRow::new(
                         r"C:\Users\ana\Vídeos\reel_recortado_vertical.mp4",

@@ -232,16 +232,16 @@ fn draw_scrollbar(
 // StatCard
 // ---------------------------------------------------------------------------
 
-/// Tarjeta KPI: etiqueta, valor héroe con unidad opcional y detalle.
+/// Tarjeta KPI: etiqueta en mayúsculas, valor héroe con unidad opcional y detalle.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StatCard<'a> {
-    /// Etiqueta en mayúsculas sobre el valor (11-11.5 DIP, atenuada).
+    /// Etiqueta en mayúsculas sobre el valor (10.5 DIP/600, atenuada).
     pub label: &'a str,
-    /// Valor principal (héroe 27 DIP/700; 21 DIP en la variante compacta).
+    /// Valor principal (héroe 28 DIP/700; 19-21 DIP/700 en la variante compacta).
     pub value: &'a str,
-    /// Unidad opcional a la derecha del valor, alineada a su línea base aproximada.
+    /// Unidad opcional a la derecha del valor, alineada a su línea base.
     pub unit: Option<&'a str>,
-    /// Detalle opcional bajo el valor (10-10.5 DIP, atenuado).
+    /// Detalle opcional bajo el valor (10.5 DIP, atenuado).
     pub detail: Option<&'a str>,
     /// Punto de color opcional delante de la etiqueta.
     pub dot: Option<Rgba>,
@@ -266,7 +266,9 @@ impl<'a> StatCard<'a> {
     }
 }
 
-/// Pinta una tarjeta KPI en `rect` (fondo `theme.card` radio 14, o 12 si es compacta).
+/// Pinta una tarjeta KPI en `rect` (fondo `theme.card`, radio 14 o 12 si es compacta).
+/// La etiqueta va arriba en mayúsculas (10.5/600 atenuada); el valor, con la unidad
+/// pequeña en su línea base; y el detalle, abajo. El valor se ajusta al alto disponible.
 pub fn stat_card(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -281,26 +283,36 @@ pub fn stat_card(
         painter.rounded_rect(rect, radius, theme.card)?;
         painter.round_rect_stroke(rect, radius, 1.0, theme.border)?;
     }
-    let pad = if card.compact { 11.0 } else { 14.0 };
+    let pad_x = if card.compact { 11.0 } else { 14.0 };
+    let pad_y = if card.compact { 9.0 } else { 12.0 };
     let inner = Rect::new(
-        rect.x + pad,
-        rect.y + pad,
-        (rect.w - pad * 2.0).max(0.0),
-        (rect.h - pad * 2.0).max(0.0),
+        rect.x + pad_x,
+        rect.y + pad_y,
+        (rect.w - pad_x * 2.0).max(0.0),
+        (rect.h - pad_y * 2.0).max(0.0),
     );
     if inner.w <= 0.0 || inner.h <= 0.0 {
         return Ok(());
     }
-    let label_size = if card.compact { 10.5 } else { 11.5 };
-    let value_size = if card.compact { 21.0 } else { 27.0 };
+
+    let label_size = 10.5;
+    let label_h = 13.0_f32.min(inner.h);
     let unit_size = if card.compact { 11.0 } else { 12.5 };
-    let detail_size = if card.compact { 10.0 } else { 10.5 };
-    let label_h = 14.0_f32.min(inner.h);
-    let detail_h = if card.detail.is_some() {
-        13.0_f32.min((inner.h - label_h).max(0.0))
+    let detail_size = 10.5;
+    let detail_h = if card.detail.is_some() { 13.0 } else { 0.0 };
+    let gap_value = 2.0;
+    let gap_detail = if detail_h > 0.0 { 1.0 } else { 0.0 };
+    // El valor ocupa lo que dejan libre la etiqueta y el detalle.
+    let value_space = (inner.h - label_h - gap_value - gap_detail - detail_h).max(0.0);
+    let preferred: f32 = if card.compact {
+        if rect.h < 62.0 { 19.0 } else { 21.0 }
+    } else if rect.h < 80.0 {
+        24.0
     } else {
-        0.0
+        28.0
     };
+    let value_size = preferred.min((value_space / 1.18).floor()).max(10.0);
+    let value_h = (value_size * 1.18).ceil().min(value_space.max(1.0));
 
     // Etiqueta con punto de color opcional.
     let mut label_x = inner.x;
@@ -309,7 +321,7 @@ pub fn stat_card(
         painter.rounded_rect(
             Rect::new(
                 label_x,
-                inner.y + (label_h - diameter) / 2.0,
+                inner.y + (label_h - diameter) * 0.5,
                 diameter,
                 diameter,
             ),
@@ -333,18 +345,19 @@ pub fn stat_card(
         TextStyle::new(label_size, 600, theme.muted, Align::Left),
     )?;
 
-    // Zona del valor: entre la etiqueta y el detalle.
-    let value_top = (inner.y + label_h + 2.0).min(inner.y + inner.h);
+    // Valor y unidad en la misma línea base; el detalle queda pegado abajo.
+    let value_top = inner.y + label_h + gap_value;
     let detail_top = inner.y + inner.h - detail_h;
-    let value_h = (detail_top - value_top - if detail_h > 0.0 { 2.0 } else { 0.0 }).max(1.0);
     let unit_text = card.unit.unwrap_or("");
-    let unit_w = if unit_text.is_empty() {
+    let unit_gap = 5.0;
+    let unit_full_w = if unit_text.is_empty() {
         0.0
     } else {
         measure(painter, unit_text, unit_size, 500, false)
     };
-    let unit_gap = if unit_w > 0.0 { 5.0 } else { 0.0 };
-    let value_max = (inner.w - unit_w - unit_gap).max(0.0);
+    let unit_max = (inner.w * 0.42).max(0.0);
+    let unit_w = unit_full_w.min(unit_max);
+    let value_max = (inner.w - if unit_w > 0.0 { unit_w + unit_gap } else { 0.0 }).max(0.0);
     let value_text = fit_start(painter, card.value, value_size, 700, false, value_max);
     let value_w = measure(painter, &value_text, value_size, 700, false).min(value_max);
     painter.text(
@@ -352,18 +365,23 @@ pub fn stat_card(
         Rect::new(inner.x, value_top, value_max, value_h),
         TextStyle::new(value_size, 700, theme.text, Align::Left),
     )?;
-    if !unit_text.is_empty() {
+    if !unit_text.is_empty() && unit_max > 8.0 {
         let unit_x = inner.x + value_w + unit_gap;
-        let unit_max = (inner.x + inner.w - unit_x).max(0.0);
-        let unit_fitted = fit_start(painter, unit_text, unit_size, 500, false, unit_max);
+        let unit_avail = (inner.x + inner.w - unit_x).max(0.0);
+        let unit_fitted = fit_start(painter, unit_text, unit_size, 500, false, unit_avail);
+        let baseline = value_top + value_h * 0.5 + value_size * 0.34;
+        let unit_y = baseline - unit_size * 0.34 - value_h * 0.5;
         painter.text(
             &unit_fitted,
-            Rect::new(unit_x, value_top + value_size * 0.22, unit_max, value_h),
+            Rect::new(unit_x, unit_y, unit_avail, value_h),
             TextStyle::new(unit_size, 500, theme.muted, Align::Left),
         )?;
     }
 
-    if let Some(detail) = card.detail {
+    if let Some(detail) = card.detail
+        && detail_h > 0.0
+        && detail_top >= value_top + value_h + gap_detail - 0.01
+    {
         let detail_text = fit_start(painter, detail, detail_size, 400, false, inner.w);
         painter.text(
             &detail_text,
@@ -629,8 +647,9 @@ pub struct BarListLayout {
     pub scroll: f32,
 }
 
-/// Pinta filas con etiqueta a la izquierda, valor monoespaciado a la derecha y barra
-/// proporcional redondeada debajo. Recorta con `rect` y aplica `scroll` vertical.
+/// Pinta filas estilo panel: etiqueta a la izquierda, valor monoespaciado y porcentaje
+/// a la derecha, y barra proporcional fina debajo. Recorta con `rect` y aplica `scroll`
+/// vertical; el alto de cada fila lo fija `row_h`.
 pub fn draw_bar_list(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -658,37 +677,55 @@ pub fn draw_bar_list(
     }
     let scroll = clamp_scroll(scroll, content_h, rect.h);
     let row_w = (rect.w - SCROLLBAR_GUTTER).max(0.0);
-    let bar_h = (row_h * 0.15).clamp(4.0, 6.0);
+    let bar_h = (row_h * 0.13).clamp(4.0, 6.0);
     let bar_y_offset = (row_h - bar_h - 6.0).max(0.0);
-    let text_h = (bar_y_offset - 3.0).clamp(12.0, 18.0);
+    let text_h = 18.0_f32.min((bar_y_offset - 2.0).max(12.0));
     let (first, last) = visible_rows_range(scroll, row_h, rect.h, rows.len());
     let mut visible_rows = 0;
     painter.push_clip(rect);
     for (index, row) in rows.iter().enumerate().take(last).skip(first) {
         let top = rect.y - scroll + index as f32 * row_h;
         let text_y = top + ((bar_y_offset - text_h) * 0.5).max(0.0);
-        let value_max = row_w * 0.45;
-        let value_text = fit_start(painter, row.value, 11.5, 600, true, value_max);
-        let value_w = measure(painter, &value_text, 11.5, 600, true).min(value_max);
-        let label_max = (row_w - value_w - 10.0).max(0.0);
-        let label_text = fit_start(painter, row.label, 12.0, 500, false, label_max);
-        painter.text(
-            &label_text,
-            Rect::new(rect.x, text_y, label_max, text_h),
-            TextStyle::new(12.0, 500, theme.text, Align::Left),
-        )?;
-        painter.text(
-            &value_text,
-            Rect::new(rect.x + row_w - value_w, text_y, value_w, text_h),
-            TextStyle::new(11.5, 600, theme.muted, Align::Right),
-        )?;
-        let track = Rect::new(rect.x, top + bar_y_offset, row_w, bar_h);
-        painter.rounded_rect(track, bar_h / 2.0, theme.track.with_alpha(150))?;
         let frac = if row.frac.is_finite() {
             row.frac.clamp(0.0, 1.0)
         } else {
             0.0
         };
+        // Porcentaje derivado de la fracción; el valor original queda a su izquierda.
+        let percent_raw = format!("{} %", (frac * 100.0).round() as i32);
+        let percent_w = measure(painter, &percent_raw, 10.5, 600, false).min(row_w * 0.25);
+        let value_max = (row_w * 0.36).max(0.0);
+        let value_text = fit_start(painter, row.value, 11.5, 600, true, value_max);
+        let value_w = measure(painter, &value_text, 11.5, 600, true).min(value_max);
+        let right_w = value_w
+            + if percent_w > 0.0 {
+                8.0 + percent_w
+            } else {
+                0.0
+            };
+        let label_max = (row_w - right_w - 12.0).max(0.0);
+        let label_text = fit_start(painter, row.label, 12.5, 500, false, label_max);
+        painter.text(
+            &label_text,
+            Rect::new(rect.x, text_y, label_max, text_h),
+            TextStyle::new(12.5, 500, theme.text, Align::Left),
+        )?;
+        let value_x = rect.x + row_w - right_w;
+        painter.text(
+            &value_text,
+            Rect::new(value_x, text_y, value_w.max(1.0), text_h),
+            TextStyle::mono(11.5, 600, theme.text, Align::Right),
+        )?;
+        if percent_w > 0.0 {
+            let percent_text = fit_start(painter, &percent_raw, 10.5, 600, false, percent_w);
+            painter.text(
+                &percent_text,
+                Rect::new(rect.x + row_w - percent_w, text_y, percent_w, text_h),
+                TextStyle::new(10.5, 600, theme.muted, Align::Right),
+            )?;
+        }
+        let track = Rect::new(rect.x, top + bar_y_offset, row_w, bar_h);
+        painter.rounded_rect(track, bar_h / 2.0, theme.track.with_alpha(170))?;
         if frac > 0.0 {
             let width = (track.w * frac).max(bar_h).min(track.w);
             painter.rounded_rect(
@@ -742,6 +779,9 @@ const KV_LINE_H: f32 = 17.5;
 const KV_GROUP_GAP: f32 = 14.0;
 const KV_ROW_PAD_TOP: f32 = 4.0;
 const KV_ROW_PAD_BOTTOM: f32 = 6.0;
+const KV_PAD_X: f32 = 12.0;
+const KV_PAD_Y: f32 = 7.0;
+const KV_KEY_GAP: f32 = 12.0;
 
 /// Anchos `(clave, valor)` en DIPs para un ancho total `width`: la clave ocupa el 40 %
 /// (máximo 200 DIP) y el valor el resto, descontando 10 DIP de separación y la barra.
@@ -771,8 +811,11 @@ enum KvItem<'a> {
     },
 }
 
-/// Pinta grupos de pares clave/valor con scroll vertical. El valor puede ocupar hasta
-/// dos líneas; cada fila termina con un separador `theme.line`.
+/// Pinta grupos de pares clave/valor dentro de una tarjeta `theme.card` con scroll
+/// vertical: cabeceras de grupo en mayúsculas con marcador y línea, filas de dos
+/// columnas (la clave se ajusta al texto más largo, con tope del 40 %) separadas por
+/// líneas finas, y valores de hasta dos líneas. La columna de valores usa monoespaciada
+/// cuando la fila lo pide.
 pub fn draw_key_values(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -788,18 +831,37 @@ pub fn draw_key_values(
     {
         return Ok(KeyValueLayout::default());
     }
-    let row_w = (rect.w - SCROLLBAR_GUTTER).max(0.0);
-    let (key_w, value_w) = key_value_columns(rect.w);
-    if row_w <= 0.0 || value_w <= 0.0 {
+    let row_w = (rect.w - KV_PAD_X * 2.0 - SCROLLBAR_GUTTER).max(0.0);
+    let (max_key_w, _) = key_value_columns(rect.w);
+    let max_key_w = max_key_w.min(row_w * 0.45).max(0.0);
+    if row_w <= 0.0 || max_key_w <= 0.0 {
         return Ok(KeyValueLayout::default());
     }
-    let value_x = rect.x + key_w + 10.0;
+    // La columna de claves se ajusta al texto real de este resultado (sin desperdiciar
+    // ancho) con un mínimo legible y el tope de `key_value_columns`.
+    let mut measured_key = 0.0_f32;
+    for group in groups {
+        for row in group.rows {
+            measured_key = measured_key.max(measure(painter, row.key, 11.5, 500, false));
+        }
+    }
+    let min_key_w = 48.0_f32.min(max_key_w);
+    let key_w = (measured_key + 14.0).clamp(min_key_w, max_key_w);
+    let value_w = (row_w - key_w - KV_KEY_GAP).max(0.0);
+    if value_w <= 0.0 {
+        return Ok(KeyValueLayout::default());
+    }
+    let content_x = rect.x + KV_PAD_X;
+    let value_x = content_x + key_w + KV_KEY_GAP;
 
     // Primera pasada: medir y construir la lista de elementos con su posición vertical.
     let mut items: Vec<KvItem<'_>> = Vec::new();
     let mut y = 0.0_f32;
     for (group_index, group) in groups.iter().enumerate() {
-        if group_index > 0 {
+        if group.rows.is_empty() && group.title.is_empty() {
+            continue;
+        }
+        if group_index > 0 && !items.is_empty() {
             y += KV_GROUP_GAP;
         }
         if !group.title.is_empty() {
@@ -827,26 +889,58 @@ pub fn draw_key_values(
             y += h;
         }
     }
-    let content_h = if items.is_empty() { 0.0 } else { y };
+    let content_h = if items.is_empty() {
+        0.0
+    } else {
+        y + KV_PAD_Y * 2.0
+    };
     if content_h <= 0.0 {
         return Ok(KeyValueLayout::default());
     }
     let scroll = clamp_scroll(scroll, content_h, rect.h);
+    let card_h = content_h.min(rect.h);
+    if card_h <= 2.0 || rect.w <= 2.0 {
+        return Ok(KeyValueLayout { content_h });
+    }
+    // Tarjeta contenedora: altura justa al contenido si cabe; si hay scroll, llena `rect`.
+    let card = Rect::new(rect.x, rect.y, rect.w, card_h);
+    painter.rounded_rect(card, 12.0, theme.card)?;
+    painter.round_rect_stroke(card, 12.0, 1.0, theme.border)?;
 
-    painter.push_clip(rect);
+    let clip = Rect::new(
+        rect.x + 1.0,
+        rect.y + 1.0,
+        (rect.w - 2.0).max(0.0),
+        (card_h - 2.0).max(0.0),
+    );
+    painter.push_clip(clip);
     for item in &items {
         match item {
             KvItem::Title { text, y } => {
-                let top = rect.y + *y - scroll;
-                if top + KV_TITLE_H < rect.y || top > rect.y + rect.h {
+                let top = rect.y + KV_PAD_Y + *y - scroll;
+                if top + KV_TITLE_H < clip.y || top > clip.y + clip.h {
                     continue;
                 }
-                let fitted = fit_start(painter, text, 10.5, 700, false, row_w);
+                // Marcador, rótulo en mayúsculas y línea tenue hasta el borde.
+                painter.rounded_rect(
+                    Rect::new(content_x, top + (KV_TITLE_H - 5.0) * 0.5, 5.0, 5.0),
+                    2.5,
+                    theme.muted_faint,
+                )?;
+                let title_x = content_x + 11.0;
+                let title_avail = (content_x + row_w - title_x).max(0.0);
+                let fitted = fit_start(painter, text, 10.5, 600, false, title_avail);
+                let used = measure(painter, &fitted, 10.5, 600, false).min(title_avail);
                 painter.text(
                     &fitted,
-                    Rect::new(rect.x, top, row_w, KV_TITLE_H),
-                    TextStyle::new(10.5, 700, theme.muted, Align::Left),
+                    Rect::new(title_x, top, title_avail, KV_TITLE_H),
+                    TextStyle::new(10.5, 600, theme.muted, Align::Left),
                 )?;
+                let line_x = title_x + used + 8.0;
+                let line_w = (content_x + row_w - line_x).max(0.0);
+                if line_w > 12.0 {
+                    painter.hline(line_x, top + KV_TITLE_H * 0.5, line_w, 1.0, theme.line)?;
+                }
             }
             KvItem::Row {
                 key,
@@ -855,14 +949,14 @@ pub fn draw_key_values(
                 y,
                 h,
             } => {
-                let top = rect.y + *y - scroll;
-                if top + *h < rect.y || top > rect.y + rect.h {
+                let top = rect.y + KV_PAD_Y + *y - scroll;
+                if top + *h < clip.y || top > clip.y + clip.h {
                     continue;
                 }
                 let key_text = fit_start(painter, key, 11.5, 500, false, key_w);
                 painter.text(
                     &key_text,
-                    Rect::new(rect.x, top + KV_ROW_PAD_TOP, key_w, KV_LINE_H),
+                    Rect::new(content_x, top + KV_ROW_PAD_TOP, key_w, KV_LINE_H),
                     TextStyle::new(11.5, 500, theme.muted, Align::Left),
                 )?;
                 for (line_index, line) in lines.iter().enumerate() {
@@ -870,7 +964,7 @@ pub fn draw_key_values(
                     let style = if *mono {
                         TextStyle::mono(12.5, 400, theme.text, Align::Left)
                     } else {
-                        TextStyle::new(12.5, 400, theme.text, Align::Left)
+                        TextStyle::new(12.5, 500, theme.text, Align::Left)
                     };
                     painter.text(
                         line,
@@ -878,12 +972,12 @@ pub fn draw_key_values(
                         style,
                     )?;
                 }
-                painter.hline(rect.x, top + *h - 0.5, row_w, 1.0, theme.line)?;
+                painter.hline(content_x, top + *h - 0.5, row_w, 1.0, theme.line)?;
             }
         }
     }
     painter.pop_clip();
-    draw_scrollbar(painter, theme, rect, content_h, scroll)?;
+    draw_scrollbar(painter, theme, card, content_h, scroll)?;
     Ok(KeyValueLayout { content_h })
 }
 
@@ -1144,11 +1238,8 @@ pub fn draw_table(
             }
             for (column_index, column) in table.columns.iter().enumerate() {
                 let size = if column.mono { 11.5 } else { 12.0 };
-                let weight = if column.align == Align::Right {
-                    600
-                } else {
-                    500
-                };
+                let emphasized = column_index == 0 || column.align == Align::Right;
+                let weight = if emphasized { 600 } else { 500 };
                 let cell_x = body_rect.x + xs[column_index] + 3.0;
                 let cell_w = (widths[column_index] - 9.0).max(0.0);
                 let raw = row
@@ -1159,7 +1250,9 @@ pub fn draw_table(
                     continue;
                 }
                 let cell_text = fit_start(painter, raw, size, weight, column.mono, cell_w);
-                let color = if column.mono || column_index == 0 {
+                // La primera columna y las columnas numéricas/mono llevan la tinta
+                // principal; el texto secundario queda atenuado.
+                let color = if emphasized || column.mono {
                     theme.text
                 } else {
                     theme.muted
@@ -1178,9 +1271,18 @@ pub fn draw_table(
         layout.visible_rows = visible_rows;
     }
 
-    // Cabecera fija.
+    // Cabecera fija: banda tenue, títulos en mayúsculas y alineados como su columna.
     let header_rect = Rect::new(inner.x, inner.y, content_w, header_h);
     if header_h > 0.0 {
+        let band = Rect::new(
+            inner.x - 6.0,
+            inner.y,
+            (content_w + 12.0).min(rect.w - 12.0).max(0.0),
+            header_h,
+        );
+        if band.h >= 6.0 && band.w > 12.0 {
+            painter.rounded_rect(band, 8.0, theme.glass)?;
+        }
         painter.push_clip(Rect::new(inner.x, inner.y, inner.w, header_h));
         for (column_index, column) in table.columns.iter().enumerate() {
             let cell_x = header_rect.x + xs[column_index] + 3.0;
@@ -1191,27 +1293,18 @@ pub fn draw_table(
             let title = fit_start(
                 painter,
                 &column.title.to_uppercase(),
-                10.5,
-                700,
+                10.0,
+                600,
                 false,
                 cell_w,
             );
             painter.text(
                 &title,
                 Rect::new(cell_x, header_rect.y, cell_w, header_h),
-                TextStyle::new(10.5, 700, theme.muted, column.align),
+                TextStyle::new(10.0, 600, theme.muted, column.align),
             )?;
         }
         painter.pop_clip();
-        if header_h <= inner.h {
-            painter.hline(
-                inner.x,
-                inner.y + header_h - 0.5,
-                content_w,
-                1.0,
-                theme.line,
-            )?;
-        }
     }
     draw_scrollbar(
         painter,
@@ -1229,6 +1322,9 @@ pub fn draw_table(
 
 /// Alto de cada línea de código en DIPs.
 pub const CODE_LINE_H: f32 = 17.5;
+/// Alto de la cabecera opcional de [`draw_code_view_titled`].
+pub const CODE_HEADER_H: f32 = 28.0;
+const CODE_PAD_Y: f32 = 8.0;
 
 /// Resultado del layout de [`draw_code_view`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1239,6 +1335,17 @@ pub struct CodeViewLayout {
     pub visible_lines: usize,
     /// Primer índice de línea dibujado (scroll efectivo en líneas).
     pub scroll: usize,
+}
+
+/// Líneas que caben en un bloque de alto `rect_h` (con cabecera o sin ella), descontando
+/// márgenes y la cabecera de [`CODE_HEADER_H`]. El panel la usa para el scroll máximo.
+pub fn code_view_capacity(rect_h: f32, with_header: bool) -> usize {
+    if !rect_h.is_finite() {
+        return 0;
+    }
+    let header = if with_header { CODE_HEADER_H } else { 0.0 };
+    let inner = (rect_h - CODE_PAD_Y * 2.0 - header).max(0.0);
+    (inner / CODE_LINE_H).floor() as usize
 }
 
 /// Parte `code` en líneas: quita `\r`, cambia cada tabulador por 4 espacios y no genera
@@ -1285,6 +1392,31 @@ pub fn draw_code_view(
     highlight_lines: Option<&[usize]>,
     max_visible_lines: Option<usize>,
 ) -> Result<CodeViewLayout> {
+    draw_code_view_titled(
+        painter,
+        theme,
+        rect,
+        None,
+        code,
+        scroll_lines,
+        highlight_lines,
+        max_visible_lines,
+    )
+}
+
+/// Igual que [`draw_code_view`], con una cabecera opcional de [`CODE_HEADER_H`] DIP que
+/// muestra `title` y separa el título del código con una línea fina (estilo editor).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_code_view_titled(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    title: Option<&str>,
+    code: &str,
+    scroll_lines: usize,
+    highlight_lines: Option<&[usize]>,
+    max_visible_lines: Option<usize>,
+) -> Result<CodeViewLayout> {
     let lines = code_lines(code);
     let total = lines.len();
     let mut layout = CodeViewLayout {
@@ -1294,14 +1426,31 @@ pub fn draw_code_view(
     if rect.w <= 8.0 || rect.h <= 8.0 || !rect.w.is_finite() || !rect.h.is_finite() {
         return Ok(layout);
     }
-    painter.rounded_rect(rect, 11.0, theme.card)?;
-    painter.round_rect_stroke(rect, 11.0, 1.0, theme.border)?;
+    painter.rounded_rect(rect, 12.0, theme.card)?;
+    painter.round_rect_stroke(rect, 12.0, 1.0, theme.border)?;
+    let title = title.filter(|text| !text.trim().is_empty());
+    let header_h = if title.is_some() { CODE_HEADER_H } else { 0.0 };
+    if let Some(title) = title {
+        let title_w = (rect.w - 28.0).max(0.0);
+        let fitted = fit_start(painter, title, 11.5, 600, false, title_w);
+        painter.text(
+            &fitted,
+            Rect::new(rect.x + 14.0, rect.y + 1.0, title_w, CODE_HEADER_H - 2.0),
+            TextStyle::new(11.5, 600, theme.text, Align::Left),
+        )?;
+        painter.hline(
+            rect.x + 12.0,
+            rect.y + CODE_HEADER_H - 0.5,
+            (rect.w - 24.0).max(0.0),
+            1.0,
+            theme.line,
+        )?;
+    }
     if total == 0 {
         return Ok(layout);
     }
-    let pad_top = 8.0;
-    let pad_bottom = 8.0;
-    let inner_h = (rect.h - pad_top - pad_bottom).max(0.0);
+    let content_top = rect.y + header_h + CODE_PAD_Y;
+    let inner_h = (rect.h - CODE_PAD_Y * 2.0 - header_h).max(0.0);
     let capacity = (inner_h / CODE_LINE_H).floor().max(0.0) as usize;
     let capacity = match max_visible_lines {
         Some(max) => capacity.min(max),
@@ -1316,18 +1465,30 @@ pub fn draw_code_view(
     layout.scroll = scroll;
     layout.visible_lines = visible;
 
+    // Canal de números, separador vertical tenue y columna de código.
     let gutter = line_number_gutter(total);
     let content_x = rect.x + 12.0;
     let content_right = rect.x + rect.w - 14.0;
-    let code_x = content_x + gutter + 4.0;
+    let number_w = (gutter - 10.0).max(0.0);
+    let divider_x = content_x + number_w + 4.0;
+    let code_x = divider_x + 6.0;
     let code_w = (content_right - code_x).max(0.0);
+    let column_h = (rect.h - CODE_PAD_Y - content_top + rect.y).max(0.0);
+    if column_h > 4.0 && number_w > 0.0 {
+        painter.rounded_rect(
+            Rect::new(divider_x, content_top, 1.0, column_h),
+            0.5,
+            theme.line,
+        )?;
+    }
+
     let drawn_h = visible as f32 * CODE_LINE_H;
-    let clip = Rect::new(rect.x + 3.0, rect.y + pad_top, rect.w - 6.0, drawn_h);
+    let clip = Rect::new(rect.x + 3.0, content_top, rect.w - 6.0, drawn_h);
 
     painter.push_clip(clip);
     for offset in 0..visible {
         let line_index = scroll + offset;
-        let top = rect.y + pad_top + offset as f32 * CODE_LINE_H;
+        let top = content_top + offset as f32 * CODE_LINE_H;
         if highlight_lines.is_some_and(|marked| marked.contains(&(line_index + 1))) {
             painter.rounded_rect(
                 Rect::new(rect.x + 6.0, top + 0.5, rect.w - 12.0, CODE_LINE_H - 1.0),
@@ -1338,7 +1499,7 @@ pub fn draw_code_view(
         let number = (line_index + 1).to_string();
         painter.text(
             &number,
-            Rect::new(content_x, top, gutter, CODE_LINE_H),
+            Rect::new(content_x, top, number_w, CODE_LINE_H),
             TextStyle::mono(10.0, 400, theme.muted_faint, Align::Right),
         )?;
         let line = &lines[line_index];
@@ -1354,7 +1515,7 @@ pub fn draw_code_view(
     draw_scrollbar(
         painter,
         theme,
-        Rect::new(rect.x, rect.y + pad_top, rect.w, inner_h),
+        Rect::new(rect.x, content_top, rect.w, inner_h),
         total as f32 * CODE_LINE_H,
         scroll as f32 * CODE_LINE_H,
     )?;
@@ -1576,6 +1737,25 @@ pub fn parse_unified_diff(text: &str) -> Vec<DiffLine> {
     lines
 }
 
+/// Alto de la cabecera opcional de [`draw_diff_view`] (título y contadores).
+pub const DIFF_HEADER_H: f32 = 30.0;
+const DIFF_PAD_BOTTOM: f32 = 8.0;
+
+/// Líneas que caben en un diff de alto `rect_h` (con cabecera o sin ella). El panel la
+/// usa para el scroll máximo y el salto de página.
+pub fn diff_view_capacity(rect_h: f32, with_header: bool) -> usize {
+    if !rect_h.is_finite() {
+        return 0;
+    }
+    let top = if with_header {
+        DIFF_HEADER_H + 2.0
+    } else {
+        8.0
+    };
+    let inner = (rect_h - top - DIFF_PAD_BOTTOM).max(0.0);
+    (inner / CODE_LINE_H).floor() as usize
+}
+
 /// Resultado del layout de [`draw_diff_view`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DiffViewLayout {
@@ -1589,9 +1769,10 @@ pub struct DiffViewLayout {
     pub scroll: usize,
 }
 
-/// Pinta un diff con signo `+`/`-`/` `, fondo tenue verde/rojo en líneas cambiadas,
-/// cabecera opcional con contador y números de línea opcionales. Recorta con `rect` y
-/// aplica `scroll_lines`. Pinta su tarjeta `theme.card` con radio 11.
+/// Pinta un diff con signo `+`/`-`/` `, banda tenue verde/rojo y marca lateral en las
+/// líneas cambiadas, cabecera opcional con título y contadores en fichas de color, y
+/// números de línea opcionales. Recorta con `rect` y aplica `scroll_lines`. Pinta su
+/// tarjeta `theme.card` con radio 12.
 pub fn draw_diff_view(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -1607,52 +1788,62 @@ pub fn draw_diff_view(
     if rect.w <= 8.0 || rect.h <= 8.0 || !rect.w.is_finite() || !rect.h.is_finite() {
         return Ok(layout);
     }
-    painter.rounded_rect(rect, 11.0, theme.card)?;
-    painter.round_rect_stroke(rect, 11.0, 1.0, theme.border)?;
+    painter.rounded_rect(rect, 12.0, theme.card)?;
+    painter.round_rect_stroke(rect, 12.0, 1.0, theme.border)?;
     let line_h = CODE_LINE_H;
-    let pad_bottom = 8.0;
     let show_header = diff.show_header || diff.title.is_some();
-    let header_h = if show_header { 30.0 } else { 0.0 };
+    let header_h = if show_header { DIFF_HEADER_H } else { 0.0 };
     let lines_top = rect.y + if show_header { header_h + 2.0 } else { 8.0 };
-    let lines_bottom = rect.y + rect.h - pad_bottom;
+    let lines_bottom = rect.y + rect.h - DIFF_PAD_BOTTOM;
 
-    // Cabecera: título a la izquierda y contadores +N / −M a la derecha.
+    // Cabecera: título a la izquierda y contadores +N / −M en fichas a la derecha.
     if show_header {
         let stats = diff_stats(&diff.lines);
         let added_text = format!("+{}", stats.added);
         let removed_text = format!("−{}", stats.removed);
-        let counter_size = 11.5;
-        let added_w = painter.measure_text_mono(&added_text, counter_size, 700);
-        let removed_w = painter.measure_text_mono(&removed_text, counter_size, 700);
+        let counter_size = 10.5;
+        let chip_h = 18.0;
+        let chip_pad = 7.0;
+        let added_chip_w =
+            painter.measure_text_mono(&added_text, counter_size, 700) + chip_pad * 2.0;
+        let removed_chip_w =
+            painter.measure_text_mono(&removed_text, counter_size, 700) + chip_pad * 2.0;
         let right = rect.x + rect.w - 12.0;
-        let header_y = rect.y + 4.0;
-        let header_text_h = 22.0;
-        let removed_x = right - removed_w;
-        let added_x = removed_x - 8.0 - added_w;
-        painter.text(
-            &removed_text,
-            Rect::new(removed_x, header_y, removed_w + 1.0, header_text_h),
-            TextStyle::mono(counter_size, 700, theme.danger, Align::Left),
-        )?;
+        let chip_y = rect.y + (header_h - chip_h) * 0.5;
+        let removed_chip = Rect::new(right - removed_chip_w, chip_y, removed_chip_w, chip_h);
+        let added_chip = Rect::new(
+            removed_chip.x - 6.0 - added_chip_w,
+            chip_y,
+            added_chip_w,
+            chip_h,
+        );
+        let added_color = theme.success();
+        painter.rounded_rect(added_chip, chip_h / 2.0, added_color.with_alpha(28))?;
         painter.text(
             &added_text,
-            Rect::new(added_x, header_y, added_w + 1.0, header_text_h),
-            TextStyle::mono(counter_size, 700, theme.success(), Align::Left),
+            added_chip,
+            TextStyle::mono(counter_size, 700, added_color, Align::Center),
+        )?;
+        painter.rounded_rect(removed_chip, chip_h / 2.0, theme.danger.with_alpha(28))?;
+        painter.text(
+            &removed_text,
+            removed_chip,
+            TextStyle::mono(counter_size, 700, theme.danger, Align::Center),
         )?;
         if let Some(title) = &diff.title {
-            let title_x = rect.x + 12.0;
-            let title_max = (added_x - 8.0 - title_x).max(0.0);
+            let title_x = rect.x + 14.0;
+            let title_max = (added_chip.x - 10.0 - title_x).max(0.0);
             let fitted = fit_start(painter, title, 11.5, 600, false, title_max);
             painter.text(
                 &fitted,
-                Rect::new(title_x, header_y, title_max, header_text_h),
+                Rect::new(title_x, rect.y + 1.0, title_max, header_h - 2.0),
                 TextStyle::new(11.5, 600, theme.text, Align::Left),
             )?;
         }
         painter.hline(
-            rect.x + 10.0,
+            rect.x + 12.0,
             lines_top - 2.5,
-            rect.w - 20.0,
+            (rect.w - 24.0).max(0.0),
             1.0,
             theme.line,
         )?;
@@ -1703,14 +1894,20 @@ pub fn draw_diff_view(
         };
         if line.kind != DiffKind::Equal {
             let band_color = match line.kind {
-                DiffKind::Added => theme.success().with_alpha(26),
-                DiffKind::Removed => theme.danger.with_alpha(26),
+                DiffKind::Added => theme.success().with_alpha(30),
+                DiffKind::Removed => theme.danger.with_alpha(30),
                 DiffKind::Equal => Rgba::TRANSPARENT,
             };
             painter.rounded_rect(
                 Rect::new(rect.x + 5.0, top + 0.5, rect.w - 10.0, line_h - 1.0),
                 4.0,
                 band_color,
+            )?;
+            // Marca lateral de color para localizar el cambio de un vistazo.
+            painter.rounded_rect(
+                Rect::new(rect.x + 5.5, top + 3.0, 2.5, line_h - 6.0),
+                1.25,
+                sign_color.with_alpha(210),
             )?;
         }
         let sign = match line.kind {
@@ -1780,22 +1977,25 @@ pub const FILE_ROW_H: f32 = 42.0;
 pub struct FileRow<'a> {
     /// Nombre o ruta; si no cabe se recorta por el principio con `…`.
     pub name: &'a str,
-    /// Línea de detalle (tamaño, tipo, nota), p. ej. "1,2 MB · PNG".
+    /// Línea de detalle (tipo, nota), p. ej. "PNG".
     pub detail: &'a str,
     /// Glifo propio; si es `None` se deduce por la extensión con [`file_glyph`].
     pub glyph: Option<&'a str>,
     /// Resalta la fila como seleccionada.
     pub selected: bool,
+    /// Texto secundario alineado a la derecha en la primera línea (p. ej. el tamaño).
+    pub right: Option<&'a str>,
 }
 
 impl<'a> FileRow<'a> {
-    /// Fila con nombre y detalle, sin glifo propio y sin seleccionar.
+    /// Fila con nombre y detalle, sin glifo propio, sin resaltar y sin texto a la derecha.
     pub fn new(name: &'a str, detail: &'a str) -> Self {
         Self {
             name,
             detail,
             glyph: None,
             selected: false,
+            right: None,
         }
     }
 }
@@ -1849,6 +2049,8 @@ pub fn draw_file_list(
 }
 
 /// Igual que [`draw_file_list`], con índice de fila bajo el cursor (`hover`).
+/// Cada fila es estilo gestor de archivos: ficha con glifo por tipo, nombre 13/600,
+/// tamaño opcional alineado a la derecha (`FileRow::right`) y detalle 11 atenuado.
 pub fn draw_file_list_state(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -1878,37 +2080,63 @@ pub fn draw_file_list_state(
     for (index, file) in files.iter().enumerate().take(last).skip(first) {
         let top = rect.y - scroll + index as f32 * FILE_ROW_H;
         let row = Rect::new(rect.x, top, row_w, FILE_ROW_H);
+        let hovered = hover == Some(index);
         if file.selected {
             painter.rounded_rect(row, 9.0, theme.accent.with_alpha(26))?;
-        } else if hover == Some(index) {
+        } else if hovered {
             painter.rounded_rect(row, 9.0, theme.glass_hover)?;
         }
-        let badge = Rect::new(row.x + 6.0, top + 6.0, 30.0, 30.0);
+        let badge = Rect::new(row.x + 5.0, top + 6.0, 30.0, 30.0);
         painter.rounded_rect(badge, 8.0, theme.glass_strong)?;
         let glyph = file.glyph.unwrap_or_else(|| file_glyph(file.name));
-        let glyph_color = if file.selected {
+        let glyph_color = if file.selected || hovered {
             theme.text
         } else {
             theme.muted
         };
-        painter.icon(glyph, badge, 16.0, glyph_color, Align::Center)?;
-        let text_x = row.x + 46.0;
-        let text_w = (row_w - 46.0 - 8.0).max(0.0);
-        let name = fit_end(painter, file.name, 12.5, 600, false, text_w);
+        painter.icon(glyph, badge, 15.0, glyph_color, Align::Center)?;
+        let text_x = row.x + 44.0;
+        let right_edge = row.x + row_w - 8.0;
+        let right_text = file.right.map(str::trim).filter(|text| !text.is_empty());
+        let right_max = (row_w - 44.0 - 8.0 - 32.0).max(0.0);
+        let right_w = right_text
+            .map(|text| measure(painter, text, 11.5, 500, true).min(right_max))
+            .unwrap_or(0.0);
+        let reserve = if right_w > 0.0 { right_w + 10.0 } else { 0.0 };
+        let text_w = (right_edge - text_x - reserve).max(0.0);
+        let name = fit_end(painter, file.name, 13.0, 600, false, text_w);
         painter.text(
             &name,
-            Rect::new(text_x, top + 5.0, text_w, 17.0),
-            TextStyle::new(12.5, 600, theme.text, Align::Left),
+            Rect::new(text_x, top + 4.0, text_w, 17.0),
+            TextStyle::new(13.0, 600, theme.text, Align::Left),
         )?;
-        if !file.detail.is_empty() && text_w > 0.0 {
-            let detail = fit_start(painter, file.detail, 10.5, 400, false, text_w);
+        if let Some(right) = right_text
+            && right_w > 0.0
+            && text_w > 0.0
+        {
+            let fitted = fit_start(painter, right, 11.5, 500, true, right_w);
             painter.text(
-                &detail,
-                Rect::new(text_x, top + 22.0, text_w, 14.0),
-                TextStyle::new(10.5, 400, theme.muted, Align::Left),
+                &fitted,
+                Rect::new(right_edge - right_w, top + 4.0, right_w, 17.0),
+                TextStyle::mono(11.5, 500, theme.muted, Align::Right),
             )?;
         }
-        painter.hline(text_x, top + FILE_ROW_H - 0.5, text_w, 1.0, theme.line)?;
+        if !file.detail.is_empty() && text_w > 0.0 {
+            let detail_w = (right_edge - text_x).max(0.0);
+            let detail = fit_start(painter, file.detail, 11.0, 400, false, detail_w);
+            painter.text(
+                &detail,
+                Rect::new(text_x, top + 22.0, detail_w, 15.0),
+                TextStyle::new(11.0, 400, theme.muted, Align::Left),
+            )?;
+        }
+        painter.hline(
+            text_x,
+            top + FILE_ROW_H - 0.5,
+            (right_edge - text_x).max(0.0),
+            1.0,
+            theme.line,
+        )?;
         visible_rows += 1;
     }
     painter.pop_clip();
@@ -2026,9 +2254,9 @@ pub fn palette_grid_height(count: usize, width: f32, cols: usize) -> f32 {
 }
 
 /// Pinta una rejilla de muestras de paleta: cada celda es un bloque redondeado del color
-/// con el hex abajo a la izquierda y el porcentaje abajo a la derecha, en tinta legible
-/// según la luminancia. `swatches` es `(color, hex, porcentaje 0..=100)`. Devuelve la
-/// altura usada.
+/// con una ficha translúcida al pie que reúne el hex (mono), el porcentaje y una barra
+/// fina de proporción, en tinta legible según la luminancia. `swatches` es
+/// `(color, hex, porcentaje 0..=100)`. Devuelve la altura usada.
 pub fn draw_palette_grid(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -2060,37 +2288,76 @@ pub fn draw_palette_grid(
             painter.round_rect_stroke(cell, radius, 1.0, swatch_border_color(theme, *color))?;
         }
         let ink = color.readable_ink();
-        let pad = 8.0;
-        let text_y = cell.y + cell.h - 22.0;
         let percent_value = if percent.is_finite() {
-            percent.clamp(0.0, 100.0).round() as i32
+            percent.clamp(0.0, 100.0)
         } else {
-            0
+            0.0
         };
-        let percent_text = format!("{percent_value} %");
-        let percent_w = painter
-            .measure_text(&percent_text, 11.0, 700)
-            .min(cell.w * 0.45);
-        if percent_w > 0.0 && cell.w > pad * 2.0 {
+        // Pie de la muestra: ficha translúcida para asegurar contraste de etiquetas y
+        // barra de proporción con el porcentaje.
+        let pad = 7.0_f32.min(cell.w * 0.08);
+        let pill_h = 22.0_f32.min((cell.h - 8.0).max(14.0));
+        let pill = Rect::new(
+            cell.x + 4.0,
+            cell.y + cell.h - pill_h - 4.0,
+            (cell.w - 8.0).max(0.0),
+            pill_h,
+        );
+        if pill.w > 8.0 && pill.h > 8.0 {
+            let scrim = if ink.0 > 127 {
+                Rgba(0, 0, 0, 54)
+            } else {
+                Rgba(255, 255, 255, 72)
+            };
+            painter.rounded_rect(pill, (pill_h * 0.32).min(8.0), scrim)?;
+        }
+        let text_h = 13.0_f32.min((pill.h - 7.0).max(8.0));
+        let text_y = pill.y + 3.0;
+        let percent_text = format!("{} %", percent_value.round() as i32);
+        let pill_inner_w = (pill.w - pad * 2.0).max(0.0);
+        let percent_w = measure(painter, &percent_text, 10.5, 700, false).min(pill_inner_w * 0.45);
+        if percent_w > 0.0 && pill_inner_w > 0.0 {
+            let fitted = fit_start(painter, &percent_text, 10.5, 700, false, percent_w);
             painter.text(
-                &percent_text,
+                &fitted,
                 Rect::new(
-                    cell.x + cell.w - pad - percent_w,
+                    pill.x + pill.w - pad - percent_w,
                     text_y,
                     percent_w + 1.0,
-                    14.0,
+                    text_h,
                 ),
-                TextStyle::new(11.0, 700, ink, Align::Right),
+                TextStyle::new(10.5, 700, ink, Align::Right),
             )?;
         }
-        let hex_max = (cell.w - pad * 2.0 - percent_w - 6.0).max(0.0);
+        let percent_gap = if percent_w > 0.0 { 5.0 } else { 0.0 };
+        let hex_max = (pill_inner_w - percent_w - percent_gap).max(0.0);
         if !hex.is_empty() && hex_max > 0.0 {
-            let hex_text = fit_start(painter, hex, 11.0, 500, true, hex_max);
+            let hex_text = fit_start(painter, hex, 10.5, 600, true, hex_max);
             painter.text(
                 &hex_text,
-                Rect::new(cell.x + pad, text_y, hex_max, 14.0),
-                TextStyle::mono(11.0, 500, ink, Align::Left),
+                Rect::new(pill.x + pad, text_y, hex_max, text_h),
+                TextStyle::mono(10.5, 600, ink, Align::Left),
             )?;
+        }
+        let bar_pad = 6.0;
+        let bar = Rect::new(
+            pill.x + bar_pad,
+            pill.y + pill.h - 5.5,
+            (pill.w - bar_pad * 2.0).max(0.0),
+            2.5,
+        );
+        if bar.w > 6.0 {
+            painter.rounded_rect(bar, 1.25, ink.with_alpha(60))?;
+            let fill = (bar.w * (percent_value / 100.0))
+                .max(if percent_value > 0.0 { 2.5 } else { 0.0 })
+                .min(bar.w);
+            if fill > 0.0 {
+                painter.rounded_rect(
+                    Rect::new(bar.x, bar.y, fill, bar.h),
+                    1.25,
+                    ink.with_alpha(220),
+                )?;
+            }
         }
     }
     Ok(total_h)

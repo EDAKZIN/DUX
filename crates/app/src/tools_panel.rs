@@ -78,8 +78,11 @@ const CARD_MIN_W: f32 = 196.0;
 const CARD_H: f32 = 64.0;
 const CARD_GAP: f32 = 8.0;
 const SCROLLBAR_W: f32 = 8.0;
-const LINK_H: f32 = 24.0;
+const LINK_H: f32 = 22.0;
 const LINK_GAP: f32 = 2.0;
+const LINKS_LABEL_H: f32 = 14.0;
+/// Alto de la fila de enlaces compactos (fichas) en cuerpos bajos.
+const COMPACT_LINKS_H: f32 = 24.0;
 const LINE_H: f32 = 19.0;
 const RESULT_FONT: f32 = 12.5;
 const MAX_RESULT_LINES: usize = 8;
@@ -373,9 +376,13 @@ fn keypad_layout(spec: &KeypadSpec, area: Rect) -> KeypadLayout {
 // Medidas de las vistas de resultado (en DIP).
 const SECTION_TITLE_H: f32 = 18.0;
 const SECTION_TITLE_GAP: f32 = 4.0;
-const STATS_GAP: f32 = 10.0;
+const STATS_GAP: f32 = 8.0;
 const STATS_HERO_H: f32 = 90.0;
-const STATS_CARD_H: f32 = 68.0;
+const STATS_CARD_H: f32 = 66.0;
+const STATS_HERO_H_SMALL: f32 = 74.0;
+const STATS_CARD_H_SMALL: f32 = 58.0;
+/// Por debajo de este ancho las tarjetas KPI usan alturas compactas para caber mejor.
+const STATS_COMPACT_BREAK: f32 = 480.0;
 const STATS_MIN_COMPACT_W: f32 = 132.0;
 const STATS_WIDE_MIN: f32 = 320.0;
 const STATS_MAX_COLS: usize = 4;
@@ -398,12 +405,10 @@ const SPEED_GAUGE_MAX_H: f32 = 196.0;
 const SPEED_STACK_FRAC: f32 = 0.52;
 const SPEED_STACK_MIN_H: f32 = 108.0;
 const SPEED_STACK_MAX_H: f32 = 148.0;
-const BAR_ROW_H: f32 = 46.0;
+const BAR_ROW_H: f32 = 44.0;
+const TABLE_ROW_H: f32 = 26.0;
+const TABLE_HEADER_H: f32 = 26.0;
 const FILES_FOLDER_H: f32 = 30.0;
-const COLOR_SWATCH_MIN: f32 = 80.0;
-const COLOR_SWATCH_MAX: f32 = 96.0;
-const COLOR_GAP: f32 = 16.0;
-const COLOR_GAP_NARROW: f32 = 10.0;
 
 /// Paleta pastel local de 10 tonos apagados, solo para barras (color para datos).
 const CHART_PALETTE: [Rgba; 10] = [
@@ -2552,22 +2557,31 @@ impl ToolsPanel {
         if inner_w <= 8.0 {
             return Ok(());
         }
-        let top = rect.y + 2.0;
+        let message = message.filter(|text| !text.is_empty());
+        let msg_h = if message.is_some() { 18.0 } else { 0.0 };
+        let bar_h = 7.0;
+        let pct_h = if fraction.is_some() { 16.0 } else { 0.0 };
+        let block_h = 22.0 + if msg_h > 0.0 { msg_h + 4.0 } else { 0.0 } + 12.0 + bar_h + pct_h;
+        // Bloque centrado en la zona de resultado para no dejarlo pegado arriba.
+        let top = rect.y + ((rect.h - block_h) * 0.5).max(2.0);
         let label = i18n::t("tools.panel.running");
         painter.text(
             &label,
             Rect::new(rect.x, top, inner_w, 22.0),
             TextStyle::new(14.5, 600, theme.text, Align::Left),
         )?;
-        if let Some(message) = message.filter(|text| !text.is_empty()) {
-            let message = fit_text(painter, message, 12.0, 400, inner_w);
+        let mut y = top + 22.0;
+        if let Some(message) = message {
+            let fitted = fit_text(painter, message, 12.0, 400, inner_w);
             painter.text(
-                &message,
-                Rect::new(rect.x, top + 22.0, inner_w, 18.0),
+                &fitted,
+                Rect::new(rect.x, y + 2.0, inner_w, msg_h),
                 TextStyle::new(12.0, 400, theme.muted, Align::Left),
             )?;
+            y += msg_h + 4.0;
         }
-        let bar = Rect::new(rect.x, top + 46.0, inner_w, 7.0);
+        y += 10.0;
+        let bar = Rect::new(rect.x, y, inner_w, bar_h);
         if bar.y + bar.h <= rect.y + rect.h + 0.5 {
             widgets::progress(painter, theme, bar, fraction, self.phase)?;
         }
@@ -2621,18 +2635,31 @@ impl ToolsPanel {
         updating: bool,
     ) -> Result<()> {
         let field_theme = glass_field_theme(theme);
-        let is_error = result.is_err();
-        let accent = if is_error { theme.danger } else { accent };
-        let heading = i18n::t(if is_error {
-            "tools.panel.error"
-        } else {
-            "tools.panel.result"
-        });
-        let output: Option<&ToolOutput> = result.as_ref().ok();
         let error_message: Option<&str> = result.as_ref().err().map(String::as_str);
+        let cancelled_label = translate_or("tools.panel.cancelled", "Operación cancelada");
+        let is_cancelled = error_message
+            .is_some_and(|message| !message.is_empty() && message == cancelled_label.as_str());
+        let is_error = result.is_err() && !is_cancelled;
+        let accent = if is_error {
+            theme.danger
+        } else if is_cancelled {
+            theme.muted
+        } else {
+            accent
+        };
+        let heading = if is_cancelled {
+            cancelled_label
+        } else {
+            i18n::t(if is_error {
+                "tools.panel.error"
+            } else {
+                "tools.panel.result"
+            })
+        };
+        let output: Option<&ToolOutput> = result.as_ref().ok();
         let text: Option<&str> = match output {
             Some(output) => output.text.as_deref().filter(|value| !value.is_empty()),
-            None => error_message.filter(|value| !value.is_empty()),
+            None => error_message.filter(|value| !value.is_empty() && !is_cancelled),
         };
         let files: &[PathBuf] = output.map(|item| item.files.as_slice()).unwrap_or(&[]);
         let folder: Option<&PathBuf> = output.and_then(|item| item.folder.as_ref());
@@ -2673,7 +2700,13 @@ impl ToolsPanel {
         draw_badge(
             painter,
             badge,
-            if is_error { ICON_ERROR } else { ICON_CHECK },
+            if is_error {
+                ICON_ERROR
+            } else if is_cancelled {
+                ICON_CLOSE
+            } else {
+                ICON_CHECK
+            },
             accent,
             12.0,
         )?;
@@ -2873,28 +2906,57 @@ impl ToolsPanel {
             return Ok(());
         }
         let body = Rect::new(card.x, body_top, card.w.max(0.0), body_bottom - body_top);
+        // Una cancelacion no tiene cuerpo de resultado: mensaje neutro centrado.
+        if is_cancelled {
+            if body.w > 24.0 && body.h >= 20.0 {
+                let hint = translate_or(
+                    "tools.panel.cancelled_hint",
+                    "Puedes ejecutar la herramienta de nuevo cuando quieras",
+                );
+                let fitted = fit_text(painter, &hint, 12.5, 500, (body.w - 24.0).max(0.0));
+                painter.text(
+                    &fitted,
+                    Rect::new(body.x, body.y + (body.h - 20.0) * 0.5 - 8.0, body.w, 20.0),
+                    TextStyle::new(12.5, 500, theme.muted, Align::Center),
+                )?;
+            }
+            return Ok(());
+        }
 
         // Resultado con vista propia. La lista de archivos integra sus propios enlaces.
         if show_view && let Some(view) = view {
             if matches!(view, ResultView::Files(_)) {
-                self.draw_result_view(painter, theme, body, view, output, dimmed)?;
+                self.draw_result_view(painter, theme, body, view, output, dimmed, accent)?;
             } else {
                 let total_links = files.len() + usize::from(folder.is_some());
-                let links_h = result_links_height(total_links, MAX_LINKS);
+                // En cuerpos bajos los enlaces pasan a una sola fila de fichas para
+                // dejar el máximo alto a la vista tipada.
+                let compact_links = total_links > 0 && body.h < 150.0;
+                let links_h = if compact_links {
+                    COMPACT_LINKS_H
+                } else {
+                    result_links_height(total_links, MAX_LINKS)
+                };
                 let view_rect = if links_h > 0.0 {
                     Rect::new(body.x, body.y, body.w, (body.h - links_h - 6.0).max(0.0))
                 } else {
                     body
                 };
                 if view_rect.h > 0.0 {
-                    self.draw_result_view(painter, theme, view_rect, view, output, dimmed)?;
+                    self.draw_result_view(painter, theme, view_rect, view, output, dimmed, accent)?;
                 }
                 if links_h > 0.0 && body.h > 0.0 {
                     let links_y = body.y + body.h - links_h;
                     let area = Rect::new(body.x, links_y, body.w, links_h);
-                    self.draw_result_links(
-                        painter, theme, area, output, accent, MAX_LINKS, dimmed,
-                    )?;
+                    if compact_links {
+                        self.draw_result_links_compact(
+                            painter, theme, area, output, accent, dimmed,
+                        )?;
+                    } else {
+                        self.draw_result_links(
+                            painter, theme, area, output, accent, MAX_LINKS, dimmed,
+                        )?;
+                    }
                 }
             }
             return Ok(());
@@ -2918,7 +2980,8 @@ impl ToolsPanel {
         let links_h = if links.is_empty() {
             0.0
         } else {
-            16.0 + shown as f32 * LINK_H
+            LINKS_LABEL_H
+                + shown as f32 * LINK_H
                 + shown.saturating_sub(1) as f32 * LINK_GAP
                 + if hidden > 0 { LINK_GAP + 14.0 } else { 0.0 }
         };
@@ -3026,7 +3089,7 @@ impl ToolsPanel {
                 Rect::new(card.x + 2.0, links_y, (card.w - 4.0).max(0.0), 14.0),
                 TextStyle::new(10.5, 600, theme.muted, Align::Left),
             )?;
-            let mut y = links_y + 16.0;
+            let mut y = links_y + LINKS_LABEL_H;
             for (id, glyph, target) in links.into_iter().take(shown) {
                 let row = Rect::new(card.x, y, card.w.max(0.0), LINK_H);
                 let hover = !dimmed && self.is_hovered(row);
@@ -3087,7 +3150,9 @@ impl ToolsPanel {
     }
 
     /// Dibuja el resultado de una vista tipada sobre `rect` y actualiza el scroll máximo.
-    /// `dimmed` atenúa las acciones/lista de un resultado desactualizado o en actualización.
+    /// `dimmed` atenúa las acciones/lista de un resultado desactualizado o en actualización;
+    /// `accent` es el acento pastel de la herramienta para los datos que lo admiten.
+    #[allow(clippy::too_many_arguments)]
     fn draw_result_view(
         &mut self,
         painter: &mut Painter<'_>,
@@ -3096,6 +3161,7 @@ impl ToolsPanel {
         view: &ResultView,
         output: Option<&ToolOutput>,
         dimmed: bool,
+        accent: Rgba,
     ) -> Result<()> {
         if rect.w <= 1.0 || rect.h <= 1.0 {
             self.result_scroll = 0.0;
@@ -3104,7 +3170,7 @@ impl ToolsPanel {
             return Ok(());
         }
         match view {
-            ResultView::Stats(view) => self.draw_stats_view(painter, theme, rect, view),
+            ResultView::Stats(view) => self.draw_stats_view(painter, theme, rect, view, accent),
             ResultView::SpeedTest(view) => self.draw_speed_view(painter, theme, rect, view),
             ResultView::Bars(view) => self.draw_bars_view(painter, theme, rect, view),
             ResultView::KeyValues(view) => self.draw_key_values_result(painter, theme, rect, view),
@@ -3125,6 +3191,7 @@ impl ToolsPanel {
         theme: &Theme,
         rect: Rect,
         view: &StatsView,
+        accent: Rgba,
     ) -> Result<()> {
         let layout = stats_layout(view, rect.w);
         let content_h = layout.content_h;
@@ -3133,7 +3200,7 @@ impl ToolsPanel {
         self.result_page = rect.h;
         self.result_scroll = scroll;
         if layout.slots.is_empty() {
-            return Ok(());
+            return self.draw_view_empty(painter, theme, rect, kit::GLYPH_FILE);
         }
         painter.push_clip(rect);
         for slot in &layout.slots {
@@ -3153,9 +3220,12 @@ impl ToolsPanel {
             card.unit = item.unit.as_deref();
             card.detail = item.detail.as_deref();
             card.compact = !slot.hero;
+            // Punto de acento de la herramienta solo en el dato héroe.
+            card.dot = slot.hero.then_some(accent);
             kit::stat_card(painter, theme, card_rect, &card)?;
         }
         painter.pop_clip();
+        draw_scroll_thumb(painter, theme, rect, content_h, scroll)?;
         Ok(())
     }
 
@@ -3252,6 +3322,33 @@ impl ToolsPanel {
             list_rect.y += step;
             list_rect.h = (list_rect.h - step).max(0.0);
         }
+        if view.rows.is_empty() {
+            return self.draw_view_empty(painter, theme, list_rect, kit::GLYPH_FILE);
+        }
+        // Tarjeta contenedora que se ajusta al contenido si cabe; si no, llena el alto.
+        let content_h = view.rows.len() as f32 * BAR_ROW_H + 8.0;
+        let card = Rect::new(
+            list_rect.x,
+            list_rect.y,
+            list_rect.w,
+            content_h.min(list_rect.h),
+        );
+        if card.w > 8.0 && card.h > 8.0 {
+            painter.rounded_rect(card, 12.0, theme.card)?;
+            painter.round_rect_stroke(card, 12.0, 1.0, theme.border)?;
+        }
+        let inner = Rect::new(
+            card.x + 12.0,
+            card.y + 4.0,
+            (card.w - 24.0).max(0.0),
+            (card.h - 8.0).max(0.0),
+        );
+        if inner.w <= 0.0 || inner.h <= 0.0 {
+            self.result_max_scroll = 0.0;
+            self.result_page = 0.0;
+            self.result_scroll = 0.0;
+            return Ok(());
+        }
         let rows: Vec<kit::BarRow> = view
             .rows
             .iter()
@@ -3263,16 +3360,10 @@ impl ToolsPanel {
                 color: chart_color(index, theme),
             })
             .collect();
-        let layout = kit::draw_bar_list(
-            painter,
-            theme,
-            list_rect,
-            &rows,
-            BAR_ROW_H,
-            self.result_scroll,
-        )?;
-        self.result_max_scroll = (layout.content_h - list_rect.h).max(0.0);
-        self.result_page = list_rect.h;
+        let layout =
+            kit::draw_bar_list(painter, theme, inner, &rows, BAR_ROW_H, self.result_scroll)?;
+        self.result_max_scroll = (layout.content_h - inner.h).max(0.0);
+        self.result_page = inner.h;
         self.result_scroll = layout.scroll;
         Ok(())
     }
@@ -3284,6 +3375,10 @@ impl ToolsPanel {
         rect: Rect,
         view: &KeyValuesView,
     ) -> Result<()> {
+        let has_rows = view.groups.iter().any(|group| !group.rows.is_empty());
+        if !has_rows {
+            return self.draw_view_empty(painter, theme, rect, kit::GLYPH_FILE);
+        }
         let rows: Vec<Vec<kit::KeyValueRow>> = view
             .groups
             .iter()
@@ -3322,33 +3417,37 @@ impl ToolsPanel {
         rect: Rect,
         view: &TableView,
     ) -> Result<()> {
-        if view.columns.is_empty() {
-            self.result_max_scroll = 0.0;
-            self.result_page = rect.h;
-            self.result_scroll = 0.0;
-            return Ok(());
+        if view.columns.is_empty() || view.rows.is_empty() {
+            return self.draw_view_empty(painter, theme, rect, kit::GLYPH_FILE);
         }
-        let count = view.columns.len() as f32;
+        // Cada columna recibe un peso proporcional a su contenido real; las columnas
+        // numéricas se alinean a la derecha y la primera queda destacada en el kit.
+        let weights = table_column_weights(painter, view);
         let columns: Vec<kit::TableColumn> = view
             .columns
             .iter()
             .enumerate()
             .map(|(index, title)| {
-                let column = kit::TableColumn::fraction(title.clone(), 1.0 / count);
+                let weight = weights.get(index).copied().unwrap_or(1.0);
+                let mut column = kit::TableColumn::fraction(title.clone(), weight);
                 if view.mono_columns.contains(&index) {
-                    column.mono()
-                } else {
-                    column
+                    column = column.mono();
                 }
+                if column_is_numeric(view, index) {
+                    column = column.right();
+                }
+                column
             })
             .collect();
         let mut table = kit::TableSpec::new(columns);
         table.rows = view.rows.clone();
+        table.row_h = TABLE_ROW_H;
+        table.header_h = TABLE_HEADER_H;
         table.hover_row = None;
         table.zebra = true;
         let layout = kit::draw_table(painter, theme, rect, &table, self.result_scroll)?;
-        let body_h = (rect.h - 4.0 - 28.0).max(0.0);
-        let rows_h = view.rows.len() as f32 * 28.0;
+        let rows_h = (layout.content_h - TABLE_HEADER_H).max(0.0);
+        let body_h = (rect.h - 4.0 - TABLE_HEADER_H).max(0.0);
         self.result_max_scroll = (rows_h - body_h).max(0.0);
         self.result_page = body_h;
         self.result_scroll = layout.scroll;
@@ -3362,36 +3461,32 @@ impl ToolsPanel {
         rect: Rect,
         view: &CodeView,
     ) -> Result<()> {
-        let mut code_rect = rect;
-        if let Some(title) = view
+        if kit::code_lines(&view.source).is_empty() {
+            return self.draw_view_empty(painter, theme, rect, kit::GLYPH_FILE);
+        }
+        let title = view
             .title
             .as_deref()
-            .filter(|title| !title.trim().is_empty())
-        {
-            draw_section_title(painter, theme, rect.x, rect.y, rect.w, title)?;
-            let step = SECTION_TITLE_H + SECTION_TITLE_GAP;
-            code_rect.y += step;
-            code_rect.h = (code_rect.h - step).max(0.0);
-        }
-        let total = kit::code_lines(&view.source).len();
-        let capacity = ((code_rect.h - 16.0).max(0.0) / kit::CODE_LINE_H).floor() as usize;
-        let max_lines = if code_rect.h > 8.0 && capacity > 0 {
-            total.saturating_sub(capacity)
-        } else {
-            0
-        };
+            .filter(|title| !title.trim().is_empty());
         let scroll_lines = (self.result_scroll / kit::CODE_LINE_H).round().max(0.0) as usize;
-        let layout = kit::draw_code_view(
+        let layout = kit::draw_code_view_titled(
             painter,
             theme,
-            code_rect,
+            rect,
+            title,
             &view.source,
             scroll_lines,
             None,
             None,
         )?;
-        self.result_max_scroll = max_lines as f32 * kit::CODE_LINE_H;
-        self.result_page = code_rect.h;
+        let capacity = kit::code_view_capacity(rect.h, title.is_some());
+        self.result_max_scroll =
+            layout.total_lines.saturating_sub(capacity) as f32 * kit::CODE_LINE_H;
+        self.result_page = if capacity > 0 {
+            capacity as f32 * kit::CODE_LINE_H
+        } else {
+            rect.h
+        };
         self.result_scroll = layout.scroll as f32 * kit::CODE_LINE_H;
         Ok(())
     }
@@ -3407,11 +3502,17 @@ impl ToolsPanel {
             .title
             .as_deref()
             .filter(|title| !title.trim().is_empty());
-        let model = kit::DiffModel::from_unified(&view.unified).with_header(title);
+        let model = kit::DiffModel::from_unified(&view.unified)
+            .with_header(title)
+            .with_line_numbers();
+        if model.lines.is_empty() {
+            return self.draw_view_empty(painter, theme, rect, kit::GLYPH_FILE);
+        }
         let scroll_lines = (self.result_scroll / kit::CODE_LINE_H).round().max(0.0) as usize;
         let layout = kit::draw_diff_view(painter, theme, rect, &model, scroll_lines)?;
+        let capacity = kit::diff_view_capacity(rect.h, true);
         self.result_max_scroll = layout.max_scroll as f32 * kit::CODE_LINE_H;
-        self.result_page = (rect.h - 40.0).max(kit::CODE_LINE_H);
+        self.result_page = capacity.max(1) as f32 * kit::CODE_LINE_H;
         self.result_scroll = layout.scroll as f32 * kit::CODE_LINE_H;
         Ok(())
     }
@@ -3441,11 +3542,15 @@ impl ToolsPanel {
                     .as_deref()
                     .filter(|glyph| !glyph.is_empty())
                     .or(Some(kit::file_glyph(&item.name)));
+                // El detalle "1,2 MB · PNG" se reparte como en un gestor de archivos:
+                // tamaño a la derecha y tipo debajo del nombre.
+                let (detail, right) = split_file_detail(&item.detail);
                 kit::FileRow {
                     name: &item.name,
-                    detail: &item.detail,
+                    detail,
                     glyph,
                     selected: false,
+                    right,
                 }
             })
             .collect();
@@ -3468,57 +3573,83 @@ impl ToolsPanel {
         } else {
             0.0
         };
-        let mut list_rect = rect;
-        list_rect.h = (rect.h - folder_h).max(0.0);
-        let content_h = rows.len() as f32 * kit::FILE_ROW_H;
-        let scroll = kit::clamp_scroll(self.result_scroll, content_h, list_rect.h);
-        let hover =
-            if !dimmed && self.pointer_seen && list_rect.contains(self.pointer.0, self.pointer.1) {
-                let index = ((self.pointer.1 - list_rect.y + scroll) / kit::FILE_ROW_H).floor();
-                (index >= 0.0 && (index as usize) < rows.len()).then_some(index as usize)
-            } else {
-                None
-            };
-        // Resultado atenuado (desactualizado o actualizando): lista en tono apagado.
-        let list_theme = if dimmed {
-            let mut derived = *theme;
-            derived.text = theme.muted;
-            derived.muted = theme.muted_faint;
-            derived.accent = theme.muted;
-            derived.accent_soft = theme.glass;
-            derived
-        } else {
-            *theme
-        };
-        let layout =
-            kit::draw_file_list_state(painter, &list_theme, list_rect, &rows, scroll, hover)?;
-
-        // Cada fila que corresponde a un archivo de salida abre ese archivo al pulsarla.
-        let clickable = output_files.len().min(rows.len());
-        for (index, path) in output_files.iter().enumerate().take(clickable) {
-            let row_top = list_rect.y - scroll + index as f32 * kit::FILE_ROW_H;
-            let top = row_top.max(list_rect.y);
-            let bottom = (row_top + kit::FILE_ROW_H).min(list_rect.y + list_rect.h);
-            if bottom - top < 4.0 || list_rect.w <= 0.0 {
-                continue;
+        let list_area = Rect::new(rect.x, rect.y, rect.w, (rect.h - folder_h).max(0.0));
+        let mut folder_y = rect.y + rect.h - FILES_FOLDER_H;
+        if rows.is_empty() {
+            self.result_max_scroll = 0.0;
+            self.result_scroll = 0.0;
+            self.result_page = list_area.h;
+            if folder.is_none() {
+                return self.draw_view_empty(painter, theme, rect, kit::GLYPH_FILE);
             }
-            let target = path.to_string_lossy().into_owned();
-            let extra = self.link_targets.len() as u64;
-            self.link_targets.push(target);
-            self.register(
-                FILE_ID,
-                Rect::new(list_rect.x, top, list_rect.w, bottom - top),
-                extra,
+            self.draw_view_empty(painter, theme, list_area, kit::GLYPH_FILE)?;
+        } else {
+            let content_h = rows.len() as f32 * kit::FILE_ROW_H;
+            let pad = 4.0;
+            let card_h = (content_h + pad * 2.0).min(list_area.h);
+            let card = Rect::new(list_area.x, list_area.y, list_area.w, card_h);
+            if folder.is_some() && content_h + pad * 2.0 < list_area.h {
+                // Si hay sitio de sobra, la carpeta va pegada a la lista en vez de al fondo.
+                folder_y = list_area.y + card_h + 6.0;
+            }
+            if card.h > 2.0 && card.w > 2.0 {
+                painter.rounded_rect(card, 12.0, theme.card)?;
+                painter.round_rect_stroke(
+                    card,
+                    12.0,
+                    1.0,
+                    if dimmed { theme.line } else { theme.border },
+                )?;
+            }
+            let inner = Rect::new(
+                list_area.x + pad,
+                list_area.y + pad,
+                (list_area.w - pad * 2.0).max(0.0),
+                (list_area.h - pad * 2.0).max(0.0),
             );
+            let scroll = kit::clamp_scroll(self.result_scroll, content_h, inner.h);
+            let hover =
+                if !dimmed && self.pointer_seen && inner.contains(self.pointer.0, self.pointer.1) {
+                    let index = ((self.pointer.1 - inner.y + scroll) / kit::FILE_ROW_H).floor();
+                    (index >= 0.0 && (index as usize) < rows.len()).then_some(index as usize)
+                } else {
+                    None
+                };
+            // Resultado atenuado (desactualizado o actualizando): lista en tono apagado.
+            let list_theme = if dimmed {
+                let mut derived = *theme;
+                derived.text = theme.muted;
+                derived.muted = theme.muted_faint;
+                derived.accent = theme.muted;
+                derived.accent_soft = theme.glass;
+                derived
+            } else {
+                *theme
+            };
+            let layout =
+                kit::draw_file_list_state(painter, &list_theme, inner, &rows, scroll, hover)?;
+
+            // Cada fila que corresponde a un archivo de salida abre ese archivo al pulsarla.
+            let clickable = output_files.len().min(rows.len());
+            for (index, path) in output_files.iter().enumerate().take(clickable) {
+                let row_top = inner.y - scroll + index as f32 * kit::FILE_ROW_H;
+                let top = row_top.max(inner.y);
+                let bottom = (row_top + kit::FILE_ROW_H).min(inner.y + inner.h);
+                if bottom - top < 4.0 || inner.w <= 0.0 {
+                    continue;
+                }
+                let target = path.to_string_lossy().into_owned();
+                let extra = self.link_targets.len() as u64;
+                self.link_targets.push(target);
+                self.register(FILE_ID, Rect::new(card.x, top, card.w, bottom - top), extra);
+            }
+            self.result_max_scroll = (content_h - inner.h).max(0.0);
+            self.result_page = inner.h;
+            self.result_scroll = layout.scroll;
         }
 
         if let Some(folder) = folder {
-            let row = Rect::new(
-                rect.x,
-                rect.y + rect.h - FILES_FOLDER_H,
-                rect.w,
-                FILES_FOLDER_H,
-            );
+            let row = Rect::new(rect.x, folder_y, rect.w, FILES_FOLDER_H);
             if row.w > 8.0 && row.h > 4.0 {
                 let hovered = !dimmed && self.is_hovered(row);
                 painter.rounded_rect(
@@ -3555,8 +3686,9 @@ impl ToolsPanel {
                     Align::Left,
                 )?;
                 let label = i18n::t("tools.panel.folder");
-                let label_w =
-                    (painter.measure_text(&label, 11.5, 500) + 2.0).min((row.w - 62.0).max(0.0));
+                let trailing = 24.0;
+                let label_max = (row.w - 30.0 - trailing - 8.0 - 30.0).max(0.0);
+                let label_w = (painter.measure_text(&label, 11.5, 500) + 2.0).min(label_max);
                 let fitted_label = fit_text(painter, &label, 11.5, 500, label_w);
                 painter.text(
                     &fitted_label,
@@ -3564,7 +3696,7 @@ impl ToolsPanel {
                     TextStyle::new(11.5, 500, folder_label, Align::Left),
                 )?;
                 let path_x = row.x + 30.0 + label_w + 8.0;
-                let path_w = (row.x + row.w - 10.0 - path_x).max(0.0);
+                let path_w = (row.x + row.w - 10.0 - trailing - path_x).max(0.0);
                 if path_w > 4.0 {
                     let fitted_path = fit_text(painter, &folder, 11.5, 500, path_w);
                     painter.text(
@@ -3573,19 +3705,19 @@ impl ToolsPanel {
                         TextStyle::new(11.5, 500, folder_text, Align::Left),
                     )?;
                 }
+                // Indicador de acción a la derecha: abrir la carpeta.
+                painter.icon(
+                    ICON_FOLDER_OPEN,
+                    Rect::new(row.x + row.w - 26.0, row.y, 16.0, row.h),
+                    13.0,
+                    folder_icon,
+                    Align::Center,
+                )?;
                 let extra = self.link_targets.len() as u64;
                 self.link_targets.push(folder);
                 self.register(FOLDER_ID, row, extra);
             }
         }
-
-        self.result_max_scroll = if list_rect.h > 0.0 {
-            (content_h - list_rect.h).max(0.0)
-        } else {
-            0.0
-        };
-        self.result_page = list_rect.h;
-        self.result_scroll = layout.scroll;
         Ok(())
     }
 
@@ -3596,33 +3728,66 @@ impl ToolsPanel {
         rect: Rect,
         view: &ColorView,
     ) -> Result<()> {
-        let gap = if rect.w < 280.0 {
-            COLOR_GAP_NARROW
-        } else {
-            COLOR_GAP
-        };
-        let swatch_w = (rect.w * 0.26)
-            .clamp(COLOR_SWATCH_MIN, COLOR_SWATCH_MAX)
-            .min(rect.w);
-        let swatch_h = swatch_w + 18.0;
-        let swatch = kit::ColorSwatch {
-            color: Rgba(view.red, view.green, view.blue, 255),
+        if rect.w <= 8.0 || rect.h <= 8.0 {
+            self.result_max_scroll = 0.0;
+            self.result_page = 0.0;
+            self.result_scroll = 0.0;
+            return Ok(());
+        }
+        let color = Rgba(view.red, view.green, view.blue, 255);
+        let swatch_color = kit::ColorSwatch {
+            color,
             label: None,
-            hex: Some(&view.hex),
+            hex: None,
             border_needed: false,
         };
-        kit::draw_color_swatch(
-            painter,
-            theme,
-            Rect::new(rect.x, rect.y, swatch_w, swatch_h),
-            &swatch,
-        )?;
-        let info_rect = Rect::new(
-            rect.x + swatch_w + gap,
-            rect.y,
-            (rect.w - swatch_w - gap).max(0.0),
-            rect.h,
-        );
+        let stacked = rect.w < 260.0;
+        let (swatch_rect, hex_rect, info_rect) = if stacked {
+            // Muy estrecho: muestra arriba y tabla de valores debajo.
+            let block_h = ((rect.h * 0.32).clamp(52.0, 96.0)).min((rect.h - 44.0).max(24.0));
+            let swatch_w = (rect.w * 0.58).clamp(64.0, rect.w);
+            let swatch_rect = Rect::new(rect.x, rect.y, swatch_w, block_h);
+            let hex_rect = Rect::new(
+                rect.x + swatch_w + 10.0,
+                rect.y + (block_h - 20.0) * 0.5,
+                (rect.w - swatch_w - 10.0).max(0.0),
+                20.0,
+            );
+            let info_top = rect.y + block_h + 10.0;
+            let info_rect = Rect::new(
+                rect.x,
+                info_top,
+                rect.w,
+                (rect.y + rect.h - info_top).max(0.0),
+            );
+            (swatch_rect, hex_rect, info_rect)
+        } else {
+            // Muestra grande a la izquierda (con su hex debajo) y tabla a la derecha.
+            let gap = if rect.w < 340.0 { 10.0 } else { 16.0 };
+            let hex_h = 20.0;
+            let avail_h = (rect.h - hex_h - 3.0).max(24.0);
+            let max_swatch_w = (rect.w - gap - 150.0).max(72.0);
+            let swatch_w = (rect.w * 0.30).clamp(92.0, 156.0).min(max_swatch_w);
+            let block_h = avail_h.min(swatch_w * 1.22).max(24.0);
+            let swatch_rect = Rect::new(rect.x, rect.y, swatch_w, block_h);
+            let hex_rect = Rect::new(rect.x, rect.y + block_h + 3.0, swatch_w, hex_h);
+            let info_rect = Rect::new(
+                rect.x + swatch_w + gap,
+                rect.y,
+                (rect.w - swatch_w - gap).max(0.0),
+                rect.h,
+            );
+            (swatch_rect, hex_rect, info_rect)
+        };
+        kit::draw_color_swatch(painter, theme, swatch_rect, &swatch_color)?;
+        if !view.hex.trim().is_empty() && hex_rect.w > 16.0 {
+            let fitted = fit_mono_text(painter, &view.hex, 12.0, 600, hex_rect.w);
+            painter.text(
+                &fitted,
+                hex_rect,
+                TextStyle::mono(12.0, 600, theme.text, Align::Left),
+            )?;
+        }
         let hex_label = i18n::t("tools.dev.color.convert.out.hex");
         let rgb_label = i18n::t("tools.dev.color.convert.out.rgb");
         let hsl_label = i18n::t("tools.dev.color.convert.out.hsl");
@@ -3655,6 +3820,12 @@ impl ToolsPanel {
             title: "",
             rows: &rows,
         }];
+        if info_rect.h <= 4.0 || info_rect.w <= 8.0 {
+            self.result_max_scroll = 0.0;
+            self.result_page = 0.0;
+            self.result_scroll = 0.0;
+            return Ok(());
+        }
         let layout = kit::draw_key_values(painter, theme, info_rect, &groups, self.result_scroll)?;
         self.result_max_scroll = (layout.content_h - info_rect.h).max(0.0);
         self.result_page = info_rect.h;
@@ -3680,13 +3851,16 @@ impl ToolsPanel {
             grid_rect.y += step;
             grid_rect.h = (grid_rect.h - step).max(0.0);
         }
+        if view.colors.is_empty() {
+            return self.draw_view_empty(painter, theme, grid_rect, kit::GLYPH_FILE);
+        }
         let cols = palette_columns(grid_rect.w);
         let grid_h = kit::palette_grid_height(view.colors.len(), grid_rect.w, cols);
         let scroll = kit::clamp_scroll(self.result_scroll, grid_h, grid_rect.h);
         self.result_max_scroll = (grid_h - grid_rect.h).max(0.0);
         self.result_page = grid_rect.h;
         self.result_scroll = scroll;
-        if view.colors.is_empty() || grid_rect.h <= 0.0 || grid_rect.w <= 4.0 {
+        if grid_rect.h <= 0.0 || grid_rect.w <= 4.0 {
             return Ok(());
         }
         let samples: Vec<(Rgba, String, f32)> = view
@@ -3709,6 +3883,32 @@ impl ToolsPanel {
             cols,
         )?;
         painter.pop_clip();
+        draw_scroll_thumb(painter, theme, grid_rect, grid_h, scroll)?;
+        Ok(())
+    }
+
+    /// Estado vacío común de las vistas tipadas sin datos (mismo glifo, título y centrado).
+    fn draw_view_empty(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        rect: Rect,
+        glyph: &str,
+    ) -> Result<()> {
+        self.result_max_scroll = 0.0;
+        self.result_page = rect.h;
+        self.result_scroll = 0.0;
+        if rect.w <= 8.0 || rect.h <= 8.0 {
+            return Ok(());
+        }
+        let title = translate_or("tools.panel.no_data", "Sin datos que mostrar");
+        let state = kit::EmptyState {
+            glyph,
+            title: &title,
+            description: "",
+            action_label: None,
+        };
+        let _ = kit::draw_empty_state(painter, theme, rect, &state)?;
         Ok(())
     }
 
@@ -3753,7 +3953,7 @@ impl ToolsPanel {
             Rect::new(area.x + 2.0, area.y, area.w, 14.0),
             TextStyle::new(10.5, 600, theme.muted, Align::Left),
         )?;
-        let mut y = area.y + 16.0;
+        let mut y = area.y + LINKS_LABEL_H;
         for (id, glyph, target) in links.into_iter().take(shown) {
             let row = Rect::new(area.x, y, area.w, LINK_H);
             let hover = !dimmed && self.is_hovered(row);
@@ -3807,6 +4007,113 @@ impl ToolsPanel {
                 &format!("+{hidden}"),
                 Rect::new(area.x + 2.0, y, area.w, 14.0),
                 TextStyle::new(10.5, 500, theme.muted_faint, Align::Left),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Enlaces en una sola fila de fichas para cuerpos bajos: archivo por su nombre y
+    /// carpeta como "Abrir carpeta". Conserva las mismas regiones y destinos que la lista.
+    fn draw_result_links_compact(
+        &mut self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        area: Rect,
+        output: Option<&ToolOutput>,
+        accent: Rgba,
+        dimmed: bool,
+    ) -> Result<()> {
+        if area.w <= 16.0 || area.h <= 6.0 {
+            return Ok(());
+        }
+        let files: &[PathBuf] = output.map(|item| item.files.as_slice()).unwrap_or(&[]);
+        let folder: Option<&PathBuf> = output.and_then(|item| item.folder.as_ref());
+        // (region, glifo, texto visible, destino)
+        let mut links: Vec<(&'static str, &'static str, String, String)> = Vec::new();
+        for file in files {
+            let target = file.to_string_lossy().into_owned();
+            let label = file
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| target.clone());
+            links.push((FILE_ID, ICON_FILE, label, target));
+        }
+        if let Some(folder) = folder {
+            let target = folder.to_string_lossy().into_owned();
+            let label = translate_or("tools.panel.open_folder", "Abrir carpeta");
+            links.push((FOLDER_ID, ICON_FOLDER_OPEN, label, target));
+        }
+        let total = links.len();
+        if total == 0 {
+            return Ok(());
+        }
+        let shown = total.min(MAX_LINKS);
+        let hidden = total.saturating_sub(shown);
+        let gap = 6.0;
+        let hidden_w = if hidden > 0 { 24.0 } else { 0.0 };
+        let usable = (area.w - hidden_w - gap * shown.saturating_sub(1) as f32).max(0.0);
+        let chip_w = usable / shown as f32;
+        let chip_h = area.h.min(COMPACT_LINKS_H);
+        let y = area.y + ((area.h - chip_h) * 0.5).max(0.0);
+        for (index, (id, glyph, label, target)) in links.into_iter().take(shown).enumerate() {
+            let x = area.x + index as f32 * (chip_w + gap);
+            let chip = Rect::new(x, y, chip_w, chip_h);
+            if chip.w <= 8.0 || chip.h <= 4.0 {
+                continue;
+            }
+            let hover = !dimmed && self.is_hovered(chip);
+            painter.rounded_rect(
+                chip,
+                7.0,
+                if hover {
+                    theme.glass_hover
+                } else {
+                    theme.glass
+                },
+            )?;
+            painter.round_rect_stroke(
+                chip,
+                7.0,
+                1.0,
+                if dimmed {
+                    theme.line
+                } else if hover {
+                    theme.text.with_alpha(52)
+                } else {
+                    theme.border
+                },
+            )?;
+            let (glyph_color, text_color) = if dimmed {
+                (theme.muted_faint, theme.muted)
+            } else {
+                (accent, theme.text)
+            };
+            painter.icon(
+                glyph,
+                Rect::new(chip.x + 7.0, chip.y, 13.0, chip.h),
+                12.0,
+                glyph_color,
+                Align::Left,
+            )?;
+            let label_w = (chip.w - 26.0).max(0.0);
+            if label_w > 6.0 {
+                let fitted = fit_text(painter, &label, 11.5, 500, label_w);
+                painter.text(
+                    &fitted,
+                    Rect::new(chip.x + 23.0, chip.y, label_w, chip.h),
+                    TextStyle::new(11.5, 500, text_color, Align::Left),
+                )?;
+            }
+            let extra = self.link_targets.len() as u64;
+            self.link_targets.push(target);
+            self.register(id, chip, extra);
+        }
+        if hidden > 0 {
+            painter.text(
+                &format!("+{hidden}"),
+                Rect::new(area.x + area.w - 20.0, area.y, 20.0, area.h),
+                TextStyle::new(10.5, 600, theme.muted_faint, Align::Right),
             )?;
         }
         Ok(())
@@ -5180,7 +5487,8 @@ fn result_links_height(total: usize, max_shown: usize) -> f32 {
     }
     let shown = total.min(max_shown);
     let hidden = total.saturating_sub(shown);
-    16.0 + shown as f32 * LINK_H
+    LINKS_LABEL_H
+        + shown as f32 * LINK_H
         + shown.saturating_sub(1) as f32 * LINK_GAP
         + if hidden > 0 { LINK_GAP + 14.0 } else { 0.0 }
 }
@@ -5342,7 +5650,7 @@ struct StatsLayout {
 }
 
 /// Columnas de la rejilla de tarjetas compactas para un ancho: 1 si < 320 DIP y hasta
-/// 4 columnas con un mínimo de 132 DIP por tarjeta más 10 de separación.
+/// 4 columnas con un mínimo de 132 DIP por tarjeta más 8 de separación.
 fn stats_columns(width: f32) -> usize {
     if !width.is_finite() || width < STATS_WIDE_MIN {
         return 1;
@@ -5351,8 +5659,10 @@ fn stats_columns(width: f32) -> usize {
     cols.clamp(1, STATS_MAX_COLS)
 }
 
-/// Layout puro de `Stats`: si hay un item `hero` (o uno solo) ocupa una fila completa de
-/// 90 DIP y el resto va en rejilla de tarjetas compactas de 68 DIP; si no, rejilla uniforme.
+/// Layout puro de `Stats`: si hay un item `hero` (o uno solo) ocupa una fila completa y
+/// el resto va en rejilla de tarjetas compactas; si no, rejilla uniforme. En anchos
+/// menores de 480 DIP las alturas se reducen (héroe 74, tarjeta 58) para que el héroe y
+/// la primera fila quepan en el cuerpo típico de 648×324; en anchos mayores son 90 y 66.
 fn stats_layout(view: &StatsView, width: f32) -> StatsLayout {
     let width = if width.is_finite() {
         width.max(0.0)
@@ -5363,6 +5673,11 @@ fn stats_layout(view: &StatsView, width: f32) -> StatsLayout {
     if items.is_empty() || width <= 0.0 {
         return StatsLayout::default();
     }
+    let (hero_h, card_h) = if width < STATS_COMPACT_BREAK {
+        (STATS_HERO_H_SMALL, STATS_CARD_H_SMALL)
+    } else {
+        (STATS_HERO_H, STATS_CARD_H)
+    };
     let hero_index = if items.len() == 1 {
         Some(0)
     } else {
@@ -5373,10 +5688,10 @@ fn stats_layout(view: &StatsView, width: f32) -> StatsLayout {
     if let Some(hero) = hero_index {
         slots.push(StatSlot {
             index: hero,
-            rect: Rect::new(0.0, 0.0, width, STATS_HERO_H),
+            rect: Rect::new(0.0, 0.0, width, hero_h),
             hero: true,
         });
-        let mut y = STATS_HERO_H;
+        let mut y = hero_h;
         let rest: Vec<usize> = (0..items.len()).filter(|&index| index != hero).collect();
         if !rest.is_empty() {
             y += STATS_GAP;
@@ -5390,14 +5705,14 @@ fn stats_layout(view: &StatsView, width: f32) -> StatsLayout {
                     index,
                     rect: Rect::new(
                         col as f32 * (card_w + STATS_GAP),
-                        y + row as f32 * (STATS_CARD_H + STATS_GAP),
+                        y + row as f32 * (card_h + STATS_GAP),
                         card_w,
-                        STATS_CARD_H,
+                        card_h,
                     ),
                     hero: false,
                 });
             }
-            y += rows as f32 * STATS_CARD_H + rows.saturating_sub(1) as f32 * STATS_GAP;
+            y += rows as f32 * card_h + rows.saturating_sub(1) as f32 * STATS_GAP;
         }
         content_h = y;
     } else {
@@ -5411,14 +5726,14 @@ fn stats_layout(view: &StatsView, width: f32) -> StatsLayout {
                 index,
                 rect: Rect::new(
                     col as f32 * (card_w + STATS_GAP),
-                    row as f32 * (STATS_CARD_H + STATS_GAP),
+                    row as f32 * (card_h + STATS_GAP),
                     card_w,
-                    STATS_CARD_H,
+                    card_h,
                 ),
                 hero: false,
             });
         }
-        content_h = rows as f32 * STATS_CARD_H + rows.saturating_sub(1) as f32 * STATS_GAP;
+        content_h = rows as f32 * card_h + rows.saturating_sub(1) as f32 * STATS_GAP;
     }
     StatsLayout { slots, content_h }
 }
@@ -5433,7 +5748,7 @@ fn chart_color(index: usize, theme: &Theme) -> Rgba {
     }
 }
 
-/// Título de sección en mayúsculas suaves sobre una vista (11.5/600 atenuado).
+/// Título de sección sobre una vista (mayúsculas 10.5/600 atenuado, como las etiquetas).
 fn draw_section_title(
     painter: &mut Painter<'_>,
     theme: &Theme,
@@ -5445,11 +5760,11 @@ fn draw_section_title(
     if width <= 0.0 {
         return Ok(());
     }
-    let fitted = fit_text(painter, title, 11.5, 600, width);
+    let fitted = fit_text(painter, &title.to_uppercase(), 10.5, 600, width);
     painter.text(
         &fitted,
         Rect::new(x, y, width, SECTION_TITLE_H),
-        TextStyle::new(11.5, 600, theme.muted, Align::Left),
+        TextStyle::new(10.5, 600, theme.muted, Align::Left),
     )
 }
 
@@ -5670,22 +5985,182 @@ fn draw_speed_kpi(
     Ok(())
 }
 
-/// Columnas de la rejilla de paleta según el ancho disponible.
+/// Columnas de la rejilla de paleta según el ancho disponible: cada muestra necesita
+/// ~98 DIP (hex mono + porcentaje + márgenes) para no truncar etiquetas; entre 2 y 6.
 fn palette_columns(width: f32) -> usize {
     if !width.is_finite() {
         return 2;
     }
-    if width >= 520.0 {
-        6
-    } else if width >= 420.0 {
-        5
-    } else if width >= 320.0 {
-        4
-    } else if width >= 220.0 {
-        3
-    } else {
-        2
+    let cols = ((width + 8.0) / 98.0).floor() as usize;
+    cols.clamp(2, 6)
+}
+
+/// Anchos preferentes de cada columna de tabla según su contenido medido (título y
+/// celdas), con un mínimo legible y un tope para que las columnas cortas no roben ancho.
+fn table_column_weights(painter: &Painter<'_>, view: &TableView) -> Vec<f32> {
+    view.columns
+        .iter()
+        .enumerate()
+        .map(|(index, title)| {
+            let mono = view.mono_columns.contains(&index);
+            let numeric = column_is_numeric(view, index);
+            let mut width = painter.measure_text(&title.to_uppercase(), 10.0, 600);
+            for row in &view.rows {
+                let Some(cell) = row
+                    .get(index)
+                    .map(String::as_str)
+                    .filter(|cell| !cell.is_empty())
+                else {
+                    continue;
+                };
+                let measured = if mono {
+                    painter.measure_text_mono(cell, 11.5, 600)
+                } else {
+                    painter.measure_text(cell, 12.0, if numeric { 600 } else { 500 })
+                };
+                width = width.max(measured);
+            }
+            (width + 24.0).clamp(56.0, 260.0)
+        })
+        .collect()
+}
+
+/// Verdadero si todas las celdas no vacías de la columna son valores numéricos (o
+/// magnitudes con unidad) y al menos hay una; entonces la columna se alinea a la derecha.
+fn column_is_numeric(view: &TableView, index: usize) -> bool {
+    let mut seen = false;
+    for row in &view.rows {
+        let Some(cell) = row.get(index) else {
+            continue;
+        };
+        let cell = cell.trim();
+        if cell.is_empty() {
+            continue;
+        }
+        if !looks_numeric(cell) {
+            return false;
+        }
+        seen = true;
     }
+    seen
+}
+
+/// Número, porcentaje, signo, separadores, fecha/hora o magnitud con unidad corta
+/// (KB, MB, ms, %, ×...). Rechaza texto con letras ajenas a unidades.
+fn looks_numeric(text: &str) -> bool {
+    let mut has_digit = false;
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            has_digit = true;
+            continue;
+        }
+        if ch.is_whitespace() {
+            continue;
+        }
+        if matches!(
+            ch,
+            '+' | '-'
+                | '−'
+                | '–'
+                | '.'
+                | ','
+                | '%'
+                | '/'
+                | ':'
+                | '×'
+                | 'x'
+                | 'X'
+                | '°'
+                | '$'
+                | '€'
+                | '£'
+        ) {
+            continue;
+        }
+        if ch.is_ascii_alphabetic()
+            && matches!(
+                ch.to_ascii_lowercase(),
+                'k' | 'm' | 'g' | 't' | 'b' | 's' | 'h' | 'u' | 'n' | 'p'
+            )
+        {
+            continue;
+        }
+        return false;
+    }
+    has_digit
+}
+
+/// Parte el detalle de un archivo ("1,84 MB · PNG") en `(detalle, tamaño)`: el tamaño
+/// va a la derecha de la fila y el resto debajo del nombre. Sin `·` deja todo igual.
+fn split_file_detail(detail: &str) -> (&str, Option<&str>) {
+    let trimmed = detail.trim();
+    if trimmed.is_empty() {
+        return ("", None);
+    }
+    if let Some((size, rest)) = detail.split_once('·') {
+        let size = size.trim();
+        let rest = rest.trim();
+        if !size.is_empty() && !rest.is_empty() {
+            return (rest, Some(size));
+        }
+    }
+    (detail, None)
+}
+
+/// Barra de scroll fina en el borde derecho de `rect` para las vistas que no la pintan
+/// en el kit (Stats y Palette). Mismo aspecto que la del texto plano.
+fn draw_scroll_thumb(
+    painter: &mut Painter<'_>,
+    theme: &Theme,
+    rect: Rect,
+    content_h: f32,
+    scroll: f32,
+) -> Result<()> {
+    if rect.h <= 0.0 || rect.w <= 8.0 || content_h <= rect.h || !content_h.is_finite() {
+        return Ok(());
+    }
+    let track_h = rect.h;
+    let thumb = (track_h * track_h / content_h).clamp(24.0_f32.min(track_h), track_h);
+    let max = content_h - rect.h;
+    let ratio = if max > 0.0 {
+        (scroll / max).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let y = rect.y + (track_h - thumb) * ratio;
+    painter.rounded_rect(
+        Rect::new(rect.x + rect.w - 5.5, y, 3.5, thumb),
+        1.75,
+        theme.muted.with_alpha(110),
+    )
+}
+
+/// Recorta `text` con `…` al final midiendo en monoespaciada.
+fn fit_mono_text(
+    painter: &Painter<'_>,
+    text: &str,
+    size: f32,
+    weight: u16,
+    max_width: f32,
+) -> String {
+    if max_width <= 0.0 || painter.measure_text_mono(text, size, weight) <= max_width {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut low, mut high) = (0usize, chars.len());
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        if painter.measure_text_mono(&candidate, size, weight) <= max_width {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let mut fitted: String = chars[..low].iter().collect();
+    fitted.push('…');
+    fitted
 }
 
 fn fit_text(painter: &Painter<'_>, text: &str, size: f32, weight: u16, max_width: f32) -> String {
