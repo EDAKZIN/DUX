@@ -701,7 +701,8 @@ impl ToolsPanel {
 
     /// Rellena la herramienta abierta con los archivos soltados sobre la isla (arrastrar y
     /// soltar). Si la herramienta tiene campos de ruta (`File`/`Folder`/`SaveFile` toman
-    /// `paths[0]` y `Files` une todas con `\n`), se rellena el primero de ellos. Si no los
+    /// `paths[0]` y `Files` suma todas las rutas soltadas a las que ya tuviera el campo,
+    /// sin duplicar y con `\n` entre ellas), se rellena el primero de ellos. Si no los
     /// tiene, el primer archivo soltado se lee como texto y se carga en el campo de
     /// contenido que elige [`content_field`] (el primer `Multiline` o, si no hay, el primer
     /// `Text` que no sea una clave auxiliar); asi los formateadores, conversores y
@@ -726,12 +727,36 @@ impl ToolsPanel {
             .find(|field| is_path_field(field.kind))
         {
             let value = match field.kind {
-                FieldKind::Files(_) => paths
-                    .iter()
-                    .map(|path| path.trim())
-                    .filter(|path| !path.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                FieldKind::Files(_) => {
+                    // Acumula: lo soltado se suma a lo que ya tuviera el campo, sin duplicar
+                    // (mismo archivo con otro uso de mayusculas o barra) y en orden.
+                    let existing = self
+                        .form
+                        .as_ref()
+                        .and_then(|form| form.value(field.key))
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let mut keys: Vec<String> = existing
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    let before = keys.len();
+                    for path in paths {
+                        let path = path.trim();
+                        if path.is_empty() || keys.iter().any(|key| same_path(key, path)) {
+                            continue;
+                        }
+                        keys.push(path.to_string());
+                    }
+                    // Sin archivos nuevos no se toca el formulario ni se marca desactualizado.
+                    if !existing.is_empty() && keys.len() == before {
+                        return false;
+                    }
+                    keys.join("\n")
+                }
                 _ => paths
                     .first()
                     .map(|path| path.trim().to_string())
@@ -5149,6 +5174,15 @@ fn content_field(descriptor: &ToolDescriptor) -> Option<ToolField> {
     descriptor.fields.iter().copied().find(|field| {
         matches!(field.kind, FieldKind::Text) && !AUXILIARY_TEXT_KEYS.contains(&field.key)
     })
+}
+
+/// Verdadero si dos rutas de Windows apuntan al mismo archivo ignorando mayúsculas y el
+/// tipo de barra (`/` o `\`); se usa para no duplicar rutas al soltar archivos.
+fn same_path(a: &str, b: &str) -> bool {
+    fn normalizada(path: &str) -> String {
+        path.trim().replace('/', "\\").to_lowercase()
+    }
+    normalizada(a) == normalizada(b)
 }
 
 /// Lee `path` como texto para cargarlo en un campo al soltar el archivo.

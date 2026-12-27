@@ -386,6 +386,31 @@ fn soltar_rutas_rellena_el_primer_campo_de_archivo() {
         panel.form.as_ref().unwrap().value("files"),
         Some("C:\\fotos\\uno.png\nC:\\fotos\\dos.png")
     );
+    // Un segundo arrastre suma a la lista en vez de reemplazarla.
+    assert!(panel.accept_dropped_paths(&[r"C:\fotos\tres.png".to_string()]));
+    assert_eq!(
+        panel.form.as_ref().unwrap().value("files"),
+        Some("C:\\fotos\\uno.png\nC:\\fotos\\dos.png\nC:\\fotos\\tres.png")
+    );
+    // Rutas repetidas (aunque cambien mayusculas o barra) no se duplican ni tocan el campo.
+    assert!(!panel.accept_dropped_paths(&[
+        r"c:\FOTOS\UNO.PNG".to_string(),
+        r"C:/fotos/dos.png".to_string(),
+    ]));
+    assert_eq!(
+        panel.form.as_ref().unwrap().value("files"),
+        Some("C:\\fotos\\uno.png\nC:\\fotos\\dos.png\nC:\\fotos\\tres.png")
+    );
+    // Mezcla de nuevas, repetidas y vacias: solo se agregan las nuevas.
+    assert!(panel.accept_dropped_paths(&[
+        r"C:\fotos\dos.png".to_string(),
+        r"C:\fotos\cuatro.png".to_string(),
+        "   ".to_string(),
+    ]));
+    assert_eq!(
+        panel.form.as_ref().unwrap().value("files"),
+        Some("C:\\fotos\\uno.png\nC:\\fotos\\dos.png\nC:\\fotos\\tres.png\nC:\\fotos\\cuatro.png")
+    );
     // Folder: el primer campo de ruta de files.change_extension es la carpeta.
     assert!(panel.select_tool("files.change_extension"));
     assert!(panel.accept_dropped_paths(&[r"C:\fotos".to_string()]));
