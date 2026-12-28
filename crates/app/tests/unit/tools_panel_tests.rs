@@ -2506,12 +2506,23 @@ fn campos_invalidos_o_vacios_no_disparan_ejecucion_automatica() {
     panel.tick();
     assert!(panel.take_run_request().is_none());
 
-    // Instant con File vacio (aunque el descriptor no lo marque requerido) no ejecuta.
+    // Lector QR (Manual con archivo opcional): con el campo vacio no se auto-ejecuta,
+    // pero ofrece Ejecutar para capturar y seleccionar el QR en pantalla.
     assert!(panel.select_tool("system.qr_read"));
     render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
     assert!(!panel.wants_ticks());
+    assert!(
+        region_for(&panel, EXECUTE_ID).is_some(),
+        "QR sin archivo ofrece Ejecutar para capturar la pantalla"
+    );
     set_field(&mut panel, "file", "   ");
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
     assert!(!panel.wants_ticks());
+    assert!(region_for(&panel, EXECUTE_ID).is_some());
+    set_field(&mut panel, "file", r"C:\fotos\qr.png");
+    render_panel(&mut panel, &Theme::dark(), 648.0, 342.0);
+    assert!(!panel.wants_ticks());
+    assert!(region_for(&panel, EXECUTE_ID).is_some());
 
     // Manual con numero invalido no muestra Ejecutar.
     assert!(panel.select_tool("files.split"));

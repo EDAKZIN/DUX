@@ -54,6 +54,8 @@ fn catalogo_y_descriptor() {
     assert_eq!(descriptor.id, "system.qr_read");
     assert_eq!(descriptor.categories, &[Category::Misc]);
     assert!(!descriptor.custom_view);
+    // Manual: el boton Ejecutar lanza la captura de pantalla cuando el archivo esta vacio.
+    assert_eq!(descriptor.run_mode, RunMode::Manual);
     assert_eq!(descriptor.fields.len(), 1);
     let field = descriptor.fields[0];
     assert_eq!(field.key, "file");

@@ -120,7 +120,8 @@ impl Tool for QrRead {
                 ]
             }),
             custom_view: false,
-            run_mode: RunMode::Instant,
+            // Manual: con el archivo vacio se pulsa Ejecutar para capturar la pantalla.
+            run_mode: RunMode::Manual,
         }
     }
 

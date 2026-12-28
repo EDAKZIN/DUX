@@ -60,7 +60,7 @@ fn catalogo_integrado_tiene_las_herramientas_y_respeta_la_nomenclatura() {
     let documents_count = crate::documents::tools().len();
     let network_count = crate::network::tools().len();
     let system_count = crate::system::tools().len();
-    assert_eq!(image_count, 21);
+    assert_eq!(image_count, 20);
     assert_eq!(media_count, 27);
     assert_eq!(documents_count, 27);
     assert_eq!(network_count, 1);
@@ -234,7 +234,6 @@ fn modos_de_ejecucion_por_categoria_y_excepciones() {
         "image.pick_color",
         "image.to_ascii",
         "pdf.extract_text",
-        "system.qr_read",
         "video.probe",
     ];
     instant.sort_unstable();
@@ -254,6 +253,8 @@ fn modos_de_ejecucion_por_categoria_y_excepciones() {
     assert_eq!(mode("system.color_picker"), RunMode::Manual);
     assert_eq!(mode("system.screen_ruler"), RunMode::Manual);
     assert_eq!(mode("system.pixel_meter"), RunMode::Manual);
+    // Ronda 25: el lector QR es Manual; con el archivo vacío, Ejecutar captura la pantalla.
+    assert_eq!(mode("system.qr_read"), RunMode::Manual);
     // pdf.metadata escribe un PDF de salida y docx_to_txt un .txt: Manual.
     assert_eq!(mode("pdf.metadata"), RunMode::Manual);
     assert_eq!(mode("doc.docx_to_txt"), RunMode::Manual);
