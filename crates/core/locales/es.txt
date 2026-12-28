@@ -89,7 +89,6 @@ about.license.hint = Software libre y de código abierto, sin garantías.
 about.copyright = © 2026 EDAKZIN
 performance.title = Rendimiento
 performance.metric.cpu_usage = Uso de CPU
-performance.metric.cpu_temperature = Temperatura de CPU
 performance.metric.cpu_power = Consumo de CPU
 performance.metric.gpu_usage = Uso de GPU
 performance.metric.gpu_temperature = Temperatura de GPU
@@ -624,17 +623,6 @@ tools.image.batch_convert.progress = Convirtiendo imágenes…
 tools.image.batch_convert.out.converted = Convertidas
 tools.image.batch_convert.out.failed = Con error
 tools.image.batch_convert.out.errors = Errores
-tools.image.remove_background.title = Quitar fondo
-tools.image.remove_background.description = Quita el fondo con IA o por color y deja la imagen transparente.
-tools.image.remove_background.field.file = Archivo
-tools.image.remove_background.field.color = Color de fondo (HEX)
-tools.image.remove_background.field.color.placeholder = #FFFFFF
-tools.image.remove_background.field.tolerance = Tolerancia
-tools.image.remove_background.field.feather = Suavizar bordes
-tools.image.remove_background.field.feather.hint = Solo en modo «Por color»: suaviza el borde y quita el halo del fondo.
-tools.image.remove_background.field.output = Archivo de salida
-tools.image.remove_background.field.output.hint = Opcional, siempre PNG. Vacío = junto al original con el sufijo «-sin-fondo».
-tools.image.remove_background.out.background = Color de fondo
 tools.image.svg_to_png.title = Conversor SVG a PNG
 tools.image.svg_to_png.description = Convierte un SVG a PNG con el tamaño que elijas.
 tools.image.svg_to_png.field.file = Archivo SVG
@@ -1518,8 +1506,6 @@ tools.dev.json.to_csv.hint.json = Array de objetos JSON: cada objeto es una fila
 tools.dev.csv.to_json.hint.csv = La primera línea es la cabecera; admite comillas dobles y campos con comas.
 tools.dev.uuid.generate.hint.count = Cuántos UUID generar (1 a 100), uno por línea.
 tools.dev.uuid.generate.hint.uppercase = Muestra las letras en mayúsculas; desactivado salen en minúsculas.
-tools.image.remove_background.hint.color = Solo en modo «Por color»: color a quitar en HEX (ej. #FFFFFF). Vacío = se detecta del borde.
-tools.image.remove_background.hint.tolerance = Solo en modo «Por color»: 0 = solo colores idénticos; más alto borra más tonos (15 por defecto).
 tools.image.watermark.hint.position = Esquina o centro donde se dibuja el texto (por defecto abajo a la derecha).
 tools.image.watermark.hint.opacity = Opacidad del texto (0–100 %). Por defecto 60.
 tools.image.batch_convert.hint.files = Una imagen por línea (puedes arrastrarlas). Vacío si usas la carpeta.
@@ -2266,11 +2252,3 @@ preview.pdf_merge.need_two = Para unir PDF abre al menos dos archivos.
 preview.pdf_merge.need_two_status = Añade al menos dos PDF para poder unirlos.
 preview.pdf_merge.subtitle = {count} PDF · {pages} páginas en total
 preview.pdf_merge.unreadable = No se pudo leer este PDF
-
-# Ronda 24: quitar fondo (IA y modo por color)
-tools.image.remove_background.field.method = Método
-tools.image.remove_background.hint.method = «Automático (IA)» recorta el sujeto con inteligencia artificial. «Por color» usa Color, Tolerancia y Suavizar bordes.
-tools.image.remove_background.opt.auto = Automático (IA)
-tools.image.remove_background.opt.color = Por color
-tools.image.remove_background.out.method = Método
-tools.image.remove_background.out.model = Modelo
