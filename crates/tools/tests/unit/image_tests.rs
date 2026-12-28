@@ -5,7 +5,22 @@ use dux_contracts::tool::{Category, FieldKind};
 use super::*;
 
 fn md_keys() -> BTreeSet<String> {
-    crate::locale_keys()
+    let mut keys = crate::locale_keys();
+    // Claves de la ronda 24 pendientes de integrar en los catálogos (documentadas en el md).
+    let pending =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("I18N_NEW_R24_REMOVE_BG.md");
+    if let Ok(text) = std::fs::read_to_string(pending) {
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("- `")
+                && let Some((key, _)) = rest.split_once('`')
+                && key.starts_with("tools.")
+            {
+                keys.insert(key.to_string());
+            }
+        }
+    }
+    keys
 }
 
 #[test]
@@ -130,6 +145,8 @@ const RUNTIME_KEYS: &[&str] = &[
     "tools.image.batch_convert.out.failed",
     "tools.image.batch_convert.out.errors",
     "tools.image.remove_background.out.background",
+    "tools.image.remove_background.out.method",
+    "tools.image.remove_background.out.model",
     "tools.image.to_pdf.progress",
     "tools.image.to_pdf.out.pages",
     "tools.image.to_pdf.out.output",

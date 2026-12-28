@@ -1,7 +1,8 @@
-//! Edición: rotar, voltear, marcas de agua y eliminación de fondo por color.
+//! Edición: rotar, voltear, marcas de agua y eliminación de fondo (IA o por color).
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use ab_glyph::{FontArc, PxScale};
 use dux_contracts::result::{KeyValueGroup, KeyValueRow, KeyValuesView, ResultView};
@@ -9,7 +10,12 @@ use dux_contracts::tool::{
     Choice, FieldKind, Tool, ToolError, ToolField, ToolInput, ToolOutput, ToolRunContext,
 };
 use dux_core::i18n::t;
-use image::{DynamicImage, Rgba, RgbaImage};
+use fast_image_resize::{FilterType as ResampleFilter, ResizeAlg, ResizeOptions, Resizer};
+use image::imageops::FilterType;
+use image::{DynamicImage, GrayImage, Rgba, RgbaImage};
+use ort::environment::Environment;
+use ort::session::Session;
+use ort::value::Tensor;
 
 use super::{
     FILTER_IMAGES, FILTER_PNG, ImgFormat, REENCODE_QUALITY, dimensions_text, encode_image,
@@ -445,8 +451,85 @@ fn measure_text(font: &FontArc, text: &str, size: f32) -> (f32, f32, f32) {
 }
 
 // ---------------------------------------------------------------------------
-// Eliminar fondo por color
+// Eliminar fondo (IA o por color)
 // ---------------------------------------------------------------------------
+
+/// Opciones del campo `method`: `auto` segmenta con IA y `color` usa el relleno por color.
+const REMOVE_BACKGROUND_METHODS: &[Choice] = &[
+    Choice {
+        value: "auto",
+        label_key: "tools.image.remove_background.opt.auto",
+    },
+    Choice {
+        value: "color",
+        label_key: "tools.image.remove_background.opt.color",
+    },
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BgMethod {
+    Ai,
+    Color,
+}
+
+impl BgMethod {
+    fn label(self) -> String {
+        match self {
+            Self::Ai => tr("tools.image.remove_background.opt.auto", "Automático (IA)"),
+            Self::Color => tr("tools.image.remove_background.opt.color", "Por color"),
+        }
+    }
+}
+
+/// Traduce con la clave i18n si existe; si aún no está en los catálogos, usa el español.
+fn tr(key: &str, fallback: &str) -> String {
+    let value = t(key);
+    if value == key {
+        fallback.to_string()
+    } else {
+        value
+    }
+}
+
+/// Método efectivo: `auto` (IA) por defecto; sin campo `method`, un color manual manda.
+fn bg_method(input: &ToolInput) -> Result<BgMethod, ToolError> {
+    match input.choice("method") {
+        Some("auto") => Ok(BgMethod::Ai),
+        Some("color") => Ok(BgMethod::Color),
+        None if !input.text("color").trim().is_empty() => Ok(BgMethod::Color),
+        None => Ok(BgMethod::Ai),
+        Some(other) => Err(ToolError::invalid(format!(
+            "método no válido: {other} (usa 'auto' para IA o 'color' para quitar por color)"
+        ))),
+    }
+}
+
+/// Salida PNG del eliminador de fondo, con las mismas reglas que el modo por color.
+fn bg_output_path(source: &Path, raw_output: &str) -> Result<PathBuf, ToolError> {
+    let raw_output = raw_output.trim();
+    if raw_output.is_empty() {
+        return resolve_output_suffixed(source, "", "png", "-sin-fondo");
+    }
+    let mut path = PathBuf::from(raw_output);
+    if path.extension().is_none() {
+        path.set_extension("png");
+    }
+    let is_png = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"));
+    if !is_png {
+        return Err(ToolError::invalid(
+            "la salida del eliminador de fondo debe ser un archivo PNG (.png)",
+        ));
+    }
+    if super::same_existing_file(source, &path) {
+        return Err(ToolError::invalid(
+            "la salida no puede ser el archivo de entrada",
+        ));
+    }
+    Ok(path)
+}
 
 struct RemoveBackground;
 
@@ -460,6 +543,13 @@ impl Tool for RemoveBackground {
                     "tools.image.remove_background.field.file",
                 )
                 .required(),
+                ToolField::new(
+                    "method",
+                    FieldKind::Choice(REMOVE_BACKGROUND_METHODS),
+                    "tools.image.remove_background.field.method",
+                )
+                .default_value("auto")
+                .hint("tools.image.remove_background.hint.method"),
                 ToolField::new(
                     "color",
                     FieldKind::Text,
@@ -494,82 +584,83 @@ impl Tool for RemoveBackground {
     fn run(&self, input: &ToolInput, _ctx: &dyn ToolRunContext) -> Result<ToolOutput, ToolError> {
         let source = required_path(input, "file", "selecciona una imagen")?;
         let (_, image, _) = load_image_file(&source)?;
-        let tolerance = optional_number(
-            input,
-            "tolerance",
-            15.0,
-            0.0,
-            100.0,
-            "la tolerancia debe estar entre 0 y 100",
-        )?;
-        let color_raw = input.text("color").trim();
+        let method = bg_method(input)?;
+        let output = bg_output_path(&source, input.text("output"))?;
         let mut canvas = image.to_rgba8();
-        let background = if color_raw.is_empty() {
-            detect_background(&canvas)
-        } else {
-            parse_hex_color(color_raw)?
-        };
-        let feather = input.bool("feather");
-        remove_background(&mut canvas, background, tolerance, feather);
-
-        let raw_output = input.text("output").trim();
-        let output = if raw_output.is_empty() {
-            resolve_output_suffixed(&source, "", "png", "-sin-fondo")?
-        } else {
-            let mut path = PathBuf::from(raw_output);
-            if path.extension().is_none() {
-                path.set_extension("png");
-            }
-            let is_png = path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("png"));
-            if !is_png {
-                return Err(ToolError::invalid(
-                    "la salida del eliminador de fondo debe ser un archivo PNG (.png)",
-                ));
-            }
-            if super::same_existing_file(&source, &path) {
-                return Err(ToolError::invalid(
-                    "la salida no puede ser el archivo de entrada",
-                ));
-            }
-            path
-        };
-        let bytes = encode_image(&DynamicImage::ImageRgba8(canvas), ImgFormat::Png, 85)?;
-        write_output(&output, &bytes)?;
-        let text = format!(
-            "{}: {}",
-            t("tools.image.remove_background.out.background"),
-            rgb_hex(background)
-        );
-        let tolerance_text = if tolerance.fract() == 0.0 {
-            format!("{tolerance:.0}")
-        } else {
-            format!("{tolerance}")
-        };
-        let view = ResultView::KeyValues(KeyValuesView {
-            groups: vec![KeyValueGroup {
-                title: String::new(),
-                rows: vec![
+        let method_label = method.label();
+        let mut rows = vec![KeyValueRow::new(
+            tr("tools.image.remove_background.out.method", "Método"),
+            method_label.clone(),
+        )];
+        let text = match method {
+            BgMethod::Ai => {
+                let mask = remove_background_ai(&canvas).map_err(ToolError::failed)?;
+                apply_background_mask(&mut canvas, &mask);
+                rows.push(
                     KeyValueRow::new(
-                        t("tools.image.remove_background.out.background"),
-                        rgb_hex(background),
+                        tr("tools.image.remove_background.out.model", "Modelo"),
+                        BG_MODEL.name,
                     )
                     .mono(),
+                );
+                format!("{method_label} · {}", BG_MODEL.name)
+            }
+            BgMethod::Color => {
+                let tolerance = optional_number(
+                    input,
+                    "tolerance",
+                    15.0,
+                    0.0,
+                    100.0,
+                    "la tolerancia debe estar entre 0 y 100",
+                )?;
+                let color_raw = input.text("color").trim();
+                let background = if color_raw.is_empty() {
+                    detect_background(&canvas)
+                } else {
+                    parse_hex_color(color_raw)?
+                };
+                let feather = input.bool("feather");
+                remove_background(&mut canvas, background, tolerance, feather);
+                let tolerance_text = if tolerance.fract() == 0.0 {
+                    format!("{tolerance:.0}")
+                } else {
+                    format!("{tolerance}")
+                };
+                let background_label = tr(
+                    "tools.image.remove_background.out.background",
+                    "Color de fondo",
+                );
+                rows.push(KeyValueRow::new(background_label.clone(), rgb_hex(background)).mono());
+                rows.push(
                     KeyValueRow::new(
                         t("tools.image.remove_background.field.tolerance"),
                         tolerance_text,
                     )
                     .mono(),
-                    KeyValueRow::new(
-                        t("tools.image.exif_view.out.dimensions"),
-                        dimensions_text(image.width(), image.height()),
-                    )
-                    .mono(),
-                    KeyValueRow::new(t("tools.image.exif_view.out.format"), ImgFormat::Png.name())
-                        .mono(),
-                ],
+                );
+                format!(
+                    "{method_label} · {background_label}: {}",
+                    rgb_hex(background)
+                )
+            }
+        };
+        rows.push(
+            KeyValueRow::new(
+                t("tools.image.exif_view.out.dimensions"),
+                dimensions_text(image.width(), image.height()),
+            )
+            .mono(),
+        );
+        rows.push(
+            KeyValueRow::new(t("tools.image.exif_view.out.format"), ImgFormat::Png.name()).mono(),
+        );
+        let bytes = encode_image(&DynamicImage::ImageRgba8(canvas), ImgFormat::Png, 85)?;
+        write_output(&output, &bytes)?;
+        let view = ResultView::KeyValues(KeyValuesView {
+            groups: vec![KeyValueGroup {
+                title: String::new(),
+                rows,
             }],
         });
         Ok(ToolOutput::mixed(Some(text), vec![output], None).with_view(view))
@@ -955,6 +1046,263 @@ fn remove_background(image: &mut RgbaImage, background: [u8; 3], tolerance: f64,
         if is_bg != 0 {
             raw[index * 4 + 3] = 0;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Eliminar fondo con IA (ONNX Runtime + modelo de segmentación)
+// ---------------------------------------------------------------------------
+
+/// Motor de inferencia del proyecto: DLL sidecar cargada dinámicamente.
+const BG_RUNTIME_FILE: &str = "onnxruntime.dll";
+
+/// Modelo incluido en `vendor/models` (o `models` junto al ejecutable instalado).
+const BG_MODEL: BgModelSpec = BgModelSpec {
+    file: "isnet-general-use.onnx",
+    name: "isnet-general-use",
+    size: 1024,
+    mean: [0.5, 0.5, 0.5],
+    std: [1.0, 1.0, 1.0],
+};
+
+/// Parámetros de preprocesado de un modelo de segmentación (entrada NCHW en RGB).
+#[derive(Clone, Copy)]
+struct BgModelSpec {
+    file: &'static str,
+    name: &'static str,
+    size: u32,
+    mean: [f32; 3],
+    std: [f32; 3],
+}
+
+struct BgSession {
+    session: Mutex<Session>,
+    spec: BgModelSpec,
+}
+
+static ORT_ENVIRONMENT: OnceLock<Mutex<Option<&'static Environment>>> = OnceLock::new();
+static BG_SESSION: OnceLock<Result<BgSession, String>> = OnceLock::new();
+
+/// Inicializa ONNX Runtime una sola vez desde la DLL del proyecto.
+fn ort_environment(runtime: &Path) -> Result<&'static Environment, String> {
+    let slot = ORT_ENVIRONMENT.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(environment) = *guard {
+        return Ok(environment);
+    }
+    let environment = ort::init_from(runtime)
+        .map_err(|error| {
+            format!(
+                "no se pudo cargar ONNX Runtime ('{}'): {error}",
+                runtime.display()
+            )
+        })?
+        .with_name("dux")
+        .with_telemetry(false)
+        .build()
+        .map_err(|error| format!("no se pudo iniciar ONNX Runtime: {error}"))?;
+    let environment: &'static Environment = Box::leak(Box::new(environment));
+    *guard = Some(environment);
+    Ok(environment)
+}
+
+/// Carga una sesión ONNX desde rutas explícitas (el motor se reutiliza entre sesiones).
+fn load_bg_session(runtime: &Path, model: &Path, spec: BgModelSpec) -> Result<BgSession, String> {
+    if !runtime.is_file() {
+        return Err(format!(
+            "no se encontró el motor ONNX Runtime del proyecto ('{}'); comprueba vendor/bin o la carpeta bin junto al ejecutable",
+            runtime.display()
+        ));
+    }
+    if !model.is_file() {
+        return Err(format!(
+            "no se encontró el modelo de IA '{}' ('{}'); comprueba vendor/models o la carpeta models junto al ejecutable",
+            spec.file,
+            model.display()
+        ));
+    }
+    let environment = ort_environment(runtime)?;
+    let session = Session::builder(environment)
+        .map_err(|error| format!("no se pudo configurar ONNX Runtime: {error}"))?
+        .commit_from_file(model)
+        .map_err(|error| format!("no se pudo cargar el modelo '{}': {error}", model.display()))?;
+    Ok(BgSession {
+        session: Mutex::new(session),
+        spec,
+    })
+}
+
+/// Carpeta de modelos: hermana de la de sidecars (`vendor/models` o `models` junto al exe).
+fn resolve_bg_model(spec: &BgModelSpec) -> Result<PathBuf, String> {
+    let directory = dux_core::sidecars::sidecar_dir()
+        .and_then(|bin| bin.parent().map(|root| root.join("models")));
+    let Some(directory) = directory else {
+        return Err(format!(
+            "no se encontró la carpeta de modelos de IA del proyecto (falta '{}')",
+            spec.file
+        ));
+    };
+    let path = directory.join(spec.file);
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!(
+            "no se encontró el modelo de IA '{}' ('{}'); comprueba vendor/models o la carpeta models junto al ejecutable",
+            spec.file,
+            path.display()
+        ))
+    }
+}
+
+/// Sesión y modelo compartidos: se cargan una vez por proceso y el error también se cachea.
+fn ai_session() -> Result<&'static BgSession, String> {
+    BG_SESSION
+        .get_or_init(|| {
+            let runtime = dux_core::sidecars::resolve(BG_RUNTIME_FILE).ok_or_else(|| {
+                format!(
+                    "no se encontró el motor ONNX Runtime del proyecto ({BG_RUNTIME_FILE}); comprueba vendor/bin o la carpeta bin junto al ejecutable"
+                )
+            })?;
+            let model = resolve_bg_model(&BG_MODEL)?;
+            load_bg_session(&runtime, &model, BG_MODEL)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Recorta con IA: devuelve la máscara de opacidad del sujeto con el tamaño de la imagen.
+fn remove_background_ai(image: &RgbaImage) -> Result<GrayImage, String> {
+    let shared = ai_session()?;
+    let mut session = shared
+        .session
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    predict_background_mask(&mut session, &shared.spec, image)
+}
+
+/// Prepara la entrada (cuadrado `size`, RGB normalizado y en formato NCHW).
+fn build_bg_input(image: &RgbaImage, spec: &BgModelSpec) -> Vec<f32> {
+    let (width, height) = image.dimensions();
+    let size = spec.size;
+    let resized = if (width, height) == (size, size) {
+        image.clone()
+    } else {
+        let mut resized = RgbaImage::new(size, size);
+        let options =
+            ResizeOptions::new().resize_alg(ResizeAlg::Convolution(ResampleFilter::Lanczos3));
+        if Resizer::new().resize(image, &mut resized, &options).is_ok() {
+            resized
+        } else {
+            image::imageops::resize(image, size, size, FilterType::Lanczos3)
+        }
+    };
+    // rembg escala por el máximo de la imagen antes de restar media y dividir por desviación.
+    let mut max_pixel = 1u8;
+    for pixel in resized.pixels() {
+        max_pixel = max_pixel.max(pixel[0]).max(pixel[1]).max(pixel[2]);
+    }
+    let max_pixel = f32::from(max_pixel);
+    let side = size as usize;
+    let mut input = vec![0.0f32; 3 * side * side];
+    for (y, row) in resized.rows().enumerate() {
+        for (x, pixel) in row.enumerate() {
+            let index = y * side + x;
+            for channel in 0..3 {
+                let value = f32::from(pixel[channel]) / max_pixel;
+                input[channel * side * side + index] =
+                    (value - spec.mean[channel]) / spec.std[channel];
+            }
+        }
+    }
+    input
+}
+
+/// Escala la máscara de vuelta al tamaño original con filtro suave.
+fn resize_bg_mask(mask: &GrayImage, width: u32, height: u32) -> GrayImage {
+    if mask.dimensions() == (width, height) {
+        return mask.clone();
+    }
+    let mut resized = GrayImage::new(width, height);
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(ResampleFilter::Lanczos3));
+    if Resizer::new().resize(mask, &mut resized, &options).is_ok() {
+        resized
+    } else {
+        image::imageops::resize(mask, width, height, FilterType::Lanczos3)
+    }
+}
+
+/// Ejecuta el modelo y devuelve la primera salida como máscara de opacidad (0..255).
+fn predict_background_mask(
+    session: &mut Session,
+    spec: &BgModelSpec,
+    image: &RgbaImage,
+) -> Result<GrayImage, String> {
+    if image.width() == 0 || image.height() == 0 {
+        return Err("la imagen no tiene píxeles".to_string());
+    }
+    let side = spec.size as usize;
+    let input = build_bg_input(image, spec);
+    let tensor = Tensor::from_array(([1usize, 3, side, side], input))
+        .map_err(|error| format!("no se pudo preparar la entrada del modelo: {error}"))?;
+    let outputs = session
+        .run(ort::inputs![tensor])
+        .map_err(|error| format!("falló la inferencia del modelo de IA: {error}"))?;
+    // u2net devuelve d0..d6: la primera salida es la máscara final.
+    let output = outputs
+        .values()
+        .next()
+        .ok_or_else(|| "el modelo de IA no devolvió ninguna salida".to_string())?;
+    let (shape, values) = output
+        .try_extract_tensor::<f32>()
+        .map_err(|error| format!("la salida del modelo no es válida: {error}"))?;
+    let dims: &[i64] = shape;
+    if dims.len() < 4 || dims[2] <= 0 || dims[3] <= 0 {
+        return Err(format!(
+            "la salida del modelo tiene una forma inesperada: {dims:?}"
+        ));
+    }
+    let (mask_height, mask_width) = (dims[2] as usize, dims[3] as usize);
+    let count = mask_height * mask_width;
+    if values.len() < count {
+        return Err(format!(
+            "la salida del modelo tiene {} valores y se esperaban al menos {count}",
+            values.len()
+        ));
+    }
+    let values = &values[..count];
+    let mut minimum = f32::INFINITY;
+    let mut maximum = f32::NEG_INFINITY;
+    for &value in values {
+        minimum = minimum.min(value);
+        maximum = maximum.max(value);
+    }
+    let range = maximum - minimum;
+    // Sin sujeto claro (todo por debajo de 0,1) no se estira el ruido, como hace rembg.
+    let stretch = minimum < 0.0 || maximum >= 0.1;
+    let mut bytes = Vec::with_capacity(count);
+    for &value in values {
+        let probability = if stretch && range > f32::EPSILON {
+            (value - minimum) / range
+        } else {
+            value
+        };
+        bytes.push((probability.clamp(0.0, 1.0) * 255.0).round() as u8);
+    }
+    let mask = GrayImage::from_raw(mask_width as u32, mask_height as u32, bytes)
+        .ok_or_else(|| "no se pudo construir la máscara del modelo".to_string())?;
+    let (width, height) = image.dimensions();
+    Ok(resize_bg_mask(&mask, width, height))
+}
+
+/// Multiplica el alfa original por la máscara; el RGB se conserva (PNG con alfa recto).
+fn apply_background_mask(image: &mut RgbaImage, mask: &GrayImage) {
+    if image.dimensions() != mask.dimensions() {
+        return;
+    }
+    let raw = image.as_mut();
+    for (index, alpha) in mask.as_raw().iter().enumerate() {
+        let original = u32::from(raw[index * 4 + 3]);
+        raw[index * 4 + 3] = ((u32::from(*alpha) * original + 127) / 255) as u8;
     }
 }
 

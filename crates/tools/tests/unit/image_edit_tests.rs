@@ -263,6 +263,7 @@ fn eliminar_fondo_por_color_detectado() {
     let result = run(
         &RemoveBackground,
         tool_input(&png)
+            .with("method", "color")
             .with("tolerance", "10")
             .with("feather", "false"),
     )
@@ -328,6 +329,7 @@ fn eliminar_fondo_con_color_elegido_y_suavizado() {
         let result = run(
             &RemoveBackground,
             tool_input(&png)
+                .with("method", "color")
                 .with("color", "#FFFFFF")
                 .with("tolerance", "10")
                 .with("feather", feather),
@@ -346,6 +348,7 @@ fn eliminar_fondo_con_color_elegido_y_suavizado() {
     run(
         &RemoveBackground,
         tool_input(&png)
+            .with("method", "color")
             .with("color", "#204060")
             .with("tolerance", "10")
             .with("feather", "true")
@@ -374,6 +377,7 @@ fn eliminar_fondo_con_color_elegido_y_suavizado() {
     let auto = run(
         &RemoveBackground,
         tool_input(&teñida)
+            .with("method", "color")
             .with("tolerance", "10")
             .with("feather", "false"),
     )
@@ -383,9 +387,15 @@ fn eliminar_fondo_con_color_elegido_y_suavizado() {
     assert_eq!(image.get_pixel(5, 5).0, [200, 20, 20, 255]);
 
     for input in [
-        tool_input(&png).with("tolerance", "101"),
-        tool_input(&png).with("tolerance", "-1"),
-        tool_input(&png).with("color", "verde"),
+        tool_input(&png)
+            .with("method", "color")
+            .with("tolerance", "101"),
+        tool_input(&png)
+            .with("method", "color")
+            .with("tolerance", "-1"),
+        tool_input(&png)
+            .with("method", "color")
+            .with("color", "verde"),
         tool_input(&png).with("output", path_text(&dir.path().join("salida.jpg"))),
         tool_input(&dir.path().join("no-existe.png")),
     ] {
@@ -401,6 +411,7 @@ fn eliminar_fondo_con_color_elegido_y_suavizado() {
     let salida = run(
         &RemoveBackground,
         tool_input(&grad)
+            .with("method", "color")
             .with("tolerance", "0")
             .with("output", path_text(&dir.path().join("forzado"))),
     )
@@ -468,6 +479,7 @@ fn eliminar_fondo_conserva_colores_interiores_parecidos() {
         let result = run(
             &RemoveBackground,
             tool_input(&png)
+                .with("method", "color")
                 .with("color", "#FFFFFF")
                 .with("tolerance", "20")
                 .with("feather", feather),
@@ -502,6 +514,7 @@ fn eliminar_fondo_borde_suave_y_despill() {
     let soft = run(
         &RemoveBackground,
         tool_input(&png)
+            .with("method", "color")
             .with("color", "#FFFFFF")
             .with("tolerance", "15")
             .with("feather", "true"),
@@ -539,6 +552,7 @@ fn eliminar_fondo_borde_suave_y_despill() {
     let hard = run(
         &RemoveBackground,
         tool_input(&png)
+            .with("method", "color")
             .with("color", "#FFFFFF")
             .with("tolerance", "15")
             .with("feather", "false"),
@@ -578,6 +592,7 @@ fn eliminar_fondo_en_degradado_suave() {
     let result = run(
         &RemoveBackground,
         tool_input(&png)
+            .with("method", "color")
             .with("tolerance", "10")
             .with("feather", "false"),
     )
@@ -619,6 +634,7 @@ fn eliminar_fondo_automatico_detecta_borde_con_sujeto() {
     let result = run(
         &RemoveBackground,
         tool_input(&png)
+            .with("method", "color")
             .with("tolerance", "15")
             .with("feather", "true"),
     )
@@ -651,6 +667,7 @@ fn eliminar_fondo_sin_coincidencias_no_destruye() {
     let result = run(
         &RemoveBackground,
         tool_input(&png)
+            .with("method", "color")
             .with("color", "#00FF00")
             .with("tolerance", "25")
             .with("feather", "true"),
@@ -675,6 +692,7 @@ fn eliminar_fondo_sin_coincidencias_no_destruye() {
     let result = run(
         &RemoveBackground,
         tool_input(&ruido)
+            .with("method", "color")
             .with("tolerance", "0")
             .with("feather", "false"),
     )
@@ -716,6 +734,7 @@ fn eliminar_fondo_preserva_transparencia_previa() {
         let result = run(
             &RemoveBackground,
             tool_input(&png)
+                .with("method", "color")
                 .with("color", "#FFFFFF")
                 .with("tolerance", "15")
                 .with("feather", feather),
@@ -879,6 +898,7 @@ fn hoja_comparacion_remove_background() {
         let result = run(
             &RemoveBackground,
             tool_input(&source)
+                .with("method", "color")
                 .with("tolerance", "12")
                 .with("feather", "true"),
         )
@@ -1014,5 +1034,580 @@ fn hoja_comparacion_remove_background() {
         let path = std::path::Path::new(SHEET_DIR).join(format!("hoja-{theme_name}.png"));
         sheet.save(&path).unwrap();
         println!("hoja: {}", path.display());
+    }
+}
+
+/// Composición sobre tablero de ajedrez para revisar transparencia y bordes.
+fn checker_composite(image: &RgbaImage, cell: u32) -> RgbaImage {
+    let (width, height) = image.dimensions();
+    let mut out = RgbaImage::new(width, height);
+    for (x, y, pixel) in out.enumerate_pixels_mut() {
+        let board = if ((x / cell) + (y / cell)).is_multiple_of(2) {
+            [205u8, 205, 205]
+        } else {
+            [250u8, 250, 250]
+        };
+        let source = image.get_pixel(x, y);
+        let alpha = f32::from(source[3]) / 255.0;
+        let blend = |channel: usize| -> u8 {
+            (f32::from(source[channel]) * alpha + f32::from(board[channel]) * (1.0 - alpha))
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        *pixel = Rgba([blend(0), blend(1), blend(2), 255]);
+    }
+    out
+}
+
+/// Composición opaca sobre un color liso para revisar halos en el borde.
+fn solid_composite(image: &RgbaImage, background: [u8; 3]) -> RgbaImage {
+    let (width, height) = image.dimensions();
+    let mut out = RgbaImage::new(width, height);
+    for (x, y, pixel) in out.enumerate_pixels_mut() {
+        let source = image.get_pixel(x, y);
+        let alpha = f32::from(source[3]) / 255.0;
+        let blend = |channel: usize| -> u8 {
+            (f32::from(source[channel]) * alpha + f32::from(background[channel]) * (1.0 - alpha))
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        *pixel = Rgba([blend(0), blend(1), blend(2), 255]);
+    }
+    out
+}
+
+fn ai_available() -> bool {
+    dux_core::sidecars::resolve(BG_RUNTIME_FILE).is_some() && resolve_bg_model(&BG_MODEL).is_ok()
+}
+
+/// Fondo blanco liso con un disco rojo antialiasado (sujeto claro para la IA).
+fn synthetic_disc_png(path: &std::path::Path, width: u32, height: u32, radius: f32) {
+    let bg = [252u8, 252, 252];
+    let fg = [214u8, 44, 44];
+    let pixels = render_pixels(width, height, |x, y| {
+        let coverage = coverage_disc(x, y, width as f32 / 2.0, height as f32 / 2.0, radius);
+        let color = blend_rgb(bg, fg, coverage);
+        [color[0], color[1], color[2], 255]
+    });
+    rgba_png(path, width, height, &pixels);
+}
+
+#[test]
+fn eliminar_fondo_ia_recorta_sujeto_y_devuelve_png_rgba() {
+    if !ai_available() {
+        eprintln!("se omite: faltan onnxruntime.dll o el modelo de IA");
+        return;
+    }
+    let dir = temp_dir("bg-ia-sintetico");
+    let png = dir.path().join("circulo.png");
+    let (width, height) = (256u32, 256u32);
+    synthetic_disc_png(&png, width, height, 70.0);
+
+    let start = std::time::Instant::now();
+    // Sin campo `method` y sin color: modo IA por defecto.
+    let result = run(&RemoveBackground, tool_input(&png)).unwrap();
+    let elapsed = start.elapsed();
+    let out = dir.path().join("circulo-sin-fondo.png");
+    assert_eq!(result.files, vec![out.clone()]);
+    let image = load_rgba(&out);
+    assert_eq!(image.dimensions(), (width, height));
+    for (x, y) in [
+        (0, 0),
+        (width - 1, 0),
+        (0, height - 1),
+        (width - 1, height - 1),
+    ] {
+        assert!(
+            image.get_pixel(x, y).0[3] <= 8,
+            "esquina ({x},{y}) debería ser transparente: {:?}",
+            image.get_pixel(x, y).0
+        );
+    }
+    assert!(
+        image.get_pixel(width / 2, height / 2).0[3] >= 245,
+        "centro opaco: {:?}",
+        image.get_pixel(width / 2, height / 2).0
+    );
+    let center = image.get_pixel(width / 2, height / 2).0;
+    assert!(
+        center[0] > 170 && center[1] < 90 && center[2] < 90,
+        "el color del sujeto se conserva: {center:?}"
+    );
+    let soft = image
+        .pixels()
+        .filter(|pixel| pixel[3] > 0 && pixel[3] < 255)
+        .count();
+    assert!(
+        soft >= 20,
+        "borde suave con alfa intermedio: {soft} píxeles"
+    );
+
+    match result.view.as_ref().expect("vista de fondo") {
+        ResultView::KeyValues(view) => {
+            let rows = &view.groups[0].rows;
+            let auto_label = tr("tools.image.remove_background.opt.auto", "Automático (IA)");
+            assert!(rows.iter().any(|row| {
+                row.key == tr("tools.image.remove_background.out.method", "Método")
+                    && row.value == auto_label
+            }));
+            assert!(rows.iter().any(|row| {
+                row.key == tr("tools.image.remove_background.out.model", "Modelo")
+                    && row.value == "isnet-general-use"
+                    && row.mono
+            }));
+            assert!(rows.iter().any(|row| {
+                row.key == t("tools.image.exif_view.out.dimensions") && row.value == "256×256 px"
+            }));
+            assert!(rows.iter().any(|row| {
+                row.key == t("tools.image.exif_view.out.format") && row.value == "PNG"
+            }));
+        }
+        other => panic!("se esperaba vista KeyValues, hay {other:?}"),
+    }
+    let text = result.text.unwrap();
+    assert!(
+        text.contains(&tr(
+            "tools.image.remove_background.opt.auto",
+            "Automático (IA)"
+        )),
+        "texto: {text}"
+    );
+    assert!(text.contains("isnet-general-use"), "texto: {text}");
+    println!(
+        "IA 256x256 sintético: {:.0} ms",
+        elapsed.as_secs_f64() * 1000.0
+    );
+}
+
+#[test]
+fn eliminar_fondo_ia_supera_degradado_y_textura() {
+    if !ai_available() {
+        eprintln!("se omite: faltan onnxruntime.dll o el modelo de IA");
+        return;
+    }
+    let dir = temp_dir("bg-ia-fondos");
+    let (width, height) = (240u32, 160u32);
+    let fg = [214u8, 44, 44];
+
+    // Degradado vertical suave detrás de un disco rojo.
+    let degradado = dir.path().join("degradado.png");
+    let pixels = render_pixels(width, height, |x, y| {
+        let coverage = coverage_disc(x, y, 120.0, 80.0, 44.0);
+        let t = y as f32 / (height - 1) as f32;
+        let fondo = blend_rgb([250, 244, 232], [52, 84, 150], t);
+        let color = blend_rgb(fondo, fg, coverage);
+        [color[0], color[1], color[2], 255]
+    });
+    rgba_png(&degradado, width, height, &pixels);
+    let result = run(&RemoveBackground, tool_input(&degradado)).unwrap();
+    let image = load_rgba(&result.files[0]);
+    for (x, y) in [
+        (0, 0),
+        (width - 1, 0),
+        (0, height - 1),
+        (width - 1, height - 1),
+    ] {
+        assert!(
+            image.get_pixel(x, y).0[3] <= 12,
+            "degradado: esquina ({x},{y}) transparente, alfa {}",
+            image.get_pixel(x, y).0[3]
+        );
+    }
+    assert!(
+        image.get_pixel(120, 80).0[3] >= 245,
+        "degradado: centro opaco"
+    );
+
+    // Tablero de colores fuertes con ruido: el relleno por color no puede seguirlo.
+    let textura = dir.path().join("textura.png");
+    let tiles = [
+        [228u8, 60, 48],
+        [40, 96, 196],
+        [240, 200, 48],
+        [60, 160, 90],
+    ];
+    let pixels = render_pixels(width, height, |x, y| {
+        let coverage = coverage_disc(x, y, 120.0, 80.0, 44.0);
+        let tile = (((x / 12) % 2) + ((y / 12) % 2) * 2) as usize;
+        let base = tiles[tile];
+        let tex = ((x * 7 + y * 13) % 19) as i32 - 9;
+        let fondo = [
+            (i32::from(base[0]) + tex).clamp(0, 255) as u8,
+            (i32::from(base[1]) + tex).clamp(0, 255) as u8,
+            (i32::from(base[2]) + tex).clamp(0, 255) as u8,
+        ];
+        let color = blend_rgb(fondo, [250, 150, 30], coverage);
+        [color[0], color[1], color[2], 255]
+    });
+    rgba_png(&textura, width, height, &pixels);
+    let result = run(&RemoveBackground, tool_input(&textura)).unwrap();
+    let image = load_rgba(&result.files[0]);
+    for (x, y) in [
+        (0, 0),
+        (width - 1, 0),
+        (0, height - 1),
+        (width - 1, height - 1),
+    ] {
+        assert!(
+            image.get_pixel(x, y).0[3] <= 12,
+            "textura: esquina ({x},{y}) transparente, alfa {}",
+            image.get_pixel(x, y).0[3]
+        );
+    }
+    assert!(
+        image.get_pixel(120, 80).0[3] >= 245,
+        "textura: centro opaco"
+    );
+
+    // El modo por color no puede con el tablero: las esquinas siguen opacas.
+    let color = run(
+        &RemoveBackground,
+        tool_input(&textura)
+            .with("method", "color")
+            .with("tolerance", "15")
+            .with("feather", "false"),
+    )
+    .unwrap();
+    let color_image = load_rgba(&color.files[0]);
+    assert_eq!(
+        color_image.get_pixel(0, 0).0[3],
+        255,
+        "el relleno por color debería fallar en un tablero texturado"
+    );
+}
+
+#[test]
+fn eliminar_fondo_metodo_y_compatibilidad() {
+    // Descriptor: método con dos opciones y `auto` por defecto.
+    let descriptor = RemoveBackground.descriptor();
+    let method = descriptor
+        .fields
+        .iter()
+        .find(|field| field.key == "method")
+        .expect("campo method");
+    assert_eq!(method.default, Some("auto"));
+    match method.kind {
+        FieldKind::Choice(choices) => {
+            let values: Vec<&str> = choices.iter().map(|choice| choice.value).collect();
+            assert_eq!(values, vec!["auto", "color"]);
+        }
+        other => panic!("se esperaba Choice, hay {other:?}"),
+    }
+
+    let dir = temp_dir("bg-metodo");
+    let png = dir.path().join("cuadro.png");
+    let (width, height) = (24u32, 24u32);
+    let pixels = render_pixels(width, height, |x, y| {
+        if (8..16).contains(&x) && (8..16).contains(&y) {
+            [220, 30, 30, 255]
+        } else {
+            [255, 255, 255, 255]
+        }
+    });
+    rgba_png(&png, width, height, &pixels);
+
+    // `method=color` usa color, tolerancia y suavizado, y lo refleja en la vista.
+    let color = run(
+        &RemoveBackground,
+        tool_input(&png)
+            .with("method", "color")
+            .with("color", "#FFFFFF")
+            .with("tolerance", "10")
+            .with("feather", "false"),
+    )
+    .unwrap();
+    let image = load_rgba(&color.files[0]);
+    assert_eq!(image.get_pixel(0, 0).0[3], 0);
+    assert_eq!(image.get_pixel(12, 12).0, [220, 30, 30, 255]);
+    match color.view.as_ref().expect("vista de color") {
+        ResultView::KeyValues(view) => {
+            let rows = &view.groups[0].rows;
+            assert!(rows.iter().any(|row| {
+                row.key == tr("tools.image.remove_background.out.method", "Método")
+                    && row.value == tr("tools.image.remove_background.opt.color", "Por color")
+            }));
+            assert!(rows.iter().any(|row| {
+                row.key == t("tools.image.remove_background.out.background")
+                    && row.value == "#FFFFFF"
+            }));
+            assert!(
+                !rows.iter().any(|row| {
+                    row.key == tr("tools.image.remove_background.out.model", "Modelo")
+                }),
+                "el modo color no muestra modelo de IA"
+            );
+        }
+        other => panic!("se esperaba vista KeyValues, hay {other:?}"),
+    }
+
+    // Compatibilidad: sin `method`, un color manual sigue usando el modo por color.
+    let legacy = run(
+        &RemoveBackground,
+        tool_input(&png)
+            .with("color", "#FFFFFF")
+            .with("tolerance", "10")
+            .with("feather", "false")
+            .with("output", path_text(&dir.path().join("legacy.png"))),
+    )
+    .unwrap();
+    let image = load_rgba(&legacy.files[0]);
+    assert_eq!(image.get_pixel(0, 0).0[3], 0);
+    assert_eq!(image.get_pixel(12, 12).0, [220, 30, 30, 255]);
+    let legacy_text = legacy.text.unwrap();
+    assert!(
+        legacy_text.contains(&tr("tools.image.remove_background.opt.color", "Por color")),
+        "texto: {legacy_text}"
+    );
+
+    // `method=auto` ignora un color manual y usa la IA.
+    if ai_available() {
+        let ai = run(
+            &RemoveBackground,
+            tool_input(&png)
+                .with("method", "auto")
+                .with("color", "#FFFFFF")
+                .with("output", path_text(&dir.path().join("auto.png"))),
+        )
+        .unwrap();
+        let text = ai.text.clone().unwrap();
+        assert!(
+            text.contains(&tr(
+                "tools.image.remove_background.opt.auto",
+                "Automático (IA)"
+            )),
+            "texto: {text}"
+        );
+        assert!(text.contains("isnet-general-use"), "texto: {text}");
+        let image = load_rgba(&ai.files[0]);
+        assert!(
+            image.get_pixel(0, 0).0[3] <= 12,
+            "auto: esquina transparente con IA, alfa {}",
+            image.get_pixel(0, 0).0[3]
+        );
+    }
+
+    // Entradas inválidas: método desconocido, salida no PNG, sobrescribir la entrada.
+    assert!(matches!(
+        run(&RemoveBackground, tool_input(&png).with("method", "magia")),
+        Err(ToolError::Invalid(_))
+    ));
+    assert!(matches!(
+        run(
+            &RemoveBackground,
+            tool_input(&png)
+                .with("method", "auto")
+                .with("output", path_text(&dir.path().join("salida.jpg")))
+        ),
+        Err(ToolError::Invalid(_))
+    ));
+    assert!(matches!(
+        run(
+            &RemoveBackground,
+            tool_input(&png)
+                .with("method", "auto")
+                .with("output", path_text(&png))
+        ),
+        Err(ToolError::Invalid(_))
+    ));
+    assert!(matches!(
+        run(
+            &RemoveBackground,
+            tool_input(&dir.path().join("no-existe.png"))
+        ),
+        Err(ToolError::Invalid(_))
+    ));
+}
+
+#[test]
+fn eliminar_fondo_ia_errores_claros_sin_runtime_ni_modelo() {
+    let dir = temp_dir("bg-ia-errores");
+    let missing_runtime = dir.path().join("no-existe-onnxruntime.dll");
+    let missing_model = dir.path().join("no-existe-modelo.onnx");
+
+    // Sin motor: error claro, sin pánico (aunque tampoco exista el modelo).
+    let error = load_bg_session(&missing_runtime, &missing_model, BG_MODEL)
+        .err()
+        .expect("debe fallar sin motor");
+    assert!(
+        error.contains("ONNX Runtime") && error.contains("no se encontró"),
+        "error: {error}"
+    );
+    let tool_error = ToolError::failed(error);
+    assert!(tool_error.to_string().contains("ONNX Runtime"));
+
+    // Con un archivo de motor presente pero sin modelo: error claro que nombra el modelo
+    // (se comprueba antes de cargar la DLL, así que no hace falta un motor real).
+    let dummy_runtime = dir.path().join("onnxruntime.dll");
+    fs::write(&dummy_runtime, b"no es una dll").unwrap();
+    let error = load_bg_session(&dummy_runtime, &missing_model, BG_MODEL)
+        .err()
+        .expect("debe fallar sin modelo");
+    assert!(
+        error.contains("modelo de IA") && error.contains("isnet-general-use.onnx"),
+        "error: {error}"
+    );
+}
+
+/// Genera un disco rojo sobre blanco sin antialias (rápido para imágenes grandes).
+fn synthetic_disc_fast_png(path: &std::path::Path, width: u32, height: u32) {
+    let mut image = RgbaImage::from_pixel(width, height, Rgba([252, 252, 252, 255]));
+    let cx = width as f32 / 2.0;
+    let cy = height as f32 / 2.0;
+    let radius = width.min(height) as f32 * 0.32;
+    let radius_sq = radius * radius;
+    for y in 0..height {
+        for x in 0..width {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            if dx * dx + dy * dy <= radius_sq {
+                image.put_pixel(x, y, Rgba([214, 44, 44, 255]));
+            }
+        }
+    }
+    image.save(path).unwrap();
+}
+
+/// Mide el tiempo del eliminador con IA en imágenes grandes y modelos ya cargados.
+/// Se ejecuta a mano: `cargo test -p dux-tools rendimiento_remove_background_ia -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn rendimiento_remove_background_ia() {
+    if !ai_available() {
+        eprintln!("se omite: faltan onnxruntime.dll o el modelo de IA");
+        return;
+    }
+    let dir = temp_dir("bg-ia-rendimiento");
+    // Calienta la carga del modelo (no cuenta en las mediciones).
+    let warm = dir.path().join("calentamiento.png");
+    synthetic_disc_fast_png(&warm, 64, 64);
+    run(&RemoveBackground, tool_input(&warm)).unwrap();
+
+    for (width, height) in [(1920u32, 1080u32), (2000, 2000), (4000, 3000)] {
+        let png = dir.path().join(format!("grande-{width}x{height}.png"));
+        synthetic_disc_fast_png(&png, width, height);
+        let start = std::time::Instant::now();
+        let result = run(&RemoveBackground, tool_input(&png)).unwrap();
+        let total = start.elapsed();
+        let start = std::time::Instant::now();
+        let original = load_rgba(&png);
+        let mask = {
+            let shared = ai_session().unwrap();
+            let mut session = shared
+                .session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            predict_background_mask(&mut session, &shared.spec, &original).unwrap()
+        };
+        let inference = start.elapsed();
+        let corner = mask.get_pixel(0, 0).0[0];
+        let center = mask.get_pixel(width / 2, height / 2).0[0];
+        println!(
+            "{width}x{height}: total herramienta {:.0} ms | máscara+inferencia {:.0} ms | esquina {corner} centro {center} | {}",
+            total.as_secs_f64() * 1000.0,
+            inference.as_secs_f64() * 1000.0,
+            result.files[0].display()
+        );
+    }
+}
+
+/// Genera las capturas de la ronda en `capturas-bg-r24` (original, resultado RGBA y
+/// composiciones sobre tablero y fondo oscuro). Se ejecuta a mano:
+/// `cargo test -p dux-tools capturas_remove_background_ia -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn capturas_remove_background_ia() {
+    const CAPTURE_DIR: &str = r"C:\Users\USUARIO\Documents\alfintodoenlocal\capturas-bg-r24";
+    if !ai_available() {
+        eprintln!("se omite: faltan onnxruntime.dll o el modelo de IA");
+        return;
+    }
+    fs::create_dir_all(CAPTURE_DIR).unwrap();
+    let dir = temp_dir("capturas-bg-r24");
+
+    // Fondos sintéticos que el relleno por color no resuelve: degradado y textura.
+    let (width, height) = (480u32, 320u32);
+    let degradado = std::path::Path::new(CAPTURE_DIR).join("original-degradado.png");
+    let pixels = render_pixels(width, height, |x, y| {
+        let coverage = coverage_disc(x, y, 240.0, 160.0, 86.0);
+        let t = y as f32 / (height - 1) as f32;
+        let fondo = blend_rgb([250, 242, 226], [44, 78, 150], t);
+        let color = blend_rgb(fondo, [230, 120, 30], coverage);
+        [color[0], color[1], color[2], 255]
+    });
+    rgba_png(&degradado, width, height, &pixels);
+
+    let textura = std::path::Path::new(CAPTURE_DIR).join("original-textura.png");
+    let tiles = [
+        [228u8, 60, 48],
+        [40, 96, 196],
+        [240, 200, 48],
+        [60, 160, 90],
+    ];
+    let pixels = render_pixels(width, height, |x, y| {
+        let coverage = coverage_disc(x, y, 240.0, 160.0, 86.0);
+        let tile = (((x / 20) % 2) + ((y / 20) % 2) * 2) as usize;
+        let base = tiles[tile];
+        let tex = ((x * 7 + y * 13) % 23) as i32 - 11;
+        let fondo = [
+            (i32::from(base[0]) + tex).clamp(0, 255) as u8,
+            (i32::from(base[1]) + tex).clamp(0, 255) as u8,
+            (i32::from(base[2]) + tex).clamp(0, 255) as u8,
+        ];
+        let color = blend_rgb(fondo, [30, 40, 90], coverage);
+        [color[0], color[1], color[2], 255]
+    });
+    rgba_png(&textura, width, height, &pixels);
+
+    let mut originals: Vec<PathBuf> = fs::read_dir(CAPTURE_DIR)
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let name = path.file_name()?.to_str()?;
+            (name.starts_with("original-") && path.is_file()).then_some(path)
+        })
+        .collect();
+    originals.sort();
+    for original in originals {
+        let stem = original
+            .file_stem()
+            .unwrap()
+            .to_string_lossy()
+            .trim_start_matches("original-")
+            .to_string();
+        let output = dir.path().join(format!("{stem}.png"));
+        let start = std::time::Instant::now();
+        let result = run(
+            &RemoveBackground,
+            ToolInput::new()
+                .with("file", path_text(&original))
+                .with("method", "auto")
+                .with("output", path_text(&output)),
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        let cutout = load_rgba(&result.files[0]);
+        let name =
+            |suffix: &str| std::path::Path::new(CAPTURE_DIR).join(format!("{stem}-{suffix}.png"));
+        fs::copy(&result.files[0], name("resultado")).unwrap();
+        checker_composite(&cutout, 16)
+            .save(name("tablero"))
+            .unwrap();
+        solid_composite(&cutout, [20, 22, 28])
+            .save(name("oscuro"))
+            .unwrap();
+        let total = (cutout.width() * cutout.height()) as usize;
+        let transparent = cutout.pixels().filter(|pixel| pixel[3] == 0).count();
+        let soft = cutout
+            .pixels()
+            .filter(|pixel| pixel[3] > 0 && pixel[3] < 255)
+            .count();
+        println!(
+            "{stem}: {}x{} en {:.0} ms | alfa 0 {:.1}% suave {:.1}%",
+            cutout.width(),
+            cutout.height(),
+            elapsed.as_secs_f64() * 1000.0,
+            100.0 * transparent as f64 / total as f64,
+            100.0 * soft as f64 / total as f64
+        );
     }
 }
