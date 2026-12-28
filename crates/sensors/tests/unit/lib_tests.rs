@@ -54,10 +54,6 @@ fn muestra_real_cubre_todas_las_metricas() {
         ping.is_finite() && ping >= 0.0,
         "ping fuera de rango: {ping}"
     );
-    // Temperatura de CPU: si el firmware expone zonas (WMI/PDH), valor plausible; si no, N/D.
-    if let Some(value) = by_kind(MetricKind::CpuTemperature).value {
-        assert!(value.is_finite() && (-40.0..=150.0).contains(&value));
-    }
     // GPU: con NVML hay temperatura, potencia, ventilador y reloj; sin NVML quedan en N/D.
     for kind in [
         MetricKind::GpuTemperature,

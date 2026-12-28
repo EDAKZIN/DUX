@@ -115,10 +115,7 @@ fn tr(key: &str, fallback: &str) -> String {
 /// Etiqueta corta de la superposición para cada métrica.
 pub fn overlay_label(kind: MetricKind) -> &'static str {
     match kind {
-        MetricKind::CpuUsage
-        | MetricKind::CpuTemperature
-        | MetricKind::CpuPower
-        | MetricKind::CpuFrequency => "CPU",
+        MetricKind::CpuUsage | MetricKind::CpuPower | MetricKind::CpuFrequency => "CPU",
         MetricKind::GpuUsage | MetricKind::GpuTemperature | MetricKind::GpuPower => "GPU",
         MetricKind::GpuFan => "FAN",
         MetricKind::GpuClock => "GPUCLK",

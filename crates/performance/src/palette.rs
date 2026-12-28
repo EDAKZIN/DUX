@@ -9,7 +9,6 @@ pub const GPU: Rgba = Rgba(134, 239, 172, 255);
 pub const FPS: Rgba = Rgba(253, 230, 138, 255);
 pub const RAM: Rgba = Rgba(196, 181, 253, 255);
 pub const VRAM: Rgba = Rgba(249, 168, 212, 255);
-pub const CPU_TEMP: Rgba = Rgba(253, 186, 116, 255);
 pub const GPU_TEMP: Rgba = Rgba(254, 215, 170, 255);
 pub const CPU_POWER: Rgba = Rgba(252, 211, 77, 255);
 pub const GPU_POWER: Rgba = Rgba(253, 224, 71, 255);
@@ -33,7 +32,6 @@ pub const GPU_LIGHT: Rgba = Rgba(101, 163, 13, 255);
 pub const FPS_LIGHT: Rgba = Rgba(161, 98, 7, 255);
 pub const RAM_LIGHT: Rgba = Rgba(124, 58, 237, 255);
 pub const VRAM_LIGHT: Rgba = Rgba(190, 24, 93, 255);
-pub const CPU_TEMP_LIGHT: Rgba = Rgba(194, 65, 12, 255);
 pub const GPU_TEMP_LIGHT: Rgba = Rgba(154, 52, 18, 255);
 pub const CPU_POWER_LIGHT: Rgba = Rgba(180, 83, 9, 255);
 pub const GPU_POWER_LIGHT: Rgba = Rgba(146, 64, 14, 255);
@@ -56,8 +54,6 @@ pub fn metric_color(kind: MetricKind, light: bool) -> Rgba {
     match (kind, light) {
         (MetricKind::CpuUsage, false) => CPU,
         (MetricKind::CpuUsage, true) => CPU_LIGHT,
-        (MetricKind::CpuTemperature, false) => CPU_TEMP,
-        (MetricKind::CpuTemperature, true) => CPU_TEMP_LIGHT,
         (MetricKind::CpuPower, false) => CPU_POWER,
         (MetricKind::CpuPower, true) => CPU_POWER_LIGHT,
         (MetricKind::CpuFrequency, false) => CPU_FREQUENCY,

@@ -228,10 +228,7 @@ impl MetricGroup {
 /// Sistema; el ping (latencia en ms) va en `Network` junto a bajada y subida, detrás de ellas.
 pub fn metric_group(kind: MetricKind) -> MetricGroup {
     match kind {
-        MetricKind::CpuUsage
-        | MetricKind::CpuTemperature
-        | MetricKind::CpuPower
-        | MetricKind::CpuFrequency => MetricGroup::Cpu,
+        MetricKind::CpuUsage | MetricKind::CpuPower | MetricKind::CpuFrequency => MetricGroup::Cpu,
         MetricKind::GpuUsage
         | MetricKind::GpuTemperature
         | MetricKind::GpuPower
@@ -258,7 +255,7 @@ pub enum MetricAlert {
 
 /// Regla pura de umbrales: devuelve `None` si el valor no cruza ningún umbral alto.
 /// - Uso de CPU > 90 % (aviso) / > 97 % (peligro)
-/// - Temperatura de CPU o GPU > 85 °C (aviso) / > 95 °C (peligro)
+/// - Temperatura de GPU > 85 °C (aviso) / > 95 °C (peligro)
 /// - Uso de RAM > 90 % (aviso) / > 97 % (peligro)
 /// - Uso de disco > 95 % (aviso) / > 99 % (peligro)
 pub fn metric_alert(kind: MetricKind, value: f32) -> Option<MetricAlert> {
@@ -267,7 +264,7 @@ pub fn metric_alert(kind: MetricKind, value: f32) -> Option<MetricAlert> {
     }
     let (warning, danger) = match kind {
         MetricKind::CpuUsage | MetricKind::RamUsage => (90.0, 97.0),
-        MetricKind::CpuTemperature | MetricKind::GpuTemperature => (85.0, 95.0),
+        MetricKind::GpuTemperature => (85.0, 95.0),
         MetricKind::DiskUsage => (95.0, 99.0),
         _ => return None,
     };
@@ -674,7 +671,6 @@ fn note_hidden_kinds(hidden: &[MetricKind], capturing: bool) -> Vec<MetricKind> 
 fn metric_label(kind: MetricKind) -> String {
     let fallback = match kind {
         MetricKind::CpuUsage => "Uso de CPU",
-        MetricKind::CpuTemperature => "Temperatura de CPU",
         MetricKind::CpuPower => "Consumo de CPU",
         MetricKind::CpuFrequency => "Frecuencia de CPU",
         MetricKind::GpuUsage => "Uso de GPU",
@@ -935,7 +931,7 @@ fn draw_sparkline(
     let max_value = values.iter().copied().fold(0.0_f32, f32::max);
     let scale = match kind {
         MetricKind::Fps => max_value.max(60.0),
-        MetricKind::CpuTemperature | MetricKind::GpuTemperature => max_value.max(100.0),
+        MetricKind::GpuTemperature => max_value.max(100.0),
         _ => max_value.max(100.0),
     }
     .max(1.0);

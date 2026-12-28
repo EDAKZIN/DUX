@@ -5,7 +5,6 @@ use dux_contracts::metrics::MetricKind;
 fn base_samples() -> Vec<MetricSample> {
     vec![
         MetricSample::new(MetricKind::CpuUsage, Some(23.4), "%"),
-        MetricSample::new(MetricKind::CpuTemperature, None, "°C"),
         MetricSample::new(MetricKind::CpuPower, None, "W"),
         MetricSample::new(MetricKind::GpuUsage, Some(41.0), "%"),
         MetricSample::new(MetricKind::GpuTemperature, None, "°C"),
@@ -50,7 +49,6 @@ fn campos_visibles_omiten_ausentes_y_respetan_visibilidad() {
 fn campos_con_temperatura_potencia_y_fps() {
     let samples = vec![
         MetricSample::new(MetricKind::CpuUsage, Some(23.0), "%"),
-        MetricSample::new(MetricKind::CpuTemperature, Some(75.0), "°C"),
         MetricSample::new(MetricKind::CpuPower, Some(41.0), "W"),
         MetricSample::new(MetricKind::GpuUsage, Some(41.0), "%"),
         MetricSample::new(MetricKind::GpuTemperature, Some(58.0), "°C"),
@@ -74,7 +72,6 @@ fn campos_con_temperatura_potencia_y_fps() {
         rendered,
         vec![
             "CPU 23%",
-            "CPU 75°C",
             "CPU 41W",
             "GPU 41%",
             "GPU 58°C",
@@ -373,7 +370,7 @@ fn reparto_en_filas_para_muchas_metricas() {
     let mut settings = PerformanceSettings::default();
     settings.set_overlay_visible(METRIC_ORDER.to_vec());
     let fields = overlay_fields(&samples, &settings);
-    assert_eq!(fields.len(), 22);
+    assert_eq!(fields.len(), 21);
     let rows = layout_overlay_rows(&fields, OVERLAY_MAX_WIDTH);
     assert!(rows.len() >= 2, "filas: {}", rows.len());
     // Las filas parten la lista en orden, sin huecos ni repeticiones, y cada una cabe en
@@ -391,7 +388,7 @@ fn reparto_en_filas_para_muchas_metricas() {
             flat.push(index);
         }
     }
-    assert_eq!(flat, (0..22).collect::<Vec<_>>());
+    assert_eq!(flat, (0..21).collect::<Vec<_>>());
 
     // Tamaño: ancho de la fila más ancha y alto = filas*34 + gaps.
     let (width, height) = overlay_size(&samples, &settings);
@@ -787,7 +784,6 @@ fn captura_hud_tema_r16() {
     // Datos de ejemplo realistas con las 9 métricas que trae el HUD por defecto.
     let samples = vec![
         MetricSample::new(MetricKind::CpuUsage, Some(23.4), "%"),
-        MetricSample::new(MetricKind::CpuTemperature, Some(64.0), "°C"),
         MetricSample::new(MetricKind::CpuPower, Some(41.0), "W"),
         MetricSample::new(MetricKind::GpuUsage, Some(58.0), "%"),
         MetricSample::new(MetricKind::GpuTemperature, Some(61.0), "°C"),
@@ -801,7 +797,6 @@ fn captura_hud_tema_r16() {
         .map(|kind| {
             let value = match kind {
                 MetricKind::CpuUsage => 23.4,
-                MetricKind::CpuTemperature => 64.0,
                 MetricKind::CpuPower => 41.0,
                 MetricKind::CpuFrequency => 3599.6,
                 MetricKind::GpuUsage => 58.0,

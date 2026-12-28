@@ -4,7 +4,6 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MetricKind {
     CpuUsage,
-    CpuTemperature,
     CpuPower,
     CpuFrequency,
     GpuUsage,
@@ -30,7 +29,6 @@ pub enum MetricKind {
 impl MetricKind {
     pub const ALL: &'static [MetricKind] = &[
         MetricKind::CpuUsage,
-        MetricKind::CpuTemperature,
         MetricKind::CpuPower,
         MetricKind::CpuFrequency,
         MetricKind::GpuUsage,

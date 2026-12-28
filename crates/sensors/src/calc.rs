@@ -92,34 +92,6 @@ where
     (down, up)
 }
 
-/// Rango plausible de una temperatura de CPU en °C (descarta lecturas rotas como 0 K).
-pub const CPU_TEMP_MIN_C: f32 = -40.0;
-pub const CPU_TEMP_MAX_C: f32 = 150.0;
-
-fn plausible_celsius(celsius: f32) -> Option<f32> {
-    (celsius.is_finite() && (CPU_TEMP_MIN_C..=CPU_TEMP_MAX_C).contains(&celsius)).then_some(celsius)
-}
-
-/// Convierte Kelvin a °C (PDH `\Thermal Zone Information(*)\Temperature`); `None` si no es
-/// finito o queda fuera del rango plausible.
-pub fn kelvin_to_celsius(kelvin: f32) -> Option<f32> {
-    plausible_celsius(kelvin - 273.15)
-}
-
-/// Convierte décimas de Kelvin a °C (WMI `MSAcpi_ThermalZoneTemperature.CurrentTemperature`);
-/// `None` si queda fuera del rango plausible.
-pub fn tenths_kelvin_to_celsius(tenths: u32) -> Option<f32> {
-    plausible_celsius(tenths as f32 / 10.0 - 273.15)
-}
-
-/// Temperatura más alta de una lista de zonas ya en °C; `None` si no hay valores plausibles.
-pub fn hottest_celsius<I: IntoIterator<Item = f32>>(temps: I) -> Option<f32> {
-    temps
-        .into_iter()
-        .filter_map(plausible_celsius)
-        .reduce(f32::max)
-}
-
 /// Porcentaje de batería a partir de `GetSystemPowerStatus` (`BatteryFlag`, `BatteryLifePercent`).
 /// `None` si no hay batería, si el estado es desconocido o si el porcentaje no es válido.
 pub fn battery_percent_from_status(flag: u8, percent: u8) -> Option<f32> {

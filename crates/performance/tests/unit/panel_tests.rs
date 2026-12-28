@@ -35,7 +35,6 @@ fn fake_monitor(refresh_ms: u32) -> (Arc<AtomicUsize>, Monitor) {
     let samples = vec![
         MetricSample::new(MetricKind::CpuUsage, Some(42.0), "%"),
         MetricSample::new(MetricKind::GpuUsage, Some(40.0), "%"),
-        MetricSample::new(MetricKind::CpuTemperature, None, "°C"),
     ];
     let mut settings = PerformanceSettings::default();
     settings.set_refresh_ms(refresh_ms);
@@ -248,7 +247,7 @@ fn arrastre_en_orden_del_hud_confirma_orden_y_persiste() {
     let theme = Theme::dark();
     let _ = render_panel(&mut panel, &theme, (628.0, 294.0), true).expect("bitmap");
     let base = panel.overlay_visible().to_vec();
-    assert_eq!(base.len(), 9);
+    assert_eq!(base.len(), 8);
     assert!(panel.order_list_rect.h > 0.0);
 
     // Pulsar una fila inicia el arrastre sin cambiar el orden ni guardar.
@@ -288,10 +287,9 @@ fn arrastre_en_orden_del_hud_confirma_orden_y_persiste() {
     assert_eq!(
         expected,
         vec![
-            MetricKind::CpuTemperature,
             MetricKind::CpuPower,
-            MetricKind::CpuUsage,
             MetricKind::GpuUsage,
+            MetricKind::CpuUsage,
             MetricKind::GpuTemperature,
             MetricKind::GpuPower,
             MetricKind::Fps,
@@ -571,7 +569,6 @@ fn controles_de_apariencia_de_la_superposicion_por_clic() {
 fn metricas_con_dato_para_los_selectores() {
     let samples = vec![
         MetricSample::new(MetricKind::CpuUsage, Some(42.0), "%"),
-        MetricSample::new(MetricKind::CpuTemperature, None, "°C"),
         MetricSample::new(MetricKind::CpuFrequency, Some(3400.0), "MHz"),
         MetricSample::new(MetricKind::GpuUsage, Some(10.0), "%"),
         MetricSample::new(MetricKind::GpuPower, Some(f32::NAN), "W"),
@@ -643,7 +640,7 @@ fn selector_del_panel_lista_todas_las_metricas_aunque_no_tengan_dato() {
         .iter()
         .position(|kind| *kind == MetricKind::Ping)
         .expect("Ping en el catálogo");
-    assert_eq!(ping_index, 18);
+    assert_eq!(ping_index, 17);
     assert!(panel.settings().is_visible(MetricKind::Ping));
     let ping = regions
         .iter()
@@ -690,7 +687,7 @@ fn orden_del_hud_ofrece_todas_las_disponibles_sin_exigir_dato() {
         .filter(|kind| !panel.settings().is_overlay_visible(*kind))
         .collect();
     assert_eq!(available, expected);
-    assert_eq!(available.len(), METRIC_ORDER.len() - 9);
+    assert_eq!(available.len(), METRIC_ORDER.len() - 8);
     assert!(available.contains(&MetricKind::Ping));
     assert!(available.contains(&MetricKind::GpuFan));
     assert!(!available.contains(&MetricKind::CpuUsage));
@@ -770,15 +767,15 @@ fn selector_de_metricas_cabe_en_el_area_embebida() {
         .map(|kind| MetricSample::new(*kind, Some(1.0), ""))
         .collect();
     let con_dato = metrics_with_data(&todas);
-    assert_eq!(con_dato.len(), 22);
+    assert_eq!(con_dato.len(), 21);
     let layout = metric_popup_layout(con_dato.len(), true, 600.0, popup_y, panel_h);
     assert_eq!(layout.rows, 6);
     assert_eq!(layout.panel_y, popup_y);
     assert!(layout.panel_y + layout.panel_h <= 282.0);
 
     // El catálogo actual (22/22 con dato) y 23/24 caben en 6 filas (máximo 4×6 = 24 celdas).
-    assert_eq!(METRIC_ORDER.len(), 22);
-    assert_eq!(MetricKind::ALL.len(), 22);
+    assert_eq!(METRIC_ORDER.len(), 21);
+    assert_eq!(MetricKind::ALL.len(), 21);
     for count in [METRIC_ORDER.len(), 23, 24] {
         let layout = metric_popup_layout(count, true, 600.0, popup_y, panel_h);
         assert_eq!(layout.cols, 4);
@@ -940,7 +937,7 @@ fn rejilla_agrupada_por_familias() {
         assert!(MetricGroup::ALL.contains(&metric_group(kind)), "{kind:?}");
     }
     assert_eq!(metric_group(MetricKind::CpuUsage), MetricGroup::Cpu);
-    assert_eq!(metric_group(MetricKind::CpuTemperature), MetricGroup::Cpu);
+    assert_eq!(metric_group(MetricKind::CpuPower), MetricGroup::Cpu);
     assert_eq!(metric_group(MetricKind::GpuUsage), MetricGroup::Gpu);
     assert_eq!(metric_group(MetricKind::GpuFan), MetricGroup::Gpu);
     assert_eq!(metric_group(MetricKind::GpuClock), MetricGroup::Gpu);
@@ -1076,9 +1073,9 @@ fn umbrales_de_aviso_por_metrica() {
         Some(MetricAlert::Danger)
     );
     // Temperaturas: > 85 aviso, > 95 peligro.
-    assert_eq!(metric_alert(MetricKind::CpuTemperature, 85.0), None);
+    assert_eq!(metric_alert(MetricKind::GpuTemperature, 85.0), None);
     assert_eq!(
-        metric_alert(MetricKind::CpuTemperature, 85.1),
+        metric_alert(MetricKind::GpuTemperature, 85.1),
         Some(MetricAlert::Warning)
     );
     assert_eq!(
@@ -1255,7 +1252,7 @@ fn historial_crece_con_cada_muestra_y_se_acota() {
         Some(&42.0)
     );
     // La métrica sin dato no acumula historial.
-    assert!(panel.history().is_empty(MetricKind::CpuTemperature));
+    assert!(panel.history().is_empty(MetricKind::CpuPower));
 }
 
 #[test]
@@ -1279,13 +1276,13 @@ fn formato_de_valor_con_na_traducido() {
     assert_eq!(sample_text(&percent), "42%");
     let power = MetricSample::new(MetricKind::CpuPower, Some(35.26), "W");
     assert_eq!(sample_text(&power), "35.3 W");
-    let temp = MetricSample::new(MetricKind::CpuTemperature, Some(45.0), "°C");
+    let temp = MetricSample::new(MetricKind::GpuTemperature, Some(45.0), "°C");
     assert_eq!(sample_text(&temp), "45°C");
     let fps = MetricSample::new(MetricKind::Fps, Some(144.0), "FPS");
     assert_eq!(sample_text(&fps), "144 FPS");
     let na = tr("performance.na", "N/D");
     assert_eq!(
-        sample_text(&MetricSample::new(MetricKind::CpuTemperature, None, "°C")),
+        sample_text(&MetricSample::new(MetricKind::GpuTemperature, None, "°C")),
         na
     );
     assert_eq!(
@@ -1348,7 +1345,7 @@ fn formato_de_valor_con_na_traducido() {
         Some(("282".into(), ""))
     );
     assert_eq!(
-        value_parts(&MetricSample::new(MetricKind::CpuTemperature, None, "°C")),
+        value_parts(&MetricSample::new(MetricKind::GpuTemperature, None, "°C")),
         None
     );
 }
@@ -1454,21 +1451,21 @@ fn errores_de_fps_se_mapean_a_claves() {
 #[test]
 fn nota_de_sin_datos_omite_fps_solo_con_captura_activa() {
     let hidden = [
-        MetricKind::CpuTemperature,
+        MetricKind::CpuFrequency,
         MetricKind::Fps,
         MetricKind::Battery,
     ];
     assert_eq!(
         note_hidden_kinds(&hidden, false),
         vec![
-            MetricKind::CpuTemperature,
+            MetricKind::CpuFrequency,
             MetricKind::Fps,
             MetricKind::Battery
         ]
     );
     assert_eq!(
         note_hidden_kinds(&hidden, true),
-        vec![MetricKind::CpuTemperature, MetricKind::Battery]
+        vec![MetricKind::CpuFrequency, MetricKind::Battery]
     );
     assert_eq!(note_hidden_kinds(&[MetricKind::Fps], true), Vec::new());
 }
@@ -1613,7 +1610,7 @@ fn assert_order_regions_en_popup(regions: &[Region], size: (f32, f32)) {
 fn vista_de_orden_se_dibuja_con_9_activas_y_22_totales() {
     let theme = Theme::dark();
     let mut panel = PerformancePanel::new(full_monitor(), None);
-    assert_eq!(panel.overlay_visible().len(), 9);
+    assert_eq!(panel.overlay_visible().len(), 8);
     panel.open_overlay_order();
     let size = (628.0_f32, 294.0_f32);
     let regions = render_panel(&mut panel, &theme, size, true).expect("bitmap de pruebas");
@@ -1626,7 +1623,7 @@ fn vista_de_orden_se_dibuja_con_9_activas_y_22_totales() {
     assert_eq!(rows, removes);
     assert!(rows.len() >= 3);
     assert_eq!(&rows[..3], &[0, 1, 2]);
-    assert!(rows.iter().all(|extra| (*extra as usize) < 9));
+    assert!(rows.iter().all(|extra| (*extra as usize) < 8));
     let adds = extras_of(&regions, OVERLAY_ADD);
     assert!(adds.len() >= 6, "chips visibles: {}", adds.len());
     let overlay = panel.overlay_visible().to_vec();
@@ -1663,10 +1660,9 @@ fn vista_de_orden_se_dibuja_con_9_activas_y_22_totales() {
     assert_eq!(
         panel.overlay_visible(),
         &[
-            MetricKind::CpuTemperature,
             MetricKind::CpuPower,
-            MetricKind::CpuUsage,
             MetricKind::GpuUsage,
+            MetricKind::CpuUsage,
             MetricKind::GpuTemperature,
             MetricKind::GpuPower,
             MetricKind::Fps,
@@ -1676,7 +1672,7 @@ fn vista_de_orden_se_dibuja_con_9_activas_y_22_totales() {
     );
 
     // Rueda: baja la lista activa 3 filas; al llegar al tope pasa el resto a disponibles.
-    let max_scroll = (9.0 * ORDER_ROW_H - panel.order_list_rect.h).max(0.0);
+    let max_scroll = (8.0 * ORDER_ROW_H - panel.order_list_rect.h).max(0.0);
     assert!(panel.wheel(-120));
     assert_eq!(panel.order_scroll, 84.0_f32.min(max_scroll));
     assert_eq!(panel.order_avail_scroll, 0.0);
@@ -1686,8 +1682,8 @@ fn vista_de_orden_se_dibuja_con_9_activas_y_22_totales() {
     let regions = render_panel(&mut panel, &theme, size, true).expect("bitmap de pruebas");
     assert_order_regions_en_popup(&regions, size);
     let rows = extras_of(&regions, OVERLAY_ORDER_ROW);
-    assert!(rows.contains(&7) && rows.contains(&8), "filas {rows:?}");
-    assert!(rows.iter().all(|extra| (*extra as usize) < 9));
+    assert!(rows.contains(&7), "filas {rows:?}");
+    assert!(rows.iter().all(|extra| (*extra as usize) < 8));
 
     // Quitar todas las activas deja la lista vacía y la vista previa con "Sin datos".
     let all_active = panel.overlay_visible().to_vec();
@@ -1735,7 +1731,7 @@ fn vista_previa_escala_con_9_y_22_metricas() {
     let samples: Vec<MetricSample> = MetricKind::ALL
         .iter()
         .map(|kind| {
-            let value = if matches!(kind, MetricKind::CpuTemperature | MetricKind::CpuPower) {
+            let value = if matches!(kind, MetricKind::CpuPower) {
                 None
             } else {
                 Some(10.0)

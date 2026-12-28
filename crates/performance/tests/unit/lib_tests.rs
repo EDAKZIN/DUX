@@ -44,16 +44,16 @@ fn ajustes_por_defecto() {
     let settings = PerformanceSettings::default();
     assert_eq!(settings.metrics_version, METRICS_VERSION);
     assert_eq!(settings.visible, METRIC_ORDER.to_vec());
-    assert!(METRIC_ORDER.len() >= 22);
+    assert!(METRIC_ORDER.len() >= 21);
     assert!(!settings.compact);
     assert_eq!(settings.refresh_ms, 1000);
     assert_eq!(settings.position, None);
     assert_eq!(settings.size, None);
     assert!(!settings.overlay);
     assert_eq!(settings.overlay_anchor, OverlayAnchor::TopCenter);
-    // La superposición arranca con el conjunto tipo Afterburner (9 métricas).
+    // La superposición arranca con el conjunto tipo Afterburner (8 métricas).
     assert_eq!(settings.overlay_visible, default_overlay_visible());
-    assert_eq!(settings.overlay_visible.len(), 9);
+    assert_eq!(settings.overlay_visible.len(), 8);
     assert_eq!(settings.overlay_opacity, 88);
     assert_eq!(settings.overlay_opacity, OVERLAY_OPACITY_DEFAULT);
     assert!(!settings.overlay_labels_white);
@@ -186,7 +186,6 @@ fn overlay_visible_serde_tolerante() {
         loaded.overlay_visible,
         vec![
             MetricKind::CpuUsage,
-            MetricKind::CpuTemperature,
             MetricKind::CpuPower,
             MetricKind::GpuUsage,
             MetricKind::GpuTemperature,
@@ -641,7 +640,6 @@ fn migracion_de_metricas_en_json_antiguos_sin_tocar_el_hud() {
     // JSON antiguo con 15 visibles (sin las 7 métricas nuevas) y orden de HUD propio.
     let viejas = [
         "cpu_usage",
-        "cpu_temperature",
         "cpu_power",
         "cpu_frequency",
         "gpu_usage",
@@ -656,16 +654,16 @@ fn migracion_de_metricas_en_json_antiguos_sin_tocar_el_hud() {
         "process_count",
         "uptime",
     ];
-    assert_eq!(viejas.len(), 15);
+    assert_eq!(viejas.len(), 14);
     fs::write(
         &path,
-        r#"{"visible": ["cpu_usage", "cpu_temperature", "cpu_power", "cpu_frequency", "gpu_usage", "gpu_temperature", "gpu_power", "ram_usage", "vram_usage", "swap_usage", "disk_usage", "net_down", "net_up", "process_count", "uptime"], "overlay_visible": ["vram_usage", "ram_usage", "cpu_usage"]}"#,
+        r#"{"visible": ["cpu_usage", "cpu_power", "cpu_frequency", "gpu_usage", "gpu_temperature", "gpu_power", "ram_usage", "vram_usage", "swap_usage", "disk_usage", "net_down", "net_up", "process_count", "uptime"], "overlay_visible": ["vram_usage", "ram_usage", "cpu_usage"]}"#,
     )
     .unwrap();
     let loaded = PerformanceSettings::load(&path);
     assert_eq!(loaded.metrics_version, METRICS_VERSION);
-    assert_eq!(loaded.visible, METRIC_ORDER.to_vec(), "las 22 en orden");
-    assert_eq!(loaded.visible.len(), 22);
+    assert_eq!(loaded.visible, METRIC_ORDER.to_vec(), "las 21 en orden");
+    assert_eq!(loaded.visible.len(), 21);
     // El HUD conserva la elección y el orden del usuario.
     assert_eq!(
         loaded.overlay_visible,
@@ -676,13 +674,13 @@ fn migracion_de_metricas_en_json_antiguos_sin_tocar_el_hud() {
         ]
     );
 
-    // JSON antiguo con 21 visibles (solo falta Ping): al cargar aparece Ping.
+    // JSON antiguo con 20 visibles (solo falta Ping): al cargar aparece Ping.
     let sin_ping: Vec<&str> = METRIC_ORDER
         .iter()
         .map(|kind| metric_key(*kind))
         .filter(|key| *key != "ping")
         .collect();
-    assert_eq!(sin_ping.len(), 21);
+    assert_eq!(sin_ping.len(), 20);
     fs::write(
         &path,
         format!(r#"{{"visible": ["{}"]}}"#, sin_ping.join("\",\"")),
@@ -704,7 +702,7 @@ fn migracion_de_metricas_en_json_antiguos_sin_tocar_el_hud() {
     let recargado = PerformanceSettings::load(&path);
     assert_eq!(recargado.metrics_version, METRICS_VERSION);
     assert!(!recargado.is_visible(MetricKind::Ping));
-    assert_eq!(recargado.visible.len(), 21);
+    assert_eq!(recargado.visible.len(), 20);
     assert_eq!(recargado, migrado);
 }
 
@@ -727,7 +725,7 @@ fn json_actual_con_metrica_oculta_no_se_reanade() {
     .unwrap();
     let loaded = PerformanceSettings::load(&path);
     assert_eq!(loaded.metrics_version, METRICS_VERSION);
-    assert_eq!(loaded.visible.len(), 21);
+    assert_eq!(loaded.visible.len(), 20);
     assert!(!loaded.is_visible(MetricKind::Ping));
 
     // Round-trip estable: conserva versión y elección del usuario.
@@ -857,17 +855,17 @@ fn sample_filtra_ordena_y_rellena_ausentes() {
     ];
     let (calls, provider) = provider_with(raw);
     let mut settings = PerformanceSettings::default();
-    settings.toggle_metric(MetricKind::CpuTemperature);
+    settings.toggle_metric(MetricKind::CpuFrequency);
     let monitor = Monitor::new(provider, settings);
 
     let samples = monitor.sample();
     let total = METRIC_ORDER.len();
-    assert_eq!(samples.len(), total - 1, "se oculto CpuTemperature");
+    assert_eq!(samples.len(), total - 1, "se oculto CpuFrequency");
     let kinds: Vec<MetricKind> = samples.iter().map(|sample| sample.kind).collect();
     let expected: Vec<MetricKind> = METRIC_ORDER
         .iter()
         .copied()
-        .filter(|kind| *kind != MetricKind::CpuTemperature)
+        .filter(|kind| *kind != MetricKind::CpuFrequency)
         .collect();
     assert_eq!(kinds, expected);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -876,8 +874,6 @@ fn sample_filtra_ordena_y_rellena_ausentes() {
     assert_eq!(by_kind(MetricKind::CpuUsage).value, Some(25.5));
     assert_eq!(by_kind(MetricKind::CpuPower).value, None);
     assert_eq!(by_kind(MetricKind::CpuPower).unit, "W");
-    assert_eq!(by_kind(MetricKind::CpuFrequency).value, None);
-    assert_eq!(by_kind(MetricKind::CpuFrequency).unit, "MHz");
     assert_eq!(by_kind(MetricKind::GpuUsage).value, Some(40.0));
     assert_eq!(by_kind(MetricKind::VramUsage).value, None);
     assert_eq!(by_kind(MetricKind::VramUsage).unit, "%");
@@ -1030,7 +1026,7 @@ fn resumen_de_inicio_extrae_los_cinco_indicadores() {
     let samples = vec![
         MetricSample::new(MetricKind::CpuUsage, Some(24.5), "%"),
         MetricSample::new(MetricKind::GpuUsage, Some(18.0), "%"),
-        MetricSample::new(MetricKind::CpuTemperature, Some(55.0), "°C"),
+        MetricSample::new(MetricKind::GpuTemperature, Some(55.0), "°C"),
         MetricSample::new(MetricKind::RamUsage, Some(72.7), "%").with_detail("11.6 GB / 16 GB"),
         MetricSample::new(MetricKind::DiskUsage, Some(41.2), "%"),
         MetricSample::new(MetricKind::DiskRead, Some(10.5), "MB/s"),

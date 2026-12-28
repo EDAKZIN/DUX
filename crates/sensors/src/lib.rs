@@ -1,81 +1,31 @@
 //! Sensores del sistema: CPU, RAM, GPU, VRAM, disco (espacio y E/S), red, ping, procesos,
-//! batería, tiempo encendido, temperatura de CPU y FPS.
+//! batería, tiempo encendido y FPS.
 //!
 //! La GPU NVIDIA se lee por NVML cargado dinámicamente (temperatura, potencia, ventilador,
 //! reloj, uso y VRAM); si no hay `nvml.dll` se cae a PDH/DXGI como antes. Frecuencia de CPU,
 //! swap, disco, red, procesos, batería y uptime salen de `sysinfo` y Win32 (ver `extra`).
 //! El ping (ver `ping`) vale 0 ms por defecto: no hace ICMP ni lanza hilos; solo muestra el
 //! RTT medio de las conexiones TCP del programa en primer plano cuando Windows lo expone.
-//! La temperatura de CPU se intenta por WMI ACPI y PDH Thermal Zone (hilo aparte, ver
-//! `thermal`), y si el firmware
-//! no expone zonas, por el archivo que escribe el helper elevado opcional
-//! `vendor/bin/lhm/cpu-temp.exe` (LibreHardwareMonitorLib + PawnIO; ver `helper`). Los FPS
-//! salen de NVIDIA FrameView SDK (`vendor/bin/frameview/fv-fps.exe`, sin administrador si
+//! Los FPS salen de NVIDIA FrameView SDK (`vendor/bin/frameview/fv-fps.exe`, sin administrador si
 //! NVIDIA App está instalado) como fuente primaria y de PresentMon
 //! (`vendor/bin/presentmon`, ETW directo) como respaldo (ver `fps`), solo si la app inicia la
 //! captura con `start_fps_capture()`; si no, quedan en `None` (N/D). La potencia de CPU
 //! requiere driver de kernel y también queda en `None` (N/D) sin tratar el caso como error.
 
-/// Actividad reciente de los sensores: el hilo de fondo (WMI térmico) solo
-/// consulta el sistema si `sample()` se ha pedido en los últimos segundos.
-mod activity {
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{Duration, Instant};
-
-    /// Margen sin muestras tras el cual los hilos de fondo dejan de consultar.
-    pub(crate) const IDLE_AFTER: Duration = Duration::from_secs(15);
-    /// Cadencia de sondeo de la marca mientras los hilos están inactivos.
-    pub(crate) const IDLE_POLL: Duration = Duration::from_millis(500);
-
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    static ACTIVE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
-
-    fn now_ms() -> u64 {
-        EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
-    }
-
-    fn is_recent(active_until_ms: u64, now_ms: u64) -> bool {
-        now_ms <= active_until_ms
-    }
-
-    /// Marca que `sample()` se acaba de pedir.
-    pub(crate) fn touch() {
-        let until = now_ms().saturating_add(IDLE_AFTER.as_millis() as u64);
-        ACTIVE_UNTIL_MS.store(until, Ordering::Relaxed);
-    }
-
-    /// `true` si hubo una muestra hace menos de [`IDLE_AFTER`].
-    pub(crate) fn recent() -> bool {
-        is_recent(ACTIVE_UNTIL_MS.load(Ordering::Relaxed), now_ms())
-    }
-
-    #[cfg(test)]
-    #[path = "../../tests/unit/lib_activity_tests.rs"]
-    mod tests;
-}
-
 mod calc;
 mod extra;
 mod fps;
-mod helper;
 mod nvml;
 mod ping;
-mod thermal;
 
 pub use calc::{
     CpuTimes, aggregate_gpu_usage, battery_percent_from_status, cpu_percent, disk_delta_to_mb_s,
-    hottest_celsius, kelvin_to_celsius, memory_percent, milliwatts_to_watts, parse_engine_type,
-    ratio_percent, tenths_kelvin_to_celsius,
+    memory_percent, milliwatts_to_watts, parse_engine_type, ratio_percent,
 };
 pub use fps::{
     FPS_FRAMEVIEW_DIR, FPS_FRAMEVIEW_EXE, FPS_SESSION_NAME, FPS_SIDECAR_DIR, FPS_SIDECAR_EXE,
     FpsBackend, cached_fps, fps_backend, fps_capture_running, frameview_path,
     frameview_sdk_available, presentmon_path, start_fps_capture, stop_fps_capture,
-};
-pub use helper::{
-    CPU_TEMP_HELPER_DIR, CPU_TEMP_HELPER_EXE, cpu_temp_driver_available, cpu_temp_helper_path,
-    cpu_temp_helper_running, start_cpu_temp_helper,
 };
 pub use ping::{foreground_ping_ms, rtt_for_pid};
 
@@ -87,7 +37,6 @@ use dux_core::format::human_bytes;
 use dux_core::logging;
 use extra::ExtraSensors;
 use nvml::{Nvml, NvmlReading};
-use thermal::ThermalWmi;
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
@@ -109,14 +58,11 @@ const MAX_PDH_BUFFER_BYTES: u32 = 16 * 1024 * 1024;
 const GPU_ENGINE_COUNTER: PCWSTR = w!("\\GPU Engine(*)\\Utilization Percentage");
 /// Uso dedicado de todos los procesos por adaptador; se empareja con DXGI por LUID.
 const GPU_MEMORY_COUNTER: PCWSTR = w!("\\GPU Adapter Memory(*)\\Dedicated Usage");
-/// Temperatura de las zonas térmicas del firmware en Kelvin (puede no existir).
-const THERMAL_ZONE_COUNTER: PCWSTR = w!("\\Thermal Zone Information(*)\\Temperature");
 
 struct PdhSensors {
     query: PDH_HQUERY,
     engine: Option<PDH_HCOUNTER>,
     vram_usage: Option<PDH_HCOUNTER>,
-    thermal: Option<PDH_HCOUNTER>,
 }
 
 // Los handles PDH se usan siempre bajo el Mutex de `WindowsSensors`; el contrato exige Send + Sync.
@@ -136,17 +82,15 @@ impl Drop for PdhSensors {
 struct PdhReadings {
     gpu: Option<f32>,
     vram: Option<Vec<(String, u64)>>,
-    cpu_temp_c: Option<f32>,
 }
 
 /// Proveedor real de métricas con `GetSystemTimes`, `GlobalMemoryStatusEx`, PDH, DXGI,
-/// NVML dinámico para la GPU NVIDIA y WMI/PDH para la temperatura de CPU.
+/// NVML dinámico para la GPU NVIDIA.
 pub struct WindowsSensors {
     prev_cpu: Mutex<Option<CpuTimes>>,
     pdh: Mutex<Option<PdhSensors>>,
     nvml: Mutex<Option<Nvml>>,
     extra: Mutex<ExtraSensors>,
-    thermal_wmi: ThermalWmi,
 }
 
 impl WindowsSensors {
@@ -164,7 +108,6 @@ impl WindowsSensors {
             pdh: Mutex::new(pdh),
             nvml: Mutex::new(Nvml::open()),
             extra: Mutex::new(ExtraSensors::new()),
-            thermal_wmi: ThermalWmi::start(),
         })
     }
 
@@ -187,7 +130,6 @@ impl WindowsSensors {
             return PdhReadings {
                 gpu: None,
                 vram: None,
-                cpu_temp_c: None,
             };
         };
         let status = unsafe { PdhCollectQueryData(pdh.query) };
@@ -195,7 +137,6 @@ impl WindowsSensors {
             return PdhReadings {
                 gpu: None,
                 vram: None,
-                cpu_temp_c: None,
             };
         }
         let gpu = pdh
@@ -212,22 +153,7 @@ impl WindowsSensors {
                     .map(|(name, value)| (name, value.round() as u64))
                     .collect()
             });
-        // `\Thermal Zone Information(*)\Temperature` llega en Kelvin; se elige la zona más caliente.
-        let cpu_temp_c = pdh
-            .thermal
-            .and_then(|counter| unsafe { read_counter_array(counter) })
-            .and_then(|items| {
-                hottest_celsius(
-                    items
-                        .into_iter()
-                        .filter_map(|(_, value)| kelvin_to_celsius(value as f32)),
-                )
-            });
-        PdhReadings {
-            gpu,
-            vram,
-            cpu_temp_c,
-        }
+        PdhReadings { gpu, vram }
     }
 
     /// Lectura NVML de la GPU NVIDIA; todo `None` si el driver no ofrece NVML.
@@ -245,7 +171,6 @@ impl WindowsSensors {
 
 impl MetricsProvider for WindowsSensors {
     fn sample(&self) -> Vec<MetricSample> {
-        activity::touch();
         let readings = self.sample_pdh();
         let gpu = self.sample_nvml();
         let cpu = self.sample_cpu();
@@ -257,13 +182,6 @@ impl MetricsProvider for WindowsSensors {
             .sample();
         // NVML manda para la GPU NVIDIA; si no está, se mantiene PDH/DXGI.
         let gpu_usage = gpu.gpu_usage.or(readings.gpu);
-        // Temperatura de CPU: WMI (en caché) o PDH; si ninguno da valor, archivo del helper.
-        let cpu_temp = match (self.thermal_wmi.celsius(), readings.cpu_temp_c) {
-            (Some(wmi), Some(pdh)) => Some(wmi.max(pdh)),
-            (Some(wmi), None) => Some(wmi),
-            (None, Some(pdh)) => Some(pdh),
-            (None, None) => thermal::read_helper_celsius(),
-        };
         let vram = gpu
             .vram
             .as_ref()
@@ -321,8 +239,6 @@ impl MetricsProvider for WindowsSensors {
         // Mismo orden que MetricKind::ALL.
         vec![
             MetricSample::new(MetricKind::CpuUsage, cpu, "%"),
-            // WMI ACPI / PDH Thermal Zone / archivo del helper; N/D sin ninguna fuente.
-            MetricSample::new(MetricKind::CpuTemperature, cpu_temp, "°C"),
             // Requiere driver de kernel: no hay lectura fiable sin privilegios.
             MetricSample::new(MetricKind::CpuPower, None, "W"),
             MetricSample::new(MetricKind::CpuFrequency, extra.cpu_frequency_mhz, "MHz"),
@@ -380,9 +296,7 @@ fn open_pdh() -> Option<PdhSensors> {
     }
     let engine = add_counter(query, GPU_ENGINE_COUNTER, "GPU Engine");
     let vram_usage = add_counter(query, GPU_MEMORY_COUNTER, "GPU Adapter Memory");
-    // La temperatura por PDH es opcional: en muchos equipos el contador no existe.
-    let thermal = add_optional_counter(query, THERMAL_ZONE_COUNTER);
-    if engine.is_none() && vram_usage.is_none() && thermal.is_none() {
+    if engine.is_none() && vram_usage.is_none() {
         unsafe {
             PdhCloseQuery(query);
         }
@@ -392,7 +306,6 @@ fn open_pdh() -> Option<PdhSensors> {
         query,
         engine,
         vram_usage,
-        thermal,
     };
     // Primera recogida para que los contadores de tasa tengan una referencia; si falla,
     // las siguientes llamadas a sample() lo reintentan.
@@ -413,13 +326,6 @@ fn add_counter(query: PDH_HQUERY, path: PCWSTR, label: &str) -> Option<PDH_HCOUN
         return None;
     }
     Some(counter)
-}
-
-/// Añade un contador opcional sin avisar si no existe (por ejemplo, zonas térmicas).
-fn add_optional_counter(query: PDH_HQUERY, path: PCWSTR) -> Option<PDH_HCOUNTER> {
-    let mut counter = PDH_HCOUNTER::default();
-    let status = unsafe { PdhAddEnglishCounterW(query, path, 0, &mut counter) };
-    (status == 0).then_some(counter)
 }
 
 /// Lee un contador PDH con varias instancias (formato double) como pares nombre/valor.

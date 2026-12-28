@@ -93,30 +93,6 @@ fn red_suma_deltas_por_interfaz_e_ignora_nuevas_o_retrocesos() {
 }
 
 #[test]
-fn temperatura_de_kelvin_a_celsius_y_plausibilidad() {
-    assert_eq!(kelvin_to_celsius(333.15), Some(60.0));
-    let value = kelvin_to_celsius(300.0).unwrap();
-    assert!((value - 26.85).abs() < 0.001);
-    // Valores rotos o fuera de rango se descartan.
-    assert_eq!(kelvin_to_celsius(0.0), None);
-    assert_eq!(kelvin_to_celsius(f32::NAN), None);
-    assert_eq!(kelvin_to_celsius(f32::INFINITY), None);
-    assert_eq!(kelvin_to_celsius(500.0), None);
-
-    // WMI: décimas de Kelvin (75 °C = 348.15 K -> 3481.5, se redondea a 3482).
-    let value = tenths_kelvin_to_celsius(3482).unwrap();
-    assert!((value - 75.05).abs() < 0.001);
-    assert_eq!(tenths_kelvin_to_celsius(0), None);
-    assert_eq!(tenths_kelvin_to_celsius(u32::MAX), None);
-
-    // Varias zonas: manda la más caliente y se ignoran las no plausibles.
-    assert_eq!(hottest_celsius([45.0, 72.5, 60.0]), Some(72.5));
-    assert_eq!(hottest_celsius([45.0, f32::NAN, 300.0]), Some(45.0));
-    let vacio: [f32; 0] = [];
-    assert_eq!(hottest_celsius(vacio), None);
-}
-
-#[test]
 fn bateria_desde_el_estado_de_energia() {
     assert_eq!(battery_percent_from_status(1, 80), Some(80.0));
     assert_eq!(battery_percent_from_status(8, 100), Some(100.0));

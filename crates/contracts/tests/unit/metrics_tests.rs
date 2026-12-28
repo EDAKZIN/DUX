@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn muestra_ausente_y_con_detalle() {
-    let ausente = MetricSample::new(MetricKind::CpuTemperature, None, "°C");
+    let ausente = MetricSample::new(MetricKind::GpuTemperature, None, "°C");
     assert_eq!(ausente.value, None);
     assert_eq!(ausente.unit, "°C");
     assert!(ausente.detail.is_none());
@@ -14,24 +14,24 @@ fn muestra_ausente_y_con_detalle() {
 
 #[test]
 fn catalogo_completo_en_orden_canonico() {
-    // 21 variantes previas + Ping = 22.
-    assert_eq!(MetricKind::ALL.len(), 22);
+    // 20 variantes previas + Ping = 21.
+    assert_eq!(MetricKind::ALL.len(), 21);
     let mut vistos = Vec::new();
     for kind in MetricKind::ALL {
         assert!(!vistos.contains(kind), "duplicada: {kind:?}");
         vistos.push(*kind);
     }
-    assert_eq!(MetricKind::ALL[3], MetricKind::CpuFrequency);
-    assert_eq!(MetricKind::ALL[7], MetricKind::GpuFan);
-    assert_eq!(MetricKind::ALL[8], MetricKind::GpuClock);
-    assert_eq!(MetricKind::ALL[12], MetricKind::SwapUsage);
-    assert_eq!(MetricKind::ALL[13], MetricKind::DiskUsage);
-    assert_eq!(MetricKind::ALL[14], MetricKind::DiskRead);
-    assert_eq!(MetricKind::ALL[15], MetricKind::DiskWrite);
-    assert_eq!(MetricKind::ALL[16], MetricKind::NetDown);
-    assert_eq!(MetricKind::ALL[17], MetricKind::NetUp);
-    assert_eq!(MetricKind::ALL[18], MetricKind::Ping);
-    assert_eq!(MetricKind::ALL[19], MetricKind::ProcessCount);
-    assert_eq!(MetricKind::ALL[20], MetricKind::Battery);
-    assert_eq!(MetricKind::ALL[21], MetricKind::Uptime);
+    assert_eq!(MetricKind::ALL[2], MetricKind::CpuFrequency);
+    assert_eq!(MetricKind::ALL[6], MetricKind::GpuFan);
+    assert_eq!(MetricKind::ALL[7], MetricKind::GpuClock);
+    assert_eq!(MetricKind::ALL[11], MetricKind::SwapUsage);
+    assert_eq!(MetricKind::ALL[12], MetricKind::DiskUsage);
+    assert_eq!(MetricKind::ALL[13], MetricKind::DiskRead);
+    assert_eq!(MetricKind::ALL[14], MetricKind::DiskWrite);
+    assert_eq!(MetricKind::ALL[15], MetricKind::NetDown);
+    assert_eq!(MetricKind::ALL[16], MetricKind::NetUp);
+    assert_eq!(MetricKind::ALL[17], MetricKind::Ping);
+    assert_eq!(MetricKind::ALL[18], MetricKind::ProcessCount);
+    assert_eq!(MetricKind::ALL[19], MetricKind::Battery);
+    assert_eq!(MetricKind::ALL[20], MetricKind::Uptime);
 }

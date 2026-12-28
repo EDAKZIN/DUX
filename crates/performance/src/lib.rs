@@ -49,9 +49,8 @@ pub const OVERLAY_OPACITY_DEFAULT: u8 = 88;
 pub const METRICS_VERSION: u32 = 1;
 
 /// Orden canónico de las métricas, el mismo del catálogo y de la vista.
-pub const METRIC_ORDER: [MetricKind; 22] = [
+pub const METRIC_ORDER: [MetricKind; 21] = [
     MetricKind::CpuUsage,
-    MetricKind::CpuTemperature,
     MetricKind::CpuPower,
     MetricKind::CpuFrequency,
     MetricKind::GpuUsage,
@@ -75,12 +74,11 @@ pub const METRIC_ORDER: [MetricKind; 22] = [
 ];
 
 /// Métricas activas de fábrica en la superposición: el conjunto tipo Afterburner (CPU y GPU
-/// con uso, temperatura y consumo, FPS, RAM y VRAM). El resto de métricas se pueden activar
+/// con uso y consumo, FPS, RAM y VRAM). El resto de métricas se pueden activar
 /// en el selector de la superposición.
 pub fn default_overlay_visible() -> Vec<MetricKind> {
     vec![
         MetricKind::CpuUsage,
-        MetricKind::CpuTemperature,
         MetricKind::CpuPower,
         MetricKind::GpuUsage,
         MetricKind::GpuTemperature,
@@ -95,7 +93,6 @@ pub fn default_overlay_visible() -> Vec<MetricKind> {
 pub fn metric_key(kind: MetricKind) -> &'static str {
     match kind {
         MetricKind::CpuUsage => "cpu_usage",
-        MetricKind::CpuTemperature => "cpu_temperature",
         MetricKind::CpuPower => "cpu_power",
         MetricKind::CpuFrequency => "cpu_frequency",
         MetricKind::GpuUsage => "gpu_usage",
@@ -131,7 +128,6 @@ pub fn metric_from_key(key: &str) -> Option<MetricKind> {
 pub fn metric_label_key(kind: MetricKind) -> &'static str {
     match kind {
         MetricKind::CpuUsage => "performance.metric.cpu_usage",
-        MetricKind::CpuTemperature => "performance.metric.cpu_temperature",
         MetricKind::CpuPower => "performance.metric.cpu_power",
         MetricKind::CpuFrequency => "performance.metric.cpu_frequency",
         MetricKind::GpuUsage => "performance.metric.gpu_usage",
@@ -166,7 +162,7 @@ pub fn default_unit(kind: MetricKind) -> &'static str {
         | MetricKind::SwapUsage
         | MetricKind::DiskUsage
         | MetricKind::Battery => "%",
-        MetricKind::CpuTemperature | MetricKind::GpuTemperature => "°C",
+        MetricKind::GpuTemperature => "°C",
         MetricKind::CpuPower | MetricKind::GpuPower => "W",
         MetricKind::CpuFrequency | MetricKind::GpuClock => "MHz",
         MetricKind::Fps => "FPS",
