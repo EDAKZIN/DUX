@@ -625,13 +625,13 @@ tools.image.batch_convert.out.converted = Converted
 tools.image.batch_convert.out.failed = Failed
 tools.image.batch_convert.out.errors = Errors
 tools.image.remove_background.title = Remove background
-tools.image.remove_background.description = Removes the background and makes the image transparent.
+tools.image.remove_background.description = Removes the background with AI or by color, leaving the image transparent.
 tools.image.remove_background.field.file = File
 tools.image.remove_background.field.color = Background color (HEX)
 tools.image.remove_background.field.color.placeholder = #FFFFFF
 tools.image.remove_background.field.tolerance = Tolerance
 tools.image.remove_background.field.feather = Feather edges
-tools.image.remove_background.field.feather.hint = Softens the edge and removes background fringing.
+tools.image.remove_background.field.feather.hint = Only in "By color" mode: softens the edge and removes background fringing.
 tools.image.remove_background.field.output = Output file
 tools.image.remove_background.field.output.hint = Optional, always PNG. Empty = next to the original with the "-sin-fondo" suffix.
 tools.image.remove_background.out.background = Background color
@@ -1518,8 +1518,8 @@ tools.dev.json.to_csv.hint.json = JSON array of objects: each object is a row an
 tools.dev.csv.to_json.hint.csv = The first line is the header; quoted fields and commas are supported.
 tools.dev.uuid.generate.hint.count = How many UUIDs to generate (1 to 100), one per line.
 tools.dev.uuid.generate.hint.uppercase = Show letters in uppercase; when off they are lowercase.
-tools.image.remove_background.hint.color = Color to remove in HEX (e.g. #FFFFFF). Empty = detected from edges.
-tools.image.remove_background.hint.tolerance = 0 = only identical colors; higher removes more shades (default 15).
+tools.image.remove_background.hint.color = Only in "By color" mode: color to remove in HEX (e.g. #FFFFFF). Empty = detected from edges.
+tools.image.remove_background.hint.tolerance = Only in "By color" mode: 0 = only identical colors; higher removes more shades (default 15).
 tools.image.watermark.hint.position = Corner or center where the text is drawn (default bottom right).
 tools.image.watermark.hint.opacity = Text opacity (0-100%). Default 60.
 tools.image.batch_convert.hint.files = One image per line (you can drop them here). Leave empty to use the folder.
@@ -2266,3 +2266,11 @@ preview.pdf_merge.need_two = Open at least two files to merge PDFs.
 preview.pdf_merge.need_two_status = Add at least two PDFs so they can be merged.
 preview.pdf_merge.subtitle = {count} PDF · {pages} pages in total
 preview.pdf_merge.unreadable = Could not read this PDF
+
+# Ronda 24: quitar fondo (IA y modo por color)
+tools.image.remove_background.field.method = Method
+tools.image.remove_background.hint.method = "Automatic (AI)" cuts out the subject with artificial intelligence. "By color" uses Color, Tolerance and Smooth edges.
+tools.image.remove_background.opt.auto = Automatic (AI)
+tools.image.remove_background.opt.color = By color
+tools.image.remove_background.out.method = Method
+tools.image.remove_background.out.model = Model
