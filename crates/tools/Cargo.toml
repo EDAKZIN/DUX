@@ -47,4 +47,3 @@ pulldown-cmark = "0.13.6"
 uuid = { version = "1.30.0", features = ["v4"] }
 barcoders = { version = "2.0.0", default-features = false, features = ["std"] }
 pdfium-render = "0.9.8"
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
