@@ -68,50 +68,6 @@
           "target": "pdfium.dll"
         }
       ]
-    },
-    {
-      "name": "onnxruntime",
-      "version": "1.31.0",
-      "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-win-x64-1.31.0.zip",
-      "sha256": "3958d8a44984160692c1b4ffd0de3cb48f8c39f9d34bb31e433db06e30b82195",
-      "license": "MIT",
-      "archive": "zip",
-      "homepage": "https://github.com/microsoft/onnxruntime",
-      "description": "ONNX Runtime win-x64 (carga dinamica del motor de IA de quitar fondo).",
-      "members": [
-        {
-          "source": "onnxruntime-win-x64-1.31.0/lib/onnxruntime.dll",
-          "target": "bin/onnxruntime.dll"
-        },
-        {
-          "source": "onnxruntime-win-x64-1.31.0/lib/onnxruntime_providers_shared.dll",
-          "target": "bin/onnxruntime_providers_shared.dll"
-        },
-        {
-          "source": "onnxruntime-win-x64-1.31.0/LICENSE",
-          "target": "bin/onnxruntime.LICENSE.txt"
-        },
-        {
-          "source": "onnxruntime-win-x64-1.31.0/ThirdPartyNotices.txt",
-          "target": "bin/onnxruntime.ThirdPartyNotices.txt"
-        }
-      ]
-    },
-    {
-      "name": "isnet-general-use",
-      "version": "rembg-v0.0.0",
-      "url": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx",
-      "sha256": "60920e99c45464f2ba57bee2ad08c919a52bbf852739e96947fbb4358c0d964a",
-      "license": "MIT / Apache-2.0",
-      "archive": "file",
-      "homepage": "https://github.com/danielgatis/rembg",
-      "description": "Modelo IS-Net de uso general (1024x1024) para quitar el fondo con IA.",
-      "members": [
-        {
-          "source": "isnet-general-use.onnx",
-          "target": "models/isnet-general-use.onnx"
-        }
-      ]
     }
   ]
 }

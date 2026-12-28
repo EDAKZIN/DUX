@@ -437,6 +437,47 @@ fn una_isla_abierta_solo_se_cierra_al_cambiar_a_muesca_u_ocultar() {
 }
 
 #[test]
+fn reafirmar_la_isla_solo_si_esta_visible_y_sin_bloqueos() {
+    // (visible, oculta por presencia, pantalla completa, ventana propia abierta,
+    //  ventana propia encima, motivo para reafirmar)
+    // Pill o abierta, sin bloqueos y con motivo (abrir, cambiar pestaña, volver de
+    // oculta, salir de Ajustes o sondeo): se reafirma.
+    assert!(should_reassert(true, false, false, false, false, true));
+    // Sin motivo (sondeo que no detectó nada) no se toca la ventana.
+    assert!(!should_reassert(true, false, false, false, false, false));
+
+    // Oculta por presencia o ventana no visible: nunca.
+    assert!(!should_reassert(true, true, false, false, false, true));
+    assert!(!should_reassert(false, false, false, false, false, true));
+
+    // Juego o vídeo a pantalla completa: nunca, aunque haya motivo.
+    assert!(!should_reassert(true, false, true, false, false, true));
+
+    // Ajustes o vista previa abiertos: no se tapa la ventana propia; al cerrarla se
+    // vuelve a llamar con el motivo activo.
+    assert!(!should_reassert(true, false, false, true, false, true));
+    assert!(should_reassert(true, false, false, false, false, true));
+
+    // Una ventana propia (HUD, diálogo) por encima que se solapa con la isla: no se
+    // reafirma por encima de ella.
+    assert!(!should_reassert(true, false, false, false, true, true));
+    // Un bloqueo manda aunque no haya motivo; ninguno de los dos por separado permite.
+    for (hidden, fullscreen, open, above) in [
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
+    ] {
+        assert!(!should_reassert(
+            false, hidden, fullscreen, open, above, true
+        ));
+        assert!(!should_reassert(
+            true, hidden, fullscreen, open, above, true
+        ));
+    }
+}
+
+#[test]
 fn progreso_suavizado_persigue_el_objetivo_sin_pasarse() {
     // Sin tiempo no cambia; valores no finitos quedan en el objetivo.
     assert_eq!(smooth_progress(0.2, 0.8, 0.0), 0.2);

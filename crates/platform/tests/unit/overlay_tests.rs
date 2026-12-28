@@ -49,3 +49,84 @@ fn atajo_global_real_se_registra_y_se_da_de_baja() {
     overlay.close();
     assert!(overlay.hotkeys.lock().unwrap().is_empty());
 }
+
+#[test]
+fn el_solape_de_rectangulos_del_sondeo_es_exacto() {
+    let other = RECT {
+        left: 100,
+        top: 100,
+        right: 300,
+        bottom: 200,
+    };
+    assert!(overlaps((150, 120, 50, 50), other));
+    assert!(overlaps((0, 0, 101, 101), other));
+    // Tocarse por un borde o estar fuera no cuenta como solape.
+    assert!(!overlaps((300, 100, 50, 50), other));
+    assert!(!overlaps((100, 200, 50, 50), other));
+    assert!(!overlaps((0, 0, 100, 100), other));
+}
+
+/// Quita el estilo topmost como haría Windows al recordar el orden tras Win+D.
+fn quitar_topmost(overlay: &Overlay) {
+    use windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST;
+    unsafe {
+        let _ = SetWindowPos(
+            overlay.hwnd(),
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+    assert!(!overlay.is_topmost());
+    assert!(overlay.above_state().lost_topmost);
+}
+
+#[test]
+fn traer_al_frente_restaura_topmost_sin_robar_foco() {
+    // Ventana oculta (1x1): no se muestra nada al usuario.
+    let Ok(_queue) = crate::startup::ui_thread() else {
+        return;
+    };
+    let Ok(overlay) = Overlay::create() else {
+        return;
+    };
+    assert!(overlay.is_topmost());
+    quitar_topmost(&overlay);
+    let fg_before = unsafe { GetForegroundWindow() };
+    overlay.bring_to_front();
+    assert!(overlay.is_topmost());
+    assert!(!overlay.above_state().lost_topmost);
+    // No se activa ni se mueve/redimensiona.
+    assert_eq!(unsafe { GetForegroundWindow() }, fg_before);
+    assert!(!overlay.owns_focus());
+    // Llamarlo otra vez con el estilo ya presente es inocuo.
+    overlay.bring_to_front();
+    assert!(overlay.is_topmost());
+    assert_eq!(unsafe { GetForegroundWindow() }, fg_before);
+}
+
+#[test]
+fn mostrar_la_ventana_restaura_topmost_sin_robar_foco() {
+    let Ok(_queue) = crate::startup::ui_thread() else {
+        return;
+    };
+    let Ok(overlay) = Overlay::create() else {
+        return;
+    };
+    assert!(!overlay.is_visible());
+    quitar_topmost(&overlay);
+    let fg_before = unsafe { GetForegroundWindow() };
+    // Pasar de oculta a visible reafirma el topmost (como al volver de pantalla completa).
+    overlay.set_visible(true);
+    assert!(overlay.is_visible());
+    assert!(overlay.is_topmost());
+    assert_eq!(unsafe { GetForegroundWindow() }, fg_before);
+    assert!(!overlay.owns_focus());
+    // Ocultarla no deja el estilo cambiado y no la muestra al usuario.
+    overlay.set_visible(false);
+    assert!(!overlay.is_visible());
+    assert!(overlay.is_topmost());
+}

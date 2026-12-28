@@ -21,14 +21,15 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST,
     IDC_ARROW, IsWindow, IsWindowVisible, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetLayeredWindowAttributes, SetWindowPos,
-    ShowWindow, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_MOUSEACTIVATE,
+    WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, Result, w};
 
 use crate::gfx::{Device, Surface};
+use crate::overlay::{is_topmost_window, raise_topmost};
 
 const CLASS_NAME: PCWSTR = w!("DUX.Hud");
 const WINDOW_TITLE: PCWSTR = w!("DUX.Hud");
@@ -223,6 +224,13 @@ impl Hud {
             Some(monitor) => anchor_origin(anchor, monitor, width, height, scale),
             None => (0, 0),
         };
+        // Recolocar el HUD no debe cambiar su lugar entre las topmost (ni subirlo cada
+        // segundo por encima de la isla u otras ventanas); si perdió el estilo, se restaura.
+        let order = if is_topmost_window(self.hwnd) {
+            SWP_NOZORDER
+        } else {
+            SET_WINDOW_POS_FLAGS(0)
+        };
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -231,15 +239,20 @@ impl Hud {
                 y,
                 width,
                 height,
-                SWP_NOACTIVATE,
+                SWP_NOACTIVATE | order,
             );
         }
     }
 
-    /// Muestra u oculta la ventana sin activarla ni robar el foco.
+    /// Muestra u oculta la ventana sin activarla ni robar el foco. Al mostrarse reafirma
+    /// el topmost si lo perdió.
     pub fn show(&self, visible: bool) {
+        let was_visible = self.is_visible();
         unsafe {
             let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+        if visible && !was_visible {
+            raise_topmost(self.hwnd);
         }
     }
 

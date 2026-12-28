@@ -39,7 +39,7 @@ use dux_performance::{
 };
 use dux_platform::gfx::{BitmapTarget, Device, dwrite_factory};
 use dux_platform::hud::{Anchor, Hud};
-use dux_platform::overlay::{even_px, last_panel_key_modifiers, round_px};
+use dux_platform::overlay::{AboveState, even_px, last_panel_key_modifiers, round_px};
 use dux_platform::tray::{self, MenuEntry, Tray};
 use dux_platform::window::{Panel, PanelEvent};
 use dux_platform::{
@@ -93,6 +93,8 @@ const TIMER_PREVIEW: usize = 17;
 const TIMER_HOME: usize = 18;
 /// Tick de las animaciones de la ventana de Ajustes mientras haya alguna en curso.
 const TIMER_SETTINGS: usize = 19;
+/// Asentamiento del orden z tras un cambio de primer plano o una topmost nueva.
+const TIMER_RAISE: usize = 20;
 /// Cadencia del resumen del sistema de Inicio.
 const HOME_REFRESH_MS: u32 = 1000;
 /// Cada cuánto se relee el calendario para los próximos eventos de Inicio.
@@ -118,6 +120,10 @@ const REMIND_KEEP_MS: i64 = 24 * 60 * 60 * 1000;
 const CONFIG_POLL_MS: u32 = 1000;
 /// Espera entre lecturas de presencia para exigir dos iguales y evitar parpadeos.
 const FOREGROUND_SETTLE_MS: u32 = 400;
+/// Espera a que Windows asiente el orden z antes de reafirmar la isla (como PixelPerch).
+const RAISE_MS: u32 = 700;
+/// Cada cuántos ticks de `TIMER_CONFIG` (1 s) se sondea el orden z como red de seguridad.
+const ORDER_WATCH_TICKS: u8 = 3;
 /// Cadencia del pulso de actividad y de las barras indeterminadas.
 const PULSE_MS: u32 = 250;
 const PULSE_PERIOD_MS: u64 = 1600;
@@ -289,6 +295,21 @@ fn arrow_target(
 /// la presencia no cambia y sigue abierta hasta que el usuario la cierre.
 fn closes_expanded_on_presence(expanded: bool, current: Presence, next: Presence) -> bool {
     expanded && next != current && next != Presence::Compact
+}
+
+/// Decide si la isla puede reafirmarse por encima de otras ventanas topmost. `needed` es
+/// el motivo (apertura, vuelta de oculta o sondeo); sin él no se toca la ventana. Nunca
+/// reafirma si está oculta, si hay un juego a pantalla completa, si hay una ventana propia
+/// abierta (Ajustes, vista previa) o si una ventana propia queda por encima.
+fn should_reassert(
+    visible: bool,
+    presence_hidden: bool,
+    fullscreen: bool,
+    own_window_open: bool,
+    own_window_above: bool,
+    needed: bool,
+) -> bool {
+    needed && visible && !presence_hidden && !fullscreen && !own_window_open && !own_window_above
 }
 
 /// Progreso suavizado: persigue `target` con interpolacion exponencial de constante
@@ -1048,6 +1069,12 @@ struct App {
     motion_armed: bool,
     /// `TIMER_SETTINGS` está armado ahora mismo.
     settings_timer_armed: bool,
+    /// `TIMER_RAISE` está armado ahora mismo.
+    raise_armed: bool,
+    /// Al vencer `TIMER_RAISE` se reafirma aunque no se detecte una topmost encima.
+    raise_force: bool,
+    /// Contador de ticks de `TIMER_CONFIG` para el sondeo periódico del orden z.
+    order_watch: u8,
     pointer: Option<(f32, f32)>,
     clock: String,
     hits: HitMap,
@@ -1164,6 +1191,9 @@ impl App {
             content_anim: Anim::settled(1.0),
             motion_armed: false,
             settings_timer_armed: false,
+            raise_armed: false,
+            raise_force: false,
+            order_watch: 0,
             pointer: None,
             clock: String::new(),
             hits: HitMap::default(),
@@ -1227,13 +1257,18 @@ impl App {
         self.config.current().general.clock_format
     }
 
-    /// Presencia según la ventana en primer plano y la configuración de la isla.
-    fn screen_presence(&self, scale: f32) -> Presence {
+    /// Lo que tapa la isla en su monitor (pantalla completa y franja superior).
+    fn foreground_state(&self, scale: f32) -> foreground::ForegroundState {
         let band = band_half_px(scale);
-        let probe = match foreground::primary_monitor_rect() {
+        match foreground::primary_monitor_rect() {
             Some(monitor) => foreground::probe_on(band, monitor),
             None => foreground::probe(band),
-        };
+        }
+    }
+
+    /// Presencia según la ventana en primer plano y la configuración de la isla.
+    fn screen_presence(&self, scale: f32) -> Presence {
+        let probe = self.foreground_state(scale);
         island::presence(
             ScreenState {
                 fullscreen: probe.fullscreen,
@@ -1241,6 +1276,53 @@ impl App {
             },
             &self.config.current().island,
         )
+    }
+
+    /// Arma el asentamiento del orden z sin reiniciarlo si ya está en marcha; `force`
+    /// indica que al vencer se reafirme aunque no se detecte una topmost encima.
+    fn arm_raise(&mut self, overlay: &Overlay, force: bool) {
+        self.raise_force |= force;
+        if self.raise_armed {
+            return;
+        }
+        self.raise_armed = true;
+        overlay.set_timer(TIMER_RAISE, RAISE_MS);
+    }
+
+    /// Reafirma la isla frente a otras ventanas topmost si la decisión lo permite.
+    /// `requested` fuerza la reafirmación (apertura, cambio de pestaña, salida de
+    /// Ajustes); sin él solo actúa si perdió el topmost o hay una topmost ajena encima.
+    fn reassert_island(&mut self, overlay: &Overlay, requested: bool) {
+        let visible = overlay.is_visible();
+        let presence_hidden = self.presence == Presence::Hidden;
+        let own_window_open = self.settings.is_some() || self.preview.is_some();
+        let can_check = visible && !presence_hidden && !own_window_open;
+        let above = if can_check {
+            overlay.above_state()
+        } else {
+            AboveState::default()
+        };
+        let needed = requested || above.lost_topmost || above.foreign_topmost;
+        let fullscreen = can_check && needed && self.foreground_state(overlay.scale()).fullscreen;
+        if should_reassert(
+            visible,
+            presence_hidden,
+            fullscreen,
+            own_window_open,
+            above.own_above,
+            needed,
+        ) {
+            overlay.bring_to_front();
+        }
+    }
+
+    /// Red de seguridad periódica del orden z: cada `ORDER_WATCH_TICKS` segundos de
+    /// `TIMER_CONFIG` comprueba de forma barata si la isla quedó debajo de otra ventana.
+    fn watch_order(&mut self, overlay: &Overlay) {
+        self.order_watch = (self.order_watch + 1) % ORDER_WATCH_TICKS;
+        if self.order_watch == 0 {
+            self.reassert_island(overlay, false);
+        }
     }
 
     /// Anima la forma hasta el destino; `content_expanded` indica que durante el morph se
@@ -1396,6 +1478,15 @@ impl App {
                 // Solo reevalua la presencia (ocultar o muesca); la isla abierta no se colapsa
                 // por cambiar el primer plano: se cierra con X, Escape o clic fuera.
                 overlay.set_timer(TIMER_FOREGROUND, FOREGROUND_SETTLE_MS);
+                // Tras asentarse el cambio (Win+D, Alt+Tab, otra app) se reafirma el topmost.
+                self.arm_raise(overlay, true);
+            }
+            Event::TopmostShown => self.arm_raise(overlay, false),
+            Event::Timer(TIMER_RAISE) => {
+                overlay.clear_timer(TIMER_RAISE);
+                self.raise_armed = false;
+                let force = std::mem::take(&mut self.raise_force);
+                self.reassert_island(overlay, force);
             }
             Event::Timer(TIMER_FOREGROUND) => {
                 overlay.clear_timer(TIMER_FOREGROUND);
@@ -1436,6 +1527,7 @@ impl App {
                 self.check_config(overlay)?;
                 self.clear_stray_focus(overlay)?;
                 self.sync_settings_apps(overlay)?;
+                self.watch_order(overlay);
                 overlay.set_timer(TIMER_CONFIG, CONFIG_POLL_MS);
             }
             Event::Timer(TIMER_PULSE) => {
@@ -1949,6 +2041,8 @@ impl App {
         }
         self.start_content_anim(Instant::now());
         self.animate_to(overlay, Shape::for_tab(self.active), margin, true)?;
+        // La isla abierta se pone delante de otras topmost (barra de tareas, widgets).
+        self.reassert_island(overlay, true);
         self.sync_island_focus(overlay);
         Ok(())
     }
@@ -2058,6 +2152,7 @@ impl App {
             self.animate_title();
             self.start_content_anim(Instant::now());
             self.snap_to_tab(overlay, tab)?;
+            self.reassert_island(overlay, true);
             self.sync_island_focus(overlay);
         } else {
             self.render(overlay)?;
@@ -3075,13 +3170,18 @@ impl App {
             self.stop_motion_timer(overlay);
             self.shape = shape;
             self.margin = margin;
-            return self.render(overlay);
+            let result = self.render(overlay);
+            // Al volver de oculta, `render` ya reafirmó al mostrarse; el resto se reafirma aquí.
+            self.reassert_island(overlay, !was_hidden);
+            return result;
         }
         // Si habia una tarjeta abierta (o se estaba cerrando), el morph sigue mostrandola
         // mientras la region la recorta; entre formas de reposo se dibuja el destino.
         let content_expanded =
             was_expanded || self.morph.as_ref().is_some_and(|m| m.content_expanded);
-        self.animate_to(overlay, shape, margin, content_expanded)
+        let result = self.animate_to(overlay, shape, margin, content_expanded);
+        self.reassert_island(overlay, true);
+        result
     }
     /// Relee config.toml si cambió en disco y aplica los valores nuevos.
     fn check_config(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
@@ -3403,9 +3503,7 @@ impl App {
                     }
                 }
                 PanelEvent::CloseRequested => {
-                    self.settings = None;
-                    self.stop_settings_timer(overlay);
-                    self.sync_blink(overlay);
+                    self.close_settings(overlay);
                     return Ok(());
                 }
                 PanelEvent::Escape => {
@@ -3417,9 +3515,7 @@ impl App {
                     };
                     match outcome {
                         KeyResult::Ignored => {
-                            self.settings = None;
-                            self.stop_settings_timer(overlay);
-                            self.sync_blink(overlay);
+                            self.close_settings(overlay);
                             return Ok(());
                         }
                         KeyResult::Changed => repaint = true,
@@ -3512,6 +3608,15 @@ impl App {
             self.paint_settings(overlay)?;
         }
         Ok(())
+    }
+
+    /// Cierra Ajustes y devuelve la isla al frente: mientras estuvo abierto pudo quedar
+    /// debajo de otras topmost, y con Ajustes abierto no se reafirmó.
+    fn close_settings(&mut self, overlay: &mut Overlay) {
+        self.settings = None;
+        self.stop_settings_timer(overlay);
+        self.sync_blink(overlay);
+        self.reassert_island(overlay, true);
     }
 
     /// Abre Herramientas con una herramienta seleccionada (resultado `tool:<id>` de Buscar).
@@ -3639,6 +3744,7 @@ impl App {
                 true,
             )?;
         }
+        self.reassert_island(overlay, true);
         self.sync_island_focus(overlay);
         Ok(())
     }
@@ -3813,7 +3919,8 @@ impl App {
             paint_failed = true;
         }
         let alive = win.alive();
-        if paint_failed || !alive {
+        let mut closed = paint_failed || !alive;
+        if closed {
             self.preview = None;
         }
         let mut applied = false;
@@ -3838,6 +3945,7 @@ impl App {
                 }
                 PreviewAction::Close => {
                     self.preview = None;
+                    closed = true;
                 }
             }
         }
@@ -3846,6 +3954,10 @@ impl App {
             if self.expanded && self.active == TabId::Tools {
                 self.render(overlay)?;
             }
+        }
+        if closed {
+            // Al cerrarse la vista previa, la pill vuelve a quedar sola en pantalla.
+            self.reassert_island(overlay, true);
         }
         self.arm_preview_timer(overlay);
         Ok(())

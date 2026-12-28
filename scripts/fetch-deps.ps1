@@ -33,20 +33,7 @@ $manifestPath = Join-Path $repoRoot 'resources\sidecars.json'
 $vendorDir = Join-Path $repoRoot 'vendor'
 $cacheDir = Join-Path $vendorDir 'cache'
 $binDir = Join-Path $vendorDir 'bin'
-$modelsDir = Join-Path $vendorDir 'models'
 $statePath = Join-Path $vendorDir 'state.json'
-
-# Destino de un miembro: los targets con prefijo bin/ o models/ cuelgan de vendor;
-# el resto va a vendor/bin como siempre.
-function Get-DestinoSidecar {
-    param([string]$Target)
-    $relativo = $Target -replace '/', '\'
-    $partes = $relativo -split '\\', 2
-    if ($partes.Count -eq 2 -and ($partes[0] -eq 'bin' -or $partes[0] -eq 'models')) {
-        return Join-Path $vendorDir $relativo
-    }
-    return Join-Path $binDir $relativo
-}
 
 # TLS 1.2 explicito para Windows PowerShell 5.1.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -166,7 +153,6 @@ if (-not $manifest.sidecars -or $manifest.sidecars.Count -eq 0) {
 New-Item -ItemType Directory -Force -Path $vendorDir | Out-Null
 New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-New-Item -ItemType Directory -Force -Path $modelsDir | Out-Null
 
 $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
 $estado = Read-Estado
@@ -191,7 +177,7 @@ foreach ($sidecar in $manifest.sidecars) {
         $previo = $estado[$nombre]
         $destinosOk = $true
         foreach ($member in $sidecar.members) {
-            $destino = Get-DestinoSidecar ([string]$member.target)
+            $destino = Join-Path $binDir ([string]$member.target)
             if (-not (Test-Path -LiteralPath $destino)) {
                 $destinosOk = $false
                 break
@@ -241,10 +227,10 @@ foreach ($sidecar in $manifest.sidecars) {
         }
 
         try {
-            if ($archivo -eq 'exe' -or $archivo -eq 'file') {
+            if ($archivo -eq 'exe') {
                 foreach ($member in $sidecar.members) {
                     $target = [string]$member.target
-                    $destino = Get-DestinoSidecar $target
+                    $destino = Join-Path $binDir $target
                     $temporal = "$destino.part"
                     Copy-Item -LiteralPath $cachePath -Destination $temporal -Force
                     Move-Item -LiteralPath $temporal -Destination $destino -Force
@@ -261,7 +247,7 @@ foreach ($sidecar in $manifest.sidecars) {
                         throw "No se encontro '$($member.source)' dentro de $asset."
                     }
                     $target = [string]$member.target
-                    $destino = Get-DestinoSidecar $target
+                    $destino = Join-Path $binDir $target
                     $temporal = "$destino.part"
                     Copy-Item -LiteralPath $origen -Destination $temporal -Force
                     Move-Item -LiteralPath $temporal -Destination $destino -Force
@@ -284,7 +270,7 @@ foreach ($sidecar in $manifest.sidecars) {
                         throw "No se encontro '$($member.source)' dentro de $asset."
                     }
                     $target = [string]$member.target
-                    $destino = Get-DestinoSidecar $target
+                    $destino = Join-Path $binDir $target
                     $temporal = "$destino.part"
                     Copy-Item -LiteralPath $origen -Destination $temporal -Force
                     Move-Item -LiteralPath $temporal -Destination $destino -Force
@@ -292,7 +278,7 @@ foreach ($sidecar in $manifest.sidecars) {
                 }
             }
             else {
-                throw "Tipo de archivo no soportado: '$archivo' (use exe, file, zip o tgz)."
+                throw "Tipo de archivo no soportado: '$archivo' (use exe, zip o tgz)."
             }
         }
         finally {
@@ -365,24 +351,6 @@ else {
     Write-Ok "pdfium.dll presente ($((Get-Item -LiteralPath $pdfium).Length) bytes)."
 }
 
-# Motor y modelo de IA para quitar el fondo (opcionales si se usa el modo por color).
-$onnx = Join-Path $binDir 'onnxruntime.dll'
-if (-not (Test-Path -LiteralPath $onnx) -or ((Get-Item -LiteralPath $onnx).Length -le 0)) {
-    [void]$fallos.Add("Falta onnxruntime.dll en vendor/bin.")
-    Write-ErrorDux "No existe onnxruntime.dll o esta vacio en vendor/bin."
-}
-else {
-    Write-Ok "onnxruntime.dll presente ($((Get-Item -LiteralPath $onnx).Length) bytes)."
-}
-$modelo = Join-Path $modelsDir 'isnet-general-use.onnx'
-if (-not (Test-Path -LiteralPath $modelo) -or ((Get-Item -LiteralPath $modelo).Length -le 0)) {
-    [void]$fallos.Add("Falta isnet-general-use.onnx en vendor/models.")
-    Write-ErrorDux "No existe isnet-general-use.onnx o esta vacio en vendor/models."
-}
-else {
-    Write-Ok "isnet-general-use.onnx presente ($((Get-Item -LiteralPath $modelo).Length) bytes)."
-}
-
 # Helper portable de temperatura de CPU (vendor/bin/lhm): DLLs de LibreHardwareMonitorLib,
 # dependencias de ejecucion y compilacion de cpu-temp.exe. No instala drivers ni pide
 # permisos; si se omite, el resto de DUX sigue funcionando y la temperatura queda en N/D.
@@ -438,5 +406,5 @@ if ($fallos.Count -gt 0) {
 }
 
 Write-Host ''
-Write-Host "Dependencias de DUX listas en vendor/bin y vendor/models." -ForegroundColor Green
+Write-Host "Dependencias de DUX listas en vendor/bin." -ForegroundColor Green
 exit 0

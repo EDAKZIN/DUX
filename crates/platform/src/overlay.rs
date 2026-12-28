@@ -14,15 +14,18 @@ use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionStretch, CompositionSurfaceBrush, ContainerVisual, SpriteVisual,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
     MonitorFromPoint, SetWindowRgn, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{IDropTarget, OleInitialize, OleUninitialize, RevokeDragDrop};
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+};
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -33,22 +36,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWL_EXSTYLE, GWLP_USERDATA, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
-    GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsWindow, IsWindowVisible, KillTimer,
-    LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW, GetForegroundWindow, GetMessageW,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW,
+    IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Error, Interface, PCWSTR, Result, w};
 
 use crate::drop::{self, DropSink, EventQueue};
-use crate::foreground::{self, WM_APP_FOREGROUND};
+use crate::foreground::{self, WM_APP_FOREGROUND, WM_APP_TOPMOST};
 use crate::gfx::{Device, Surface};
 use crate::tray::{self, WM_APP_TRAY};
 
@@ -141,6 +144,75 @@ fn viewport_rect_for(width_px: i32, height_px: i32) -> (i32, i32, i32, i32) {
     }
 }
 
+/// `true` si la ventana conserva el estilo `WS_EX_TOPMOST`.
+pub(crate) fn is_topmost_window(hwnd: HWND) -> bool {
+    unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as usize & WS_EX_TOPMOST.0 as usize != 0 }
+}
+
+/// Garantiza `WS_EX_TOPMOST` y deja la ventana delante de las demás topmost, sin moverla,
+/// redimensionarla ni activarla. Si el estilo se perdió, se restaura antes de reordenar.
+pub(crate) fn raise_topmost(hwnd: HWND) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let topmost = WS_EX_TOPMOST.0 as isize;
+        if ex & topmost == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | topmost);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// `true` si los rectángulos (x, y, ancho, alto) y `other` se solapan.
+fn overlaps(rect: (i32, i32, i32, i32), other: RECT) -> bool {
+    let (x, y, w, h) = rect;
+    x < other.right && x + w > other.left && y < other.bottom && y + h > other.top
+}
+
+/// Estado del orden z respecto a la isla: qué puede impedir que quede delante.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AboveState {
+    /// La ventana de la isla perdió `WS_EX_TOPMOST`.
+    pub lost_topmost: bool,
+    /// Hay una ventana topmost visible de otro proceso encima que se solapa con la isla.
+    pub foreign_topmost: bool,
+    /// Hay una ventana visible propia encima que se solapa con la isla.
+    pub own_above: bool,
+}
+
+/// Clases de ventanas efímeras (menús y tooltips) sobre las que no se reafirma la isla.
+fn is_popup_class(hwnd: HWND) -> bool {
+    let mut buffer = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    if len <= 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&buffer[..len as usize]);
+    name == "#32768" || name.eq_ignore_ascii_case("tooltips_class32")
+}
+
+/// `true` si DWM mantiene oculta la ventana (apps de la Tienda en segundo plano).
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut core::ffi::c_void,
+            size_of::<u32>() as u32,
+        )
+    }
+    .is_ok();
+    ok && cloaked != 0
+}
+
 /// Aplica a la ventana una región rectangular (coordenadas locales). La región recorta lo
 /// que se ve y lo que recibe clics: fuera de ella la ventana es transparente y atravesable.
 fn apply_region(hwnd: HWND, (x, y, w, h): (i32, i32, i32, i32)) -> Result<()> {
@@ -187,6 +259,8 @@ pub enum Event {
     DpiChanged,
     /// Cambió la ventana en primer plano o se movió; hay que reevaluar la presencia.
     ForegroundChanged,
+    /// Apareció una ventana topmost ajena que puede quedar por encima de la isla.
+    TopmostShown,
     /// Clic derecho en la isla: abrir el menú contextual.
     ContextMenu,
     /// Clic en el icono de bandeja que pide abrir el menú.
@@ -647,6 +721,13 @@ impl Overlay {
         }
         self.ensure_surface(view_w as u32, view_h as u32)?;
         let (x, y, w, h) = viewport_rect_for(view_w, view_h);
+        // Si ya es topmost, el cambio de tamaño no altera su lugar entre las topmost; si
+        // perdió el estilo, se restaura aquí (mismo patrón que la barra de PixelPerch).
+        let order = if is_topmost_window(self.state.hwnd) {
+            SWP_NOZORDER
+        } else {
+            SET_WINDOW_POS_FLAGS(0)
+        };
         unsafe {
             let _ = SetWindowPos(
                 self.state.hwnd,
@@ -655,7 +736,7 @@ impl Overlay {
                 y,
                 w,
                 h,
-                SWP_NOACTIVATE,
+                SWP_NOACTIVATE | order,
             );
         }
         self.viewport_px = (view_w, view_h);
@@ -697,6 +778,14 @@ impl Overlay {
             self.origin_px.0 as f32 / scale,
             self.origin_px.1 as f32 / scale,
         )
+    }
+
+    /// Rectángulo visible actual de la isla en coordenadas de pantalla, si ya hay viewport
+    /// y región aplicados.
+    fn visible_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        let (vx, vy, vw, vh) = self.viewport_rect?;
+        let (rx, ry, rw, rh) = self.region.unwrap_or((0, 0, vw, vh));
+        Some((vx + rx, vy + ry, rw, rh))
     }
 
     /// `true` si el punto de pantalla cae en el rectángulo visible actual de la isla (su
@@ -784,18 +873,76 @@ impl Overlay {
         }
     }
 
-    /// Muestra u oculta la ventana sin activarla ni robar el foco.
+    /// Muestra u oculta la ventana sin activarla ni robar el foco. Al pasar de oculta a
+    /// visible reafirma el topmost: volver de `SW_HIDE` (p. ej. tras pantalla completa) puede
+    /// dejarla detrás de otras ventanas topmost.
     pub fn set_visible(&self, visible: bool) {
+        let was_visible = self.is_visible();
         unsafe {
             let _ = ShowWindow(
                 self.state.hwnd,
                 if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
             );
         }
+        if visible && !was_visible {
+            self.bring_to_front();
+        }
     }
 
     pub fn is_visible(&self) -> bool {
         unsafe { IsWindowVisible(self.state.hwnd).as_bool() }
+    }
+
+    /// `true` si la ventana conserva el estilo topmost.
+    pub fn is_topmost(&self) -> bool {
+        is_topmost_window(self.state.hwnd)
+    }
+
+    /// Pone la isla delante de las demás ventanas topmost sin moverla, redimensionarla ni
+    /// activarla (no roba el foco). Restaura `WS_EX_TOPMOST` si se perdió.
+    pub fn bring_to_front(&self) {
+        raise_topmost(self.state.hwnd);
+    }
+
+    /// Comprueba de forma barata si la isla perdió el topmost o si otra ventana visible
+    /// queda por encima y se solapa con su rectángulo actual. Recorre solo las ventanas
+    /// anteriores en el orden z (`GW_HWNDPREV`), deteniéndose en la primera que solape.
+    pub fn above_state(&self) -> AboveState {
+        let mut state = AboveState {
+            lost_topmost: !self.is_topmost(),
+            ..Default::default()
+        };
+        let Some(rect) = self.visible_rect() else {
+            return state;
+        };
+        if state.lost_topmost {
+            return state;
+        }
+        unsafe {
+            let own_pid = GetCurrentProcessId();
+            let mut prev = GetWindow(self.state.hwnd, GW_HWNDPREV).unwrap_or_default();
+            while !prev.0.is_null() {
+                let visible = IsWindowVisible(prev).as_bool() && !IsIconic(prev).as_bool();
+                let mut other = RECT::default();
+                if visible
+                    && GetWindowRect(prev, &mut other).is_ok()
+                    && overlaps(rect, other)
+                    && !is_popup_class(prev)
+                    && !is_cloaked(prev)
+                {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(prev, Some(&mut pid));
+                    if pid == own_pid {
+                        state.own_above = true;
+                    } else {
+                        state.foreign_topmost = true;
+                    }
+                    break;
+                }
+                prev = GetWindow(prev, GW_HWNDPREV).unwrap_or_default();
+            }
+        }
+        state
     }
 
     /// Captura el ratón para seguir recibiendo movimiento y soltado fuera de la ventana
@@ -898,6 +1045,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     let state = unsafe { &*state };
     if msg == WM_APP_FOREGROUND {
         state.push(Event::ForegroundChanged);
+        return LRESULT(0);
+    }
+    if msg == WM_APP_TOPMOST {
+        state.push(Event::TopmostShown);
         return LRESULT(0);
     }
     if msg == WM_APP_PANEL {

@@ -13,15 +13,18 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
-    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
-    OBJID_WINDOW, PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_CAPTION,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, OBJID_WINDOW, PostMessageW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WS_CAPTION, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_THICKFRAME,
 };
 
 /// Aviso a la ventana de la isla cuando puede haber cambiado lo que tapa el monitor.
 pub const WM_APP_FOREGROUND: u32 = WM_APP + 1;
+/// Aviso a la ventana de la isla cuando apareció una ventana topmost ajena.
+pub const WM_APP_TOPMOST: u32 = WM_APP + 5;
 
 /// Margen (px) bajo el borde superior en el que una ventana ajustada tapa la isla.
 const TOP_SLACK: i32 = 16;
@@ -203,21 +206,55 @@ thread_local! {
     static FG_HOOK: Cell<isize> = const { Cell::new(0) };
     static MIN_HOOK: Cell<isize> = const { Cell::new(0) };
     static LOC_HOOK: Cell<isize> = const { Cell::new(0) };
+    static SHOW_HOOK: Cell<isize> = const { Cell::new(0) };
     static LOC_PID: Cell<u32> = const { Cell::new(0) };
     static MOVED_AT: Cell<u64> = const { Cell::new(0) };
 }
 
-fn post() {
+fn post_message(message: u32) {
     let target = TARGET.with(Cell::get);
     if target != 0 {
         unsafe {
-            let _ = PostMessageW(
-                Some(HWND(target as *mut _)),
-                WM_APP_FOREGROUND,
-                WPARAM(0),
-                LPARAM(0),
-            );
+            let _ = PostMessageW(Some(HWND(target as *mut _)), message, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+fn post() {
+    post_message(WM_APP_FOREGROUND);
+}
+
+/// `true` si la ventana mostrada es de nivel superior, visible y topmost: solo esas pueden
+/// quedar por encima de la isla sin cambiar el primer plano.
+fn shown_topmost(hwnd: HWND) -> bool {
+    unsafe {
+        if hwnd.0.is_null() || GetAncestor(hwnd, GA_ROOT) != hwnd {
+            return false;
+        }
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        ex & WS_EX_TOPMOST.0 != 0
+    }
+}
+
+/// Ventana de nivel superior que acaba de mostrarse (p. ej. un widget, un dock o un menú
+/// topmost). El filtro descarta hijos y ventanas normales sin tocar nada más.
+unsafe extern "system" fn on_show(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != OBJID_WINDOW.0 || id_child != 0 {
+        return;
+    }
+    if shown_topmost(hwnd) {
+        post_message(WM_APP_TOPMOST);
     }
 }
 
@@ -315,13 +352,23 @@ pub fn start(hwnd: HWND) {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
         MIN_HOOK.with(|cell| cell.set(minimize.0 as isize));
+        let show = SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            None,
+            Some(on_show),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        SHOW_HOOK.with(|cell| cell.set(show.0 as isize));
     }
     rehook_location_for(None);
 }
 
 /// Detiene los hooks (cierre ordenado de la app).
 pub fn stop() {
-    for hook in [&FG_HOOK, &MIN_HOOK, &LOC_HOOK] {
+    for hook in [&FG_HOOK, &MIN_HOOK, &LOC_HOOK, &SHOW_HOOK] {
         let old = hook.with(|cell| cell.replace(0));
         if old != 0 {
             unsafe {
