@@ -1044,6 +1044,44 @@ impl PresenceGate {
 }
 
 /// Estado de la isla: shell de pestanas, reloj, tareas, ventanas auxiliares y presencia.
+/// Hilo de muestreo del resumen de Inicio. La primera apertura de `WindowsSensors`
+/// (PDH/NVML) tarda más de un segundo y no debe bloquear la animación de la isla.
+struct HomeWorker {
+    requests: mpsc::Sender<()>,
+    latest: Arc<Mutex<Option<MetricsSummary>>>,
+}
+
+fn start_home_worker(waker: dux_platform::overlay::Waker) -> HomeWorker {
+    let (requests, receiver) = mpsc::channel::<()>();
+    let latest: Arc<Mutex<Option<MetricsSummary>>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&latest);
+    let _ = thread::Builder::new()
+        .name("dux-home".into())
+        .spawn(move || {
+            let mut sensors: Option<WindowsSensors> = None;
+            while receiver.recv().is_ok() {
+                if sensors.is_none() {
+                    match WindowsSensors::new() {
+                        Ok(opened) => sensors = Some(opened),
+                        Err(error) => {
+                            logging::warn(&format!(
+                                "no se pudieron abrir los sensores de Inicio: {error}"
+                            ));
+                            return;
+                        }
+                    }
+                }
+                let Some(sensors) = sensors.as_ref() else {
+                    continue;
+                };
+                let summary = MetricsSummary::from_samples(&sensors.sample_summary());
+                *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(summary);
+                waker.wake_tasks();
+            }
+        });
+    HomeWorker { requests, latest }
+}
+
 struct App {
     theme: Theme,
     device: Arc<Device>,
@@ -1112,10 +1150,8 @@ struct App {
     /// Hilo del trabajo de FPS en curso, para esperarlo al cerrar DUX.
     fps_worker: Option<thread::JoinHandle<()>>,
     tools_task: Option<ToolsRun>,
-    /// Monitor ligero y perezoso de Inicio (se crea la primera vez que se abre Inicio).
-    home_monitor: Option<Monitor>,
-    /// Si ya se intentó crear el monitor de Inicio; si falló no se reintenta en bucle.
-    home_monitor_tried: bool,
+    /// Hilo que muestrea el resumen de Inicio fuera del hilo de UI.
+    home_worker: Option<HomeWorker>,
     /// Último resumen del sistema muestreado para Inicio.
     home_summary: Option<MetricsSummary>,
     /// Hay que muestrear y releer eventos en el próximo dibujo de Inicio.
@@ -1223,8 +1259,7 @@ impl App {
             fps_job: None,
             fps_worker: None,
             tools_task: None,
-            home_monitor: None,
-            home_monitor_tried: false,
+            home_worker: None,
             home_summary: None,
             home_due: true,
             home_timer: None,
@@ -1827,45 +1862,32 @@ impl App {
 
     /// Crea el monitor ligero de Inicio la primera vez que se necesita (perezoso). Si los
     /// sensores fallan se anota y no se reintenta: Inicio muestra "—" sin romper nada.
-    fn ensure_home_monitor(&mut self) -> bool {
-        if self.home_monitor.is_some() {
-            return true;
+    /// Pide una muestra del resumen de Inicio al hilo de sensores sin bloquear la UI.
+    /// Lo recibido llega por `Event::Tasks` y se aplica en `collect_home_sample`.
+    fn sample_home(&mut self) -> bool {
+        let changed = self.collect_home_sample();
+        if let Some(worker) = &self.home_worker {
+            let _ = worker.requests.send(());
         }
-        if self.home_monitor_tried {
-            return false;
-        }
-        self.home_monitor_tried = true;
-        match WindowsSensors::new() {
-            Ok(sensors) => {
-                let monitor = Monitor::new(Box::new(sensors), PerformanceSettings::default());
-                // Muestra de referencia descartada: CPU y tasas necesitan un delta previo.
-                let _ = monitor.sample();
-                self.home_monitor = Some(monitor);
-                true
-            }
-            Err(error) => {
-                logging::warn(&format!(
-                    "no se pudieron abrir los sensores de Inicio: {error}"
-                ));
-                false
-            }
-        }
+        changed
     }
 
-    /// Muestrea el resumen de Inicio (crea el monitor si hace falta); devuelve si cambió.
-    fn sample_home(&mut self) -> bool {
-        if !self.ensure_home_monitor() {
-            return false;
-        }
-        let Some(monitor) = self.home_monitor.as_ref() else {
+    /// Toma el resumen pendiente del hilo de Inicio si cambió respecto al mostrado.
+    fn collect_home_sample(&mut self) -> bool {
+        let Some(worker) = &self.home_worker else {
             return false;
         };
-        let next = MetricsSummary::from_samples(&monitor.sample());
-        if self.home_summary.as_ref() != Some(&next) {
-            self.home_summary = Some(next);
-            true
-        } else {
-            false
+        let next = worker
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        match next {
+            Some(next) if self.home_summary.as_ref() != Some(&next) => {
+                self.home_summary = Some(next);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -3347,6 +3369,16 @@ impl App {
         if overlay.owns_focus() {
             overlay.give_back();
         }
+        if let Some(next) =
+            synced_start_with_windows(self.config.current(), appearance::start_with_windows())
+        {
+            match self.config.set(next) {
+                Ok(()) => self.config_mtime = mtime(self.config.path()),
+                Err(error) => logging::warn(&format!(
+                    "no se pudo sincronizar el inicio con Windows: {error}"
+                )),
+            }
+        }
         let title = i18n::t("settings.title");
         match Panel::create(
             Arc::clone(&self.device),
@@ -4321,6 +4353,7 @@ impl App {
             });
         }
 
+        self.collect_home_sample();
         self.render(overlay)?;
         Ok(())
     }
@@ -4648,6 +4681,17 @@ fn user_search_roots() -> Vec<PathBuf> {
 }
 
 /// Carpeta de descargas: la configurada, la del perfil si existe o una propia bajo el perfil.
+/// Config corregida si el ajuste "Iniciar con Windows" no coincide con el registro real
+/// (por ejemplo, tras pasar por el instalador o cambiarlo desde Windows).
+fn synced_start_with_windows(config: &AppConfig, real: bool) -> Option<AppConfig> {
+    if config.general.start_with_windows == real {
+        return None;
+    }
+    let mut next = config.clone();
+    next.general.start_with_windows = real;
+    Some(next)
+}
+
 fn downloads_dir(paths: &Paths, config: &AppConfig) -> PathBuf {
     if let Some(directory) = &config.downloads.directory {
         return directory.clone();
@@ -5336,6 +5380,16 @@ fn run(smoke: bool, demo: bool, initial_tab: Option<TabId>) -> AnyResult<u8> {
     if let Some(error) = config.last_error() {
         logging::warn(&format!("config.toml inválido al iniciar: {error}"));
     }
+    // El registro es la fuente de verdad de "Iniciar con Windows": el instalador o el
+    // propio usuario pueden haberlo cambiado sin pasar por Ajustes.
+    if let Some(next) =
+        synced_start_with_windows(config.current(), appearance::start_with_windows())
+        && let Err(error) = config.set(next)
+    {
+        logging::warn(&format!(
+            "no se pudo sincronizar el inicio con Windows: {error}"
+        ));
+    }
     let config_mtime = mtime(&config_path);
     i18n::set_language(&config.current().general.language);
 
@@ -5380,6 +5434,7 @@ fn run(smoke: bool, demo: bool, initial_tab: Option<TabId>) -> AnyResult<u8> {
     ));
     screentime.set_hidden_apps(config.current().screentime.hidden_apps.clone());
     screentime.start();
+    let home_summary_on = home_blocks(config.current()).summary;
     let mut app = App::new(
         theme_now(),
         overlay.device(),
@@ -5394,6 +5449,10 @@ fn run(smoke: bool, demo: bool, initial_tab: Option<TabId>) -> AnyResult<u8> {
         tools_registry,
         Arc::clone(&screentime),
     );
+    app.home_worker = Some(start_home_worker(overlay.waker()));
+    if home_summary_on {
+        app.sample_home();
+    }
     if demo {
         app.spawn_demo();
     }
@@ -5420,6 +5479,7 @@ fn run(smoke: bool, demo: bool, initial_tab: Option<TabId>) -> AnyResult<u8> {
     app.settings = None;
     app.taskmanager = None;
     app.hud = None;
+    app.home_worker = None;
     app.tabs.clear();
     app.tools_task = None;
     app.tasks.cancel_all();

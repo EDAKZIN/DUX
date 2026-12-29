@@ -1565,3 +1565,22 @@ fn carpeta_de_descargas_usa_el_ajuste_y_por_defecto_descargas() {
         por_defecto.display()
     );
 }
+
+#[test]
+fn inicio_con_windows_se_sincroniza_con_el_registro() {
+    let mut config = AppConfig::default();
+    config.general.start_with_windows = false;
+    // Si el registro coincide no hay nada que guardar.
+    assert!(synced_start_with_windows(&config, false).is_none());
+    // El instalador (o el usuario desde Windows) activó el inicio: manda el registro.
+    let activado = synced_start_with_windows(&config, true).expect("activar");
+    assert!(activado.general.start_with_windows);
+    config.general.start_with_windows = true;
+    assert!(synced_start_with_windows(&config, true).is_none());
+    let desactivado = synced_start_with_windows(&config, false).expect("desactivar");
+    assert!(!desactivado.general.start_with_windows);
+    // El resto de la configuración se conserva.
+    config.general.language = "en".into();
+    let cambiado = synced_start_with_windows(&config, false).expect("desactivar");
+    assert_eq!(cambiado.general.language, "en");
+}
