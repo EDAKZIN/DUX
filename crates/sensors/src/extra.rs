@@ -69,7 +69,9 @@ impl ExtraSensors {
         }
     }
 
-    pub(crate) fn sample(&mut self) -> ExtraReading {
+    /// Si `include_processes` es falso se salta la instantánea de procesos (lo más caro),
+    /// que el resumen de Inicio no necesita.
+    pub(crate) fn sample(&mut self, include_processes: bool) -> ExtraReading {
         // Frecuencia actual media de los núcleos; se consulta directo a powrprof (la misma
         // fuente que usa sysinfo) para no refrescar su query PDH de CPU en cada muestra.
         let cpu_frequency_mhz = cpu_frequency_mhz();
@@ -145,13 +147,17 @@ impl ExtraSensors {
         self.last_net = Some(now);
 
         // Procesos: instantánea de Toolhelp sin abrir handles ni pedir CPU/memoria por proceso.
-        self.system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing(),
-        );
-        let count = self.system.processes().len();
-        let process_count = (count > 0).then_some(count as f32);
+        let process_count = if include_processes {
+            self.system.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            let count = self.system.processes().len();
+            (count > 0).then_some(count as f32)
+        } else {
+            None
+        };
 
         let battery_percent = battery_percent();
         let uptime_seconds = millis_to_seconds(unsafe { GetTickCount64() });

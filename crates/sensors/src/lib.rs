@@ -94,6 +94,54 @@ pub struct WindowsSensors {
 }
 
 impl WindowsSensors {
+    /// Muestra reducida para el resumen de Inicio: CPU, GPU, RAM, disco (uso y E/S) y red.
+    /// No abre procesos y toma el uso de GPU de PDH (barato); NVML solo queda como respaldo
+    /// porque una lectura NVML tras inactividad puede tardar ~100 ms.
+    pub fn sample_summary(&self) -> Vec<MetricSample> {
+        let readings = self.sample_pdh();
+        let gpu_usage = match readings.gpu {
+            Some(value) => Some(value),
+            None => self.sample_nvml().gpu_usage,
+        };
+        let cpu = self.sample_cpu();
+        let ram = read_ram();
+        let extra = self
+            .extra
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sample(false);
+
+        let mut ram_sample = MetricSample::new(
+            MetricKind::RamUsage,
+            ram.as_ref().map(|reading| reading.percent),
+            "%",
+        );
+        if let Some(reading) = &ram {
+            ram_sample = ram_sample.with_detail(format!(
+                "{} / {}",
+                human_bytes(reading.used),
+                human_bytes(reading.total)
+            ));
+        }
+        let disk_sample = {
+            let sample = MetricSample::new(MetricKind::DiskUsage, extra.disk_percent, "%");
+            match extra.disk_detail {
+                Some(detail) if extra.disk_percent.is_some() => sample.with_detail(detail),
+                _ => sample,
+            }
+        };
+        vec![
+            MetricSample::new(MetricKind::CpuUsage, cpu, "%"),
+            MetricSample::new(MetricKind::GpuUsage, gpu_usage, "%"),
+            ram_sample,
+            disk_sample,
+            MetricSample::new(MetricKind::DiskRead, extra.disk_read_mbps, "MB/s"),
+            MetricSample::new(MetricKind::DiskWrite, extra.disk_write_mbps, "MB/s"),
+            MetricSample::new(MetricKind::NetDown, Some(extra.net_down_mbps), "MB/s"),
+            MetricSample::new(MetricKind::NetUp, Some(extra.net_up_mbps), "MB/s"),
+        ]
+    }
+
     /// Abre los contadores disponibles. Si alguno falla, esa métrica queda en N/D.
     pub fn new() -> Result<WindowsSensors, String> {
         let pdh = open_pdh();
@@ -179,7 +227,7 @@ impl MetricsProvider for WindowsSensors {
             .extra
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .sample();
+            .sample(true);
         // NVML manda para la GPU NVIDIA; si no está, se mantiene PDH/DXGI.
         let gpu_usage = gpu.gpu_usage.or(readings.gpu);
         let vram = gpu

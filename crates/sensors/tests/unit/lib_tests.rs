@@ -134,3 +134,39 @@ fn muestra_real_cubre_todas_las_metricas() {
     assert_eq!(by_kind(MetricKind::Uptime).unit, "");
     assert_eq!(by_kind(MetricKind::Ping).unit, "ms");
 }
+
+#[test]
+fn muestra_resumen_solo_metricas_de_inicio() {
+    let sensors = WindowsSensors::new().expect("sensores");
+    let samples = sensors.sample_summary();
+    let esperadas = [
+        MetricKind::CpuUsage,
+        MetricKind::GpuUsage,
+        MetricKind::RamUsage,
+        MetricKind::DiskUsage,
+        MetricKind::DiskRead,
+        MetricKind::DiskWrite,
+        MetricKind::NetDown,
+        MetricKind::NetUp,
+    ];
+    let kinds: Vec<MetricKind> = samples.iter().map(|sample| sample.kind).collect();
+    assert_eq!(kinds, esperadas);
+    // Segunda muestra: ejercita los deltas de disco y red sin la instantánea de procesos.
+    let second = sensors.sample_summary();
+    let kinds: Vec<MetricKind> = second.iter().map(|sample| sample.kind).collect();
+    assert_eq!(kinds, esperadas);
+    for sample in &second {
+        if let Some(value) = sample.value {
+            assert!(
+                value.is_finite() && value >= 0.0,
+                "{:?}: {value}",
+                sample.kind
+            );
+        }
+    }
+    let ram = second
+        .iter()
+        .find(|sample| sample.kind == MetricKind::RamUsage)
+        .expect("ram");
+    assert!(ram.detail.is_some());
+}
