@@ -10,7 +10,7 @@
 //! El hover de botones y filas se actualiza con [`DownloadsPanel::mouse_move`]; si la aplicación
 //! no lo reenvía, el panel sigue siendo plenamente funcional (solo se pierde el resaltado).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,6 +29,8 @@ pub const URL: &str = "downloads.url";
 /// Botón X para borrar rápido el campo de URL cuando tiene texto.
 pub const CLEAR_URL: &str = "downloads.clear_url";
 pub const ANALYZE: &str = "downloads.analyze";
+/// Fila de carpeta de destino: muestra la ruta y pide cambiarla al pulsarla.
+pub const FOLDER: &str = "downloads.folder";
 /// `extra` es el índice en la lista de formatos.
 pub const FORMAT: &str = "downloads.format";
 pub const DOWNLOAD: &str = "downloads.download";
@@ -52,6 +54,8 @@ pub enum PanelAction {
     Copy(String),
     /// Abrir una ruta: el archivo completado (`Open`) o su carpeta (`Reveal`).
     Open(String),
+    /// Abrir el diálogo para elegir la carpeta de destino de las nuevas descargas.
+    PickFolder,
 }
 
 // Glifos de Segoe Fluent Icons / MDL2.
@@ -69,6 +73,7 @@ const GLYPH_CLEAR: &str = "\u{E711}";
 // Medidas del modo embebido (área de 628x304 DIP dentro de la isla de 660x378).
 const EMBED_PAD: f32 = 6.0;
 const EMBED_URL_H: f32 = 34.0;
+const EMBED_FOLDER_H: f32 = 22.0;
 const EMBED_STATUS_H: f32 = 16.0;
 const EMBED_ROW_H: f32 = 56.0;
 const EMBED_GROUP_H: f32 = 20.0;
@@ -82,6 +87,7 @@ const EMBED_FORMAT_VIEW_H: f32 = 100.0;
 // Medidas del modo ventana (760x480 DIP).
 const WIN_HEADER_BOTTOM: f32 = 72.0;
 const WIN_URL_H: f32 = 38.0;
+const WIN_FOLDER_H: f32 = 24.0;
 const WIN_STATUS_H: f32 = 18.0;
 const WIN_ROW_H: f32 = 66.0;
 const WIN_GROUP_H: f32 = 24.0;
@@ -159,6 +165,44 @@ fn ellipsize(painter: &Painter<'_>, text: &str, size: f32, weight: u16, max_w: f
     let mut out = text[..byte].trim_end().to_string();
     out.push('…');
     out
+}
+
+/// Recorta un texto (por ejemplo una ruta) por el principio con puntos suspensivos para
+/// conservar el final, que es lo informativo.
+fn ellipsize_start(
+    painter: &Painter<'_>,
+    text: &str,
+    size: f32,
+    weight: u16,
+    max_w: f32,
+) -> String {
+    if max_w <= 0.0 {
+        return String::new();
+    }
+    if painter.measure_text(text, size, weight) <= max_w {
+        return text.to_string();
+    }
+    let dots = "...";
+    let dots_w = painter.measure_text(dots, size, weight);
+    if dots_w > max_w {
+        return String::new();
+    }
+    let budget = max_w - dots_w;
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    // Menor índice cuyo sufijo quepa en `budget`.
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let byte = chars.get(mid).map_or(text.len(), |(index, _)| *index);
+        if painter.measure_text(&text[byte..], size, weight) <= budget {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let byte = chars.get(lo).map_or(text.len(), |(index, _)| *index);
+    format!("{dots}{}", &text[byte..])
 }
 
 fn blend_over(base: Rgba, top: Rgba) -> Rgba {
@@ -1302,6 +1346,16 @@ impl DownloadsPanel {
         self.probing && !self.probe_ignore
     }
 
+    /// Carpeta de destino actual de las nuevas descargas.
+    pub fn download_dir(&self) -> PathBuf {
+        self.engine.download_dir()
+    }
+
+    /// Cambia la carpeta de destino de las nuevas descargas (las ya encoladas conservan la suya).
+    pub fn set_download_dir(&mut self, dir: PathBuf) {
+        self.engine.set_download_dir(dir);
+    }
+
     /// Borra rápido el campo de URL: texto, formatos, error y estado de análisis. Si hay una
     /// sonda en vuelo, su resultado tardío se descarta; el campo queda listo para pegar.
     pub fn clear_url(&mut self) -> bool {
@@ -1588,6 +1642,9 @@ impl DownloadsPanel {
             }
             ANALYZE | RETRY_PROBE => {
                 self.start_probe();
+            }
+            FOLDER => {
+                return Some(PanelAction::PickFolder);
             }
             FORMAT => {
                 self.wheel_focus = WheelTarget::Formats;
@@ -2232,14 +2289,20 @@ impl DownloadsPanel {
         let card_pad = if embedded { 12.0 } else { 16.0 };
         let list_title = tr("downloads.list_heading", "Descargas");
         let list_title_size = if embedded { 12.0 } else { 13.0 };
-        let title_w = (card.w - card_pad * 2.0).max(0.0);
+        let list_title_w = painter.measure_text(&list_title, list_title_size, 600);
         painter.text(
             &list_title,
-            Rect::new(card.x + card_pad, card.y + 2.0, title_w, header_h - 4.0),
+            Rect::new(
+                card.x + card_pad,
+                card.y + 2.0,
+                list_title_w + 2.0,
+                header_h - 4.0,
+            ),
             TextStyle::new(list_title_size, 600, theme.text, Align::Left),
         )?;
 
-        if !terminal.is_empty() {
+        // Botón de limpiar historial (si lo hay), pegado a la derecha de la cabecera.
+        let clear_left = if !terminal.is_empty() {
             let clear_label = tr("downloads.clear_history", "Limpiar historial");
             let clear_size = if embedded { 11.0 } else { 11.5 };
             let clear_w = (painter.measure_text(&clear_label, clear_size, 600) + 20.0).max(74.0);
@@ -2264,6 +2327,96 @@ impl DownloadsPanel {
                 false,
             )?;
             self.hits.add_painted(painter, CLEAR_HISTORY, clear_rect, 0);
+            clear_rect.x
+        } else {
+            card.x + card.w - card_pad
+        };
+
+        // Carpeta de destino de las nuevas descargas: icono, "Guardar en: <ruta>" y "Cambiar".
+        // Toda la zona es clicable y abre el diálogo de carpetas; la ruta se recorta por el
+        // principio para conservar el nombre de la carpeta final.
+        let folder_x = card.x + card_pad + list_title_w + if embedded { 10.0 } else { 12.0 };
+        let folder_right = clear_left - 6.0;
+        let folder_h = if embedded {
+            EMBED_FOLDER_H
+        } else {
+            WIN_FOLDER_H
+        };
+        let folder_rect = Rect::new(
+            folder_x,
+            card.y + (header_h - folder_h) / 2.0,
+            (folder_right - folder_x).max(0.0),
+            folder_h,
+        );
+        if folder_rect.w >= 110.0 {
+            let folder_hovered =
+                hover.is_some_and(|region| region.id == FOLDER && region.extra == 0);
+            if folder_hovered {
+                painter.rounded_rect(
+                    folder_rect,
+                    folder_h / 2.0,
+                    if embedded {
+                        theme.glass_hover
+                    } else {
+                        theme.track
+                    },
+                )?;
+            }
+            let folder_size = if embedded { 10.5 } else { 11.5 };
+            let folder_icon = folder_h - if embedded { 8.0 } else { 9.0 };
+            painter.icon(
+                GLYPH_FOLDER,
+                Rect::new(folder_rect.x + 5.0, folder_rect.y, folder_icon, folder_h),
+                folder_icon * 0.82,
+                if folder_hovered {
+                    theme.text
+                } else {
+                    theme.muted
+                },
+                Align::Center,
+            )?;
+            let change_label = tr("downloads.folder.change", "Cambiar");
+            let change_w = (painter.measure_text(&change_label, folder_size, 600) + 16.0).max(50.0);
+            let change_rect = Rect::new(
+                folder_rect.x + folder_rect.w - change_w - 4.0,
+                folder_rect.y,
+                change_w,
+                folder_h,
+            );
+            let label = format!("{}:", tr("downloads.folder.label", "Guardar en"));
+            let text_x = folder_rect.x + 5.0 + folder_icon + 5.0;
+            let label_w = painter.measure_text(&label, folder_size, 500) + 4.0;
+            let path_x = text_x + label_w;
+            let path_w = (change_rect.x - 4.0 - path_x).max(0.0);
+            painter.text(
+                &label,
+                Rect::new(text_x, folder_rect.y, label_w, folder_h),
+                TextStyle::new(folder_size, 500, theme.muted_faint, Align::Left),
+            )?;
+            if path_w > 0.0 {
+                let dir_text = self.engine.download_dir().display().to_string();
+                let path = ellipsize_start(painter, &dir_text, folder_size, 500, path_w);
+                painter.text(
+                    &path,
+                    Rect::new(path_x, folder_rect.y, path_w, folder_h),
+                    TextStyle::new(folder_size, 500, theme.muted, Align::Left),
+                )?;
+            }
+            painter.text(
+                &change_label,
+                change_rect,
+                TextStyle::new(
+                    folder_size,
+                    600,
+                    if folder_hovered {
+                        theme.text
+                    } else {
+                        theme.muted
+                    },
+                    Align::Center,
+                ),
+            )?;
+            self.hits.add_painted(painter, FOLDER, folder_rect, 0);
         }
 
         let list_rect = Rect::new(

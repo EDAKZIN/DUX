@@ -1542,3 +1542,26 @@ fn captura_inicio_r22() {
     std::fs::create_dir_all(&dir).expect("carpeta de capturas");
     snapshot_to(&dir.join("app-snapshot.png")).expect("snapshot");
 }
+
+#[test]
+fn carpeta_de_descargas_usa_el_ajuste_y_por_defecto_descargas() {
+    let paths = Paths::from_env();
+    let mut config = AppConfig::default();
+    let elegida = PathBuf::from(r"D:\mis-descargas");
+    config.downloads.directory = Some(elegida.clone());
+    assert_eq!(downloads_dir(&paths, &config), elegida);
+
+    // Sin ajuste: Downloads o Descargas del perfil (o la carpeta de datos de la app).
+    config.downloads.directory = None;
+    let por_defecto = downloads_dir(&paths, &config);
+    assert!(por_defecto.is_absolute(), "{}", por_defecto.display());
+    let nombre = por_defecto
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    assert!(
+        nombre == "downloads" || nombre == "descargas",
+        "carpeta por defecto inesperada: {}",
+        por_defecto.display()
+    );
+}

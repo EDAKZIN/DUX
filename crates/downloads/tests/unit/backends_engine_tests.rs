@@ -67,3 +67,43 @@ fn titulo_desde_url() {
     assert_eq!(title_from_url("https://x.test/"), "x.test");
     assert_eq!(title_from_url("   "), "descarga");
 }
+
+#[test]
+fn cambiar_carpeta_de_descargas_afecta_a_las_nuevas() {
+    let base = std::env::temp_dir().join(format!("dux-engine-carpeta-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let (engine, _events) = Engine::new(base.join("store.json"), base.join("vieja"), 1);
+    assert_eq!(engine.download_dir(), base.join("vieja"));
+    let formato = || {
+        DownloadFormat::new(
+            "direct",
+            "Archivo",
+            "mp4",
+            dux_contracts::download::DownloadKind::Video,
+        )
+    };
+    // Las ya encoladas conservan la carpeta con la que se crearon.
+    let antes = engine.enqueue("ftp://invalida.test/antes.mp4", formato(), None);
+    engine.set_download_dir(base.join("nueva"));
+    assert_eq!(engine.download_dir(), base.join("nueva"));
+    let despues = engine.enqueue("ftp://invalida.test/despues.mp4", formato(), None);
+    // Una carpeta explícita manda sobre la del motor.
+    let explicita = engine.enqueue(
+        "ftp://invalida.test/explicita.mp4",
+        formato(),
+        Some(base.join("otra")),
+    );
+    let entrada = |id: DownloadId| {
+        engine
+            .list()
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .expect("entrada")
+    };
+    assert_eq!(entrada(antes).output_dir, base.join("vieja"));
+    assert_eq!(entrada(despues).output_dir, base.join("nueva"));
+    assert_eq!(entrada(explicita).output_dir, base.join("otra"));
+    engine.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -262,7 +262,8 @@ struct State {
 
 struct EngineInner {
     store: Store,
-    download_dir: PathBuf,
+    /// Carpeta de destino de las nuevas descargas (se puede cambiar en caliente).
+    download_dir: RwLock<PathBuf>,
     state: Mutex<State>,
     idle: Condvar,
     events: Sender<DownloadEvent>,
@@ -635,7 +636,7 @@ impl Engine {
         let (sender, receiver) = mpsc::channel();
         let inner = Arc::new(EngineInner {
             store,
-            download_dir,
+            download_dir: RwLock::new(download_dir),
             state: Mutex::new(State {
                 entries,
                 next_id,
@@ -661,6 +662,24 @@ impl Engine {
         self.load_notice.as_deref()
     }
 
+    /// Carpeta de destino actual de las nuevas descargas.
+    pub fn download_dir(&self) -> PathBuf {
+        self.inner
+            .download_dir
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// Cambia la carpeta de destino de las nuevas descargas; las ya encoladas conservan la suya.
+    pub fn set_download_dir(&self, dir: PathBuf) {
+        *self
+            .inner
+            .download_dir
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = dir;
+    }
+
     /// Encola una descarga y devuelve su identificador. `output_dir` usa la carpeta del motor
     /// si es `None`. La entrada nueva siempre empieza en `Queued` y se despacha si hay hueco.
     pub fn enqueue(
@@ -673,7 +692,7 @@ impl Engine {
         let mut normalized_format = format;
         normalized_format.id = format_id;
         let title = title_from_url(&actual_url);
-        let dir = output_dir.unwrap_or_else(|| self.inner.download_dir.clone());
+        let dir = output_dir.unwrap_or_else(|| self.download_dir());
         let id = {
             let mut state = self
                 .inner

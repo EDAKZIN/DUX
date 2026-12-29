@@ -1531,3 +1531,60 @@ fn capturas_de_estados_oscuras_y_claras() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[test]
+fn fila_de_carpeta_muestra_destino_y_pide_cambiarlo() {
+    let (mut panel, dir) = idle_panel("carpeta-fila");
+    let nueva = dir.join("mis-descargas");
+    panel.set_download_dir(nueva.clone());
+    assert_eq!(panel.download_dir(), nueva);
+    for embedded in [true, false] {
+        assert!(render_bitmap(
+            &mut panel,
+            &Theme::dark(),
+            embedded,
+            1.0,
+            None
+        ));
+        let folder = find_region(&panel, FOLDER, 0);
+        assert!(folder.rect.w > 200.0 && folder.rect.h > 0.0);
+        assert_eq!(
+            click_region(&mut panel, FOLDER, 0),
+            Some(PanelAction::PickFolder),
+            "embedded={embedded}"
+        );
+    }
+    drop(panel);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn ruta_larga_se_recorta_por_el_principio() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let Ok(target) = BitmapTarget::new(160, 30) else {
+        return;
+    };
+    let Ok(dwrite) = dwrite_factory() else {
+        return;
+    };
+    target
+        .draw(|rt| {
+            dux_ui::paint_target(rt, &dwrite, 1.0, |painter| {
+                let larga = r"C:\Users\Alguien\Documents\Descargas\videos\anime";
+                let corta = ellipsize_start(painter, larga, 11.0, 500, 110.0);
+                assert!(corta.starts_with("..."), "{corta}");
+                assert!(corta.ends_with("anime"), "{corta}");
+                assert!(painter.measure_text(&corta, 11.0, 500) <= 110.01);
+                // Si cabe entera se deja tal cual, y sin ancho no se pinta nada.
+                assert_eq!(
+                    ellipsize_start(painter, r"C:\Descargas", 11.0, 500, 300.0),
+                    r"C:\Descargas"
+                );
+                assert_eq!(ellipsize_start(painter, larga, 11.0, 500, 0.0), "");
+                Ok(())
+            })
+        })
+        .ok();
+}

@@ -37,6 +37,7 @@ use dux_performance::{
     FpsSource, FpsUiState, MetricsSummary, Monitor, OverlayAnchor, PerformancePanel,
     PerformanceSettings, StoragePanel,
 };
+use dux_platform::dialog;
 use dux_platform::gfx::{BitmapTarget, Device, dwrite_factory};
 use dux_platform::hud::{Anchor, Hud};
 use dux_platform::overlay::{AboveState, even_px, last_panel_key_modifiers, round_px};
@@ -652,6 +653,8 @@ enum ModuleAction {
     Copy(String),
     Open(String),
     Reveal(String),
+    /// El panel de Descargas pide elegir la carpeta de destino de las nuevas descargas.
+    PickDownloadsFolder,
 }
 
 impl Module {
@@ -709,6 +712,7 @@ impl Module {
             Module::Downloads(panel) => panel.click(x, y).map(|action| match action {
                 dux_downloads::PanelAction::Copy(text) => ModuleAction::Copy(text),
                 dux_downloads::PanelAction::Open(target) => ModuleAction::Open(target),
+                dux_downloads::PanelAction::PickFolder => ModuleAction::PickDownloadsFolder,
             }),
             Module::Ports(panel) => panel.click(x, y).map(|action| match action {
                 dux_ports::PanelAction::Copy(text) => ModuleAction::Copy(text),
@@ -3216,6 +3220,10 @@ impl App {
         if let Some(Module::Extras(panel)) = self.module_mut(TabId::Extras) {
             panel.apply_config(&config.extras);
         }
+        let download_dir = downloads_dir(&self.paths, &config);
+        if let Some(Module::Downloads(panel)) = self.module_mut(TabId::Downloads) {
+            panel.set_download_dir(download_dir);
+        }
         // Si la pestaña activa se desactivó en Ajustes, se vuelve a Inicio.
         let visible = visible_tabs(&config.tabs.disabled);
         if !visible.contains(&self.active) {
@@ -3787,8 +3795,50 @@ impl App {
                     logging::warn(&format!("no se pudo mostrar en el explorador: {target}"));
                 }
             }
+            ModuleAction::PickDownloadsFolder => {
+                let title = i18n::t("downloads.folder.dialog_title");
+                if let Some(folder) = dialog::pick_folder(Some(overlay.hwnd()), &title) {
+                    self.set_downloads_folder(folder);
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Cambia la carpeta de las nuevas descargas: la crea si falta, la guarda en la
+    /// configuración y la aplica al motor en caliente (las descargas ya encoladas no cambian).
+    fn set_downloads_folder(&mut self, folder: PathBuf) {
+        if let Err(error) = fs::create_dir_all(&folder) {
+            logging::warn(&format!(
+                "no se pudo crear la carpeta de descargas {}: {error}",
+                folder.display()
+            ));
+            self.toast = Some(Toast {
+                text: i18n::t("downloads.folder.error"),
+                until: Instant::now() + Duration::from_millis(TOAST_MS),
+            });
+            return;
+        }
+        let mut config = self.config.current().clone();
+        if config.downloads.directory.as_deref() != Some(folder.as_path()) {
+            config.downloads.directory = Some(folder.clone());
+            match self.config.set(config) {
+                Ok(()) => self.config_mtime = mtime(self.config.path()),
+                Err(error) => {
+                    logging::warn(&format!(
+                        "no se pudo guardar la carpeta de descargas: {error}"
+                    ));
+                    self.toast = Some(Toast {
+                        text: i18n::t("downloads.folder.error"),
+                        until: Instant::now() + Duration::from_millis(TOAST_MS),
+                    });
+                    return;
+                }
+            }
+        }
+        if let Some(Module::Downloads(panel)) = self.module_mut(TabId::Downloads) {
+            panel.set_download_dir(folder);
+        }
     }
 
     fn after_module_interaction(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
