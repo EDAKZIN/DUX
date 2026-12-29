@@ -2252,3 +2252,9 @@ preview.pdf_merge.need_two = Open at least two files to merge PDFs.
 preview.pdf_merge.need_two_status = Add at least two PDFs so they can be merged.
 preview.pdf_merge.subtitle = {count} PDF · {pages} pages in total
 preview.pdf_merge.unreadable = Could not read this PDF
+
+# Ronda 26: carpeta de descargas
+downloads.folder.label = Save to
+downloads.folder.change = Change
+downloads.folder.dialog_title = Choose downloads folder
+downloads.folder.error = Could not use that folder

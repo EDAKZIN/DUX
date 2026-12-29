@@ -2252,3 +2252,9 @@ preview.pdf_merge.need_two = Para unir PDF abre al menos dos archivos.
 preview.pdf_merge.need_two_status = Añade al menos dos PDF para poder unirlos.
 preview.pdf_merge.subtitle = {count} PDF · {pages} páginas en total
 preview.pdf_merge.unreadable = No se pudo leer este PDF
+
+# Ronda 26: carpeta de descargas
+downloads.folder.label = Guardar en
+downloads.folder.change = Cambiar
+downloads.folder.dialog_title = Elegir carpeta de descargas
+downloads.folder.error = No se pudo usar esa carpeta
