@@ -245,7 +245,7 @@ Section /o "$(secFps)" SEC_FPS
   SetOutPath "$PLUGINSDIR"
   File "${RESOURCES}\perf-log-users.ps1"
   File "${RESOURCES}\perf-log-users-run.ps1"
-  nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\perf-log-users-run.ps1" -Action add -Target "$2\$3"'
+  nsExec::ExecToStack '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\perf-log-users-run.ps1" -Action add -Target "$2\$3"'
   Pop $0
   Pop $1
   SetOutPath "$INSTDIR"
@@ -477,7 +477,7 @@ Section "Uninstall"
     SetOutPath "$PLUGINSDIR"
     File "${RESOURCES}\perf-log-users.ps1"
     File "${RESOURCES}\perf-log-users-run.ps1"
-    nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\perf-log-users-run.ps1" -Action remove -Target "$2\$3"'
+    nsExec::ExecToStack '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\perf-log-users-run.ps1" -Action remove -Target "$2\$3"'
     Pop $0
     Pop $1
   ${EndIf}

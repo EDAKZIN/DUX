@@ -18,7 +18,15 @@ try {
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $helper + '"'),
         '-Action', $Action, '-Target', ('"' + $Target + '"')
     )
-    $process = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $arguments
+    # PowerShell de 64 bits: el modulo LocalAccounts (Add/Remove-LocalGroupMember) no
+    # existe en el PowerShell de 32 bits que se obtiene desde un instalador NSIS x86.
+    $sysnative = Join-Path $env:WINDIR 'Sysnative\WindowsPowerShell\v1.0\powershell.exe'
+    $powershell = if (Test-Path -LiteralPath $sysnative) {
+        $sysnative
+    } else {
+        Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    }
+    $process = Start-Process -FilePath $powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $arguments
     exit $process.ExitCode
 } catch {
     try {
