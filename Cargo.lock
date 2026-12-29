@@ -543,7 +543,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dux"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "chrono",
  "dux-calendar",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "dux-calendar"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "chrono",
  "dux-core",
@@ -582,11 +582,11 @@ dependencies = [
 
 [[package]]
 name = "dux-contracts"
-version = "1.31.3"
+version = "1.31.4"
 
 [[package]]
 name = "dux-core"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "chrono",
  "dux-contracts",
@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "dux-downloads"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "chrono",
  "dux-contracts",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "dux-music"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "dux-contracts",
  "dux-core",
@@ -625,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "dux-notes"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "dux-core",
  "dux-ui",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "dux-performance"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "dux-contracts",
  "dux-core",
@@ -647,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "dux-platform"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "chrono",
  "windows 0.101.0",
@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "dux-ports"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "dux-core",
  "dux-platform",
@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "dux-preview"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "dux-core",
  "dux-platform",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "dux-screentime"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "chrono",
  "dux-core",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "dux-search"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "dux-contracts",
  "dux-core",
@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "dux-sensors"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "dux-contracts",
  "dux-core",
@@ -714,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "dux-settings"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "dux-core",
  "dux-platform",
@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "dux-taskmanager"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "dux-core",
  "dux-platform",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "dux-tools"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "ab_glyph",
  "auto-palette",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "dux-ui"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "dux-contracts",
  "dux-platform",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "dux-utilities"
-version = "1.31.3"
+version = "1.31.4"
 dependencies = [
  "chrono",
  "dux-core",
