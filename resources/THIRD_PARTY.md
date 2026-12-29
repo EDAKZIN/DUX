@@ -43,5 +43,9 @@ como para verificar.
   en `vendor/bin/frameview/LEEME.md` y `ORIGEN.txt`.
 - **gallery-dl** es GPL-2.0. Se distribuye como ejecutable aparte y DUX lo lanza como
   proceso hijo, sin enlazar su codigo; su licencia no cambia la de DUX (MIT).
+- Los textos completos de las licencias de los sidecars estan en `resources/licenses/`
+  (`GPL-2.0.txt`, `LGPL-3.0.txt`, `BSD-3-Clause-PDFium.txt`, `MIT-PresentMon.txt`,
+  `Unlicense.txt`). `scripts/package.ps1` los copia a `docs/licenses/` del instalador junto
+  con una lista de las crates de Rust distribuidas dentro de `dux.exe`.
 - Los comprimidos grandes se borran de `vendor/cache` tras instalarlos; `-KeepCache` los
   conserva y `-Force` fuerza una nueva descarga.
