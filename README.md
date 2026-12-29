@@ -1,5 +1,9 @@
 # DUX
 
+<p align="center">
+  <img src="docs/capturas/es/isla-inicio.png" alt="Isla de DUX abierta en Inicio" width="640">
+</p>
+
 DUX es una isla dinámica para Windows 10 y 11 con herramientas y módulos de productividad alrededor. Está escrita en Rust y dibuja todo con Win32, Direct2D y Windows.UI.Composition: no hay webview ni nada parecido a un navegador dentro.
 
 La hice porque quería tener en un solo sitio lo que uso todo el rato y que normalmente acaba repartido entre diez programas: la isla arriba para ver la hora y lo que esté pasando, el buscador, las descargas, el rendimiento, la música, las notas, el calendario y un montón de utilidades sueltas. No es un proyecto cerrado y tiene sus limitaciones (las cuento abajo), pero es exactamente lo que yo quería tener instalado en mi equipo.
@@ -22,6 +26,27 @@ English version: [docs/README.en.md](docs/README.en.md)
 - **Puertos:** qué proceso tiene abierto cada puerto TCP en escucha y cada endpoint UDP, con filtros y opción de cerrar el proceso.
 - **Varios:** clima, cronómetro, accesos directos, recordatorios y apagado.
 - **Ajustes:** idioma (español/inglés), inicio con Windows, icono en la bandeja, comportamiento de la isla, atajos, apartados visibles, widgets de Varios, Tiempo de pantalla y Acerca de (con enlace al repositorio y las licencias de terceros).
+
+## Capturas
+
+<details>
+<summary>Ver capturas de la isla (clic para abrir)</summary>
+
+| Tareas en curso | Herramientas |
+| --- | --- |
+| ![Tareas en curso](docs/capturas/es/isla-tareas.png) | ![Herramientas](docs/capturas/es/isla-herramientas.png) |
+
+| Notas | Calendario |
+| --- | --- |
+| ![Notas](docs/capturas/es/isla-notas.png) | ![Calendario](docs/capturas/es/isla-calendario.png) |
+
+| Descargas | Buscar |
+| --- | --- |
+| ![Descargas](docs/capturas/es/isla-descargas.png) | ![Buscar](docs/capturas/es/isla-buscar.png) |
+
+</details>
+
+Hay más capturas de la isla (pill, reducida, muesca...) en `docs/capturas/es/`.
 
 ## Aviso sobre Herramientas (léeme, esto importa)
 

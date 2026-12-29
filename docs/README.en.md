@@ -1,5 +1,9 @@
 # DUX
 
+<p align="center">
+  <img src="capturas/en/isla-inicio.png" alt="DUX island open on Home" width="640">
+</p>
+
 DUX is a dynamic island for Windows 10 and 11 with a toolbox and a few productivity modules built around it. It's written in Rust and draws everything with Win32, Direct2D and Windows.UI.Composition — no webview, no browser engine inside.
 
 I built it to have the things I reach for all day in one place instead of scattered across ten different programs: the island up top for the time and whatever is going on, plus search, downloads, performance, music, notes, calendar and a pile of small utilities. It's not a finished product and it has its limits (I list them below), but it is exactly what I wanted on my own machine.
@@ -22,6 +26,27 @@ Spanish version: [README.md](../README.md)
 - **Ports:** which process owns each listening TCP port and UDP endpoint, with filters and an option to close the process.
 - **Extras:** weather, stopwatch, shortcuts, reminders and shutdown timer.
 - **Settings:** language (Spanish/English), launch with Windows, tray icon, island behaviour, shortcuts, visible tabs, Extras widgets, Screen Time and About (with the repository link and third-party licenses).
+
+## Screenshots
+
+<details>
+<summary>Show island screenshots (click to expand)</summary>
+
+| Running tasks | Tools |
+| --- | --- |
+| ![Running tasks](capturas/en/isla-tareas.png) | ![Tools](capturas/en/isla-herramientas.png) |
+
+| Notes | Calendar |
+| --- | --- |
+| ![Notes](capturas/en/isla-notas.png) | ![Calendar](capturas/en/isla-calendario.png) |
+
+| Downloads | Search |
+| --- | --- |
+| ![Downloads](capturas/en/isla-descargas.png) | ![Search](capturas/en/isla-buscar.png) |
+
+</details>
+
+More island shots (pill, slim, notch...) live in `capturas/en/`.
 
 ## Heads-up about Tools (read this, it matters)
 
