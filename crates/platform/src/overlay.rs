@@ -34,19 +34,24 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
     VK_CONTROL, VK_SHIFT, VK_SPACE,
 };
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+    RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW, GetForegroundWindow, GetMessageW,
     GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW,
     IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    PostQuitMessage, RI_MOUSE_LEFT_BUTTON_DOWN, RegisterClassExW, SET_WINDOW_POS_FLAGS, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Error, Interface, PCWSTR, Result, w};
 
@@ -284,6 +289,9 @@ pub enum Event {
     /// Se pulsó un atajo global registrado con [`Overlay::register_hotkey`]; `id` es el
     /// identificador con el que se registró.
     GlobalHotkey { id: i32 },
+    /// Pulsación del botón izquierdo en cualquier punto del escritorio (raw input): llega
+    /// también cuando el clic cae sobre una ventana elevada.
+    GlobalLeftDown,
 }
 
 /// Despierta la ventana overlay desde cualquier hilo.
@@ -429,6 +437,15 @@ impl Overlay {
                 Some(instance.into()),
                 None,
             )?;
+            // Raw input del ratón en todo el escritorio (también sin foco): los clics sobre
+            // ventanas elevadas no se ven con GetAsyncKeyState desde integridad media (UIPI).
+            let rid = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: hwnd,
+            };
+            let _ = RegisterRawInputDevices(&[rid], size_of::<RAWINPUTDEVICE>() as u32);
             let device = Arc::new(Device::new()?);
             let overlay = match Self::attach(hwnd, device, ole_initialized) {
                 Ok(overlay) => overlay,
@@ -1133,6 +1150,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             state.push(Event::Wheel { delta });
             LRESULT(0)
         }
+        // Raw input del ratón (RIDEV_INPUTSINK): detecta clics fuera de la isla aunque el
+        // destino sea una ventana elevada, donde GetAsyncKeyState devuelve 0 por UIPI.
+        WM_INPUT => {
+            if let Some(raw) = read_raw_input(lparam) {
+                let mouse = unsafe { raw.data.mouse };
+                if raw.header.dwType == RIM_TYPEMOUSE.0
+                    && (unsafe { mouse.Anonymous.ulButtons } & RI_MOUSE_LEFT_BUTTON_DOWN) != 0
+                {
+                    state.push(Event::GlobalLeftDown);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_CHAR => {
             if let Some(ch) = char_from_wparam(wparam.0 as u32) {
                 state.push(Event::Char(ch));
@@ -1183,6 +1213,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Lee el `RAWINPUT` que acompaña a un `WM_INPUT`; `None` si falla o no cabe.
+fn read_raw_input(lparam: LPARAM) -> Option<RAWINPUT> {
+    unsafe {
+        let handle = HRAWINPUT(lparam.0 as *mut core::ffi::c_void);
+        let header = size_of::<RAWINPUTHEADER>() as u32;
+        let mut size = 0u32;
+        if GetRawInputData(handle, RID_INPUT, None, &mut size, header) == u32::MAX
+            || (size as usize) < size_of::<RAWINPUT>()
+        {
+            return None;
+        }
+        // Buffer alineado a 8 bytes para poder leerse como `RAWINPUT`.
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        let ptr = buffer.as_mut_ptr().cast::<core::ffi::c_void>();
+        if GetRawInputData(handle, RID_INPUT, Some(ptr), &mut size, header) == u32::MAX {
+            return None;
+        }
+        Some(*ptr.cast::<RAWINPUT>())
     }
 }
 

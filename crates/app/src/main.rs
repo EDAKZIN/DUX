@@ -1177,6 +1177,8 @@ struct App {
     reminded: HashSet<(String, i64)>,
     /// Estado del boton izquierdo en la ultima lectura de la vigilancia de clics.
     left_was_down: bool,
+    /// Ventana en primer plano al abrir la isla; si cambia a otra app se colapsa.
+    outside_foreground: Option<isize>,
     /// Si `TIMER_OUTSIDE` esta armado.
     outside_armed: bool,
     /// Recepcion de archivos por arrastre: si la abrimos nosotros y estado a ignorar.
@@ -1274,6 +1276,7 @@ impl App {
             screentime,
             reminded: HashSet::new(),
             left_was_down: false,
+            outside_foreground: None,
             outside_armed: false,
             drop: DropMachine::new(),
             bar_progress: 0.0,
@@ -1506,6 +1509,7 @@ impl App {
             Event::MouseLeave => self.mouse_leave_island(overlay)?,
             Event::MouseUp { x, y } => self.mouse_up_island(overlay, x, y)?,
             Event::CaptureLost => self.capture_lost_island(overlay)?,
+            Event::GlobalLeftDown => self.global_left_down(overlay)?,
             Event::FocusLost => {
                 if !self.expanded {
                     overlay.set_timer(TIMER_FOREGROUND, FOREGROUND_SETTLE_MS);
@@ -2062,6 +2066,7 @@ impl App {
         self.hover_tab = None;
         self.hover_settings = false;
         self.left_was_down = input::left_button_down();
+        self.outside_foreground = Some(foreground::foreground_window());
         if self.active == TabId::Home {
             self.home_due = true;
         }
@@ -2668,6 +2673,22 @@ impl App {
 
     /// Un clic que empieza fuera de la isla abierta la colapsa; rearma la vigilancia.
     fn poll_outside_click(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
+        // Si el primer plano pasa a otra aplicación también es tocar fuera: con ventanas
+        // elevadas el hook de primer plano no llega por UIPI, pero GetForegroundWindow sí.
+        if self.expanded {
+            let now_fg = foreground::foreground_window();
+            if let Some(previous) = self.outside_foreground {
+                if now_fg != 0 && now_fg != previous {
+                    self.outside_foreground = Some(now_fg);
+                    if !foreground::foreground_is_ours() {
+                        self.collapse(overlay)?;
+                        return Ok(());
+                    }
+                }
+            } else {
+                self.outside_foreground = Some(now_fg);
+            }
+        }
         let down = input::left_button_down();
         let mut inside = true;
         if self.expanded
@@ -2690,6 +2711,20 @@ impl App {
 
     /// Arma el suavizado de la barra solo si hay tareas y la isla está cerrada y visible.
     /// Al dejar de hacer falta (isla abierta, oculta o sin tareas) lo desarma.
+    /// Pulsación global del botón izquierdo (raw input): si la isla está abierta y el clic
+    /// cae fuera de su zona visible, se colapsa. Cubre también clics sobre ventanas
+    /// elevadas, donde `GetAsyncKeyState` devuelve 0 por UIPI.
+    fn global_left_down(&mut self, overlay: &mut Overlay) -> AnyResult<()> {
+        if self.expanded
+            && self.presence != Presence::Hidden
+            && let Some((x, y)) = input::cursor_position()
+            && !overlay.point_in_visible(x, y)
+        {
+            self.collapse(overlay)?;
+        }
+        Ok(())
+    }
+
     fn sync_progress_timer(&mut self, overlay: &Overlay, has_tasks: bool) {
         let need = has_tasks && !self.expanded && self.presence != Presence::Hidden;
         if need == self.progress_armed {
