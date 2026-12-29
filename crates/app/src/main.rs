@@ -5564,27 +5564,39 @@ fn variant(path: &Path, suffix: &str) -> PathBuf {
     }
 }
 
-/// `--snapshot <ruta.png>`: dibuja la isla fuera de pantalla (Inicio, Tareas, pill,
-/// reducida, muescas y Buscar).
-fn snapshot_to(path: &Path) -> AnyResult<()> {
+/// `--snapshot <ruta.png> [--lang en]`: dibuja la isla fuera de pantalla (Inicio, Tareas,
+/// Herramientas, Buscar, Puertos, pill, reducida y muescas) en el idioma indicado.
+fn snapshot_to(path: &Path, lang: &str) -> AnyResult<()> {
     let _queue = startup::ui_thread().map_err(|e| format!("hilo de UI: {e}"))?;
     let dwrite = dwrite_factory().map_err(|e| format!("DirectWrite: {e}"))?;
-    i18n::set_language("es");
+    i18n::set_language(lang);
     let theme = Theme::dark();
     let scale = 2.0;
 
     let home_texts = HomeTexts::load(2);
     let texts = home_texts.texts();
+    // Los datos de ejemplo no salen de i18n: se traducen según el idioma de la captura.
+    let en = lang == "en";
     let sample = [
         TaskItem {
             id: 1,
-            title: "Convertir vídeo".into(),
+            title: if en {
+                "Convert video"
+            } else {
+                "Convertir vídeo"
+            }
+            .into(),
             fraction: Some(0.62),
-            message: Some("Procesando".into()),
+            message: Some(if en { "Processing" } else { "Procesando" }.into()),
         },
         TaskItem {
             id: 2,
-            title: "Descargar música".into(),
+            title: if en {
+                "Download music"
+            } else {
+                "Descargar música"
+            }
+            .into(),
             fraction: None,
             message: None,
         },
@@ -5604,45 +5616,84 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
     let summary_tiles = home_summary_tiles(Some(&summary));
     let weather = WeatherItem {
         temp: "23°".into(),
-        city: "Piura".into(),
-        condition: "Despejado".into(),
+        city: "Miami".into(),
+        condition: WeatherCondition::from_code(0).label(),
     };
     let events = [
         EventItem {
-            title: "Reunión de equipo".into(),
-            when: "Hoy 18:00".into(),
+            title: if en {
+                "Team meeting"
+            } else {
+                "Reunión de equipo"
+            }
+            .into(),
+            when: if en { "Today 18:00" } else { "Hoy 18:00" }.into(),
         },
         EventItem {
-            title: "Cita con el dentista".into(),
-            when: "Mañana 09:30".into(),
+            title: if en {
+                "Dentist appointment"
+            } else {
+                "Cita con el dentista"
+            }
+            .into(),
+            when: if en {
+                "Tomorrow 09:30"
+            } else {
+                "Mañana 09:30"
+            }
+            .into(),
         },
     ];
     let recent = [
         RecentItem {
             id: 4,
-            title: "Comprimir PDF".into(),
+            title: if en { "Compress PDF" } else { "Comprimir PDF" }.into(),
             status: RecentStatus::Finished,
             time: "16:32".into(),
-            detail: Some("Listo: contrato.pdf".into()),
+            detail: Some(
+                if en {
+                    "Done: contract.pdf"
+                } else {
+                    "Listo: contrato.pdf"
+                }
+                .into(),
+            ),
         },
         RecentItem {
             id: 3,
-            title: "Descargar música".into(),
+            title: if en {
+                "Download music"
+            } else {
+                "Descargar música"
+            }
+            .into(),
             status: RecentStatus::Failed,
             time: "16:20".into(),
-            detail: Some("Sin conexión con el servidor".into()),
+            detail: Some(
+                if en {
+                    "No connection to the server"
+                } else {
+                    "Sin conexión con el servidor"
+                }
+                .into(),
+            ),
         },
         RecentItem {
             id: 2,
-            title: "Unir vídeos".into(),
+            title: if en { "Join videos" } else { "Unir vídeos" }.into(),
             status: RecentStatus::Cancelled,
             time: "16:05".into(),
-            detail: Some("Cancelada".into()),
+            detail: Some(if en { "Cancelled" } else { "Cancelada" }.into()),
         },
     ];
     // Inicio con el nombre de ejemplo para que `--snapshot` muestre el saludo completo.
-    let greeting = greeting_with_name(&greeting_text(15), "Juan");
+    let greeting = greeting_with_name(&greeting_text(15), "EDAKZIN");
     let long_date = long_date_text(4, 26, 12);
+    let short_date = format!(
+        "{} 26 {}",
+        i18n::t("date.weekday.4"),
+        i18n::t("date.month.12")
+    );
     let save = |shape: Shape, content: Content, view: &View<'_>, file: &Path| -> AnyResult<()> {
         let width = (shape.width * scale).round() as u32;
         let height = (shape.height * scale).round() as u32;
@@ -5662,7 +5713,7 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
 
     let home_view = View {
         clock: "16:37",
-        date: "vie 26 dic",
+        date: &short_date,
         tab: Tab::Home,
         tasks: &sample,
         toast: None,
@@ -5785,24 +5836,218 @@ fn snapshot_to(path: &Path) -> AnyResult<()> {
             .map_err(|e| format!("PNG {}: {e}", ports_path.display()))?;
     }
 
+    // Captura compuesta de la pestana embebida de Herramientas.
+    let tools_path = variant(path, "-tools");
+    {
+        let registry = ToolRegistry::with_builtin();
+        let mut panel = ToolsPanel::new(
+            &registry,
+            Vec::new(),
+            std::env::temp_dir().join("dux-snapshot-tools-recent.json"),
+            None,
+        );
+        let shape = Shape::for_tab(TabId::Tools);
+        let width = (shape.width * scale).round() as u32;
+        let height = (shape.height * scale).round() as u32;
+        let accent_theme = theme.with_accent(TabId::Tools.accent(theme.is_light));
+        let target = BitmapTarget::new(width, height).map_err(|e| format!("bitmap: {e}"))?;
+        target
+            .draw(|render_target| {
+                dux_ui::paint_target(render_target, &dwrite, scale, |painter| {
+                    let title = tab_title(TabId::Tools);
+                    let mut shell = ShellView::new(TabId::Tools);
+                    shell.title = &title;
+                    shell.title_anim = 1.0;
+                    let area = pill::draw_shell(painter, &theme, shape, &shell)?;
+                    painter.push_clip(area);
+                    let result = painter.with_translate(area.x, area.y, |painter| {
+                        panel.draw_embedded(painter, &accent_theme, (area.w, area.h))
+                    });
+                    painter.pop_clip();
+                    result
+                })
+            })
+            .map_err(|e| format!("dibujo de herramientas: {e}"))?;
+        target
+            .save_png(&tools_path)
+            .map_err(|e| format!("PNG {}: {e}", tools_path.display()))?;
+    }
+
+    // Dibuja un panel embebido dentro del marco de la isla (cabecera y contenido) y lo
+    // guarda como PNG, igual que lo pinta la app en ese apartado.
+    macro_rules! tab_snapshot {
+        ($tab:expr, $panel:expr, $file:expr, $what:expr) => {{
+            let shape = Shape::for_tab($tab);
+            let width = (shape.width * scale).round() as u32;
+            let height = (shape.height * scale).round() as u32;
+            let accent_theme = theme.with_accent($tab.accent(theme.is_light));
+            let target = BitmapTarget::new(width, height).map_err(|e| format!("bitmap: {e}"))?;
+            target
+                .draw(|render_target| {
+                    dux_ui::paint_target(render_target, &dwrite, scale, |painter| {
+                        let title = tab_title($tab);
+                        let mut shell = ShellView::new($tab);
+                        shell.title = &title;
+                        shell.title_anim = 1.0;
+                        let area = pill::draw_shell(painter, &theme, shape, &shell)?;
+                        painter.push_clip(area);
+                        let result = painter.with_translate(area.x, area.y, |painter| {
+                            $panel.draw_embedded(painter, &accent_theme, (area.w, area.h))
+                        });
+                        painter.pop_clip();
+                        result
+                    })
+                })
+                .map_err(|e| format!("dibujo de {}: {e}", $what))?;
+            target
+                .save_png(&$file)
+                .map_err(|e| format!("PNG {}: {e}", $file.display()))?;
+        }};
+    }
+
+    // Notas de ejemplo en un almacen temporal (nunca el del usuario).
+    let notes_path = variant(path, "-notes");
+    {
+        let store_path = std::env::temp_dir().join("dux-snapshot-notes.json");
+        let _ = std::fs::remove_file(&store_path);
+        let mut store = NoteStore::open(&store_path);
+        let examples: [(&str, &str); 3] = if en {
+            [
+                (
+                    "Ideas for DUX",
+                    "Island\n- Smoother animations\n- New widgets on Home\n- Meeting reminders",
+                ),
+                ("Grocery list", "Coffee, bread, fruit and milk"),
+                (
+                    "Monday meeting",
+                    "Check the calendar and prepare the presentation",
+                ),
+            ]
+        } else {
+            [
+                (
+                    "Ideas para DUX",
+                    "Isla\n- Animaciones más suaves\n- Nuevos widgets en Inicio\n- Recordatorios de reuniones",
+                ),
+                ("Lista de la compra", "Café, pan, fruta y leche"),
+                (
+                    "Reunión del lunes",
+                    "Revisar el calendario y preparar la presentación",
+                ),
+            ]
+        };
+        // La lista ordena por edicion descendente: se guardan de la mas vieja a la mas nueva.
+        let mut stamp = 1_766_000_000_000i64;
+        for (title, body) in examples.into_iter().rev() {
+            let _ = store.add(title, body, stamp);
+            stamp += 3_600_000;
+        }
+        let mut panel = NotesPanel::new(store);
+        panel.select(0);
+        tab_snapshot!(TabId::Notes, panel, notes_path, "notas");
+    }
+
+    // Calendario de ejemplo con eventos relativos a hoy en un almacen temporal.
+    let calendar_path = variant(path, "-calendar");
+    {
+        let store_path = std::env::temp_dir().join("dux-snapshot-calendar.json");
+        let _ = std::fs::remove_file(&store_path);
+        let mut store = CalendarStore::open(&store_path);
+        let today = chrono::Local::now().date_naive();
+        let at = |hour: u32, minute: u32| {
+            today
+                .and_hms_opt(hour, minute, 0)
+                .and_then(|naive| naive.and_local_timezone(chrono::Local).single())
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or(0)
+        };
+        let day_start = at(0, 0);
+        let mut deadline = CalendarEvent::new(
+            if en {
+                "Project deadline"
+            } else {
+                "Entrega del proyecto"
+            },
+            day_start,
+            day_start + 86_400_000,
+        );
+        deadline.all_day = true;
+        let _ = store.add(deadline);
+        let _ = store.add(CalendarEvent::new(
+            if en {
+                "Team meeting"
+            } else {
+                "Reunión de equipo"
+            },
+            at(10, 0),
+            at(11, 0),
+        ));
+        let _ = store.add(CalendarEvent::new(
+            if en {
+                "Dentist appointment"
+            } else {
+                "Cita con el dentista"
+            },
+            at(16, 30),
+            at(17, 15),
+        ));
+        let mut panel = CalendarPanel::new(store);
+        panel.select_today();
+        tab_snapshot!(TabId::Calendar, panel, calendar_path, "calendario");
+    }
+
+    // Descargas de ejemplo: historial temporal con entradas terminadas, pausada y fallida.
+    let downloads_path = variant(path, "-downloads");
+    {
+        let store_path = std::env::temp_dir().join("dux-snapshot-downloads.json");
+        // Ruta ficticia para que la captura no muestre carpetas del perfil real.
+        let download_dir = PathBuf::from(r"C:\Descargas");
+        let history = if en {
+            r#"{"entries":[
+{"id":4,"url":"https://example.com/video","kind":"video","format_label":"1080p MP4","output_dir":"C:\\Descargas","file_path":"C:\\Descargas\\dux-demo.mp4","state":"completed","fraction":1.0,"downloaded_bytes":48234496,"total_bytes":48234496,"speed_bps":null,"error":null,"title":"How DUX works","backend":"yt-dlp","format_id":"137","extension":"mp4","part_path":null,"created_at":"2026-12-29T15:40:00Z","updated_at":"2026-12-29T15:42:10Z"},
+{"id":3,"url":"https://example.com/project","kind":"video","format_label":"1080p MP4","output_dir":"C:\\Descargas","file_path":null,"state":"paused","fraction":0.62,"downloaded_bytes":62495129,"total_bytes":100798595,"speed_bps":null,"error":null,"title":"Project video","backend":"yt-dlp","format_id":"137","extension":"mp4","part_path":null,"created_at":"2026-12-29T15:20:00Z","updated_at":"2026-12-29T15:30:00Z"},
+{"id":2,"url":"https://example.com/playlist","kind":"audio","format_label":"MP3 320","output_dir":"C:\\Descargas","file_path":null,"state":"failed","fraction":null,"downloaded_bytes":0,"total_bytes":null,"speed_bps":null,"error":"No connection to the server","title":"Playlist","backend":"yt-dlp","format_id":"","extension":"mp3","part_path":null,"created_at":"2026-12-29T15:10:00Z","updated_at":"2026-12-29T15:10:30Z"},
+{"id":1,"url":"https://example.com/files","kind":"file","format_label":"ZIP","output_dir":"C:\\Descargas","file_path":"C:\\Descargas\\project-files.zip","state":"completed","fraction":1.0,"downloaded_bytes":18350080,"total_bytes":18350080,"speed_bps":null,"error":null,"title":"Project files","backend":"direct","format_id":"","extension":"zip","part_path":null,"created_at":"2026-12-29T14:50:00Z","updated_at":"2026-12-29T14:52:00Z"}
+]}"#
+        } else {
+            r#"{"entries":[
+{"id":4,"url":"https://example.com/video","kind":"video","format_label":"1080p MP4","output_dir":"C:\\Descargas","file_path":"C:\\Descargas\\dux-demo.mp4","state":"completed","fraction":1.0,"downloaded_bytes":48234496,"total_bytes":48234496,"speed_bps":null,"error":null,"title":"Cómo funciona DUX","backend":"yt-dlp","format_id":"137","extension":"mp4","part_path":null,"created_at":"2026-12-29T15:40:00Z","updated_at":"2026-12-29T15:42:10Z"},
+{"id":3,"url":"https://example.com/project","kind":"video","format_label":"1080p MP4","output_dir":"C:\\Descargas","file_path":null,"state":"paused","fraction":0.62,"downloaded_bytes":62495129,"total_bytes":100798595,"speed_bps":null,"error":null,"title":"Vídeo del proyecto","backend":"yt-dlp","format_id":"137","extension":"mp4","part_path":null,"created_at":"2026-12-29T15:20:00Z","updated_at":"2026-12-29T15:30:00Z"},
+{"id":2,"url":"https://example.com/playlist","kind":"audio","format_label":"MP3 320","output_dir":"C:\\Descargas","file_path":null,"state":"failed","fraction":null,"downloaded_bytes":0,"total_bytes":null,"speed_bps":null,"error":"Sin conexión con el servidor","title":"Lista de reproducción","backend":"yt-dlp","format_id":"","extension":"mp3","part_path":null,"created_at":"2026-12-29T15:10:00Z","updated_at":"2026-12-29T15:10:30Z"},
+{"id":1,"url":"https://example.com/files","kind":"file","format_label":"ZIP","output_dir":"C:\\Descargas","file_path":"C:\\Descargas\\archivos-del-proyecto.zip","state":"completed","fraction":1.0,"downloaded_bytes":18350080,"total_bytes":18350080,"speed_bps":null,"error":null,"title":"Archivos del proyecto","backend":"direct","format_id":"","extension":"zip","part_path":null,"created_at":"2026-12-29T14:50:00Z","updated_at":"2026-12-29T14:52:00Z"}
+]}"#
+        };
+        let _ = std::fs::write(&store_path, history);
+        let (engine, events) = Engine::new(store_path, download_dir, 2);
+        let mut panel = DownloadsPanel::new(engine, events);
+        tab_snapshot!(TabId::Downloads, panel, downloads_path, "descargas");
+    }
+
     eprintln!(
-        "dux: capturas en {}, {}, {}, {}, {}, {} y {}",
+        "dux: capturas en {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} y {}",
         path.display(),
         tasks_path.display(),
         pill_path.display(),
         slim_path.display(),
         notch_path.display(),
         notch_idle_path.display(),
-        search_path.display()
+        search_path.display(),
+        ports_path.display(),
+        tools_path.display(),
+        notes_path.display(),
+        calendar_path.display(),
+        downloads_path.display()
     );
     Ok(())
 }
 
-/// `--snapshot-settings <ruta.png>`: dibuja la ventana de ajustes (General y `-island`).
-fn snapshot_settings_to(path: &Path) -> AnyResult<()> {
+/// `--snapshot-settings <ruta.png> [--lang en]`: dibuja la ventana de ajustes (General,
+/// Isla, Inicio, Atajos, Apartados, Varios, Tiempo de pantalla y Acerca de) en el idioma
+/// indicado.
+fn snapshot_settings_to(path: &Path, lang: &str) -> AnyResult<()> {
     let _queue = startup::ui_thread().map_err(|e| format!("hilo de UI: {e}"))?;
     let dwrite = dwrite_factory().map_err(|e| format!("DirectWrite: {e}"))?;
-    i18n::set_language("es");
+    i18n::set_language(lang);
     let theme = theme_now();
     let config = AppConfig::default();
     let (width_dip, height_dip) = SETTINGS_SIZE;
@@ -5846,14 +6091,24 @@ fn snapshot_settings_to(path: &Path) -> AnyResult<()> {
     hotkeys.click(dux_settings::NAV_HOTKEYS);
     let hotkeys_path = variant(path, "-hotkeys");
     save(&hotkeys, &hotkeys_path)?;
+    let mut tabs = SettingsView::new(&config);
+    tabs.click(dux_settings::NAV_TABS);
+    let tabs_path = variant(path, "-tabs");
+    save(&tabs, &tabs_path)?;
+    let mut extras = SettingsView::new(&config);
+    extras.click(dux_settings::NAV_EXTRAS);
+    let extras_path = variant(path, "-extras");
+    save(&extras, &extras_path)?;
     eprintln!(
-        "dux: capturas en {}, {}, {}, {}, {} y {}",
+        "dux: capturas en {}, {}, {}, {}, {}, {}, {} y {}",
         path.display(),
         island_path.display(),
         screentime_path.display(),
         about_path.display(),
         home_path.display(),
-        hotkeys_path.display()
+        hotkeys_path.display(),
+        tabs_path.display(),
+        extras_path.display()
     );
     Ok(())
 }
@@ -5876,13 +6131,20 @@ fn main() -> ExitCode {
         .and_then(|name| parse_tab(name));
     let snapshot = value("--snapshot");
     let snapshot_settings = value("--snapshot-settings");
+    // Idioma de las capturas; la app normal usa el de config.toml.
+    let snapshot_lang = args
+        .iter()
+        .position(|arg| arg == "--lang")
+        .and_then(|index| args.get(index + 1))
+        .map(String::as_str)
+        .unwrap_or("es");
     if smoke || snapshot.is_some() || snapshot_settings.is_some() {
         // Sin consola propia, enlaza stderr a la consola que lanzó el proceso para poder diagnosticar.
         startup::attach_parent_console();
     }
     let result = match (snapshot, snapshot_settings) {
-        (Some(path), _) => snapshot_to(&path).map(|()| 0),
-        (None, Some(path)) => snapshot_settings_to(&path).map(|()| 0),
+        (Some(path), _) => snapshot_to(&path, snapshot_lang).map(|()| 0),
+        (None, Some(path)) => snapshot_settings_to(&path, snapshot_lang).map(|()| 0),
         (None, None) => run(smoke, demo, initial_tab),
     };
     match result {

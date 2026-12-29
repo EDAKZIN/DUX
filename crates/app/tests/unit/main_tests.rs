@@ -1551,7 +1551,7 @@ fn buscador_incluye_ajustes_de_inicio() {
 fn captura_inicio_r22() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../capturas-home-r22");
     std::fs::create_dir_all(&dir).expect("carpeta de capturas");
-    snapshot_to(&dir.join("app-snapshot.png")).expect("snapshot");
+    snapshot_to(&dir.join("app-snapshot.png"), "es").expect("snapshot");
 }
 
 #[test]
