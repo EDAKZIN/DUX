@@ -292,6 +292,10 @@ impl IndexedProvider for AppsProvider {
     fn index_state(&self) -> Arc<IndexState> {
         Arc::clone(&self.index)
     }
+
+    fn refresh_index(&self) -> bool {
+        self.refresh()
+    }
 }
 
 impl SearchProvider for AppsProvider {

@@ -14,11 +14,13 @@ use crate::text::{fold, score_match_folded};
 /// Profundidad máxima de recorrido por defecto (hijos directos = 1).
 pub const DEFAULT_MAX_DEPTH: usize = 3;
 
-/// Número máximo de entradas visitadas al construir el índice.
-pub const DEFAULT_MAX_ENTRIES: usize = 3000;
+/// Número máximo de entradas visitadas al construir el índice. El escaneo corre en
+/// segundo plano: se deja margen para recorrer varias carpetas personales grandes.
+pub const DEFAULT_MAX_ENTRIES: usize = 30_000;
 
-/// Tiempo máximo de recorrido al construir el índice.
-pub const DEFAULT_MAX_TIME: Duration = Duration::from_millis(150);
+/// Tiempo máximo de recorrido al construir el índice. Con 150 ms el recorrido se
+/// agotaba antes de bajar a las subcarpetas de Documentos.
+pub const DEFAULT_MAX_TIME: Duration = Duration::from_secs(3);
 
 const HEAVY_DIRS: &[&str] = &["node_modules", ".git", "target"];
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
@@ -191,7 +193,9 @@ impl Scan {
             }
             self.visited += 1;
             let path = entry.path();
-            let Ok(metadata) = fs::symlink_metadata(&path) else {
+            // Los atributos ya vienen en la entrada de directorio: evita una consulta extra
+            // al disco por cada archivo (en Windows no atraviesa enlaces simbólicos).
+            let Ok(metadata) = entry.metadata() else {
                 continue;
             };
             if is_hidden_or_system(&metadata) {
@@ -252,6 +256,10 @@ fn scan(
 impl IndexedProvider for FilesProvider {
     fn index_state(&self) -> Arc<IndexState> {
         Arc::clone(&self.index)
+    }
+
+    fn refresh_index(&self) -> bool {
+        self.refresh()
     }
 }
 

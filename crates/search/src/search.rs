@@ -26,11 +26,25 @@ fn kind_rank(kind: SearchKind) -> u8 {
     }
 }
 
+/// Envuelve un proveedor indexado en `Arc` para poder pedirle refrescos desde el servicio.
+struct SharedIndexed<P>(Arc<P>);
+
+impl<P: SearchProvider> SearchProvider for SharedIndexed<P> {
+    fn kind(&self) -> SearchKind {
+        self.0.kind()
+    }
+
+    fn query(&self, text: &str, limit: usize) -> Vec<SearchResult> {
+        self.0.query(text, limit)
+    }
+}
+
 /// Agrega los resultados de todos los proveedores registrados.
 #[derive(Default)]
 pub struct SearchService {
     providers: Vec<Box<dyn SearchProvider>>,
     indexes: Vec<Arc<IndexState>>,
+    index_refreshers: Vec<Arc<dyn Fn() -> bool + Send + Sync>>,
     index_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -50,6 +64,7 @@ impl SearchService {
     where
         P: SearchProvider + IndexedProvider + 'static,
     {
+        let provider = Arc::new(provider);
         let state = provider.index_state();
         let current = self
             .index_waker
@@ -59,8 +74,20 @@ impl SearchService {
         if let Some(waker) = current {
             state.set_waker(waker);
         }
+        let refresher = Arc::clone(&provider);
+        self.index_refreshers
+            .push(Arc::new(move || refresher.refresh_index()));
         self.indexes.push(state);
-        self.providers.push(Box::new(provider));
+        self.providers.push(Box::new(SharedIndexed(provider)));
+    }
+
+    /// Pide reconstruir en segundo plano todos los índices registrados; devuelve cuántos
+    /// arrancaron una construcción nueva (los que ya estaban construyéndose no cuentan).
+    pub fn refresh_indexes(&self) -> usize {
+        self.index_refreshers
+            .iter()
+            .filter(|refresh| refresh())
+            .count()
     }
 
     /// Instala el callback que despierta a la UI al publicarse un índice en segundo plano.

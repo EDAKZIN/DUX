@@ -27,6 +27,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use dux_contracts::search::{SearchKind, SearchResult};
 use dux_ui::input::{Key, TextField};
@@ -273,6 +274,10 @@ enum Entry {
 }
 
 const QUERY_LIMIT: usize = 50;
+
+/// Cada cuánto se pide reconstruir en segundo plano los índices de archivos y apps al
+/// volver a buscar; así aparecen los archivos y accesos nuevos sin reiniciar.
+const INDEX_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const PAD: f32 = 32.0;
 const HEADER_ICON: f32 = 36.0;
 const FIELD_Y: f32 = 84.0;
@@ -601,6 +606,8 @@ pub struct SearchPanel {
     searching: bool,
     /// Versión de los índices en segundo plano ya reflejada en `all_results`.
     index_version: u64,
+    /// Momento del último refresco de índices pedido al servicio.
+    last_index_refresh: Option<Instant>,
     field: TextField,
     /// Resultados crudos de la última consulta, antes de filtrar y agrupar.
     all_results: Vec<SearchResult>,
@@ -653,6 +660,7 @@ impl SearchPanel {
             epoch: 0,
             searching: false,
             index_version: 0,
+            last_index_refresh: None,
             field,
             all_results: Vec::new(),
             results: Vec::new(),
@@ -678,6 +686,13 @@ impl SearchPanel {
         let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(waker);
         self.wake.set(Arc::clone(&waker));
         self.service.set_index_waker(move || waker());
+    }
+
+    /// Pide reconstruir en segundo plano los índices de archivos y apps; los resultados se
+    /// repiten solos cuando termina (`tick`). No bloquea.
+    pub fn refresh_indexes(&mut self) {
+        self.service.refresh_indexes();
+        self.last_index_refresh = Some(Instant::now());
     }
 
     /// Verdadero si hay una consulta esperando resultados o un índice por publicarse.
@@ -1190,6 +1205,12 @@ impl SearchPanel {
             self.all_results.clear();
             self.rebuild_visible();
             return;
+        }
+        if self
+            .last_index_refresh
+            .is_none_or(|at| at.elapsed() >= INDEX_REFRESH_INTERVAL)
+        {
+            self.refresh_indexes();
         }
         let Some(request_tx) = &self.request_tx else {
             // Respaldo si no se pudo crear el hilo de búsqueda.

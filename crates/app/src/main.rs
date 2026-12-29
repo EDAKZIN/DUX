@@ -2074,6 +2074,11 @@ impl App {
         self.hover_settings = false;
         self.left_was_down = input::left_button_down();
         self.outside_foreground = Some(foreground::foreground_window());
+        if self.active == TabId::Search
+            && let Some(Module::Search(panel)) = self.module_mut(TabId::Search)
+        {
+            panel.refresh_indexes();
+        }
         if self.active == TabId::Home {
             self.home_due = true;
         }
@@ -2183,6 +2188,11 @@ impl App {
         self.active = tab;
         self.hover_tab = None;
         self.hover_settings = false;
+        if tab == TabId::Search
+            && let Some(Module::Search(panel)) = self.module_mut(TabId::Search)
+        {
+            panel.refresh_indexes();
+        }
         if tab == TabId::Home {
             self.home_due = true;
         }

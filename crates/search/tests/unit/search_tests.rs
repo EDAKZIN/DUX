@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Fake {
     kind: SearchKind,
@@ -136,4 +137,50 @@ fn integra_proveedores_reales_de_ajustes_y_web() {
     assert_eq!(results[0].kind, SearchKind::Setting);
     assert_eq!(results[0].launch, "setting:hora");
     assert_eq!(results[1].kind, SearchKind::Web);
+}
+
+/// Proveedor indexado falso que cuenta los refrescos pedidos al servicio.
+struct FakeIndexed {
+    refreshes: Arc<AtomicUsize>,
+    index: Arc<IndexState>,
+}
+
+impl SearchProvider for FakeIndexed {
+    fn kind(&self) -> SearchKind {
+        SearchKind::File
+    }
+
+    fn query(&self, text: &str, limit: usize) -> Vec<SearchResult> {
+        (text == "nuevo")
+            .then(|| result("f", "nuevo.txt", SearchKind::File, 0.9))
+            .into_iter()
+            .take(limit)
+            .collect()
+    }
+}
+
+impl IndexedProvider for FakeIndexed {
+    fn index_state(&self) -> Arc<IndexState> {
+        Arc::clone(&self.index)
+    }
+
+    fn refresh_index(&self) -> bool {
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+}
+
+#[test]
+fn refrescar_indices_avisa_a_los_proveedores_indexados() {
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let mut service = SearchService::new();
+    service.register(Fake::new(SearchKind::App, Vec::new()));
+    service.register_indexed(FakeIndexed {
+        refreshes: Arc::clone(&refreshes),
+        index: Arc::new(IndexState::new()),
+    });
+    assert_eq!(service.refresh_indexes(), 1);
+    assert_eq!(service.refresh_indexes(), 1);
+    assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+    assert_eq!(service.query("nuevo", 5).len(), 1);
 }

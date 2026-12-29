@@ -99,4 +99,10 @@ pub trait IndexedProvider {
     /// Estado compartido del índice (versión, construcción en curso y waker).
     #[doc(hidden)]
     fn index_state(&self) -> Arc<IndexState>;
+
+    /// Pide reconstruir el índice en segundo plano; falso si ya había una en curso o el
+    /// proveedor no lo admite.
+    fn refresh_index(&self) -> bool {
+        false
+    }
 }
