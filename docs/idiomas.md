@@ -1,5 +1,7 @@
 # Idiomas en DUX
 
+English version: [languages.md](languages.md)
+
 DUX sirve la interfaz en español (`es`) e inglés (`en`). Todos los textos visibles viven en dos catálogos:
 
 - `crates/core/locales/es.txt`
