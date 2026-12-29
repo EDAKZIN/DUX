@@ -378,3 +378,15 @@ fn campo_y_area_se_construyen() {
     let a = TextArea::default();
     assert!(a.edit.is_empty());
 }
+
+#[test]
+fn frontera_mas_cercana_para_clic_en_texto() {
+    // Prefijos de "abc" con anchuras 0, 5, 10 y 15.
+    let prefixes = [0.0, 5.0, 10.0, 15.0];
+    assert_eq!(nearest_boundary(&prefixes, -3.0), 0);
+    assert_eq!(nearest_boundary(&prefixes, 2.0), 0);
+    assert_eq!(nearest_boundary(&prefixes, 3.0), 1);
+    assert_eq!(nearest_boundary(&prefixes, 8.0), 2);
+    assert_eq!(nearest_boundary(&prefixes, 40.0), 3);
+    assert_eq!(nearest_boundary(&[], 10.0), 0);
+}

@@ -149,8 +149,33 @@ fn shift_month_cruza_anios() {
 #[test]
 fn formato_y_parseo_de_fecha_del_editor() {
     let value = dt(2026, 12, 24, 17, 5);
-    assert_eq!(format_local_datetime(value), "2026-12-24 17:05");
+    assert_eq!(
+        format_local_datetime(value, ClockFormat::H24),
+        "2026-12-24 17:05"
+    );
+    assert_eq!(
+        format_local_datetime(value, ClockFormat::H12),
+        "2026-12-24 5:05 PM"
+    );
+    assert_eq!(
+        format_local_datetime(dt(2026, 12, 24, 0, 5), ClockFormat::H12),
+        "2026-12-24 12:05 AM"
+    );
+    assert_eq!(
+        format_local_datetime(dt(2026, 12, 24, 12, 30), ClockFormat::H12),
+        "2026-12-24 12:30 PM"
+    );
     assert_eq!(parse_local_datetime("2026-12-24 17:05"), Some(value));
+    assert_eq!(parse_local_datetime("2026-12-24 5:05 PM"), Some(value));
+    assert_eq!(parse_local_datetime("2026-12-24 5:05 pm"), Some(value));
+    assert_eq!(
+        parse_local_datetime("2026-12-24 12:00 AM"),
+        Some(dt(2026, 12, 24, 0, 0))
+    );
+    assert_eq!(
+        parse_local_datetime("2026-12-24 12:30 PM"),
+        Some(dt(2026, 12, 24, 12, 30))
+    );
     assert_eq!(
         parse_local_datetime("  2026-01-05 09:00  "),
         Some(dt(2026, 1, 5, 9, 0))
@@ -159,6 +184,8 @@ fn formato_y_parseo_de_fecha_del_editor() {
     assert_eq!(parse_local_datetime("24/12/2026 17:05"), None);
     assert_eq!(parse_local_datetime("2026-02-30 10:00"), None);
     assert_eq!(parse_local_datetime("2026-12-24 25:00"), None);
+    assert_eq!(parse_local_datetime("2026-12-24 13:00 PM"), None);
+    assert_eq!(parse_local_datetime("2026-12-24 5:05 XM"), None);
     assert_eq!(parse_local_datetime(""), None);
 }
 

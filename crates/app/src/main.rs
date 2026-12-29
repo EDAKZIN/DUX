@@ -1769,9 +1769,12 @@ impl App {
             TabId::Notes => Module::Notes(NotesPanel::new(NoteStore::open(
                 self.paths.module_file("notes"),
             ))),
-            TabId::Calendar => Module::Calendar(CalendarPanel::new(CalendarStore::open(
-                self.paths.module_file("calendar"),
-            ))),
+            TabId::Calendar => {
+                let mut panel =
+                    CalendarPanel::new(CalendarStore::open(self.paths.module_file("calendar")));
+                panel.set_clock_format(self.config.current().general.clock_format);
+                Module::Calendar(panel)
+            }
             TabId::Search => {
                 let mut panel = SearchPanel::new(build_search_service(&self.tools_registry));
                 let waker = overlay.waker();
@@ -2924,7 +2927,12 @@ impl App {
                 .iter()
                 .map(|event| EventItem {
                     title: event.title.clone(),
-                    when: event_when_label(event.start_ms, now_ms, event.all_day),
+                    when: event_when_label(
+                        event.start_ms,
+                        now_ms,
+                        event.all_day,
+                        self.clock_format(),
+                    ),
                 })
                 .collect()
         } else {
@@ -3293,6 +3301,9 @@ impl App {
         self.screentime
             .set_hidden_apps(config.screentime.hidden_apps.clone());
         self.clock = current_clock(config.general.clock_format);
+        if let Some(Module::Calendar(panel)) = self.module_mut(TabId::Calendar) {
+            panel.set_clock_format(config.general.clock_format);
+        }
         if let Some(Module::Extras(panel)) = self.module_mut(TabId::Extras) {
             panel.apply_config(&config.extras);
         }
@@ -5095,9 +5106,10 @@ fn upcoming_events(events: &[CalendarEvent], now_ms: i64) -> Vec<UpcomingEvent> 
     upcoming
 }
 
-/// Etiqueta relativa de un evento: "Hoy 18:00", "Mañana 09:30", "lun 10:00"; en eventos
-/// de día completo solo "Hoy", "Mañana" o el día de la semana.
-fn event_when_label(start_ms: i64, now_ms: i64, all_day: bool) -> String {
+/// Etiqueta relativa de un evento: "Hoy 18:00", "Mañana 09:30", "lun 10:00" (o con
+/// "6:00 PM" en formato de 12 h); en eventos de día completo solo "Hoy", "Mañana" o el
+/// día de la semana.
+fn event_when_label(start_ms: i64, now_ms: i64, all_day: bool, clock: ClockFormat) -> String {
     let Some(start) = chrono::Local.timestamp_millis_opt(start_ms).single() else {
         return String::new();
     };
@@ -5116,7 +5128,7 @@ fn event_when_label(start_ms: i64, now_ms: i64, all_day: bool) -> String {
     if all_day {
         day_name
     } else {
-        format!("{day_name} {:02}:{:02}", start.hour(), start.minute())
+        format!("{day_name} {}", clock.format(start.hour(), start.minute()))
     }
 }
 
@@ -5992,6 +6004,7 @@ fn snapshot_to(path: &Path, lang: &str) -> AnyResult<()> {
             at(17, 15),
         ));
         let mut panel = CalendarPanel::new(store);
+        panel.set_clock_format(ClockFormat::H24);
         panel.select_today();
         tab_snapshot!(TabId::Calendar, panel, calendar_path, "calendario");
     }

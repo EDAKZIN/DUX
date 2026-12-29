@@ -1141,36 +1141,50 @@ fn proximos_eventos_filtra_ordena_y_topa() {
 fn etiqueta_de_evento_es_relativa_a_hoy() {
     i18n::set_language("es");
     let now = local_ms(2026, 12, 26, 10, 0);
+    let h24 = ClockFormat::H24;
     assert_eq!(
-        event_when_label(local_ms(2026, 12, 26, 18, 0), now, false),
+        event_when_label(local_ms(2026, 12, 26, 18, 0), now, false, h24),
         "Hoy 18:00"
     );
     assert_eq!(
-        event_when_label(local_ms(2026, 12, 27, 9, 30), now, false),
+        event_when_label(local_ms(2026, 12, 27, 9, 30), now, false, h24),
         "Mañana 09:30"
     );
     assert_eq!(
-        event_when_label(local_ms(2026, 12, 29, 10, 0), now, false),
+        event_when_label(local_ms(2026, 12, 29, 10, 0), now, false, h24),
         "mar 10:00"
     );
     assert_eq!(
-        event_when_label(local_ms(2026, 12, 26, 0, 0), now, true),
+        event_when_label(local_ms(2026, 12, 26, 0, 0), now, true, h24),
         "Hoy"
     );
     assert_eq!(
-        event_when_label(local_ms(2026, 12, 27, 0, 0), now, true),
+        event_when_label(local_ms(2026, 12, 27, 0, 0), now, true, h24),
         "Mañana"
     );
     assert_eq!(
-        event_when_label(local_ms(2026, 12, 29, 0, 0), now, true),
+        event_when_label(local_ms(2026, 12, 29, 0, 0), now, true, h24),
         "mar"
     );
     // Ayer ya no es "Hoy" (se muestra el día corto) y una marca inválida no rompe.
     assert_eq!(
-        event_when_label(local_ms(2026, 12, 25, 10, 0), now, false),
+        event_when_label(local_ms(2026, 12, 25, 10, 0), now, false, h24),
         "vie 10:00"
     );
-    assert_eq!(event_when_label(i64::MAX, now, false), "");
+    assert_eq!(event_when_label(i64::MAX, now, false, h24), "");
+    // Con el reloj en 12 h la hora del evento también cambia.
+    assert_eq!(
+        event_when_label(local_ms(2026, 12, 26, 18, 0), now, false, ClockFormat::H12),
+        "Hoy 6:00 PM"
+    );
+    assert_eq!(
+        event_when_label(local_ms(2026, 12, 27, 9, 30), now, false, ClockFormat::H12),
+        "Mañana 9:30 AM"
+    );
+    assert_eq!(
+        event_when_label(local_ms(2026, 12, 29, 0, 0), now, true, ClockFormat::H12),
+        "mar"
+    );
 }
 
 #[test]

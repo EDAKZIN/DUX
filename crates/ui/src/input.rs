@@ -414,6 +414,31 @@ impl TextField {
         }
     }
 
+    /// Coloca el cursor en la frontera de texto más cercana al punto `x` (DIPs del panel)
+    /// dentro de la caja `rect` del campo, como al hacer clic sobre el texto. Devuelve si
+    /// cambió el cursor o la selección.
+    pub fn click_at(&mut self, painter: &Painter<'_>, rect: Rect, x: f32) -> bool {
+        let text = self.edit.text();
+        let indices: Vec<usize> = text
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(text.len()))
+            .collect();
+        let widths: Vec<f32> = indices
+            .iter()
+            .map(|&index| {
+                painter.measure_text(&text[..index], TEXT_SIZE, TEXT_WEIGHT) - self.scroll
+            })
+            .collect();
+        let target = indices
+            .get(nearest_boundary(&widths, x - rect.x - PAD_X))
+            .copied()
+            .unwrap_or(text.len());
+        let before = (self.edit.cursor(), self.edit.anchor());
+        self.edit.move_cursor(target, false);
+        (self.edit.cursor(), self.edit.anchor()) != before
+    }
+
     /// Dibuja la caja, el texto (o placeholder), la selección y el cursor, y registra `id`.
     pub fn draw(
         &mut self,
@@ -749,6 +774,21 @@ pub(crate) fn draw_field_box(
 }
 
 /// Posición de byte de la frontera de carácter en o antes de `index`.
+/// Índice de la frontera cuyo prefijo queda más cerca de `x` (DIPs); a igualdad gana la
+/// primera. `prefixes` son las anchuras medidas de cada prefijo del texto.
+fn nearest_boundary(prefixes: &[f32], x: f32) -> usize {
+    let mut best = 0usize;
+    let mut best_distance = f32::INFINITY;
+    for (index, width) in prefixes.iter().enumerate() {
+        let distance = (width - x).abs();
+        if distance < best_distance {
+            best_distance = distance;
+            best = index;
+        }
+    }
+    best
+}
+
 fn floor_boundary(text: &str, index: usize) -> usize {
     let mut index = index.min(text.len());
     while !text.is_char_boundary(index) {

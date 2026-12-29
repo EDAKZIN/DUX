@@ -26,7 +26,8 @@
 //! - `calendar.event` (`extra` = índice en la lista del día): abre la edición del evento.
 //!   La fila es un único objetivo: no tiene botones de copiar ni eliminar.
 //! - Editor (creación y edición): `calendar.edit.card` (fondo de la tarjeta, consume el
-//!   clic), `calendar.edit.field` (`extra` = `EditField`), `calendar.edit.allday`,
+//!   clic), `calendar.edit.field` (`extra` = `EditField`; un clic dentro del campo enfoca
+//!   y coloca el cursor en la posición más cercana al puntero), `calendar.edit.allday`,
 //!   `calendar.edit.repeat` (cicla la repetición),
 //!   `calendar.edit.open` (devuelve `PanelAction::Open` con la ubicación no vacía) y
 //!   `calendar.edit.save`; `calendar.edit.delete` (dos clics para confirmar) solo se pinta
@@ -59,6 +60,7 @@
 use chrono::{
     Datelike, Days, Duration, Local, Months, NaiveDate, NaiveDateTime, NaiveTime, Timelike,
 };
+use dux_core::clock::ClockFormat;
 use dux_core::i18n;
 use dux_ui::form::{
     VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB,
@@ -353,7 +355,7 @@ struct EditState {
 }
 
 impl EditState {
-    fn from_event(event: &CalendarEvent) -> Self {
+    fn from_event(event: &CalendarEvent, clock: ClockFormat) -> Self {
         let reminder = event
             .reminder_minutes_before
             .map(|minutes| minutes.to_string())
@@ -363,8 +365,11 @@ impl EditState {
             title: TextField::with_text(true, &event.title),
             location: TextField::with_text(true, &event.location),
             description: TextField::with_text(true, &event.description),
-            start: TextField::with_text(true, &format_local_datetime(ms_to_local(event.start))),
-            end: TextField::with_text(true, &format_local_datetime(ms_to_local(event.end))),
+            start: TextField::with_text(
+                true,
+                &format_local_datetime(ms_to_local(event.start), clock),
+            ),
+            end: TextField::with_text(true, &format_local_datetime(ms_to_local(event.end), clock)),
             reminder: TextField::with_text(true, &reminder),
             all_day: event.all_day,
             rrule: event.rrule.clone(),
@@ -376,7 +381,7 @@ impl EditState {
     /// Editor en blanco para crear un evento en `date`: título vacío, inicio en la
     /// siguiente hora en punto si es hoy (a partir de `now`) o a las 10:00 en otro día,
     /// fin una hora después y aviso de 10 minutos.
-    fn new_for_day(date: NaiveDate, now: NaiveDateTime) -> Self {
+    fn new_for_day(date: NaiveDate, now: NaiveDateTime, clock: ClockFormat) -> Self {
         let hour = if date == now.date() {
             (now.hour() + 1).min(23)
         } else {
@@ -393,8 +398,8 @@ impl EditState {
             title: TextField::new(true),
             location: TextField::new(true),
             description: TextField::new(true),
-            start: TextField::with_text(true, &format_local_datetime(start)),
-            end: TextField::with_text(true, &format_local_datetime(end)),
+            start: TextField::with_text(true, &format_local_datetime(start, clock)),
+            end: TextField::with_text(true, &format_local_datetime(end, clock)),
             reminder: TextField::with_text(true, "10"),
             all_day: false,
             rrule: None,
@@ -453,6 +458,11 @@ pub struct CalendarPanel {
     day_items: Vec<Occurrence>,
     regions: Vec<Region>,
     hover: Option<Hover>,
+    /// Formato de hora configurado (24 o 12 h) para la lista del día y el editor.
+    clock: ClockFormat,
+    /// Campo y `x` de un clic sobre un campo del editor, pendiente de aplicar en el
+    /// siguiente dibujo (colocar el cursor necesita medir el texto con el `Painter`).
+    pending_caret: Option<(EditField, f32)>,
 }
 
 impl CalendarPanel {
@@ -474,11 +484,18 @@ impl CalendarPanel {
             day_items: Vec::new(),
             regions: Vec::new(),
             hover: None,
+            clock: ClockFormat::H24,
+            pending_caret: None,
         }
     }
 
     pub fn store(&self) -> &CalendarStore {
         &self.store
+    }
+
+    /// Cambia el formato de hora (24 o 12 h) de la lista del día y del editor.
+    pub fn set_clock_format(&mut self, clock: ClockFormat) {
+        self.clock = clock;
     }
 
     pub fn selected_day(&self) -> NaiveDate {
@@ -543,7 +560,7 @@ impl CalendarPanel {
         if self.edit.is_some() {
             return false;
         }
-        self.edit = Some(EditState::new_for_day(date, now));
+        self.edit = Some(EditState::new_for_day(date, now, self.clock));
         self.focus = Some(Focus::Edit(EditField::Title));
         true
     }
@@ -561,7 +578,7 @@ impl CalendarPanel {
         let Some(event) = self.store.get(id).cloned() else {
             return false;
         };
-        self.edit = Some(EditState::from_event(&event));
+        self.edit = Some(EditState::from_event(&event, self.clock));
         self.focus = Some(Focus::Edit(EditField::Title));
         true
     }
@@ -823,6 +840,7 @@ impl CalendarPanel {
             layout.day_card,
             embedded,
             hover,
+            self.clock,
         )?;
         self.draw_edit_layer(painter, theme, width, height, embedded)?;
 
@@ -851,7 +869,9 @@ impl CalendarPanel {
             .copied();
         if self.edit.is_some() {
             return match hit {
-                Some(region) if region.id.starts_with("calendar.edit.") => self.click_edit(region),
+                Some(region) if region.id.starts_with("calendar.edit.") => {
+                    self.click_edit(region, x)
+                }
                 _ => {
                     self.close_edit();
                     None
@@ -1013,11 +1033,13 @@ impl CalendarPanel {
             height,
             embedded,
             self.hover,
+            &mut self.pending_caret,
         )
     }
 
     fn close_edit(&mut self) {
         self.edit = None;
+        self.pending_caret = None;
         if matches!(self.focus, Some(Focus::Edit(_))) {
             self.focus = None;
         }
@@ -1093,12 +1115,14 @@ impl CalendarPanel {
         Ok(next)
     }
 
-    fn click_edit(&mut self, region: Region) -> Option<PanelAction> {
+    fn click_edit(&mut self, region: Region, x: f32) -> Option<PanelAction> {
         match region.id {
             EDIT_CARD => {}
             EDIT_FIELD => {
                 if let Some(field) = EditField::from_index(region.extra) {
                     self.focus = Some(Focus::Edit(field));
+                    // El cursor se coloca en el siguiente dibujo, ya con el `Painter`.
+                    self.pending_caret = Some((field, x));
                 }
             }
             EDIT_ALLDAY => self.toggle_edit_all_day(),
@@ -1323,14 +1347,38 @@ pub fn shift_month(year: i32, month: u32, delta: i32) -> (i32, u32) {
     (year, month)
 }
 
-/// Formato canónico de los campos de fecha y hora del editor.
-pub fn format_local_datetime(datetime: NaiveDateTime) -> String {
-    datetime.format("%Y-%m-%d %H:%M").to_string()
+/// Formato de los campos de fecha y hora del editor según el reloj de la app:
+/// `YYYY-MM-DD HH:MM` en 24 h o `YYYY-MM-DD H:MM AM/PM` en 12 h.
+pub fn format_local_datetime(datetime: NaiveDateTime, clock: ClockFormat) -> String {
+    format!(
+        "{} {}",
+        datetime.format("%Y-%m-%d"),
+        clock.format(datetime.hour(), datetime.minute())
+    )
 }
 
-/// Interpreta `YYYY-MM-DD HH:MM` en hora local de pared.
+/// Interpreta `YYYY-MM-DD HH:MM` (24 h) o `YYYY-MM-DD H:MM AM/PM` (12 h) en hora local
+/// de pared.
 pub fn parse_local_datetime(text: &str) -> Option<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(text.trim(), "%Y-%m-%d %H:%M").ok()
+    let text = text.trim();
+    if let Ok(datetime) = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M") {
+        return Some(datetime);
+    }
+    let (date_part, time_part) = text.split_once(' ')?;
+    let date = NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()?;
+    let (clock_part, suffix) = time_part.rsplit_once(' ')?;
+    let (hour_text, minute_text) = clock_part.split_once(':')?;
+    let hour: u32 = hour_text.parse().ok()?;
+    let minute: u32 = minute_text.parse().ok()?;
+    if minute >= 60 || !(1..=12).contains(&hour) {
+        return None;
+    }
+    let hour = match suffix.to_ascii_uppercase().as_str() {
+        "AM" => hour % 12,
+        "PM" => hour % 12 + 12,
+        _ => return None,
+    };
+    date.and_hms_opt(hour, minute, 0)
 }
 
 fn days_in_month(year: i32, month: u32) -> u32 {
@@ -2154,6 +2202,7 @@ fn draw_day_panel(
     area: Rect,
     embedded: bool,
     hover: Option<Hover>,
+    clock: ClockFormat,
 ) -> Result<f32> {
     if area.w <= 2.0 || area.h <= 2.0 {
         return Ok(0.0);
@@ -2216,7 +2265,14 @@ fn draw_day_panel(
     // Sin botones de acción a la derecha: la fila entera abre el editor.
     let gutter = if max_scroll > 0.0 { 7.0 } else { 0.0 };
     let time_x = 18.0;
-    let time_w = if embedded { 44.0 } else { 50.0 };
+    // La hora de 12 h con AM/PM ocupa más que la de 24 h.
+    let time_w = if clock == ClockFormat::H12 {
+        if embedded { 58.0 } else { 62.0 }
+    } else if embedded {
+        44.0
+    } else {
+        50.0
+    };
     let title_x_off = time_x + time_w;
     let bar_h = if embedded { 24.0 } else { 28.0 };
     painter.push_clip(view);
@@ -2255,13 +2311,15 @@ fn draw_day_panel(
                 Align::Left,
             )?;
         } else {
-            let start_text = ms_to_local(occurrence.start).format("%H:%M").to_string();
+            let start_at = ms_to_local(occurrence.start);
+            let start_text = clock.format(start_at.hour(), start_at.minute());
             painter.text(
                 &start_text,
                 Rect::new(tx, top + 5.0, time_w, 16.0),
                 TextStyle::new(11.5, 600, theme.text, Align::Left),
             )?;
-            let end_text = ms_to_local(occurrence.end).format("%H:%M").to_string();
+            let end_at = ms_to_local(occurrence.end);
+            let end_text = clock.format(end_at.hour(), end_at.minute());
             if end_text != start_text && occurrence.end > occurrence.start {
                 painter.text(
                     &end_text,
@@ -2464,7 +2522,16 @@ fn draw_edit_field(
     focus: Option<EditField>,
     rect: Rect,
     placeholder: Option<&str>,
+    pending: &mut Option<(EditField, f32)>,
 ) -> Result<()> {
+    // Un clic en el campo coloca el cursor en la posición más cercana al puntero; se
+    // aplica aquí, al dibujar, porque medir el texto necesita el `Painter`.
+    if let Some((target, x)) = *pending
+        && target == which
+    {
+        let _ = field.click_at(painter, rect, x);
+        *pending = None;
+    }
     field.draw(
         painter,
         theme,
@@ -2602,6 +2669,7 @@ fn draw_edit(
     height: f32,
     embedded: bool,
     hover: Option<Hover>,
+    pending: &mut Option<(EditField, f32)>,
 ) -> Result<()> {
     // Fondo atenuado y tarjeta centrada.
     let scrim = if theme.is_light { 72 } else { 110 };
@@ -2744,6 +2812,7 @@ fn draw_edit(
         focus,
         Rect::new(inner_x, y + m.label_h, inner_w, m.field_h),
         None,
+        pending,
     )?;
     y += row_step;
 
@@ -2771,6 +2840,7 @@ fn draw_edit(
         focus,
         Rect::new(inner_x, y + m.label_h, half_w, m.field_h),
         Some(&date_hint),
+        pending,
     )?;
     draw_edit_field(
         painter,
@@ -2781,6 +2851,7 @@ fn draw_edit(
         focus,
         Rect::new(inner_x + half_w + 12.0, y + m.label_h, half_w, m.field_h),
         Some(&date_hint),
+        pending,
     )?;
     y += row_step;
 
@@ -2801,6 +2872,7 @@ fn draw_edit(
         focus,
         Rect::new(inner_x, y + m.label_h, half_w, m.field_h),
         Some("10, 30, 60"),
+        pending,
     )?;
     let second_x = inner_x + half_w + 12.0;
     let control_offset = m.label_h + ((m.field_h - 24.0) / 2.0).max(0.0);
@@ -2859,6 +2931,7 @@ fn draw_edit(
             m.field_h,
         ),
         None,
+        pending,
     )?;
     let open_hover = hover == Some((EDIT_OPEN, 0));
     painter.rounded_rect(
@@ -2903,6 +2976,7 @@ fn draw_edit(
         focus,
         Rect::new(inner_x, y + m.label_h, inner_w, m.field_h),
         None,
+        pending,
     )?;
     y += m.label_h + m.field_h + m.extra_gap;
 

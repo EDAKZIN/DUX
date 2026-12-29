@@ -1523,3 +1523,59 @@ fn save_window(out_dir: &std::path::Path, name: &str, theme: &Theme, panel: &mut
         .save_png(&out_dir.join(name))
         .expect("guardar captura de ventana PNG");
 }
+
+#[test]
+fn reloj_de_12_horas_en_editor_y_guardado() {
+    let (mut panel, _dir) = nuevo_panel("reloj-12h");
+    panel.set_clock_format(ClockFormat::H12);
+    panel.select_day(date(2031, 3, 15));
+    render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
+    click_region(&mut panel, NEW_EVENT, None);
+    let edit = panel.edit.as_ref().expect("editor abierto");
+    assert_eq!(edit.start.edit.text(), "2031-03-15 10:00 AM");
+    assert_eq!(edit.end.edit.text(), "2031-03-15 11:00 AM");
+
+    panel.set_edit_field(EditField::Title, "Cena");
+    panel.set_edit_field(EditField::Start, "2031-03-15 6:30 PM");
+    panel.set_edit_field(EditField::End, "2031-03-15 8:00 PM");
+    assert!(panel.save_edit());
+    let saved = panel
+        .store()
+        .list()
+        .into_iter()
+        .find(|event| event.title == "Cena")
+        .cloned()
+        .expect("evento guardado");
+    assert_eq!(ms_to_local(saved.start), dt(2031, 3, 15, 18, 30));
+    assert_eq!(ms_to_local(saved.end), dt(2031, 3, 15, 20, 0));
+
+    // Al reabrir el editor con reloj de 12 h se muestra en 12 h.
+    assert!(panel.edit_event(&saved.id));
+    let edit = panel.edit.as_ref().expect("editor reabierto");
+    assert_eq!(edit.start.edit.text(), "2031-03-15 6:30 PM");
+    assert_eq!(edit.end.edit.text(), "2031-03-15 8:00 PM");
+}
+
+#[test]
+fn clic_en_un_campo_del_editor_coloca_el_cursor() {
+    let (mut panel, _dir) = nuevo_panel("clic-cursor");
+    panel.select_day(date(2031, 3, 15));
+    render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
+    click_region(&mut panel, NEW_EVENT, None);
+    render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
+    let rect =
+        find_region(&panel, EDIT_FIELD, Some(EditField::Start as u64)).expect("campo de inicio");
+    // Clic dentro de la fecha: el cursor queda en medio del texto, no al final.
+    panel.click(rect.x + 10.0 + 30.0, rect.y + rect.h / 2.0);
+    assert_eq!(panel.focus, Some(Focus::Edit(EditField::Start)));
+    render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
+    let cursor = panel.edit.as_ref().expect("editor").start.edit.cursor();
+    assert!((1..11).contains(&cursor), "cursor en la fecha: {cursor}");
+    // Clic a la derecha del texto: el cursor va al final.
+    let rect =
+        find_region(&panel, EDIT_FIELD, Some(EditField::Start as u64)).expect("campo de inicio");
+    panel.click(rect.x + rect.w - 12.0, rect.y + rect.h / 2.0);
+    render_regions(&mut panel, &Theme::dark(), (668.0, 324.0), true);
+    let cursor = panel.edit.as_ref().expect("editor").start.edit.cursor();
+    assert_eq!(cursor, "2031-03-15 10:00".len());
+}
