@@ -89,6 +89,7 @@ Var RelTwo
 Var Choice
 Var UpdateMode
 Var VerCmp
+Var ConfigAuto
 
 ; Textos (después de MUI_LANGUAGE para que NSIS los asigne al idioma correcto).
 LangString runApp ${LANG_SPANISH} "Iniciar DUX"
@@ -155,6 +156,129 @@ LangString perfAlready ${LANG_ENGLISH} "Your user was already in Performance Log
 LangString perfFailed ${LANG_SPANISH} "No se pudo añadir tu usuario a Usuarios de registro de rendimiento. La captura de FPS de respaldo (PresentMon) podría pedir administrador."
 LangString perfFailed ${LANG_ENGLISH} "Could not add your user to Performance Log Users. PresentMon FPS fallback may require administrator."
 
+; Lee "Iniciar con Windows" del config.toml del usuario (si existe).
+; Deja en $ConfigAuto "true", "false" o "" (sin clave o sin archivo).
+Function ReadConfigStartWithWindows
+  StrCpy $ConfigAuto ""
+  StrCpy $3 ""
+  ClearErrors
+  FileOpen $0 "$LOCALAPPDATA\DUX\config.toml" r
+  IfErrors rcfg_done
+  rcfg_loop:
+    FileRead $0 $1
+    IfErrors rcfg_close
+    StrCpy $2 $1 1
+    ${If} $2 == "#"
+      Goto rcfg_loop
+    ${EndIf}
+    StrCpy $2 $1 9
+    ${If} $2 == "[general]"
+      StrCpy $3 "general"
+      Goto rcfg_loop
+    ${EndIf}
+    StrCpy $2 $1 1
+    ${If} $2 == "["
+      StrCpy $3 ""
+      Goto rcfg_loop
+    ${EndIf}
+    ${If} $3 == "general"
+      StrCpy $2 $1 18
+      ${If} $2 == "start_with_windows"
+        System::Call 'shlwapi::StrStrIW(w r1, w "false") p .r2'
+        ${If} $2 <> 0
+          StrCpy $ConfigAuto "false"
+        ${Else}
+          System::Call 'shlwapi::StrStrIW(w r1, w "true") p .r2'
+          ${If} $2 <> 0
+            StrCpy $ConfigAuto "true"
+          ${EndIf}
+        ${EndIf}
+        Goto rcfg_close
+      ${EndIf}
+    ${EndIf}
+    Goto rcfg_loop
+  rcfg_close:
+    FileClose $0
+  rcfg_done:
+FunctionEnd
+
+Section "$(secApp)" SEC_APP
+  SectionIn RO
+  SetOutPath "$INSTDIR"
+  File "${STAGE}\dux.exe"
+  SetOutPath "$INSTDIR\bin"
+  File /r "${STAGE}\bin\*.*"
+  SetOutPath "$INSTDIR\docs"
+  File /r "${STAGE}\docs\*.*"
+  SetOutPath "$INSTDIR"
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+
+  WriteRegStr HKCU "${APPKEY}" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "${APPKEY}" "Version" "${VERSION}"
+  WriteRegStr HKCU "${UNINSTKEY}" "DisplayName" "${PRODUCT}"
+  WriteRegStr HKCU "${UNINSTKEY}" "DisplayIcon" "$INSTDIR\dux.exe"
+  WriteRegStr HKCU "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${UNINSTKEY}" "Publisher" "${PUBLISHER}"
+  WriteRegStr HKCU "${UNINSTKEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINSTKEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+  WriteRegStr HKCU "${UNINSTKEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
+  WriteRegDWORD HKCU "${UNINSTKEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${UNINSTKEY}" "NoRepair" 1
+  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+  WriteRegDWORD HKCU "${UNINSTKEY}" "EstimatedSize" "$0"
+
+  CreateShortcut "$SMPROGRAMS\${PRODUCT}.lnk" "$INSTDIR\dux.exe"
+SectionEnd
+
+Section "$(secDesktop)" SEC_DESKTOP
+  CreateShortcut "$DESKTOP\${PRODUCT}.lnk" "$INSTDIR\dux.exe"
+SectionEnd
+
+Section "$(secAuto)" SEC_AUTOSTART
+  WriteRegStr HKCU "${RUNKEY}" "${RUNVALUE}" '"$INSTDIR\dux.exe"'
+SectionEnd
+
+Section /o "$(secFps)" SEC_FPS
+  ReadEnvStr $2 USERDOMAIN
+  ReadEnvStr $3 USERNAME
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File "${RESOURCES}\perf-log-users.ps1"
+  File "${RESOURCES}\perf-log-users-run.ps1"
+  nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\perf-log-users-run.ps1" -Action add -Target "$2\$3"'
+  Pop $0
+  Pop $1
+  SetOutPath "$INSTDIR"
+  ${If} $0 == "0"
+    WriteRegDWORD HKCU "${APPKEY}" "PerfLogUsersAdded" 1
+    DetailPrint "$(perfAdded)"
+  ${ElseIf} $0 == "3"
+    DetailPrint "$(perfAlready)"
+  ${Else}
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(perfFailed)"
+    ${EndIf}
+  ${EndIf}
+SectionEnd
+
+; Sección oculta: quita accesos directos e inicio automático si se desmarcaron sus casillas.
+Section "-Opciones" SEC_CLEANUP
+  SectionIn RO
+  SectionGetFlags ${SEC_DESKTOP} $0
+  IntOp $0 $0 & ${SF_SELECTED}
+  ${If} $0 = 0
+    Delete "$DESKTOP\${PRODUCT}.lnk"
+  ${EndIf}
+  SectionGetFlags ${SEC_AUTOSTART} $0
+  IntOp $0 $0 & ${SF_SELECTED}
+  ${If} $0 = 0
+    ReadRegStr $1 HKCU "${RUNKEY}" "${RUNVALUE}"
+    ${If} $1 == '"$INSTDIR\dux.exe"'
+      DeleteRegValue HKCU "${RUNKEY}" "${RUNVALUE}"
+    ${EndIf}
+  ${EndIf}
+SectionEnd
+
 Function .onInit
   SetShellVarContext current
   ${IfNot} ${RunningX64}
@@ -165,13 +289,25 @@ Function .onInit
   ${IfNot} ${Errors}
     StrCpy $UpdateMode 1
   ${EndIf}
-  ; Inicio con Windows: marcado por defecto en instalación nueva; en una actualización
-  ; se respeta si el usuario ya lo tenía activo.
-  ReadRegStr $0 HKCU "${UNINSTKEY}" "InstallLocation"
-  ${If} $0 != ""
-    ReadRegStr $1 HKCU "${RUNKEY}" "${RUNVALUE}"
-    ${If} $1 == ""
-      !insertmacro UnselectSection SEC_AUTOSTART
+  ; Inicio con Windows: si DUX ya guardó su ajuste en config.toml manda ese valor (el
+  ; usuario pudo dejarlo en No); si no hay config, en una instalación nueva va marcado y
+  ; en una actualización se respeta si ya existía el valor Run.
+  Call ReadConfigStartWithWindows
+  ${If} $ConfigAuto == "false"
+    SectionGetFlags ${SEC_AUTOSTART} $0
+    IntOp $0 $0 & ${SECTION_OFF}
+    SectionSetFlags ${SEC_AUTOSTART} $0
+  ${ElseIf} $ConfigAuto == "true"
+    ; Se queda marcada y al instalar se reescribe el valor Run.
+  ${Else}
+    ReadRegStr $0 HKCU "${UNINSTKEY}" "InstallLocation"
+    ${If} $0 != ""
+      ReadRegStr $1 HKCU "${RUNKEY}" "${RUNVALUE}"
+      ${If} $1 == ""
+        SectionGetFlags ${SEC_AUTOSTART} $0
+        IntOp $0 $0 & ${SECTION_OFF}
+        SectionSetFlags ${SEC_AUTOSTART} $0
+      ${EndIf}
     ${EndIf}
   ${EndIf}
   Call CheckDuxNotRunning
@@ -207,6 +343,10 @@ FunctionEnd
 
 ; Página de reinstalación/actualización: solo aparece si ya hay una instalación previa.
 Function PageReinstall
+  ; En modo silencioso no se muestra la página: se instala encima sin desinstalar antes.
+  ${If} ${Silent}
+    Abort
+  ${EndIf}
   ReadRegStr $PrevVersion HKCU "${UNINSTKEY}" "DisplayVersion"
   ReadRegStr $0 HKCU "${UNINSTKEY}" "UninstallString"
   ${If} $PrevVersion == ""
@@ -256,6 +396,12 @@ Function PageReinstall
 FunctionEnd
 
 Function PageLeaveReinstall
+  ; En modo silencioso el callback de salida también se ejecuta sin controles creados:
+  ; se instala encima (actualización) y no se intenta desinstalar nada.
+  ${If} ${Silent}
+    StrCpy $UpdateMode 1
+    Return
+  ${EndIf}
   ${NSD_GetState} $RelOne $0
   ${If} $0 == ${BST_CHECKED}
     StrCpy $Choice 1
@@ -288,83 +434,6 @@ Function PageLeaveReinstall
     Abort
   ${EndIf}
 FunctionEnd
-
-Section "$(secApp)" SEC_APP
-  SectionIn RO
-  SetOutPath "$INSTDIR"
-  File "${STAGE}\dux.exe"
-  SetOutPath "$INSTDIR\bin"
-  File /r "${STAGE}\bin\*.*"
-  SetOutPath "$INSTDIR\docs"
-  File /r "${STAGE}\docs\*.*"
-  SetOutPath "$INSTDIR"
-  WriteUninstaller "$INSTDIR\uninstall.exe"
-
-  WriteRegStr HKCU "${APPKEY}" "InstallDir" "$INSTDIR"
-  WriteRegStr HKCU "${APPKEY}" "Version" "${VERSION}"
-  WriteRegStr HKCU "${UNINSTKEY}" "DisplayName" "${PRODUCT}"
-  WriteRegStr HKCU "${UNINSTKEY}" "DisplayIcon" "$INSTDIR\dux.exe"
-  WriteRegStr HKCU "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${UNINSTKEY}" "Publisher" "${PUBLISHER}"
-  WriteRegStr HKCU "${UNINSTKEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${UNINSTKEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
-  WriteRegStr HKCU "${UNINSTKEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
-  WriteRegDWORD HKCU "${UNINSTKEY}" "NoModify" 1
-  WriteRegDWORD HKCU "${UNINSTKEY}" "NoRepair" 1
-  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
-  WriteRegDWORD HKCU "${UNINSTKEY}" "EstimatedSize" "$0"
-
-  CreateShortcut "$SMPROGRAMS\${PRODUCT}.lnk" "$INSTDIR\dux.exe"
-SectionEnd
-
-Section "$(secDesktop)" SEC_DESKTOP
-  CreateShortcut "$DESKTOP\${PRODUCT}.lnk" "$INSTDIR\dux.exe"
-SectionEnd
-
-Section "$(secAuto)" SEC_AUTOSTART
-  WriteRegStr HKCU "${RUNKEY}" "${RUNVALUE}" '"$INSTDIR\dux.exe"'
-SectionEnd
-
-Section /o "$(secFps)" SEC_FPS
-  ReadEnvStr $2 USERDOMAIN
-  ReadEnvStr $3 USERNAME
-  InitPluginsDir
-  SetOutPath "$PLUGINSDIR"
-  File "/oname=dux_perf.ps1" "${RESOURCES}\perf-log-users.ps1"
-  File "/oname=dux_perf_run.ps1" "${RESOURCES}\perf-log-users-run.ps1"
-  nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\dux_perf_run.ps1" -Action add -Target "$2\$3"'
-  Pop $0
-  Pop $1
-  SetOutPath "$INSTDIR"
-  ${If} $0 == "0"
-    WriteRegDWORD HKCU "${APPKEY}" "PerfLogUsersAdded" 1
-    DetailPrint "$(perfAdded)"
-  ${ElseIf} $0 == "3"
-    DetailPrint "$(perfAlready)"
-  ${Else}
-    ${IfNot} ${Silent}
-      MessageBox MB_OK|MB_ICONEXCLAMATION "$(perfFailed)"
-    ${EndIf}
-  ${EndIf}
-SectionEnd
-
-; Sección oculta: quita accesos directos e inicio automático si se desmarcaron sus casillas.
-Section "-Opciones" SEC_CLEANUP
-  SectionIn RO
-  SectionGetFlags ${SEC_DESKTOP} $0
-  IntOp $0 $0 & ${SF_SELECTED}
-  ${If} $0 = 0
-    Delete "$DESKTOP\${PRODUCT}.lnk"
-  ${EndIf}
-  SectionGetFlags ${SEC_AUTOSTART} $0
-  IntOp $0 $0 & ${SF_SELECTED}
-  ${If} $0 = 0
-    ReadRegStr $1 HKCU "${RUNKEY}" "${RUNVALUE}"
-    ${If} $1 == '"$INSTDIR\dux.exe"'
-      DeleteRegValue HKCU "${RUNKEY}" "${RUNVALUE}"
-    ${EndIf}
-  ${EndIf}
-SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_APP} "$(descApp)"
@@ -406,9 +475,9 @@ Section "Uninstall"
     ReadEnvStr $3 USERNAME
     InitPluginsDir
     SetOutPath "$PLUGINSDIR"
-    File "/oname=dux_perf.ps1" "${RESOURCES}\perf-log-users.ps1"
-    File "/oname=dux_perf_run.ps1" "${RESOURCES}\perf-log-users-run.ps1"
-    nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\dux_perf_run.ps1" -Action remove -Target "$2\$3"'
+    File "${RESOURCES}\perf-log-users.ps1"
+    File "${RESOURCES}\perf-log-users-run.ps1"
+    nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\perf-log-users-run.ps1" -Action remove -Target "$2\$3"'
     Pop $0
     Pop $1
   ${EndIf}

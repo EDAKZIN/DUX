@@ -12,25 +12,33 @@ param(
 $ErrorActionPreference = 'Stop'
 $sid = 'S-1-5-32-559'
 
-$member = $false
 try {
-    $members = Get-LocalGroupMember -SID $sid -ErrorAction Stop
-    foreach ($item in $members) {
-        if ($item.Name -ieq $Target) {
-            $member = $true
-            break
+    $member = $false
+    try {
+        $members = Get-LocalGroupMember -SID $sid -ErrorAction Stop
+        foreach ($item in $members) {
+            if ($item.Name -ieq $Target) {
+                $member = $true
+                break
+            }
         }
+    } catch {
+        // Grupo sin miembros o consulta no disponible: se trata como "no es miembro".
     }
-} catch {
-    // Grupo sin miembros o consulta no disponible: se trata como "no es miembro".
-}
 
-if ($Action -eq 'add') {
-    if ($member) { exit 3 }
-    Add-LocalGroupMember -SID $sid -Member $Target -ErrorAction Stop
+    if ($Action -eq 'add') {
+        if ($member) { exit 3 }
+        Add-LocalGroupMember -SID $sid -Member $Target -ErrorAction Stop
+        exit 0
+    }
+
+    if (-not $member) { exit 3 }
+    Remove-LocalGroupMember -SID $sid -Member $Target -ErrorAction Stop
     exit 0
+} catch {
+    try {
+        Add-Content -LiteralPath (Join-Path $env:TEMP 'dux-perf-error.log') -Value ("${Action} ${Target}: $($_.Exception.Message)") -Encoding UTF8
+    } catch {
+    }
+    exit 1
 }
-
-if (-not $member) { exit 3 }
-Remove-LocalGroupMember -SID $sid -Member $Target -ErrorAction Stop
-exit 0
