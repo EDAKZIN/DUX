@@ -88,8 +88,6 @@ pub const ABOUT_GITHUB: &str = "about.github";
 pub const ABOUT_THIRD_PARTY: &str = "about.third_party";
 /// Fila «Licencias de terceros» de Acerca de: abre la vista opcional con las licencias.
 pub const ABOUT_LICENSES: &str = "about.licenses";
-/// Botón «Volver» de la vista de licencias de terceros.
-pub const ABOUT_BACK: &str = "about.licenses.back";
 /// Enlace a los avisos completos (`THIRD_PARTY.md`) dentro de la vista de licencias.
 pub const ABOUT_NOTICES: &str = "about.licenses.notices";
 
@@ -374,7 +372,7 @@ pub struct SettingsView {
     name_field: RefCell<TextField>,
     /// Enlace pendiente de abrir tras pulsar en Acerca de.
     link: Option<&'static str>,
-    /// Acerca de: vista opcional con las licencias de terceros abierta.
+    /// Acerca de: lista de licencias de terceros desplegada.
     licenses_open: bool,
     /// La app activa las animaciones; sin ellas todo cambio se aplica asentado.
     motion: bool,
@@ -558,7 +556,7 @@ impl SettingsView {
 
     /// Teclado dirigido a la vista: captura del atajo global o edición del nombre.
     pub fn key(&mut self, vk: u32, mods: KeyMods) -> KeyResult {
-        // Esc cierra la vista de licencias antes que la ventana de Ajustes.
+        // Esc pliega la lista de licencias antes que cerrar la ventana de Ajustes.
         if vk == VK_ESCAPE_KEY && !mods.any() && self.licenses_open {
             self.licenses_open = false;
             return KeyResult::Changed;
@@ -1028,12 +1026,7 @@ impl SettingsView {
                 None
             }
             ABOUT_LICENSES => {
-                self.licenses_open = true;
-                self.set_hover_region_at(None, now);
-                None
-            }
-            ABOUT_BACK => {
-                self.licenses_open = false;
+                self.licenses_open = !self.licenses_open;
                 self.set_hover_region_at(None, now);
                 None
             }
@@ -2311,9 +2304,6 @@ impl SettingsView {
         x: f32,
         width: f32,
     ) -> Result<()> {
-        if self.licenses_open {
-            return self.draw_about_licenses(painter, theme, x, width);
-        }
         // APLICACIÓN: identidad, versión, enlace al repositorio y autoría.
         let top = self.draw_group_label(
             painter,
@@ -2392,15 +2382,19 @@ impl SettingsView {
             true,
         )?;
 
-        // TERCEROS: acceso opcional a las licencias externas (no se muestran en la portada).
+        // TERCEROS: fila desplegable; al abrirse muestra la lista y los avisos debajo.
         let card = Rect::new(x, hero.y + hero.h + ABOUT_GROUP_GAP, width, ROW_H);
         draw_card(painter, theme, card)?;
         let third_hover = self.hover_level_of(ABOUT_LICENSES, 0);
         if third_hover > 0.001 {
             draw_row_hover(painter, theme, x, card.y, width, third_hover)?;
         }
-        let view_label = i18n::t("about.third_party.view");
-        let view_w = (painter.measure_text(&view_label, 13.0, 600) + 36.0)
+        let toggle_label = i18n::t(if self.licenses_open {
+            "about.third_party.hide"
+        } else {
+            "about.third_party.view"
+        });
+        let view_w = (painter.measure_text(&toggle_label, 13.0, 600) + 36.0)
             .max(76.0)
             .min((width - 40.0).max(0.0));
         draw_row(
@@ -2419,133 +2413,95 @@ impl SettingsView {
             theme,
             ABOUT_LICENSES,
             view_rect,
-            &view_label,
+            &toggle_label,
             third_hover,
             true,
         )?;
-        // Toda la fila abre la vista de licencias.
+        // Toda la fila despliega o pliega la lista.
         painter.region(
             ABOUT_LICENSES,
             Rect::new(x + 6.0, card.y + 4.0, (width - 12.0).max(0.0), ROW_H - 8.0),
         );
 
-        let copyright = i18n::t("about.copyright");
-        painter.text(
-            &copyright,
-            Rect::new(x + 4.0, card.y + card.h + 20.0, width - 8.0, 18.0),
-            TextStyle::new(11.5, 400, theme.muted, Align::Left),
-        )
-    }
-
-    /// Vista opcional de Acerca de con las licencias de los componentes de terceros.
-    fn draw_about_licenses(
-        &self,
-        painter: &mut Painter<'_>,
-        theme: &Theme,
-        x: f32,
-        width: f32,
-    ) -> Result<()> {
-        let back_label = i18n::t("about.third_party.back");
-        let back_w = (painter.measure_text(&back_label, 13.0, 600) + 36.0)
-            .max(92.0)
-            .min((width - 40.0).max(0.0));
-        let back_rect = Rect::new(x, CONTENT_Y, back_w, 30.0);
-        let back_hover = self.hover_level_of(ABOUT_BACK, 0);
-        draw_action_button(
-            painter,
-            theme,
-            ABOUT_BACK,
-            back_rect,
-            &back_label,
-            back_hover,
-            true,
-        )?;
-
-        let top = self.draw_group_label(
-            painter,
-            theme,
-            x,
-            width,
-            back_rect.y + back_rect.h + 10.0,
-            "about.third_party.title",
-        )?;
-        painter.text(
-            &i18n::t("about.third_party.note"),
-            Rect::new(x + 4.0, top - 2.0, (width - 8.0).max(0.0), 16.0),
-            TextStyle::new(11.5, 400, theme.muted, Align::Left),
-        )?;
-
-        let list_h = THIRD_PARTY.len() as f32 * ABOUT_ROW_H + ABOUT_LIST_PAD * 2.0;
-        let list = Rect::new(x, top + 22.0, width, list_h);
-        draw_card(painter, theme, list)?;
-        for (index, item) in THIRD_PARTY.iter().enumerate() {
-            let row = Rect::new(
-                x + 6.0,
-                list.y + ABOUT_LIST_PAD + index as f32 * ABOUT_ROW_H,
-                (width - 12.0).max(0.0),
-                ABOUT_ROW_H,
-            );
-            let hover = self.hover_level_of(ABOUT_THIRD_PARTY, index as u64);
-            if hover > 0.001 {
-                let alpha = (theme.glass.3 as f32 * hover).round().clamp(0.0, 255.0) as u8;
-                painter.rounded_rect(row, 9.0, theme.glass.with_alpha(alpha))?;
-            }
-            let name_w = painter.measure_text(item.name, 12.0, 600);
-            painter.text(
-                item.name,
-                Rect::new(row.x + 10.0, row.y, name_w + 2.0, row.h),
-                TextStyle::new(12.0, 600, theme.text, Align::Left),
-            )?;
-            let license_w = painter.measure_text(item.license, 10.5, 600) + 18.0;
-            let license_rect = Rect::new(
-                row.x + row.w - 8.0 - license_w,
-                row.y + (row.h - 20.0) / 2.0,
-                license_w,
-                20.0,
-            );
-            let version_x = row.x + 10.0 + name_w + 8.0;
-            let version_w = (license_rect.x - 8.0 - version_x).max(0.0);
-            if version_w >= painter.measure_text(item.version, 10.5, 400) {
+        let mut bottom = card.y + card.h;
+        if self.licenses_open {
+            let list_h = THIRD_PARTY.len() as f32 * ABOUT_ROW_H + ABOUT_LIST_PAD * 2.0;
+            let list = Rect::new(x, card.y + card.h + 10.0, width, list_h);
+            draw_card(painter, theme, list)?;
+            for (index, item) in THIRD_PARTY.iter().enumerate() {
+                let row = Rect::new(
+                    x + 6.0,
+                    list.y + ABOUT_LIST_PAD + index as f32 * ABOUT_ROW_H,
+                    (width - 12.0).max(0.0),
+                    ABOUT_ROW_H,
+                );
+                let hover = self.hover_level_of(ABOUT_THIRD_PARTY, index as u64);
+                if hover > 0.001 {
+                    let alpha = (theme.glass.3 as f32 * hover).round().clamp(0.0, 255.0) as u8;
+                    painter.rounded_rect(row, 9.0, theme.glass.with_alpha(alpha))?;
+                }
+                let name_w = painter.measure_text(item.name, 12.0, 600);
                 painter.text(
-                    item.version,
-                    Rect::new(version_x, row.y, version_w, row.h),
-                    TextStyle::new(10.5, 400, theme.muted_faint, Align::Left),
+                    item.name,
+                    Rect::new(row.x + 10.0, row.y, name_w + 2.0, row.h),
+                    TextStyle::new(12.0, 600, theme.text, Align::Left),
                 )?;
+                let license_w = painter.measure_text(item.license, 10.5, 600) + 18.0;
+                let license_rect = Rect::new(
+                    row.x + row.w - 8.0 - license_w,
+                    row.y + (row.h - 20.0) / 2.0,
+                    license_w,
+                    20.0,
+                );
+                let version_x = row.x + 10.0 + name_w + 8.0;
+                let version_w = (license_rect.x - 8.0 - version_x).max(0.0);
+                if version_w >= painter.measure_text(item.version, 10.5, 400) {
+                    painter.text(
+                        item.version,
+                        Rect::new(version_x, row.y, version_w, row.h),
+                        TextStyle::new(10.5, 400, theme.muted_faint, Align::Left),
+                    )?;
+                }
+                painter.rounded_rect(license_rect, 10.0, theme.track)?;
+                painter.text(
+                    item.license,
+                    license_rect,
+                    TextStyle::new(10.5, 600, theme.text, Align::Center),
+                )?;
+                painter.region_with(ABOUT_THIRD_PARTY, row, index as u64);
             }
-            painter.rounded_rect(license_rect, 10.0, theme.track)?;
+            bottom = list.y + list.h;
+
+            let note = i18n::t("about.third_party.note");
             painter.text(
-                item.license,
-                license_rect,
-                TextStyle::new(10.5, 600, theme.text, Align::Center),
+                &note,
+                Rect::new(x + 4.0, bottom + 8.0, (width - 8.0).max(0.0), 16.0),
+                TextStyle::new(11.0, 400, theme.muted, Align::Left),
             )?;
-            painter.region_with(ABOUT_THIRD_PARTY, row, index as u64);
+            let notices = i18n::t("about.third_party.full");
+            let notices_w = painter.measure_text(&notices, 11.0, 500) + 6.0;
+            let notices_hover = self.hover_level_of(ABOUT_NOTICES, 0);
+            let notices_rect = Rect::new(x + 4.0, bottom + 26.0, notices_w, 16.0);
+            painter.text(
+                &notices,
+                notices_rect,
+                TextStyle::new(
+                    11.0,
+                    500,
+                    theme.muted.lerp(theme.text, notices_hover),
+                    Align::Left,
+                ),
+            )?;
+            painter.region(ABOUT_NOTICES, notices_rect);
+            bottom = notices_rect.y + notices_rect.h;
         }
 
-        // Pie: enlace a los avisos completos a la izquierda y copyright a la derecha.
-        let footer_y = list.y + list.h + 10.0;
-        let notices = i18n::t("about.third_party.full");
-        let notices_w = painter.measure_text(&notices, 10.5, 500) + 6.0;
-        let notices_hover = self.hover_level_of(ABOUT_NOTICES, 0);
-        let notices_rect = Rect::new(x + 4.0, footer_y, notices_w, 16.0);
-        painter.text(
-            &notices,
-            notices_rect,
-            TextStyle::new(
-                10.5,
-                500,
-                theme.muted.lerp(theme.text, notices_hover),
-                Align::Left,
-            ),
-        )?;
-        painter.region(ABOUT_NOTICES, notices_rect);
         let copyright = i18n::t("about.copyright");
-        let copyright_w = painter.measure_text(&copyright, 10.5, 400) + 4.0;
         painter.text(
             &copyright,
-            Rect::new(x + width - copyright_w, footer_y, copyright_w, 16.0),
-            TextStyle::new(10.5, 400, theme.muted_faint, Align::Right),
-        )?;
-        Ok(())
+            Rect::new(x + 4.0, bottom + 12.0, width - 8.0, 18.0),
+            TextStyle::new(11.5, 400, theme.muted, Align::Left),
+        )
     }
 
     /// Rótulo de grupo en mayúsculas; devuelve la `y` donde empieza su tarjeta.

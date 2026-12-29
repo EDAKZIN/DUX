@@ -1620,7 +1620,7 @@ fn acerca_de_enlaza_al_repositorio_y_a_los_terceros() {
     assert_eq!(view.take_link(), Some("https://github.com/EDAKZIN/DUX"));
     assert_eq!(view.take_link(), None);
 
-    // Las licencias de terceros no están en la portada: se abren en una vista opcional.
+    // La fila de terceros despliega y pliega la lista en la misma página.
     assert_eq!(view.click(ABOUT_LICENSES), None);
     assert!(view.licenses_open);
     for (index, item) in THIRD_PARTY.iter().enumerate() {
@@ -1642,18 +1642,18 @@ fn acerca_de_enlaza_al_repositorio_y_a_los_terceros() {
     );
     assert_eq!(view.take_link(), None);
 
-    // Enlace a los avisos completos y vuelta a la portada.
+    // Enlace a los avisos completos; otro clic en la fila pliega la lista.
     assert_eq!(view.click(ABOUT_NOTICES), None);
     assert_eq!(
         view.take_link(),
         Some("https://github.com/EDAKZIN/DUX/blob/main/resources/THIRD_PARTY.md")
     );
-    assert_eq!(view.click(ABOUT_BACK), None);
+    assert_eq!(view.click(ABOUT_LICENSES), None);
     assert!(!view.licenses_open);
-
-    // Esc cierra la vista de licencias; cambiar de sección también la cierra.
     assert_eq!(view.click(ABOUT_LICENSES), None);
     assert!(view.licenses_open);
+
+    // Esc pliega la lista; cambiar de sección también la pliega.
     assert_eq!(
         view.key(VK_ESCAPE_KEY, KeyMods::default()),
         KeyResult::Changed
@@ -1746,7 +1746,7 @@ fn acerca_de_dibuja_enlaces_y_terceros_sin_solapes() {
     let mut view = SettingsView::new(&AppConfig::default());
     let _ = view.click(NAV_ABOUT);
     for theme in [Theme::dark(), Theme::light()] {
-        // Portada: botón de GitHub y fila que abre las licencias de terceros.
+        // Plegado: botón de GitHub y fila desplegable; nada de la lista.
         let hits = draw(&view, &theme);
         let ids: Vec<&'static str> = hits.regions().iter().map(|region| region.id).collect();
         assert!(
@@ -1754,29 +1754,26 @@ fn acerca_de_dibuja_enlaces_y_terceros_sin_solapes() {
             "{ids:?}"
         );
         assert!(
-            !ids.contains(&ABOUT_THIRD_PARTY) && !ids.contains(&ABOUT_BACK),
+            !ids.contains(&ABOUT_THIRD_PARTY) && !ids.contains(&ABOUT_NOTICES),
             "{ids:?}"
         );
         check_layout(&hits, &[(ABOUT_GITHUB, 0), (ABOUT_LICENSES, 0)]);
 
-        // Vista opcional de licencias: volver, filas de terceros y avisos completos.
+        // Desplegado: la fila sigue, y aparecen las filas de terceros y los avisos.
         let _ = view.click(ABOUT_LICENSES);
+        assert!(view.licenses_open);
         let hits = draw(&view, &theme);
-        let ids: Vec<&'static str> = hits.regions().iter().map(|region| region.id).collect();
-        assert!(
-            !ids.contains(&ABOUT_GITHUB) && !ids.contains(&ABOUT_LICENSES),
-            "{ids:?}"
-        );
-        let mut expected = vec![(ABOUT_BACK, 0), (ABOUT_NOTICES, 0)];
+        let mut expected = vec![(ABOUT_GITHUB, 0), (ABOUT_LICENSES, 0), (ABOUT_NOTICES, 0)];
         for index in 0..THIRD_PARTY.len() as u64 {
             expected.push((ABOUT_THIRD_PARTY, index));
         }
         check_layout(&hits, &expected);
-        let _ = view.click(ABOUT_BACK);
+        let _ = view.click(ABOUT_LICENSES);
+        assert!(!view.licenses_open);
     }
 }
 
-/// Captura manual de Ajustes → Acerca de (portada y licencias, oscuro y claro)
+/// Captura manual de Ajustes → Acerca de (plegado y desplegado, oscuro y claro)
 /// en `DUX_SHOTS` o en la carpeta temporal.
 #[test]
 #[ignore]
@@ -1815,6 +1812,6 @@ fn snapshot_ajustes_about() {
             &theme,
             &format!("ajustes-about-licencias-{name}.png"),
         );
-        let _ = view.click(ABOUT_BACK);
+        let _ = view.click(ABOUT_LICENSES);
     }
 }
