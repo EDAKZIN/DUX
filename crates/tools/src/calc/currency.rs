@@ -6,7 +6,7 @@
 //! - Caché: `<data_dir>/currency_rates.json` con `{ fetched_at_unix, rates }`, escrita de forma
 //!   atómica con `dux_core::storage`. Vigencia 12 h. Si la red falla y hay una caché vieja, se
 //!   usa igualmente y se avisa en el resultado; si no hay nada, error legible.
-//! - Red: `ureq` con 8 s de tiempo máximo y agente propio (`DUX/1.0.0`).
+//! - Red: `ureq` con 8 s de tiempo máximo y agente propio (`DUX/<versión>`).
 
 use std::collections::BTreeMap;
 use std::io::Read;
