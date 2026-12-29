@@ -1,6 +1,6 @@
-﻿// Script elevado que añade o quita al usuario del grupo "Usuarios de registro de rendimiento"
-// (SID S-1-5-32-559), necesario para que PresentMon capture FPS sin administrador.
-// Códigos de salida: 0 = cambio hecho, 3 = no hacía falta, 1 = error.
+﻿# Script elevado que añade o quita al usuario del grupo "Usuarios de registro de rendimiento"
+# (SID S-1-5-32-559), necesario para que PresentMon capture FPS sin administrador.
+# Códigos de salida: 0 = cambio hecho, 3 = no hacía falta, 1 = error.
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('add', 'remove')]
@@ -23,7 +23,7 @@ try {
             }
         }
     } catch {
-        // Grupo sin miembros o consulta no disponible: se trata como "no es miembro".
+        # Grupo sin miembros o consulta no disponible: se trata como "no es miembro".
     }
 
     if ($Action -eq 'add') {

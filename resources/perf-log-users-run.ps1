@@ -1,4 +1,4 @@
-﻿// Lanzador no elevado: pide UAC una vez, ejecuta perf-log-users.ps1 elevado y devuelve su código.
+﻿# Lanzador no elevado: pide UAC una vez, ejecuta perf-log-users.ps1 elevado y devuelve su código.
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('add', 'remove')]
