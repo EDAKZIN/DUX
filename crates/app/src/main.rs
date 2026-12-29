@@ -427,6 +427,13 @@ fn should_collapse_on_click(expanded: bool, was_down: bool, down: bool, inside: 
     expanded && !was_down && down && !inside
 }
 
+/// Colapsar la isla abierta cuando el primer plano pasa de `previous` a otra ventana ajena.
+/// El foco de la propia aplicacion (tomado para escribir o devuelto al cambiar de seccion)
+/// no cuenta como clic fuera.
+fn should_collapse_on_foreground(now_fg: isize, previous: isize, now_is_ours: bool) -> bool {
+    now_fg != 0 && now_fg != previous && !now_is_ours
+}
+
 /// Cuantiza una forma a la rejilla de píxeles del monitor: ancho par, alto y radio enteros,
 /// de vuelta a DIPs. Así la ventana y el contenido se centran en píxeles exactos por frame.
 fn quantize_shape(shape: Shape, scale: f32) -> Shape {
@@ -1177,7 +1184,7 @@ struct App {
     reminded: HashSet<(String, i64)>,
     /// Estado del boton izquierdo en la ultima lectura de la vigilancia de clics.
     left_was_down: bool,
-    /// Ventana en primer plano al abrir la isla; si cambia a otra app se colapsa.
+    /// Ultima ventana ajena en primer plano; si el primer plano pasa a otra app se colapsa.
     outside_foreground: Option<isize>,
     /// Si `TIMER_OUTSIDE` esta armado.
     outside_armed: bool,
@@ -2677,16 +2684,18 @@ impl App {
         // elevadas el hook de primer plano no llega por UIPI, pero GetForegroundWindow sí.
         if self.expanded {
             let now_fg = foreground::foreground_window();
-            if let Some(previous) = self.outside_foreground {
-                if now_fg != 0 && now_fg != previous {
+            let ours = foreground::foreground_is_ours();
+            match self.outside_foreground {
+                Some(previous) if should_collapse_on_foreground(now_fg, previous, ours) => {
                     self.outside_foreground = Some(now_fg);
-                    if !foreground::foreground_is_ours() {
-                        self.collapse(overlay)?;
-                        return Ok(());
-                    }
+                    self.collapse(overlay)?;
+                    return Ok(());
                 }
-            } else {
-                self.outside_foreground = Some(now_fg);
+                // Mientras el foco es nuestro se conserva la ultima app ajena: al devolverlo
+                // (salir de un campo o cambiar de apartado) el primer plano vuelve a ser esa.
+                Some(_) => {}
+                None if now_fg != 0 && !ours => self.outside_foreground = Some(now_fg),
+                None => {}
             }
         }
         let down = input::left_button_down();

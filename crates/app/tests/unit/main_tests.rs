@@ -327,6 +327,17 @@ fn clic_fuera_colapsa_solo_si_la_isla_esta_abierta_y_el_clic_empieza_fuera() {
 }
 
 #[test]
+fn cambio_de_primer_plano_solo_colapsa_si_es_otra_app() {
+    // Otra app distinta de la ultima conocida cuenta como clic fuera.
+    assert!(should_collapse_on_foreground(200, 100, false));
+    // El foco de la propia isla (al escribir) y el retorno a la app anterior no colapsan.
+    assert!(!should_collapse_on_foreground(300, 100, true));
+    assert!(!should_collapse_on_foreground(100, 100, false));
+    // Sin ventana en primer plano no se colapsa.
+    assert!(!should_collapse_on_foreground(0, 100, false));
+}
+
+#[test]
 fn histeresis_exige_dos_lecturas_iguales() {
     let mut gate = PresenceGate::new(Presence::Compact);
     assert_eq!(gate.on_reading(Presence::Notch, false), GateAction::Wait);
