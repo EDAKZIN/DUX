@@ -104,23 +104,25 @@ fn descarga_segmentos_y_remuxea_a_mp4_con_ffmpeg_propio() {
             "-f",
             "lavfi",
             "-i",
-            "testsrc=size=64x64:rate=10",
+            "testsrc=size=640x480:rate=30",
             "-f",
             "lavfi",
             "-i",
             "sine=frequency=440:sample_rate=44100",
             "-t",
-            "0.6",
+            "4.0",
             "-c:v",
             "mpeg2video",
+            "-b:v",
+            "6000k",
             "-g",
-            "2",
+            "30",
             "-c:a",
             "aac",
             "-f",
             "hls",
             "-hls_time",
-            "0.2",
+            "1.0",
             "-hls_list_size",
             "0",
         ])
@@ -186,6 +188,45 @@ fn descarga_segmentos_y_remuxea_a_mp4_con_ffmpeg_propio() {
     assert!(bytes.len() > 1000);
     assert_eq!(&bytes[4..8], b"ftyp");
     assert_eq!(events.last().unwrap().fraction, Some(1.0));
+
+    // Regresión: los segmentos son mayores que el búfer de copia (64 KB), así que cada uno
+    // llega en varios trozos. El progreso debe informar bytes reales (nunca la suma de los
+    // acumulados parciales, que disparaba el contador a GB/TB) y la velocidad ser razonable.
+    let total_downloaded: u64 = segments.iter().map(|(_, data)| data.len() as u64).sum();
+    assert!(
+        segments.iter().any(|(_, data)| data.len() > 64 * 1024),
+        "se necesitan segmentos mayores que el búfer para cubrir el caso"
+    );
+    let mut prev = 0u64;
+    let mut max_reported = 0u64;
+    for event in events
+        .iter()
+        .filter(|e| e.fraction.is_some_and(|f| f < 1.0))
+    {
+        if let Some(downloaded) = event.downloaded_bytes {
+            assert!(
+                downloaded >= prev,
+                "el progreso retrocede: {prev} -> {downloaded}"
+            );
+            prev = downloaded;
+            max_reported = max_reported.max(downloaded);
+        }
+        if let Some(speed) = event.speed_bytes_per_sec {
+            assert!(
+                speed.is_finite() && speed >= 0.0,
+                "velocidad invalida: {speed}"
+            );
+            assert!(
+                speed <= total_downloaded as f64 / 0.05 + 1.0,
+                "velocidad irreal: {speed} B/s para {total_downloaded} bytes"
+            );
+        }
+    }
+    assert!(
+        max_reported <= total_downloaded + 1024,
+        "progreso informado {max_reported} > descargado real {total_downloaded}"
+    );
+    assert_eq!(prev, total_downloaded);
 
     let requested: Vec<String> = server
         .requests()

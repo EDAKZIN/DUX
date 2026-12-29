@@ -590,15 +590,18 @@ impl DownloadBackend for HlsBackend {
             }
             let base_fraction = index as f32 / total_segments as f32;
             let weight = 1.0f32 / total_segments as f32;
+            // `fetch_into` avisa con los bytes acumulados del segmento actual (no con el
+            // delta): el total descargado es lo ya cerrado más esos bytes.
+            let base_bytes = downloaded_total;
             let mut on_chunk = |bytes: u64, expected: Option<u64>| {
-                downloaded_total += bytes;
+                let total_now = base_bytes + bytes;
                 let now = Instant::now();
                 if now.duration_since(last_emit) >= REPORT_INTERVAL {
                     let elapsed = now.duration_since(sample_time).as_secs_f64();
                     if elapsed >= 0.05 {
-                        speed = downloaded_total.saturating_sub(sample_bytes) as f64 / elapsed;
+                        speed = total_now.saturating_sub(sample_bytes) as f64 / elapsed;
                         sample_time = now;
-                        sample_bytes = downloaded_total;
+                        sample_bytes = total_now;
                     }
                     let within = expected
                         .filter(|total| *total > 0)
@@ -609,7 +612,7 @@ impl DownloadBackend for HlsBackend {
                     last_emit = now;
                     on_progress(DownloadProgress {
                         fraction: Some(fraction),
-                        downloaded_bytes: Some(downloaded_total),
+                        downloaded_bytes: Some(total_now),
                         total_bytes: None,
                         speed_bytes_per_sec: Some(speed),
                         eta_secs: None,
@@ -617,13 +620,14 @@ impl DownloadBackend for HlsBackend {
                     });
                 }
             };
-            fetch_into(
+            let written = fetch_into(
                 &segment.url,
                 request.referer.as_deref(),
                 ctx,
                 &mut input,
                 &mut on_chunk,
             )?;
+            downloaded_total = base_bytes + written;
             // Aviso al cerrar cada segmento para que el progreso no quede congelado.
             let fraction =
                 ((index + 1) as f32 / total_segments as f32).clamp(0.0, 1.0) * DOWNLOAD_SHARE;
