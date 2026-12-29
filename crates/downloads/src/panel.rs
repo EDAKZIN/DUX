@@ -722,8 +722,9 @@ fn bytes_text(entry: &DownloadEntry) -> Option<String> {
     if entry.total_bytes.is_some_and(|total| total > 0) {
         let total = entry.total_bytes.unwrap_or(0);
         Some(format!(
-            "{} de {}",
+            "{} {} {}",
             human_bytes(entry.downloaded_bytes),
+            tr("downloads.bytes_of", "de"),
             human_bytes(total)
         ))
     } else if entry.downloaded_bytes > 0 {

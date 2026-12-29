@@ -2161,6 +2161,7 @@ downloads.action.open_file = Abrir
 downloads.action.reveal = Mostrar en carpeta
 downloads.error.not_saved = No se pudo guardar el archivo
 downloads.error.network = Sin conexión. Comprueba tu red e inténtalo de nuevo
+downloads.bytes_of = de
 downloads.error.unavailable = El archivo ya no está disponible
 downloads.error.forbidden = No se puede acceder a este archivo
 downloads.error.no_space = No hay espacio suficiente en el disco
