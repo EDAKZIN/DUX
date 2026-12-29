@@ -2262,5 +2262,5 @@ about.third_party.note = They run as separate programs and keep their own licens
 about.third_party.title = Third-party licenses
 about.third_party.hint = Open-source components used by DUX.
 about.third_party.view = View
-about.third_party.back = Back
+about.third_party.hide = Hide
 about.third_party.full = Full notices in THIRD_PARTY.md

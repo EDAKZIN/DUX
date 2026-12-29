@@ -2262,5 +2262,5 @@ about.third_party.note = Se ejecutan como programas aparte y conservan su licenc
 about.third_party.title = Licencias de terceros
 about.third_party.hint = Componentes de código abierto que usa DUX.
 about.third_party.view = Ver
-about.third_party.back = Volver
+about.third_party.hide = Ocultar
 about.third_party.full = Avisos completos en THIRD_PARTY.md
