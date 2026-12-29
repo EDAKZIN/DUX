@@ -3595,15 +3595,21 @@ impl App {
                     };
                     let id = region.id;
                     let extra = region.extra;
-                    let next = match &mut self.settings {
+                    let (next, link) = match &mut self.settings {
                         Some(win) => {
                             win.view.set_hover_region(Some((id, extra)));
-                            win.view.click_region(id, extra)
+                            let next = win.view.click_region(id, extra);
+                            (next, win.view.take_link())
                         }
-                        None => None,
+                        None => (None, None),
                     };
                     if let Some(next) = next {
                         self.apply_settings_config(overlay, next, id)?;
+                    }
+                    if let Some(url) = link
+                        && !shell::open(url)
+                    {
+                        logging::warn(&format!("no se pudo abrir el enlace: {url}"));
                     }
                     repaint = true;
                 }

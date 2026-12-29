@@ -1606,3 +1606,215 @@ fn capturas_r23_ajustes_motion() {
         guardar(&view, &theme, &format!("ajustes-scroll-50-{modo}.png"));
     }
 }
+
+#[test]
+fn acerca_de_enlaza_al_repositorio_y_a_los_terceros() {
+    let mut view = SettingsView::new(&AppConfig::default());
+    assert_eq!(view.click(NAV_ABOUT), None);
+    assert_eq!(view.section(), Section::About);
+    assert!(!view.licenses_open);
+    assert_eq!(view.take_link(), None);
+
+    // El botón GitHub abre el repositorio del proyecto sin tocar la configuración.
+    assert_eq!(view.click(ABOUT_GITHUB), None);
+    assert_eq!(view.take_link(), Some("https://github.com/EDAKZIN/DUX"));
+    assert_eq!(view.take_link(), None);
+
+    // Las licencias de terceros no están en la portada: se abren en una vista opcional.
+    assert_eq!(view.click(ABOUT_LICENSES), None);
+    assert!(view.licenses_open);
+    for (index, item) in THIRD_PARTY.iter().enumerate() {
+        assert!(!item.name.is_empty(), "nombre vacío en {index}");
+        assert!(!item.version.is_empty(), "versión vacía en {}", item.name);
+        assert!(!item.license.is_empty(), "licencia vacía en {}", item.name);
+        assert!(
+            item.url.starts_with("https://"),
+            "URL no segura en {}",
+            item.name
+        );
+        assert_eq!(view.click_region(ABOUT_THIRD_PARTY, index as u64), None);
+        assert_eq!(view.take_link(), Some(item.url));
+    }
+    assert_eq!(view.take_link(), None);
+    assert_eq!(
+        view.click_region(ABOUT_THIRD_PARTY, THIRD_PARTY.len() as u64),
+        None
+    );
+    assert_eq!(view.take_link(), None);
+
+    // Enlace a los avisos completos y vuelta a la portada.
+    assert_eq!(view.click(ABOUT_NOTICES), None);
+    assert_eq!(
+        view.take_link(),
+        Some("https://github.com/EDAKZIN/DUX/blob/main/resources/THIRD_PARTY.md")
+    );
+    assert_eq!(view.click(ABOUT_BACK), None);
+    assert!(!view.licenses_open);
+
+    // Esc cierra la vista de licencias; cambiar de sección también la cierra.
+    assert_eq!(view.click(ABOUT_LICENSES), None);
+    assert!(view.licenses_open);
+    assert_eq!(
+        view.key(VK_ESCAPE_KEY, KeyMods::default()),
+        KeyResult::Changed
+    );
+    assert!(!view.licenses_open);
+    assert_eq!(
+        view.key(VK_ESCAPE_KEY, KeyMods::default()),
+        KeyResult::Ignored
+    );
+    assert_eq!(view.click(ABOUT_LICENSES), None);
+    assert_eq!(view.click(NAV_GENERAL), None);
+    assert!(!view.licenses_open);
+
+    // FFmpeg es LGPL (sin GPL) y gallery-dl es la única GPL del paquete.
+    let ffmpeg = THIRD_PARTY
+        .iter()
+        .find(|item| item.name.starts_with("FFmpeg"))
+        .expect("FFmpeg");
+    assert_eq!(ffmpeg.license, "LGPL-3.0");
+    let gpl: Vec<&str> = THIRD_PARTY
+        .iter()
+        .filter(|item| item.license.contains("GPL") && item.license != "LGPL-3.0")
+        .map(|item| item.name)
+        .collect();
+    assert_eq!(gpl, ["gallery-dl"]);
+    let gallery = THIRD_PARTY
+        .iter()
+        .find(|item| item.name == "gallery-dl")
+        .expect("gallery-dl");
+    assert_eq!(gallery.license, "GPL-2.0");
+}
+
+#[test]
+fn acerca_de_dibuja_enlaces_y_terceros_sin_solapes() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let Ok(target) = BitmapTarget::new(SIZE.0 as u32, SIZE.1 as u32) else {
+        return;
+    };
+    let Ok(dwrite) = dwrite_factory() else {
+        return;
+    };
+    let draw = |view: &SettingsView, theme: &Theme| -> dux_ui::HitMap {
+        target
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, 1.0, |painter| view.draw(painter, theme, SIZE))
+            })
+            .expect("dibujo")
+    };
+    let check_layout = |hits: &dux_ui::HitMap, expected: &[(&'static str, u64)]| {
+        let ids: Vec<(&'static str, u64)> = hits
+            .regions()
+            .iter()
+            .map(|region| (region.id, region.extra))
+            .collect();
+        for want in expected {
+            assert!(ids.contains(want), "falta {want:?} en {ids:?}");
+        }
+        // Una sola región por id/extra: la fila y su botón comparten id y se solapan a propósito.
+        let mut seen: Vec<(&'static str, u64)> = Vec::new();
+        let mut rects: Vec<Rect> = Vec::new();
+        for region in hits.regions() {
+            let key = (region.id, region.extra);
+            if expected.contains(&key) && !seen.contains(&key) {
+                seen.push(key);
+                rects.push(region.rect);
+            }
+        }
+        rects.sort_by(|a, b| a.y.total_cmp(&b.y));
+        for rect in &rects {
+            assert!(
+                rect.x >= 0.0
+                    && rect.y >= 0.0
+                    && rect.x + rect.w <= SIZE.0 + 0.01
+                    && rect.y + rect.h <= SIZE.1 + 0.01,
+                "región fuera de la ventana: {rect:?}"
+            );
+        }
+        for pair in rects.windows(2) {
+            assert!(
+                pair[0].y + pair[0].h <= pair[1].y + 0.01,
+                "regiones solapadas: {:?} y {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    };
+
+    let mut view = SettingsView::new(&AppConfig::default());
+    let _ = view.click(NAV_ABOUT);
+    for theme in [Theme::dark(), Theme::light()] {
+        // Portada: botón de GitHub y fila que abre las licencias de terceros.
+        let hits = draw(&view, &theme);
+        let ids: Vec<&'static str> = hits.regions().iter().map(|region| region.id).collect();
+        assert!(
+            ids.contains(&ABOUT_GITHUB) && ids.contains(&ABOUT_LICENSES),
+            "{ids:?}"
+        );
+        assert!(
+            !ids.contains(&ABOUT_THIRD_PARTY) && !ids.contains(&ABOUT_BACK),
+            "{ids:?}"
+        );
+        check_layout(&hits, &[(ABOUT_GITHUB, 0), (ABOUT_LICENSES, 0)]);
+
+        // Vista opcional de licencias: volver, filas de terceros y avisos completos.
+        let _ = view.click(ABOUT_LICENSES);
+        let hits = draw(&view, &theme);
+        let ids: Vec<&'static str> = hits.regions().iter().map(|region| region.id).collect();
+        assert!(
+            !ids.contains(&ABOUT_GITHUB) && !ids.contains(&ABOUT_LICENSES),
+            "{ids:?}"
+        );
+        let mut expected = vec![(ABOUT_BACK, 0), (ABOUT_NOTICES, 0)];
+        for index in 0..THIRD_PARTY.len() as u64 {
+            expected.push((ABOUT_THIRD_PARTY, index));
+        }
+        check_layout(&hits, &expected);
+        let _ = view.click(ABOUT_BACK);
+    }
+}
+
+/// Captura manual de Ajustes → Acerca de (portada y licencias, oscuro y claro)
+/// en `DUX_SHOTS` o en la carpeta temporal.
+#[test]
+#[ignore]
+fn snapshot_ajustes_about() {
+    use dux_platform::gfx::{BitmapTarget, dwrite_factory};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let out_dir = std::env::var_os("DUX_SHOTS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("dux-settings-about"));
+    std::fs::create_dir_all(&out_dir).expect("carpeta de capturas");
+    let mut view = SettingsView::new(&AppConfig::default());
+    let _ = view.click(NAV_ABOUT);
+    let scale = 2.0;
+    let save = |view: &SettingsView, theme: &Theme, file: &str| {
+        let target = BitmapTarget::new(
+            (SIZE.0 * scale).round() as u32,
+            (SIZE.1 * scale).round() as u32,
+        )
+        .expect("bitmap");
+        let dwrite = dwrite_factory().expect("dwrite");
+        target
+            .draw(|rt| {
+                dux_ui::paint_target(rt, &dwrite, scale, |painter| {
+                    view.draw(painter, theme, SIZE)
+                })
+            })
+            .expect("dibujo");
+        target.save_png(&out_dir.join(file)).expect("guardar png");
+    };
+    for (name, theme) in [("oscuro", Theme::dark()), ("claro", Theme::light())] {
+        save(&view, &theme, &format!("ajustes-about-{name}.png"));
+        let _ = view.click(ABOUT_LICENSES);
+        save(
+            &view,
+            &theme,
+            &format!("ajustes-about-licencias-{name}.png"),
+        );
+        let _ = view.click(ABOUT_BACK);
+    }
+}

@@ -82,6 +82,65 @@ pub const HOME_NAME_FIELD: &str = "home.name";
 /// Botones del atajo global configurable (Ajustes → Atajos).
 pub const CHANGE_SHORTCUT: &str = "hotkeys.shortcut.change";
 pub const RESET_SHORTCUT: &str = "hotkeys.shortcut.reset";
+/// Botón «Ver en GitHub» de Acerca de: abre el repositorio del proyecto.
+pub const ABOUT_GITHUB: &str = "about.github";
+/// Fila de un componente de terceros en la vista de licencias; `extra` es su índice en [`THIRD_PARTY`].
+pub const ABOUT_THIRD_PARTY: &str = "about.third_party";
+/// Fila «Licencias de terceros» de Acerca de: abre la vista opcional con las licencias.
+pub const ABOUT_LICENSES: &str = "about.licenses";
+/// Botón «Volver» de la vista de licencias de terceros.
+pub const ABOUT_BACK: &str = "about.licenses.back";
+/// Enlace a los avisos completos (`THIRD_PARTY.md`) dentro de la vista de licencias.
+pub const ABOUT_NOTICES: &str = "about.licenses.notices";
+
+/// Repositorio del proyecto en GitHub.
+const REPO_URL: &str = "https://github.com/EDAKZIN/DUX";
+/// Avisos completos de los componentes de terceros en el repositorio.
+const NOTICES_URL: &str = "https://github.com/EDAKZIN/DUX/blob/main/resources/THIRD_PARTY.md";
+
+/// Componente de terceros que DUX usa como programa aparte. La fila de Acerca de muestra
+/// nombre, versión y licencia, y abre `url` al pulsarla.
+struct ThirdParty {
+    name: &'static str,
+    version: &'static str,
+    license: &'static str,
+    url: &'static str,
+}
+
+/// Componentes open source empaquetados con DUX. Debe coincidir con `resources/sidecars.json`,
+/// `scripts/fetch-presentmon.ps1` y `resources/THIRD_PARTY.md`.
+const THIRD_PARTY: [ThirdParty; 5] = [
+    ThirdParty {
+        name: "FFmpeg / FFprobe",
+        version: "n9.1-58-gdc3fa0e87b",
+        license: "LGPL-3.0",
+        url: "https://github.com/BtbN/FFmpeg-Builds",
+    },
+    ThirdParty {
+        name: "yt-dlp",
+        version: "2026.12.12",
+        license: "Unlicense",
+        url: "https://github.com/yt-dlp/yt-dlp",
+    },
+    ThirdParty {
+        name: "gallery-dl",
+        version: "1.32.23",
+        license: "GPL-2.0",
+        url: "https://codeberg.org/mikf/gallery-dl",
+    },
+    ThirdParty {
+        name: "PDFium",
+        version: "162.0.8230.0",
+        license: "BSD-3-Clause",
+        url: "https://github.com/bblanchon/pdfium-binaries",
+    },
+    ThirdParty {
+        name: "PresentMon",
+        version: "2.6.1",
+        license: "MIT",
+        url: "https://github.com/GameTechDev/PresentMon",
+    },
+];
 
 /// Los 4 interruptores de bloques de Inicio en el orden en que se dibujan.
 pub const HOME_TOGGLES: [&str; 4] = [
@@ -228,9 +287,14 @@ const GROUP_LABEL_GAP: f32 = 6.0;
 const GROUP_GAP: f32 = 22.0;
 const SWITCH_W: f32 = 44.0;
 const SEGMENTED_W: f32 = 150.0;
-const HERO_H: f32 = 112.0;
+const HERO_H: f32 = 92.0;
 const LOGO_SIDEBAR: f32 = 40.0;
 const LOGO_ABOUT: f32 = 48.0;
+/// Separación entre grupos de Acerca de (más compacta que el resto de secciones).
+const ABOUT_GROUP_GAP: f32 = 18.0;
+/// Alto de cada fila de la lista de licencias de terceros.
+const ABOUT_ROW_H: f32 = 26.0;
+const ABOUT_LIST_PAD: f32 = 5.0;
 /// Alto visible de cada lista de apps en Tiempo de pantalla (dos listas caben en 560 DIP).
 const LIST_H: f32 = 140.0;
 /// Alto de cada fila de las listas de apps.
@@ -308,6 +372,10 @@ pub struct SettingsView {
     name_focused: bool,
     /// Campo de texto de «Tu nombre» (scroll y parpadeo incluidos); se dibuja con `&self`.
     name_field: RefCell<TextField>,
+    /// Enlace pendiente de abrir tras pulsar en Acerca de.
+    link: Option<&'static str>,
+    /// Acerca de: vista opcional con las licencias de terceros abierta.
+    licenses_open: bool,
     /// La app activa las animaciones; sin ellas todo cambio se aplica asentado.
     motion: bool,
     /// Nivel 0..=1 del hover vigente y del que se está desvaneciendo.
@@ -341,6 +409,8 @@ impl SettingsView {
             capture_shortcut: false,
             name_focused: false,
             name_field: RefCell::new(TextField::with_text(true, &config.home.name)),
+            link: None,
+            licenses_open: false,
             motion: false,
             hover_level: 0.0,
             hover_anim: Anim::settled(0.0),
@@ -488,6 +558,11 @@ impl SettingsView {
 
     /// Teclado dirigido a la vista: captura del atajo global o edición del nombre.
     pub fn key(&mut self, vk: u32, mods: KeyMods) -> KeyResult {
+        // Esc cierra la vista de licencias antes que la ventana de Ajustes.
+        if vk == VK_ESCAPE_KEY && !mods.any() && self.licenses_open {
+            self.licenses_open = false;
+            return KeyResult::Changed;
+        }
         if self.capture_shortcut {
             if vk == VK_ESCAPE_KEY && !mods.any() {
                 self.capture_shortcut = false;
@@ -868,6 +943,7 @@ impl SettingsView {
     /// Cambia de sección; con animaciones activas la anterior se desvanece mientras
     /// la nueva entra con un leve deslizamiento desde abajo.
     fn navigate(&mut self, section: Section, now: Instant) {
+        self.licenses_open = false;
         if self.section == section {
             return;
         }
@@ -945,6 +1021,29 @@ impl SettingsView {
             }
             NAV_ABOUT => {
                 self.navigate(Section::About, now);
+                None
+            }
+            ABOUT_GITHUB => {
+                self.link = Some(REPO_URL);
+                None
+            }
+            ABOUT_LICENSES => {
+                self.licenses_open = true;
+                self.set_hover_region_at(None, now);
+                None
+            }
+            ABOUT_BACK => {
+                self.licenses_open = false;
+                self.set_hover_region_at(None, now);
+                None
+            }
+            ABOUT_NOTICES => {
+                self.link = Some(NOTICES_URL);
+                None
+            }
+            ABOUT_THIRD_PARTY => {
+                let index = usize::try_from(extra).ok()?;
+                self.link = Some(THIRD_PARTY.get(index)?.url);
                 None
             }
             LANG_ES => self.set_language("es"),
@@ -1099,6 +1198,11 @@ impl SettingsView {
         }
         self.config.general.clock_format = format;
         Some(self.config.clone())
+    }
+
+    /// Enlace pendiente de abrir tras un clic en Acerca de. La app lo abre y lo limpia.
+    pub fn take_link(&mut self) -> Option<&'static str> {
+        self.link.take()
     }
 
     /// Dibuja la vista completa en `size` DIPs (el tamaño del área cliente).
@@ -2207,7 +2311,10 @@ impl SettingsView {
         x: f32,
         width: f32,
     ) -> Result<()> {
-        // APLICACIÓN: identidad, versión y descripción.
+        if self.licenses_open {
+            return self.draw_about_licenses(painter, theme, x, width);
+        }
+        // APLICACIÓN: identidad, versión, enlace al repositorio y autoría.
         let top = self.draw_group_label(
             painter,
             theme,
@@ -2230,17 +2337,29 @@ impl SettingsView {
         )?;
 
         let text_x = x + 24.0 + LOGO_ABOUT + 20.0;
-        let text_w = (width - (text_x - x) - 24.0).max(0.0);
+        let github_label = i18n::t("about.github");
+        let github_w = (painter.measure_text(&github_label, 13.0, 600) + 36.0)
+            .max(104.0)
+            .min((width - 36.0).max(0.0));
+        let github_h = 30.0;
+        let github_rect = Rect::new(
+            x + width - 18.0 - github_w,
+            hero.y + (HERO_H - github_h) / 2.0,
+            github_w,
+            github_h,
+        );
+        let text_w = (github_rect.x - 12.0 - text_x).max(0.0);
+
         painter.text(
             "DUX",
-            Rect::new(text_x, hero.y + 20.0, 80.0, 28.0),
+            Rect::new(text_x, hero.y + 12.0, 80.0, 28.0),
             TextStyle::new(22.0, 700, theme.text, Align::Left),
         )?;
         let version = env!("CARGO_PKG_VERSION");
         let version_w = painter.measure_text(version, 11.0, 600) + 18.0;
         let pill = Rect::new(
             text_x + painter.measure_text("DUX", 22.0, 700) + 10.0,
-            hero.y + 24.0,
+            hero.y + 16.0,
             version_w,
             20.0,
         );
@@ -2253,51 +2372,62 @@ impl SettingsView {
         if text_w > 40.0 {
             painter.text(
                 &i18n::t("about.description"),
-                Rect::new(text_x, hero.y + 54.0, text_w, 18.0),
-                TextStyle::new(12.5, 400, theme.muted, Align::Left),
+                Rect::new(text_x, hero.y + 40.0, text_w, 18.0),
+                TextStyle::new(12.0, 400, theme.muted, Align::Left),
             )?;
             painter.text(
-                &i18n::t("about.tech"),
-                Rect::new(text_x, hero.y + 76.0, text_w, 16.0),
-                TextStyle::new(11.5, 400, theme.muted, Align::Left),
+                &i18n::t("about.made_by"),
+                Rect::new(text_x, hero.y + 60.0, text_w, 16.0),
+                TextStyle::new(11.0, 500, theme.muted_faint, Align::Left),
             )?;
         }
-
-        // LICENCIA: tipo de licencia y nota.
-        let top = self.draw_group_label(
+        let github_hover = self.hover_level_of(ABOUT_GITHUB, 0);
+        draw_action_button(
             painter,
             theme,
-            x,
-            width,
-            hero.y + hero.h + GROUP_GAP,
-            "settings.group.license",
+            ABOUT_GITHUB,
+            github_rect,
+            &github_label,
+            github_hover,
+            true,
         )?;
-        let card = Rect::new(x, top, width, ROW_H);
+
+        // TERCEROS: acceso opcional a las licencias externas (no se muestran en la portada).
+        let card = Rect::new(x, hero.y + hero.h + ABOUT_GROUP_GAP, width, ROW_H);
         draw_card(painter, theme, card)?;
-        let license = i18n::t("about.license");
-        let badge_w = painter.measure_text("MIT", 11.5, 600) + 22.0;
+        let third_hover = self.hover_level_of(ABOUT_LICENSES, 0);
+        if third_hover > 0.001 {
+            draw_row_hover(painter, theme, x, card.y, width, third_hover)?;
+        }
+        let view_label = i18n::t("about.third_party.view");
+        let view_w = (painter.measure_text(&view_label, 13.0, 600) + 36.0)
+            .max(76.0)
+            .min((width - 40.0).max(0.0));
         draw_row(
             painter,
             theme,
             x,
             card.y,
             width,
-            &license,
-            &i18n::t("about.license.hint"),
-            badge_w,
+            &i18n::t("about.third_party.title"),
+            &i18n::t("about.third_party.hint"),
+            view_w + 8.0,
         )?;
-        let badge = Rect::new(
-            x + width - 20.0 - badge_w,
-            card.y + (ROW_H - 24.0) / 2.0,
-            badge_w,
-            24.0,
+        let view_rect = action_button_rect(x, card.y, width, view_w);
+        draw_action_button(
+            painter,
+            theme,
+            ABOUT_LICENSES,
+            view_rect,
+            &view_label,
+            third_hover,
+            true,
+        )?;
+        // Toda la fila abre la vista de licencias.
+        painter.region(
+            ABOUT_LICENSES,
+            Rect::new(x + 6.0, card.y + 4.0, (width - 12.0).max(0.0), ROW_H - 8.0),
         );
-        painter.rounded_rect(badge, 12.0, theme.track)?;
-        painter.text(
-            "MIT",
-            badge,
-            TextStyle::new(11.5, 600, theme.text, Align::Center),
-        )?;
 
         let copyright = i18n::t("about.copyright");
         painter.text(
@@ -2305,6 +2435,117 @@ impl SettingsView {
             Rect::new(x + 4.0, card.y + card.h + 20.0, width - 8.0, 18.0),
             TextStyle::new(11.5, 400, theme.muted, Align::Left),
         )
+    }
+
+    /// Vista opcional de Acerca de con las licencias de los componentes de terceros.
+    fn draw_about_licenses(
+        &self,
+        painter: &mut Painter<'_>,
+        theme: &Theme,
+        x: f32,
+        width: f32,
+    ) -> Result<()> {
+        let back_label = i18n::t("about.third_party.back");
+        let back_w = (painter.measure_text(&back_label, 13.0, 600) + 36.0)
+            .max(92.0)
+            .min((width - 40.0).max(0.0));
+        let back_rect = Rect::new(x, CONTENT_Y, back_w, 30.0);
+        let back_hover = self.hover_level_of(ABOUT_BACK, 0);
+        draw_action_button(
+            painter,
+            theme,
+            ABOUT_BACK,
+            back_rect,
+            &back_label,
+            back_hover,
+            true,
+        )?;
+
+        let top = self.draw_group_label(
+            painter,
+            theme,
+            x,
+            width,
+            back_rect.y + back_rect.h + 10.0,
+            "about.third_party.title",
+        )?;
+        painter.text(
+            &i18n::t("about.third_party.note"),
+            Rect::new(x + 4.0, top - 2.0, (width - 8.0).max(0.0), 16.0),
+            TextStyle::new(11.5, 400, theme.muted, Align::Left),
+        )?;
+
+        let list_h = THIRD_PARTY.len() as f32 * ABOUT_ROW_H + ABOUT_LIST_PAD * 2.0;
+        let list = Rect::new(x, top + 22.0, width, list_h);
+        draw_card(painter, theme, list)?;
+        for (index, item) in THIRD_PARTY.iter().enumerate() {
+            let row = Rect::new(
+                x + 6.0,
+                list.y + ABOUT_LIST_PAD + index as f32 * ABOUT_ROW_H,
+                (width - 12.0).max(0.0),
+                ABOUT_ROW_H,
+            );
+            let hover = self.hover_level_of(ABOUT_THIRD_PARTY, index as u64);
+            if hover > 0.001 {
+                let alpha = (theme.glass.3 as f32 * hover).round().clamp(0.0, 255.0) as u8;
+                painter.rounded_rect(row, 9.0, theme.glass.with_alpha(alpha))?;
+            }
+            let name_w = painter.measure_text(item.name, 12.0, 600);
+            painter.text(
+                item.name,
+                Rect::new(row.x + 10.0, row.y, name_w + 2.0, row.h),
+                TextStyle::new(12.0, 600, theme.text, Align::Left),
+            )?;
+            let license_w = painter.measure_text(item.license, 10.5, 600) + 18.0;
+            let license_rect = Rect::new(
+                row.x + row.w - 8.0 - license_w,
+                row.y + (row.h - 20.0) / 2.0,
+                license_w,
+                20.0,
+            );
+            let version_x = row.x + 10.0 + name_w + 8.0;
+            let version_w = (license_rect.x - 8.0 - version_x).max(0.0);
+            if version_w >= painter.measure_text(item.version, 10.5, 400) {
+                painter.text(
+                    item.version,
+                    Rect::new(version_x, row.y, version_w, row.h),
+                    TextStyle::new(10.5, 400, theme.muted_faint, Align::Left),
+                )?;
+            }
+            painter.rounded_rect(license_rect, 10.0, theme.track)?;
+            painter.text(
+                item.license,
+                license_rect,
+                TextStyle::new(10.5, 600, theme.text, Align::Center),
+            )?;
+            painter.region_with(ABOUT_THIRD_PARTY, row, index as u64);
+        }
+
+        // Pie: enlace a los avisos completos a la izquierda y copyright a la derecha.
+        let footer_y = list.y + list.h + 10.0;
+        let notices = i18n::t("about.third_party.full");
+        let notices_w = painter.measure_text(&notices, 10.5, 500) + 6.0;
+        let notices_hover = self.hover_level_of(ABOUT_NOTICES, 0);
+        let notices_rect = Rect::new(x + 4.0, footer_y, notices_w, 16.0);
+        painter.text(
+            &notices,
+            notices_rect,
+            TextStyle::new(
+                10.5,
+                500,
+                theme.muted.lerp(theme.text, notices_hover),
+                Align::Left,
+            ),
+        )?;
+        painter.region(ABOUT_NOTICES, notices_rect);
+        let copyright = i18n::t("about.copyright");
+        let copyright_w = painter.measure_text(&copyright, 10.5, 400) + 4.0;
+        painter.text(
+            &copyright,
+            Rect::new(x + width - copyright_w, footer_y, copyright_w, 16.0),
+            TextStyle::new(10.5, 400, theme.muted_faint, Align::Right),
+        )?;
+        Ok(())
     }
 
     /// Rótulo de grupo en mayúsculas; devuelve la `y` donde empieza su tarjeta.
